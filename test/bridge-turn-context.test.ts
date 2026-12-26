@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups, FULL_HANDOFF_MAX_CHARS } from "../src/prompt-guard.js";
-import { buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
+import { AcpProcess, buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
+import { mapAcpStopReason, toUpstreamApiCallError } from "../src/session-errors.js";
 import { joinHeadTailWithCap, normalizeToolDisplayName, scrubUnknownValueBounded, TOOL_OUTPUT_MAX_CHARS, toOpenCodeTodos, type NormalizedStep } from "../src/session-tools.js";
 import { formatStatusMarkdown, formatStatusPlain } from "../src/session-status.js";
 import {
@@ -30,6 +31,7 @@ import {
   createReloadTestBridge,
   createReloadTestStorage,
   drainStream,
+  drainStreamSummary,
   type ReloadTestStorage,
 } from "./helpers/bridge-harness.js";
 
@@ -252,6 +254,8 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
   (bridge as any).skillsEnabled = true;
   (bridge as any).skillBridgeHost = {
     isEnabled: true,
+    getCatalogGeneration: () => 0,
+    listCatalogSkillsCached: async (cwd: string) => (await (bridge as any).ctx.skill.list({ location: { directory: cwd } })).data,
     revokeSession: async () => {},
     buildMcpServer: async () => undefined,
     getStatusInfo: () => ({ enabled: true, activeSessions: 0 }),
@@ -1827,12 +1831,15 @@ function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}
       buildMcpServer: async () => ({ type: "http", name: "code", url: "http://127.0.0.1:1/code", headers: [] }),
       revokeSession: async () => {},
       getProxiedMcpNames: () => [],
+      refreshProxiedMcpNames: async () => [],
       getOpenCodeToolNames: () => ["models"],
       dispose: async () => {},
     };
     (bridge as any).skillsEnabled = true;
     (bridge as any).skillBridgeHost = {
       isEnabled: true,
+      getCatalogGeneration: () => 0,
+      listCatalogSkillsCached: async (cwd: string) => (await (bridge as any).ctx.skill.list({ location: { directory: cwd } })).data,
       buildMcpServer: async () => ({ type: "http", name: "opencode-skill", url: "http://127.0.0.1:1/skill", headers: [] }),
       revokeSession: async () => {},
       dispose: async () => {},
@@ -5123,13 +5130,20 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         permissionControl.listGate = new Promise<void>((resolve) => {
           releaseList = resolve;
         });
-        permissionControl.listResult = [{ id: "perm-1" }];
         const model = bridge.createLanguageModel("gemini-4-neon");
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const drainFirst = drainStream(first.stream);
         await promptStarted;
         const s = (bridge as any).getOrCreateSession(sid);
         expect(s.activeTurn?.activeNativeTools.has("tc_active")).toBe(true);
+        permissionControl.assertImpl = () => new Promise<void>(() => {});
+        void (bridge as any).handlePermissionRequest(s, {
+          sessionId: "acp_perm_interrupt",
+          options: [{ optionId: "allow", kind: "allow_once" }],
+          toolCall: { toolCallId: "tc_perm_interrupt", kind: "edit", name: "edit", title: "Edit a.ts" },
+        });
+        const ownedAcpPermissionId = [...(bridge as any).pendingPermissions.values()][0]!.acpPermissionId;
+        permissionControl.listResult = [{ id: "perm-1", metadata: { acpPermissionId: ownedAcpPermissionId } }];
         harness.order.length = 0;
 
         const firstInterrupt = bridge.handleInterrupt(sid, "Interrupted by user");
@@ -8117,8 +8131,8 @@ describe("server polish shell and push hooks", () => {
           revokeSession: async () => {},
         } as any,
       });
-      (bridge as any).codeModeHost = { buildMcpServer: delaySrv("code", 30), revokeSession: async () => {}, dispose: async () => {} };
-      (bridge as any).skillBridgeHost = { buildMcpServer: delaySrv("opencode-skill", 20), revokeSession: async () => {}, dispose: async () => {} };
+      (bridge as any).codeModeHost = { buildMcpServer: delaySrv("code", 30), refreshProxiedMcpNames: async () => [], getProxiedMcpNames: () => [], revokeSession: async () => {}, dispose: async () => {} };
+      (bridge as any).skillBridgeHost = { buildMcpServer: delaySrv("opencode-skill", 20), getCatalogGeneration: () => 0, listCatalogSkillsCached: async (cwd: string) => (await (bridge as any).ctx.skill.list({ location: { directory: cwd } })).data, isEnabled: true, revokeSession: async () => {}, dispose: async () => {} };
       (bridge as any).worktreeBridgeHost = { buildMcpServer: delaySrv("opencode-worktree", 10), revokeSession: async () => {}, dispose: async () => {} };
       try {
         const res = await (bridge as any).buildMcpServers("ses_order", root, true, "build", true, true, false);
@@ -10002,5 +10016,355 @@ describe("core perf regressions", () => {
         await bridge.disposeAll({ allowHandover: false });
       }
     });
+  });
+});
+
+describe("Option A round 2 hot-path and protocol regressions", () => {
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  test("early doStream cooldown and ToS gates refuse before lazy fork, suppression state, or history work", async () => {
+    await withTempDir("agy-r2-early-gate-", async (directory) => {
+      for (const mode of ["cooldown", "tos"] as const) {
+        const storage = createStorage();
+        if (mode === "cooldown") {
+          await storage.set("opencode-agy-client:cooldowns:v1", { gemini: { until: Date.now() + 120_000, reason: "5h limit", kind: "allowance" } });
+        }
+        const bridge = new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_r2_gate" } },
+            storage,
+            permission: { assert: async () => {}, list: async () => [], reply: async () => {} },
+            provider: { reload: async () => {} },
+            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+          } as any,
+          directory,
+          { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, resolveBinaryDiagnostic: () => ({ path: null, error: null }) } as any,
+        );
+        const spies = [
+          spyOn(bridge as any, "ensureLazyForkFromParent"),
+          spyOn(bridge as any, "loadSuppressedBackgroundCounts"),
+          spyOn(bridge as any, "loadHistoryCheckpoints"),
+          spyOn(bridge as any, "ensureAcpSession"),
+        ];
+        try {
+          if (mode === "tos") (bridge as any).latchTosDisabled("default", "upstream terms of service block");
+          const sid = `ses_early_${mode}`;
+          const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+            headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid, "x-opencode-fork-session-id": `ses_parent_${mode}` },
+          } as any);
+          const summary = await drainStreamSummary(res.stream);
+          expect(summary.rawFinish).toBe(mode === "cooldown" ? "circuit_open" : "tos_disabled");
+          expect(summary.unifiedFinish).toBe("error");
+          const err = summary.error as { statusCode?: number; isRetryable?: boolean } | undefined;
+          expect(err?.statusCode).toBe(mode === "cooldown" ? 429 : 403);
+          expect(err?.isRetryable).toBe(false);
+          for (const s of spies) expect(s).not.toHaveBeenCalled();
+          expect(storage.data.has(`opencode-agy-client:session:${sid}`)).toBe(false);
+        } finally {
+          for (const s of spies) s.mockRestore();
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      }
+    });
+  });
+
+  test("scoped permission cancellation rejects only owned OpenCode IDs and runs replies in parallel", async () => {
+    await withTempDir("agy-r2-scoped-perm-", async (directory) => {
+      const replyIds: string[] = [];
+      let activeReplies = 0, maxActiveReplies = 0, releaseReplies!: () => void;
+      const repliesGate = new Promise<void>((resolve) => { releaseReplies = resolve; });
+      let listItems: any[] = [];
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_r2_perm" } },
+          storage: createStorage(),
+          permission: {
+            assert: () => new Promise<void>(() => {}),
+            list: async () => listItems,
+            reply: async (input: any) => {
+              replyIds.push(input.requestID);
+              activeReplies += 1;
+              maxActiveReplies = Math.max(maxActiveReplies, activeReplies);
+              await repliesGate;
+              activeReplies -= 1;
+            },
+          },
+          provider: { reload: async () => {} },
+          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+        } as any,
+        directory,
+        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, resolveBinaryDiagnostic: () => ({ path: null, error: null }) } as any,
+      );
+      const sid = "ses_scoped_perm";
+      try {
+        const s = (bridge as any).getOrCreateSession(sid);
+        const req = (id: string) => ({
+          sessionId: "acp_scoped_perm",
+          options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }],
+          toolCall: { toolCallId: id, kind: "edit", name: "edit", title: `Edit ${id}.ts` },
+        });
+        const p1 = (bridge as any).handlePermissionRequest(s, req("call_scope_1"));
+        const p2 = (bridge as any).handlePermissionRequest(s, req("call_scope_2"));
+        const owned = [...(bridge as any).pendingPermissions.values()].map((e: any) => e.acpPermissionId as string);
+        expect(owned).toHaveLength(2);
+        listItems = [
+          { id: "req_owned_1", metadata: { acpPermissionId: owned[0] } },
+          { id: "req_unrelated", metadata: { acpPermissionId: "some-other-source-permission" } },
+          { id: "req_owned_2", metadata: { acpPermissionId: owned[1] } },
+        ];
+        const interruptP = bridge.handleInterrupt(sid, "Interrupted by user");
+        const deadline = Date.now() + 2_000;
+        while (replyIds.length < 2 && Date.now() < deadline) await sleep(5);
+        expect(replyIds.sort()).toEqual(["req_owned_1", "req_owned_2"]);
+        expect(maxActiveReplies).toBe(2);
+        releaseReplies();
+        await interruptP;
+        expect(await p1).toEqual({ outcome: "cancelled" });
+        expect(await p2).toEqual({ outcome: "cancelled" });
+        expect((bridge as any).pendingPermissions.size).toBe(0);
+      } finally {
+        releaseReplies();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  const createLocalBtwBridge = (directory: string, options: {
+    readonly btwTimeoutMs: number;
+    readonly apiKey: string;
+    readonly onPrompt: (callIndex: number, emit: (text: string) => void) => Promise<{ stopReason: string }>;
+    readonly onCloseSession?: () => Promise<void>;
+  }) => {
+    const procs: any[] = [];
+    let callSeq = 0, sessionSeq = 0;
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_local_btw" } },
+        storage: createStorage(),
+        permission: { assert: async () => {}, list: async () => [], reply: async () => {} },
+        provider: { reload: async () => {} },
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+      } as any,
+      directory,
+      {
+        codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true,
+        btwTimeoutMs: options.btwTimeoutMs,
+        resolveBinaryDiagnostic: () => ({ path: null, error: null }),
+        createProc: (procOptions: any): any => {
+          const handlers: any = { onUpdate: procOptions.onUpdate };
+          let closedOnce = false;
+          const proc: any = {
+            isClosed: false,
+            agentVersion: "1.6.0",
+            supportsEmbeddedContext: () => true,
+            supportsImage: () => true,
+            supportsAudio: () => false,
+            supportsSystemPromptAppend: () => false,
+            supportsResumeSession: () => true,
+            supportsForkSession: () => false,
+            supportsCloseSession: () => true,
+            initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+            authenticateIfConfigured: async () => false,
+            withAuthRetry: async <T,>(fn: () => Promise<T>) => fn(),
+            newSession: async () => ({ sessionId: `acp-btw-${procs.indexOf(proc) + 1}-${++sessionSeq}`, models: { currentModelId: "gemini-4-neon" } }),
+            setConfigOption: async () => ({ configOptions: [] }),
+            setModel: async () => ({}),
+            prompt: async (sessionId: string) => {
+              const idx = ++callSeq;
+              const emit = (text: string) => handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+              return options.onPrompt(idx, emit);
+            },
+            notifyCancel: () => {},
+            closeSession: async () => {
+              if (!closedOnce && options.onCloseSession) { closedOnce = true; await options.onCloseSession(); }
+            },
+            rebindHandlers: (next: any) => Object.assign(handlers, next),
+            setMcpServers: () => {},
+            dispose: async () => { proc.isClosed = true; },
+          };
+          procs.push(proc);
+          return proc;
+        },
+      } as any,
+    );
+    (bridge as any).resolveAuth = async () => ({ method: "gemini-api-key", source: "option", identity: "btw-api-key-id", apiKey: options.apiKey });
+    return { bridge, procs };
+  };
+
+  test("/btw queued timeout starts after queue wait, slot releases before teardown, and split secrets are scrubbed", async () => {
+    await withTempDir("agy-r2-btw-queue-", async (directory) => {
+      const events: string[] = [];
+      let firstPromptStarted!: () => void;
+      const firstStarted = new Promise<void>((resolve) => { firstPromptStarted = resolve; });
+      let closeCount = 0;
+      const { bridge } = createLocalBtwBridge(directory, {
+        btwTimeoutMs: 700,
+        apiKey: "unused-btw-api-key-12345",
+        onPrompt: async (idx, emit) => {
+          if (idx === 1) { events.push("p1:start"); firstPromptStarted(); await sleep(400); events.push("p1:end"); return { stopReason: "end_turn" }; }
+          events.push("p2:start"); await sleep(450); emit("second ok"); events.push("p2:end"); return { stopReason: "end_turn" };
+        },
+        onCloseSession: async () => {
+          if (closeCount > 0) return;
+          closeCount += 1; events.push("close1:start"); await sleep(150); events.push("close1:end");
+        },
+      });
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const headers = { "x-opencode-session-id": "ses_btw_queue", "x-opencode-request-kind": "generate" };
+        const first = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "q1" }] }], headers } as any);
+        const firstDrain = drainStreamSummary(first.stream);
+        await firstStarted;
+        const second = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "q2" }] }], headers } as any);
+        const secondSummary = await drainStreamSummary(second.stream);
+        await firstDrain;
+        expect(events).toEqual(["p1:start", "p1:end", "close1:start", "p2:start", "close1:end", "p2:end"]);
+        expect(closeCount).toBe(1);
+        expect(secondSummary.rawFinish).toBe("end_turn");
+        expect(secondSummary.unifiedFinish).toBe("stop");
+        expect(secondSummary.text).toBe("second ok");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("/btw rolling carry buffer scrubs secrets split across chunks and flushes carry on finish and error", async () => {
+    await withTempDir("agy-r2-btw-scrub-", async (directory) => {
+      const secret = "sk-liveSuperSecretToken987654321";
+      const partA = "prefix ".repeat(16) + secret.slice(0, 17), partB = secret.slice(17) + " middle ".repeat(12), partC = " tail " + secret;
+      const { bridge } = createLocalBtwBridge(directory, {
+        btwTimeoutMs: 5_000,
+        apiKey: secret,
+        onPrompt: async (idx, emit) => {
+          if (idx === 1) { emit(partA); emit(partB); emit(partC); return { stopReason: "end_turn" }; }
+          emit("before " + secret);
+          throw new Error("synthetic side failure");
+        },
+      });
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const finishRes = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "q" }] }], headers: { "x-opencode-session-id": "ses_scrub_ok", "x-opencode-request-kind": "generate" } } as any);
+        const finishChunks = await drainStream(finishRes.stream);
+        const finishText = finishChunks.filter((c) => c.type === "text-delta").map((c) => c.delta).join("");
+        expect(finishText).toBe(`${"prefix ".repeat(16)}[REDACTED]${" middle ".repeat(12)} tail [REDACTED]`);
+        expect(finishText).not.toContain(secret);
+        expect(finishChunks.filter((c) => c.type === "text-end")).toHaveLength(1);
+        expect(finishChunks.find((c) => c.type === "finish")?.finishReason?.unified).toBe("stop");
+
+        const errRes = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "q" }] }], headers: { "x-opencode-session-id": "ses_scrub_err", "x-opencode-request-kind": "generate" } } as any);
+        const errSummary = await drainStreamSummary(errRes.stream);
+        expect(errSummary.text).toBe("before [REDACTED]");
+        expect(errSummary.text).not.toContain(secret);
+        expect(errSummary.unifiedFinish).toBe("error");
+        expect(String((errSummary.error as Error)?.message ?? errSummary.error)).toContain("synthetic side failure");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("collectMcpEnvSecrets excludes non-secret headers from MCP secret redaction", async () => {
+    const exits: Array<{ code: number | null; tail: string }> = [];
+    const proc = new AcpProcess({
+      command: process.execPath,
+      args: ["-e", 'process.stderr.write("hdr-trace-12345 | bearer-secret-abcdef | 2026-12-26\\n", () => { setImmediate(() => process.exit(0)); });'],
+      mcpServers: [{
+        type: "http", name: "mcp", url: "https://example.test/mcp",
+        headers: [
+          { name: "X-Trace-Label", value: "hdr-trace-12345" },
+          { name: "X-Build-Version", value: "2026-12-26" },
+          { name: "Authorization", value: "Bearer bearer-secret-abcdef" },
+        ],
+      }],
+      onUpdate: () => {},
+      onExit: (code, _sig, tail) => { exits.push({ code, tail }); },
+    } as any);
+    try {
+      const deadline = Date.now() + 5_000;
+      while (exits.length === 0 && Date.now() < deadline) await sleep(20);
+      expect(exits).toHaveLength(1);
+      expect(exits[0]!.tail).toContain("hdr-trace-12345");
+      expect(exits[0]!.tail).toContain("2026-12-26");
+      expect(exits[0]!.tail).not.toContain("bearer-secret-abcdef");
+      expect(exits[0]!.tail).toContain("[REDACTED]");
+    } finally {
+      await proc.dispose(0);
+    }
+  });
+
+  test("AcpProcess close flushes decoder and trailing stderr buffer once and emits onExit once", async () => {
+    const exits: Array<{ code: number | null; tail: string }> = [];
+    const script = [
+      'const buf = Buffer.from("first line\\npartial 🚀 café tail", "utf8");',
+      'const rocket = Buffer.from("🚀", "utf8");',
+      'const at = buf.indexOf(rocket);',
+      'process.stderr.write(buf.subarray(0, at + 2));',
+      'process.stderr.write(buf.subarray(at + 2), () => { setImmediate(() => process.exit(7)); });',
+    ].join("\n");
+    const proc = new AcpProcess({
+      command: process.execPath, args: ["-e", script],
+      onUpdate: () => {}, onExit: (code, _sig, tail) => { exits.push({ code, tail }); },
+    } as any);
+    try {
+      const deadline = Date.now() + 5_000;
+      while (exits.length === 0 && Date.now() < deadline) await sleep(20);
+      await sleep(40);
+      expect(exits).toEqual([{ code: 7, tail: "first line\npartial 🚀 café tail" }]);
+      expect(proc.isClosed).toBe(true);
+    } finally {
+      await proc.dispose(0);
+    }
+  });
+
+  test("AcpProcess initialize sends protocolVersion 1, filters authMethods, and validates authenticate method", async () => {
+    const script = `
+let seenProtocol = 0, authCalls = 0, buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let nl;
+  while ((nl = buf.indexOf("\\n")) !== -1) {
+    const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      seenProtocol = msg.params.protocolVersion;
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { version: "1.6.0" }, authMethods: [{ id: "oauth-personal" }, { id: "gemini-api-key" }, { id: 42 }, { name: "missing" }] } }) + "\\n");
+    } else if (msg.method === "authenticate") {
+      authCalls += 1;
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { methodId: msg.params.methodId, seenProtocol, authCalls } }) + "\\n");
+    }
+  }
+});
+`;
+    const proc = new AcpProcess({ command: process.execPath, args: ["-e", script], onUpdate: () => {}, onExit: () => {} } as any);
+    try {
+      await proc.initialize();
+      expect(proc.protocolVersion).toBe(1);
+      expect(proc.authMethods).toEqual([{ id: "oauth-personal" }, { id: "gemini-api-key" }]);
+      await expect(proc.authenticate("oauth-business")).rejects.toThrow('ACP auth method "oauth-business" is unavailable');
+      const ok = await proc.authenticate("oauth-personal");
+      expect(ok).toMatchObject({ methodId: "oauth-personal", seenProtocol: 1, authCalls: 1 });
+    } finally {
+      await proc.dispose(0);
+    }
+  });
+
+  test("CONTEXT_OVERFLOW_RE #75907 variants map to context_length_exceeded and STOP_REASONS prototype keys are safe", () => {
+    for (const msg of [
+      "[400001] Input tokens (204800) exceed maximum context window",
+      "[400001] Input tokens (190000) plus max_tokens exceeds limit",
+      "Input too long for this model: context limit 1048576 tokens exceeded",
+    ]) {
+      const err = toUpstreamApiCallError(new Error(msg));
+      expect(err.statusCode).toBe(400);
+      expect(err.isRetryable).toBe(false);
+      expect(JSON.stringify(err.responseBody)).toContain("context_length_exceeded");
+    }
+    expect(mapAcpStopReason("constructor")).toEqual({ unified: "stop", raw: "constructor" });
+    expect(mapAcpStopReason("__proto__")).toEqual({ unified: "stop", raw: "__proto__" });
+    expect(mapAcpStopReason("max_tokens")).toEqual({ unified: "length", raw: "max_tokens" });
   });
 });

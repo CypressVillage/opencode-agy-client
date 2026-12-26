@@ -134,6 +134,22 @@ function handle(message) {
     reply({ jsonrpc: "2.0", id: message.id, result: { sent: true } });
     return;
   }
+  if (message.method === "initialize") {
+    reply({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, agentInfo: { version: "1.6.0" }, authMethods: [{ id: "oauth-personal" }, { id: 42 }, { name: "missing" }] } });
+    return;
+  }
+  if (message.method === "authenticate") {
+    reply({ jsonrpc: "2.0", id: message.id, result: { methodId: params.methodId } });
+    return;
+  }
+  if (message.method === "test/closeStderr") {
+    const b = Buffer.from("acl-line\\nsplit 🚀 done", "utf8");
+    const r = Buffer.from("🚀", "utf8");
+    const cut = b.indexOf(r) + 2;
+    process.stderr.write(b.subarray(0, cut));
+    process.stderr.write(b.subarray(cut), () => { setImmediate(() => process.exit(5)); });
+    return;
+  }
   if (message.method === "test/crash") {
     process.exit(1);
   }
@@ -173,6 +189,8 @@ type Action =
   | { readonly op: "serverRequestReplies" }
   | { readonly op: "rebindMidFlight" }
   | { readonly op: "crashChild" }
+  | { readonly op: "initializeAuth" }
+  | { readonly op: "closeStderrTail" }
   | { readonly op: "disposeNow" };
 
 interface AcpApp {
@@ -180,6 +198,9 @@ interface AcpApp {
   disposed: boolean;
   crashed: boolean;
   exitCount: number;
+  exitEvents: Array<{ readonly code: number | null; readonly tail: string }>;
+  closeStderrChecked: boolean;
+  initializeAuthChecked: boolean;
   inFlightRequests: number;
   heldRequests: number;
   doubleSettledCount: number;
@@ -209,6 +230,8 @@ interface AcpSnapshot {
   readonly pendingSize: number;
   readonly inFlightRequests: number;
   readonly doubleSettledCount: number;
+  readonly closeStderrChecked: boolean;
+  readonly initializeAuthChecked: boolean;
 }
 
 function yieldTick(): Promise<void> {
@@ -243,6 +266,9 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       disposed: false,
       crashed: false,
       exitCount: 0,
+      exitEvents: [],
+      closeStderrChecked: false,
+      initializeAuthChecked: false,
       inFlightRequests: 0,
       heldRequests: 0,
       doubleSettledCount: 0,
@@ -255,8 +281,8 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       onUpdate: (sessionID, update) => {
         app.updateCalls.push({ handler: "initial", sessionID: String(sessionID ?? ""), text: String((update as any)?.content?.text ?? "") });
       },
-      onExit: () => {
-        app.exitCount += 1;
+      onExit: (code, _sig, tail) => {
+        app.exitCount += 1; app.exitEvents.push({ code, tail });
       },
     });
     return app;
@@ -359,8 +385,8 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
           },
           onPermissionRequest: permission,
           onElicitationRequest: elicitation,
-          onExit: () => {
-            app.exitCount += 1;
+          onExit: (code, _sig, tail) => {
+            app.exitCount += 1; app.exitEvents.push({ code, tail });
           },
         } as any);
       };
@@ -449,8 +475,8 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
           },
           onPermissionRequest: async () => ({ outcome: "selected", optionId: "allow" }),
           onElicitationRequest: async () => ({ action: "accept", content: { choice: "A" } }),
-          onExit: () => {
-            app.exitCount += 1;
+          onExit: (code, _sig, tail) => {
+            app.exitCount += 1; app.exitEvents.push({ code, tail });
           },
         } as any);
         const emitted = await track(app, app.proc.request("test/emitUpdate", { text: "rebound-note", sessionId: "s1" }, 3000));
@@ -491,6 +517,41 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       return;
     }
 
+    if (action.op === "initializeAuth") {
+      try {
+        await track(app, app.proc.initialize());
+        assert(app.proc.protocolVersion === 1, "initialize-protocol-version-1", `protocolVersion=${String(app.proc.protocolVersion)}`);
+        assert(JSON.stringify(app.proc.authMethods) === JSON.stringify([{ id: "oauth-personal" }]), "initialize-auth-methods-filtered", JSON.stringify(app.proc.authMethods));
+        let unavailable = false;
+        try { await track(app, app.proc.authenticate("oauth-business")); }
+        catch (err) { unavailable = /ACP auth method "oauth-business" is unavailable/.test(err instanceof Error ? err.message : String(err)); }
+        assert(unavailable, "authenticate-unlisted-method-rejected", "unlisted auth method was not rejected before wire call");
+        if (app.disposed || app.proc.isClosed) return;
+        const ok = await track(app, app.proc.authenticate("oauth-personal"));
+        assert(ok?.methodId === "oauth-personal", "authenticate-listed-method-allowed", JSON.stringify(ok));
+        app.initializeAuthChecked = true;
+      } catch (err) {
+        if (app.disposed || app.proc.isClosed) return;
+        throw err;
+      }
+      return;
+    }
+
+    if (action.op === "closeStderrTail") {
+      if (app.disposed || app.proc.isClosed || app.crashed) return;
+      app.crashed = true;
+      let outcome: "resolved" | "rejected" = "resolved";
+      try { await track(app, app.proc.request("test/closeStderr", {}, 3000)); } catch { outcome = "rejected"; }
+      assert(outcome === "rejected", "close-stderr-pending-rejected", "test/closeStderr request unexpectedly resolved");
+      const rec = app.exitEvents.at(-1);
+      if (rec?.code === 5) {
+        assert(rec.tail === "acl-line\nsplit 🚀 done", "close-stderr-tail-exact", `unexpected close stderr tail: ${JSON.stringify(rec.tail)}`);
+        assert(app.exitCount === 1, "close-stderr-single-exit-callback", `exitCount=${app.exitCount}`);
+        app.closeStderrChecked = true;
+      }
+      return;
+    }
+
     if (action.op === "crashChild") {
       app.crashed = true;
       let outcome: "resolved" | "rejected" = "resolved";
@@ -515,6 +576,8 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       pendingSize: (app.proc as any).pending.size,
       inFlightRequests: app.inFlightRequests,
       doubleSettledCount: app.doubleSettledCount,
+      closeStderrChecked: app.closeStderrChecked,
+      initializeAuthChecked: app.initializeAuthChecked,
     };
   },
   async close(app) {
@@ -535,6 +598,8 @@ export default test<Action>({
     const snap = w.snapshots.acp;
     if (snap.disposed || snap.crashed) return [];
     return [
+      choice({ op: "initializeAuth" }, 2),
+      choice({ op: "closeStderrTail" }, 1),
       choice({ op: "echo", splitUtf8: false }, 3),
       choice({ op: "echo", splitUtf8: true }, 4),
       choice({ op: "holdAndAbort" }, 2),
@@ -558,6 +623,8 @@ export default test<Action>({
   check(w) {
     const snap = w.snapshots.acp;
     w.collect(String(snap.exitCount), "exit-count");
+    if (snap.closeStderrChecked) w.collect("close-stderr-checked");
+    if (snap.initializeAuthChecked) w.collect("initialize-auth-checked");
     if (snap.crashed && snap.isClosed && snap.exitCount === 1) w.collect("crash-notified-once");
     if (snap.crashed && snap.disposed) w.collect("crash-and-disposed");
     if (snap.disposed && snap.isClosed && snap.pendingSize === 0) w.collect("disposed-drained");

@@ -36,10 +36,11 @@ const toWords = (raw: string) => raw.replace(/([a-z0-9])([A-Z])/g, "$1 $2").repl
 
 export function normalizeToolDisplayName(rawName: string, kind?: string): string {
   const trimmed = canonicalizePluginMcpToolName(rawName);
-  if (!trimmed) return (typeof kind === "string" && KIND_DISPLAY_NAMES[kind.trim().toLowerCase()]) || "tool";
+  const kindKey = typeof kind === "string" ? kind.trim().toLowerCase() : "";
+  if (!trimmed) return (kindKey && Object.hasOwn(KIND_DISPLAY_NAMES, kindKey) ? KIND_DISPLAY_NAMES[kindKey] : undefined) || "tool";
   const lower = trimmed.toLowerCase();
-  if (isCodeModeToolName(trimmed)) return "execute";
-  if (BUILTIN_DISPLAY_NAMES[lower]) return BUILTIN_DISPLAY_NAMES[lower];
+  if (isCodeModeToolName(trimmed, true)) return "execute";
+  if (Object.hasOwn(BUILTIN_DISPLAY_NAMES, lower)) return BUILTIN_DISPLAY_NAMES[lower];
   if (lower.startsWith("mcp_")) {
     const rest = trimmed.slice(4), sep = rest.indexOf("_");
     if (sep > 0 && sep < rest.length - 1) {
@@ -87,7 +88,8 @@ export function extractStepsFromPayload(raw: unknown): NormalizedStep[] | undefi
     if (steps.length >= 50 || !item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>, rawT = typeof rec.title === "string" ? rec.title : typeof rec.content === "string" ? rec.content : "";
     const title = scrubSecrets(rawT).replace(/\s+/g, " ").trim().slice(0, 200);
-    if (title) steps.push({ title, status: (typeof rec.status === "string" && STEP_ALIASES[rec.status.trim().toLowerCase()]) || "pending" });
+    const statusKey = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
+    if (title) steps.push({ title, status: (statusKey && Object.hasOwn(STEP_ALIASES, statusKey) ? STEP_ALIASES[statusKey] : undefined) || "pending" });
   }
   return steps;
 }
@@ -138,7 +140,7 @@ export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, 
   if (fallbackName === "plan handoff" && (!rawTitle || /^(?:run\s+)?exit_plan_mode$/i.test(rawTitle))) return "Hand off plan to execution";
 
   if (!rawTitle || GENERIC_CALL_MCP_TITLE_RE.test(rawTitle) || rawTitle.toLowerCase() === fallbackName.toLowerCase()) {
-    if (MCP_STATIC_TITLES[fallbackName]) return MCP_STATIC_TITLES[fallbackName];
+    if (Object.hasOwn(MCP_STATIC_TITLES, fallbackName)) return MCP_STATIC_TITLES[fallbackName];
     if (fallbackName === "skill" && strField(rawObj, "id")) return cap120(strField(rawObj, "file") ? `${strField(rawObj, "id")} (${strField(rawObj, "file")})` : strField(rawObj, "id"));
     if (fallbackName === "worktree create") {
       const label = strField(rawObj, "name") || strField(rawObj, "branch") || strField(rawObj, "directory");
@@ -319,11 +321,31 @@ export function buildCodeModeInstructionBlock(proxiedNames: readonly string[], o
   return `Prefer the \`code\` MCP server's \`execute\` tool for read-only discovery (tools.glob, tools.grep, tools.read for 2+ files or large-file filtering, tools.webfetch / global fetch(url, init?)).${oc}${ws}${px} Use await search({ query?, server?, namespace?, tool?, includeSchema?, offset?, limit? }) for built-in ("builtin"), OpenCode ("opencode"), and proxied tools, then await tools.<server>.<tool>(args). Send plain JavaScript without markdown code fences or JSON wrappers. Batch independent calls with Promise.allSettled; return a compact summary (target under 9 KB inline). If a large web/MCP result is truncated to a file, read it with native read_file (line ranges or ByteOffset) before re-running. \`execute\` takes \`timeout\` (ms, default 120000; expiry continues in the background) and \`background: true\`. Background jobs notify via <background-result kind="codemode">, can be awaited with \`wait({ jobId?, timeoutMs? })\` (suppressing the duplicate notification), or stopped with \`cancel({ jobId })\`. Do not poll, sleep, or re-run. No timers (setTimeout) or eval. Use native read for one small file and native shell for external binaries or file-modifying commands.`;
 }
 
-function mapStrings(value: unknown, fn: (s: string) => string): unknown {
+function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen = new WeakSet<object>()): unknown {
   if (typeof value === "string") return fn(value);
-  if (Array.isArray(value)) return value.map((item) => mapStrings(item, fn));
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, mapStrings(v, fn)]));
-  return value;
+  if (!value || typeof value !== "object") return value;
+  if (depth >= 32 || seen.has(value)) return "[truncated]";
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      let out: unknown[] | undefined;
+      for (let i = 0; i < value.length; i++) {
+        const next = mapStrings(value[i], fn, depth + 1, seen);
+        if (next !== value[i] && !out) out = value.slice();
+        if (out) out[i] = next;
+      }
+      return out ?? value;
+    }
+    let out: Record<string, unknown> | undefined;
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const next = mapStrings(v, fn, depth + 1, seen);
+      if (next !== v && !out) out = { ...(value as Record<string, unknown>) };
+      if (out) out[k] = next;
+    }
+    return out ?? value;
+  } finally {
+    seen.delete(value);
+  }
 }
 
 /** Scrubs secrets across a structured value while bounding oversized strings via head+tail pre-capping. */
@@ -338,19 +360,24 @@ function preCapStringForScrub(value: string, cap: number): string {
 export function serializeCappedToolInput(normalized: unknown, options?: { readonly scrub?: boolean; readonly maxChars?: number }): string {
   const max = Math.max(0, Math.trunc(options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS));
   const shouldScrub = options?.scrub ?? true;
-  const prep = shouldScrub
-    ? mapStrings(normalized ?? {}, (s) => scrubSecrets(preCapStringForScrub(s, max)))
-    : (normalized ?? {});
-  const raw = JSON.stringify(prep) ?? "{}";
+  const input = normalized ?? {};
+  const initial = JSON.stringify(input) ?? "{}";
+  if (initial.length <= max && (!shouldScrub || scrubSecrets(initial) === initial)) return initial;
+  let current: unknown = shouldScrub ? mapStrings(input, (s) => scrubSecrets(preCapStringForScrub(s, max))) : input;
+  let raw = shouldScrub ? (JSON.stringify(current) ?? "{}") : initial;
   if (raw.length <= max) return raw;
-  let current = prep, prevCap = Number.POSITIVE_INFINITY;
-  for (const cap of [Math.max(256, Math.floor(max * 0.75)), 2_048, 1_024, 512, 256, 128]) {
-    if (cap >= prevCap) continue;
-    current = mapStrings(current, (s) => (s.length > cap ? `${s.slice(0, safeHeadEnd(s, Math.max(0, cap - 14)))}...[truncated]` : s));
-    prevCap = cap;
-    const json = JSON.stringify(current) ?? "{}";
+  const capTo = (cap: number) => mapStrings(current, (s) => (s.length > cap ? `${s.slice(0, safeHeadEnd(s, Math.max(0, cap - 14)))}...[truncated]` : s));
+  const firstCap = Math.max(256, Math.min(4_096, Math.floor(max * 0.75)));
+  current = capTo(firstCap);
+  let json = JSON.stringify(current) ?? "{}";
+  if (json.length <= max) return json;
+  const nextCap = Math.max(64, Math.floor(firstCap * (max / json.length) * 0.75));
+  if (nextCap < firstCap) {
+    current = capTo(nextCap);
+    json = JSON.stringify(current) ?? "{}";
     if (json.length <= max) return json;
   }
+  raw = json;
   let pLen = Math.max(0, Math.min(raw.length, max - 32)), out = JSON.stringify({ truncated: true, preview: raw.slice(0, pLen) });
   while (out.length > max && pLen > 0) out = JSON.stringify({ truncated: true, preview: raw.slice(0, (pLen = Math.max(0, pLen - Math.max(1, out.length - max)))) });
   if (out.length <= max) return out;
@@ -381,12 +408,24 @@ function formatCodeModeWarnings(rawWarnings: unknown): string {
     if (!kind && !message) return [];
     const loc = parseJsonRecord(record.location);
     const location = loc && typeof loc.line === "number" && Number.isFinite(loc.line) && typeof loc.column === "number" && Number.isFinite(loc.column) ? ` (line ${loc.line}, col ${loc.column})` : "";
-    const suggestions = Array.isArray(record.suggestions) ? record.suggestions.filter((s): s is string => typeof s === "string" && s.trim().length > 0) : [];
-    const suggestionText = suggestions.length > 0 ? ` Suggestions: ${suggestions.join(", ")}` : "";
+    const suggestions = Array.isArray(record.suggestions) ? record.suggestions.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 20) : [];
+    const suggestionText = suggestions.length > 0 ? ` Suggestions: ${suggestions.join(", ")}`.slice(0, 4_096) : "";
     return [`- ${kind ? `[${kind}] ` : ""}${message.slice(0, 1_000)}${location}${suggestionText}`.trim()];
   });
   return lines.length > 0 ? `Warnings:\n${lines.join("\n")}` : "";
 }
+
+function capTextBudget(text: string, budget: number): string {
+  if (text.length <= budget) return text;
+  const half = Math.max(0, Math.floor((budget - 20) / 2));
+  return `${text.slice(0, safeHeadEnd(text, half))}\n...[truncated]\n${text.slice(safeTailStart(text, text.length - half))}`;
+}
+
+const formatCodeModeLogs = (rawLogs: unknown, truncated: boolean): string => {
+  const all = Array.isArray(rawLogs) ? rawLogs.filter((s): s is string => typeof s === "string") : [];
+  const logs = all.slice(0, 200);
+  return logs.length > 0 || truncated ? `Logs:\n${capTextBudget(logs.join("\n"), 16_384)}${all.length > 200 || truncated ? "\n...[logs truncated]" : ""}` : "";
+};
 
 export function formatCodeModeToolOutput(raw: unknown, isError = false): string {
   const obj = parseJsonRecord(raw);
@@ -397,8 +436,8 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
       let text = `${kind}${error}`;
       const loc = parseJsonRecord(obj.location);
       if (loc && typeof loc.line === "number" && Number.isFinite(loc.line) && typeof loc.column === "number" && Number.isFinite(loc.column)) text += ` (line ${loc.line}, col ${loc.column})`;
-      const suggestions = Array.isArray(obj.suggestions) ? obj.suggestions.filter((s): s is string => typeof s === "string" && s.trim().length > 0) : [];
-      if (suggestions.length > 0) text += `\nSuggestions: ${suggestions.join(", ")}`;
+      const suggestions = Array.isArray(obj.suggestions) ? obj.suggestions.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 20) : [];
+      if (suggestions.length > 0) text += `\nSuggestions: ${capTextBudget(suggestions.join(", "), 4_096)}`;
       const callLines: string[] = [];
       const abortedLines: string[] = [];
       if (Array.isArray(obj.completedCalls)) {
@@ -429,18 +468,17 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
       if (abortedLines.length > 0) text += `\n\nAborted calls:\n${abortedLines.join("\n")}`;
       const warningsText = formatCodeModeWarnings(obj.warnings);
       if (warningsText) text += `\n\n${warningsText}`;
-      const logs = Array.isArray(obj.logs) ? obj.logs.filter((s): s is string => typeof s === "string") : [];
-      if (logs.length > 0) text += `\n\nLogs:\n${logs.join("\n")}${obj.logsTruncated === true ? "\n...[logs truncated]" : ""}`;
+      const logsText = formatCodeModeLogs(obj.logs, obj.logsTruncated === true);
+      if (logsText) text += `\n\n${logsText}`;
       return scrubAndTruncateToolOutput(text);
     }
     if ("result" in obj && Object.keys(obj).every((k) => k === "result" || k === "logs" || k === "logsTruncated" || k === "warnings")) {
-      const logs = Array.isArray(obj.logs) ? obj.logs.filter((s): s is string => typeof s === "string") : [];
-      const logsText = logs.length > 0 ? `Logs:\n${logs.join("\n")}${obj.logsTruncated === true ? "\n...[logs truncated]" : ""}` : "";
+      const logsText = formatCodeModeLogs(obj.logs, obj.logsTruncated === true);
       const warningsText = formatCodeModeWarnings(obj.warnings);
       let body: string;
       if (typeof obj.result === "string") body = obj.result;
       else if (obj.result === null || obj.result === undefined) body = logsText || warningsText ? "" : "null";
-      else body = JSON.stringify(obj.result) ?? "null";
+      else body = capTextBudget(JSON.stringify(obj.result) ?? "null", TOOL_OUTPUT_MAX_CHARS);
       const text = [body, warningsText, logsText].filter((section) => section.length > 0).join("\n\n");
       return scrubAndTruncateToolOutput(text);
     }
@@ -462,7 +500,7 @@ export function extractToolExitCode(update: AcpSessionUpdate, unwrapped?: unknow
     const txt = readBlockText(b), c = txt !== undefined ? exitCodeOf(txt) : undefined;
     if (c !== undefined) return c;
   }
-  const m = typeof unwrapped === "string" ? /\[exit code:\s*(-?\d+)\]\s*$/.exec(unwrapped.trimEnd()) : null;
+  const m = typeof unwrapped === "string" ? /\[exit code:\s*(-?\d+)\]\s*$/.exec(unwrapped.slice(-64)) : null;
   return m?.[1] !== undefined && Number.isFinite(Number(m[1])) ? Number(m[1]) : undefined;
 }
 
@@ -596,7 +634,9 @@ export function extractEditPermissionMetadata(toolCall: AcpPermissionRequestPara
 }
 
 export function extractToolContentText(update: AcpSessionUpdate, options?: { readonly includeRawOutput?: boolean; readonly parseStructured?: boolean }): unknown {
-  if (options?.includeRawOutput !== false && update.rawOutput !== undefined && update.rawOutput !== null) return unwrapStructuredToolOutput(update.rawOutput);
+  if (options?.includeRawOutput !== false && update.rawOutput !== undefined && update.rawOutput !== null) {
+    return options?.parseStructured === false ? update.rawOutput : unwrapStructuredToolOutput(update.rawOutput);
+  }
   if (Array.isArray(update.content)) {
     const parseStructured = options?.parseStructured !== false;
     const texts = (update.content as any[]).map((b) => {

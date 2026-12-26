@@ -71,6 +71,8 @@ interface LifecycleApp {
   quota429SettleOk: boolean;
   quota429HangRecycled: boolean;
   quota429Issue: string | null;
+  scopedPermOk: boolean;
+  scopedPermIssue: string | null;
 }
 
 interface LifecycleSnapshot {
@@ -101,6 +103,8 @@ interface LifecycleSnapshot {
   readonly quota429SettleOk: boolean;
   readonly quota429HangRecycled: boolean;
   readonly quota429Issue: string | null;
+  readonly scopedPermOk: boolean;
+  readonly scopedPermIssue: string | null;
 }
 
 type Action =
@@ -121,6 +125,7 @@ type Action =
   | { readonly op: "btwWarmReuseAndMismatch" }
   | { readonly op: "restartHoldAndDrain" }
   | { readonly op: "quota429StreamNotice"; readonly mode: "settle" | "hang" | "replaced" }
+  | { readonly op: "scopedPermissionCancel" }
   | { readonly op: "dispose" };
 
 type Reply =
@@ -141,6 +146,7 @@ type Reply =
   | { readonly op: "btwWarmReuseAndMismatch"; readonly ok: boolean }
   | { readonly op: "restartHoldAndDrain"; readonly ok: boolean }
   | { readonly op: "quota429StreamNotice"; readonly mode: "settle" | "hang" | "replaced"; readonly ok: boolean }
+  | { readonly op: "scopedPermissionCancel"; readonly ok: boolean }
   | { readonly op: "dispose" };
 
 function yieldTick(): Promise<void> {
@@ -415,6 +421,8 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       quota429SettleOk: false,
       quota429HangRecycled: false,
       quota429Issue: null,
+      scopedPermOk: false,
+      scopedPermIssue: null,
     };
     const bridge = new AgySessionBridge(makeBridgeContext(store, app), process.cwd(), {
       codeMode: { enabled: false },
@@ -859,6 +867,47 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       }
     }
 
+    if (action.op === "scopedPermissionCancel") {
+      const replies: string[] = [], listItems: any[] = [];
+      const ctx = createTearBridgeContext({
+        store: new Map(),
+        permission: {
+          assert: () => new Promise<void>(() => {}),
+          list: async () => listItems,
+          reply: async (input: any) => { replies.push(String(input.requestID)); await yieldTick(); },
+        },
+        session: { async get({ sessionID }: any): Promise<unknown> { return { id: sessionID }; } },
+      });
+      const isolated = new AgySessionBridge(ctx, process.cwd(), {
+        codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+      });
+      const sid = "s_perm_scope";
+      try {
+        const s = (isolated as any).getOrCreateSession(sid);
+        const req = (callId: string) => ({
+          sessionId: "acp_scope", options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }],
+          toolCall: { toolCallId: callId, kind: "read", name: "read", title: "Read file", rawInput: {} },
+        });
+        const p1 = (isolated as any).handlePermissionRequest(s, req("call_sc_1"));
+        const p2 = (isolated as any).handlePermissionRequest(s, req("call_sc_2"));
+        const owned = [...(isolated as any).pendingPermissions.values()].map((e: any) => e.acpPermissionId as string);
+        listItems.push(
+          { id: "own_1", metadata: { acpPermissionId: owned[0] } },
+          { id: "unrelated_1", metadata: { acpPermissionId: "other-plugin-request" } },
+          { id: "own_2", metadata: { acpPermissionId: owned[1] } },
+        );
+        await isolated.handleInterrupt(sid, "Interrupted by user");
+        const outcomes = await Promise.all([p1, p2]);
+        const ok = outcomes.every((o) => o.outcome === "cancelled") && replies.sort().join(",") === "own_1,own_2" && (isolated as any).pendingPermissions.size === 0;
+        if (!ok) app.scopedPermIssue ??= `outcomes=${JSON.stringify(outcomes)} replies=${JSON.stringify(replies)} remaining=${(isolated as any).pendingPermissions.size}`;
+        app.scopedPermOk = app.scopedPermOk || ok;
+        return { op: "scopedPermissionCancel", ok };
+      } finally {
+        await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    }
+
     app.disposed = true;
     await app.bridge.disposeAll({ allowHandover: false });
     if ((app.bridge as any).warmProc !== undefined || (app.bridge as any).btwWarmProc !== undefined) {
@@ -921,6 +970,8 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       quota429SettleOk: app.quota429SettleOk,
       quota429HangRecycled: app.quota429HangRecycled,
       quota429Issue: app.quota429Issue,
+      scopedPermOk: app.scopedPermOk,
+      scopedPermIssue: app.scopedPermIssue,
     };
   },
   async close(app) {
@@ -981,6 +1032,7 @@ export default test<Action>({
     options.push(choice({ op: "quota429StreamNotice", mode: "settle" }, 2));
     options.push(choice({ op: "quota429StreamNotice", mode: "hang" }, 2));
     options.push(choice({ op: "quota429StreamNotice", mode: "replaced" }, 1));
+    options.push(choice({ op: "scopedPermissionCancel" }, 2));
     if (!snap.disposed) options.push(choice({ op: "dispose" }, 1));
     return options;
   },
@@ -1001,6 +1053,8 @@ export default test<Action>({
     if (snap.restartHoldDrained) w.collect("restart-hold-drained");
     if (snap.quota429SettleOk) w.collect("quota-429-settle");
     if (snap.quota429HangRecycled) w.collect("quota-429-hang-recycled");
+    if (snap.scopedPermOk) w.collect("scoped-perm-ok");
+    assert(snap.scopedPermIssue === null, "scoped-permission-cancel-contract", `scoped permission cancellation failed: ${snap.scopedPermIssue ?? ""}`);
     assert(
       snap.maxConcurrentProcsPerSession <= 1,
       "at-most-one-proc-per-session",

@@ -157,11 +157,20 @@ interface PendingRpc { readonly resolve: (v: any) => void; readonly reject: (r?:
 const DEFAULT_ACP_ARGS = ["acp", "--stdio"] as const;
 const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024, MAX_STDERR_LINES = 200, MAX_STDERR_BUFFER_CHARS = 64 * 1024;
 
+const SENSITIVE_HTTP_HEADER_RE = /authorization|cookie|token|secret|key|auth/i;
+
 function collectMcpEnvSecrets(servers?: readonly AcpMcpServer[]): readonly string[] {
   const values = new Set<string>();
   for (const s of servers ?? []) {
     if (s.type === "http") {
-      for (const h of s.headers ?? []) if (h.value) { values.add(h.value); if (h.value.startsWith("Bearer ") && h.value.length > 7) values.add(h.value.slice(7)); }
+      for (const h of s.headers ?? []) {
+        if (!h.value || h.value.length < 6) continue;
+        const isBearer = h.value.startsWith("Bearer "), bearer = isBearer ? h.value.slice(7) : "";
+        if (SENSITIVE_HTTP_HEADER_RE.test(h.name) || isBearer) {
+          values.add(h.value);
+          if (bearer.length >= 6) values.add(bearer);
+        }
+      }
     } else {
       for (const e of s.env ?? []) if (e.value && e.value.length >= 6 && SECRET_ENV_KEY_RE.test(e.name)) values.add(e.value);
     }
@@ -191,6 +200,8 @@ export class AcpProcess {
   private stderrSecrets: readonly string[];
   private _agentVersion?: string;
   private _agentCapabilities?: Record<string, any>;
+  private _protocolVersion?: number;
+  private _authMethods?: ReadonlyArray<{ readonly id: string }>;
 
   constructor(private options: AcpProcessOptions) {
     const envOverrides = options.env;
@@ -244,19 +255,26 @@ export class AcpProcess {
       this.closed = true;
       this.failAllPending((err as NodeJS.ErrnoException)?.code === "ENOENT" ? new AgyNotFoundError(this.binary) : err);
     });
-    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    this.proc.on("exit", () => { this.closed = true; });
+    this.proc.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
       this.closed = true;
-      if (this.stderrBuffer.length > 0) { this.stderrLines.push(scrubSecrets(this.stderrBuffer, this.stderrSecrets)); this.stderrBuffer = ""; }
+      const rest = this.stderrDecoder.end();
+      if (rest) this.stderrBuffer += rest;
+      if (this.stderrBuffer.length > 0) {
+        this.stderrLines.push(scrubSecrets(this.stderrBuffer, this.stderrSecrets));
+        this.stderrBuffer = "";
+        if (this.stderrLines.length > MAX_STDERR_LINES) this.stderrLines.splice(0, this.stderrLines.length - MAX_STDERR_LINES);
+      }
       const tail = scrubSecrets(this.stderrLines.join("\n"), this.stderrSecrets);
       this.failAllPending(new Error(`agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`));
       if (!this.exitNotified) { this.exitNotified = true; this.options.onExit?.(code, signal, tail); }
-    };
-    this.proc.on("exit", onExit);
-    this.proc.on("close", onExit);
+    });
   }
 
   get isClosed(): boolean { return this.closed; }
   get agentVersion(): string | undefined { return this._agentVersion; }
+  get protocolVersion(): number | undefined { return this._protocolVersion; }
+  get authMethods(): ReadonlyArray<{ readonly id: string }> | undefined { return this._authMethods; }
 
   rebindHandlers(handlers: Pick<AcpProcessOptions, "onUpdate" | "onPermissionRequest" | "onElicitationRequest" | "onExit">): void {
     this.options = { ...this.options, ...handlers };
@@ -351,7 +369,11 @@ export class AcpProcess {
       return;
     }
     if (msg.method === "session/update" && msg.params?.update && typeof msg.params.update === "object") {
-      try { this.options.onUpdate?.(String(msg.params.sessionId ?? ""), msg.params.update as AcpSessionUpdate); } catch {}
+      try { this.options.onUpdate?.(String(msg.params.sessionId ?? ""), msg.params.update as AcpSessionUpdate); }
+      catch (err) {
+        this.failAllPending(err instanceof Error ? err : new Error(`onUpdate handler failed: ${String(err)}`));
+        void this.dispose(0);
+      }
     }
   }
 
@@ -385,15 +407,19 @@ export class AcpProcess {
 
   async initialize(): Promise<any> {
     const res = await this.request("initialize", {
-      protocolVersion: 2,
+      protocolVersion: 1,
       clientCapabilities: this.options.onElicitationRequest ? { elicitation: { form: {} } } : {},
       clientInfo: { name: "opencode-agy-client", version: PLUGIN_VERSION },
     }, 15_000);
+    this._protocolVersion = typeof res?.protocolVersion === "number" ? res.protocolVersion : undefined;
+    this._authMethods = Array.isArray(res?.authMethods)
+      ? res.authMethods.filter((m: any) => m && typeof m.id === "string").map((m: any) => ({ id: m.id }))
+      : undefined;
     if (res?.agentCapabilities && typeof res.agentCapabilities === "object") this._agentCapabilities = res.agentCapabilities;
     const ver = typeof res?.agentInfo?.version === "string" ? res.agentInfo.version.trim() : undefined;
     if (ver) {
       this._agentVersion = ver;
-      if (parseSemver(ver) && !isVersionAtLeast(ver, MIN_AGY_ACP_VERSION)) throw new Error(`Antigravity CLI version ${ver} is unsupported (requires >= 1.5.1). Update "agy" to continue.`);
+      if (parseSemver(ver) && !isVersionAtLeast(ver, MIN_AGY_ACP_VERSION)) throw new Error(`Antigravity CLI version ${ver} is unsupported (requires >= ${MIN_AGY_ACP_VERSION.join(".")}). Update "agy" to continue.`);
     }
     return res;
   }
@@ -426,6 +452,9 @@ export class AcpProcess {
   async authenticate(explicitMethodId?: string): Promise<any | undefined> {
     const env = this.options.env ?? process.env;
     const methodId = explicitMethodId ?? resolveExplicitAcpAuthMethod(env, this.options.authMethod) ?? "oauth-personal";
+    if (this._authMethods && this._authMethods.length > 0 && !this._authMethods.some((m) => m.id === methodId)) {
+      throw new Error(`ACP auth method "${methodId}" is unavailable (available: ${this._authMethods.map((m) => m.id).join(", ")})`);
+    }
     const hasKey = Boolean(typeof this.options.apiKey === "string" && this.options.apiKey.trim()) || hasEnvGeminiApiKey(env);
     if (methodId === "gemini-api-key" && !hasKey) throw new Error('ACP auth method "gemini-api-key" requires a Gemini API key (via /connect or GEMINI_API_KEY).');
     try { return await this.request("authenticate", { methodId }, 10_000); }

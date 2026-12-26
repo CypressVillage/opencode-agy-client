@@ -33,12 +33,18 @@ export function mapElicitationToOpenCodeForm(params: AcpElicitationRequestParams
   const rawProps = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties) ? (schema.properties as Record<string, any>) : {};
   const required = new Set<string>(Array.isArray(schema.required) ? schema.required.map(String) : []);
   const propKeys = Object.keys(rawProps), foldedOtherKeys = new Map<string, FoldedOtherMeta>(), skipped = new Set<string>();
+  const optionsCache = new Map<object, ReturnType<typeof extractSchemaOptions>>();
+  const optionsFor = (s: Record<string, unknown>) => {
+    let cached = optionsCache.get(s);
+    if (!cached) { cached = extractSchemaOptions(s); optionsCache.set(s, cached); }
+    return cached;
+  };
 
   for (const key of propKeys) {
     const prop = rawProps[key], otherKey = `${key}_other`, other = rawProps[otherKey];
     if (!prop || typeof prop !== "object" || !other || typeof other !== "object" || other.type !== "string") continue;
     const multi = prop.type === "array" && prop.items && typeof prop.items === "object";
-    const opts = multi ? extractSchemaOptions(prop.items) : prop.type === "string" ? extractSchemaOptions(prop) : [];
+    const opts = multi ? optionsFor(prop.items) : prop.type === "string" ? optionsFor(prop) : [];
     if (opts.length > 0) {
       foldedOtherKeys.set(key, { otherKey, optionValues: new Set(opts.map((o) => o.value)), multi });
       skipped.add(otherKey);
@@ -53,7 +59,7 @@ export function mapElicitationToOpenCodeForm(params: AcpElicitationRequestParams
     const desc = nonEmptyStr(prop.description);
     const base: Record<string, unknown> = { key, title: nonEmptyStr(prop.title) ?? key, ...(desc ? { description: desc } : {}), ...(required.has(key) ? { required: true } : {}) };
     if (prop.type === "array" && prop.items && typeof prop.items === "object") {
-      const options = extractSchemaOptions(prop.items);
+      const options = optionsFor(prop.items);
       if (options.length > 0) {
         const f: Record<string, unknown> = { ...base, type: "multiselect", options, ...(foldedOtherKeys.has(key) ? { custom: true } : {}), ...(Array.isArray(prop.default) ? { default: prop.default.map(String) } : {}) };
         copyTyped(prop, f, ["minItems", "maxItems"], "number");
@@ -67,7 +73,7 @@ export function mapElicitationToOpenCodeForm(params: AcpElicitationRequestParams
       fields.push(f);
       continue;
     }
-    const options = extractSchemaOptions(prop), f: Record<string, unknown> = { ...base, type: "string" };
+    const options = optionsFor(prop), f: Record<string, unknown> = { ...base, type: "string" };
     if (options.length > 0) {
       f.options = options;
       if (foldedOtherKeys.has(key)) f.custom = true;

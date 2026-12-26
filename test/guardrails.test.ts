@@ -5651,6 +5651,7 @@ describe("catalog and health probe", () => {
           supportsCloseSession: () => true,
           closeSession: async (sid: string) => {
             events.push(`session/close:${sid}`);
+            proc.isClosed = true;
           },
           dispose: async (graceMs = 1500) => {
             proc.isClosed = true;
@@ -6914,7 +6915,7 @@ describe("subagent batch suppression deduplication", () => {
       countOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
         [...activeChildren].filter((id) => !exclude.includes(id)).length,
       consumeSettledChildIds: () => new Set<string>(),
-      shouldSuppressCancelledNotice: () => false,
+      cancelledNoticeSuppressionReason: () => undefined,
       revokeSession: async () => {},
     };
 
@@ -7021,7 +7022,7 @@ describe("subagent batch suppression deduplication", () => {
       hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
         [...activeChildren].some((id) => !exclude.includes(id)),
       consumeSettledChildIds: () => new Set<string>(),
-      shouldSuppressCancelledNotice: (childId: string) => suppressCancelled.has(childId),
+      cancelledNoticeSuppressionReason: (childId: string) => suppressCancelled.has(childId) ? "cancelled" : undefined,
       revokeSession: async () => {},
     };
 
@@ -7122,7 +7123,7 @@ describe("subagent batch idle-drain flush", () => {
     hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [...activeChildren].some((id) => !exclude.includes(id)),
     countOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [...activeChildren].filter((id) => !exclude.includes(id)).length,
     consumeSettledChildIds: () => new Set<string>(),
-    shouldSuppressCancelledNotice: () => false,
+    cancelledNoticeSuppressionReason: () => undefined,
     revokeSession: async () => {},
     ...extra,
   });
@@ -7460,7 +7461,7 @@ describe("subagent batch waiting status blockquote", () => {
       hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => activeTasks(exclude).length > 0,
       countOtherActiveRuns: (_parent: string, exclude: readonly string[]) => activeTasks(exclude).length,
       consumeSettledChildIds: () => new Set<string>(),
-      shouldSuppressCancelledNotice: () => false,
+      cancelledNoticeSuppressionReason: () => undefined,
       revokeSession: async () => {},
       ...(options.includeList === false ? {} : {
         listOtherActiveRuns: (_parent: string, exclude: readonly string[]) => activeTasks(exclude),
@@ -7655,7 +7656,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
         }
         return hit;
       },
-      shouldSuppressCancelledNotice: (childId: string) => suppressCancelled.has(childId),
+      cancelledNoticeSuppressionReason: (childId: string) => suppressCancelled.has(childId) ? "cancelled" : undefined,
       revokeSession: async () => {},
     };
     const directory = process.cwd();
@@ -7967,7 +7968,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       countOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
         [...activeChildren].filter((id) => !exclude.includes(id)).length,
       consumeSettledChildIds: () => new Set<string>(),
-      shouldSuppressCancelledNotice: () => false,
+      cancelledNoticeSuppressionReason: () => undefined,
       revokeSession: async () => {},
     };
     const directory = process.cwd();
@@ -8288,7 +8289,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
         }
         return hit;
       },
-      shouldSuppressCancelledNotice: (childId: string) => suppressCancelled.has(childId),
+      cancelledNoticeSuppressionReason: (childId: string) => suppressCancelled.has(childId) ? "cancelled" : undefined,
       revokeSession: async () => {},
     };
     const directory = process.cwd();
@@ -8377,7 +8378,7 @@ describe("subagent restored context and suppressed background counts", () => {
       ownsChildSession: () => false,
       hasOtherActiveRuns: () => false,
       consumeSettledChildIds: () => new Set<string>(),
-      shouldSuppressCancelledNotice: () => false,
+      cancelledNoticeSuppressionReason: () => undefined,
       listActiveRuns: (parentSessionID: string) => activeByParent.get(parentSessionID) ?? [],
       revokeSession: async () => {},
     };
@@ -8488,7 +8489,7 @@ describe("subagent restored context and suppressed background counts", () => {
       ownsChildSession: () => false,
       hasOtherActiveRuns: () => false,
       consumeSettledChildIds: () => new Set<string>(),
-      shouldSuppressCancelledNotice: () => false,
+      cancelledNoticeSuppressionReason: () => undefined,
       reconcileActiveRuns: async (parentSessionID: string) => {
         reconcileCalls.push(parentSessionID);
         await Promise.resolve();
@@ -8593,7 +8594,7 @@ describe("subagent restored context and suppressed background counts", () => {
       listOtherActiveRuns: () => (state.active ? [task] : []),
       countOtherActiveRuns: () => (state.active ? 1 : 0),
       consumeSettledChildIds: () => new Set<string>(),
-      shouldSuppressCancelledNotice: () => false,
+      cancelledNoticeSuppressionReason: () => undefined,
       reconcileActiveRuns: async () => {
         state.reconcileCalls += 1;
         if (state.runningOnReconcile) state.active = true;
@@ -8947,7 +8948,7 @@ describe("subagent restored context and suppressed background counts", () => {
       ownsChildSession: () => false,
       hasOtherActiveRuns: () => state.active,
       consumeSettledChildIds: () => new Set<string>(),
-      shouldSuppressCancelledNotice: () => false,
+      cancelledNoticeSuppressionReason: () => undefined,
       reconcileActiveRuns: async (id: string) => {
         if (id === parentID) state.reconcileCalls += 1;
       },
@@ -9027,7 +9028,7 @@ describe("subagent restored context and suppressed background counts", () => {
         }
         return out;
       },
-      shouldSuppressCancelledNotice: (id: string) => suppressCancelled.has(id),
+      cancelledNoticeSuppressionReason: (id: string) => suppressCancelled.has(id) ? "cancelled" : undefined,
       listActiveRuns: () => [],
       revokeSession: async () => {
         brokerRevokeCalls += 1;

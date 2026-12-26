@@ -113,7 +113,7 @@ function collectAlerts(snap: AgyStatusSnapshot): Array<{ readonly prefix: string
     setupAlerts.push({ prefix: "Setup", tag: "agy", body: 'Antigravity CLI ("agy") was not found. Install agy, sign in with "agy", and add it to PATH, set AGY_BIN, or run "opencode service set env AGY_BIN <path>".' });
   }
   if (snap.agyVersion && parseSemver(snap.agyVersion) && !isVersionAtLeast(snap.agyVersion, MIN_AGY_ACP_VERSION)) {
-    setupAlerts.push({ prefix: "Setup", tag: "agy", body: `Antigravity CLI v${snap.agyVersion} is unsupported (requires >= 1.5.1). Update agy and run /agy-refresh.` });
+    setupAlerts.push({ prefix: "Setup", tag: "agy", body: `Antigravity CLI v${snap.agyVersion} is unsupported (requires >= ${MIN_AGY_ACP_VERSION.join(".")}). Update agy and run /agy-refresh.` });
   }
   if (snap.auth.apiKeyMissing) {
     setupAlerts.push({ prefix: "Setup", tag: "auth", body: "Gemini API key is missing. Run /connect to add a key or set GEMINI_API_KEY." });

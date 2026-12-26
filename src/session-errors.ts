@@ -37,7 +37,7 @@ export function createAcpApiCallError(options: AcpApiCallErrorOptions): APICallE
 }
 
 const CONTEXT_OVERFLOW_RE =
-  /(?:prompt|input)\s+is\s+too\s+long|context[_\s-]?length[_\s-]?exceeded|context\s+window\s+exceeded|exceeds\s+(?:the\s+)?(?:model'?s?\s+)?(?:maximum\s+)?context\s+(?:length|window)|input\s+token\s+count.*exceeds|maximum\s+(?:prompt|context)\s+length|token\s+limit\s+exceeded|model_context_window_exceeded|too\s+many\s+tokens(?!\s*(?:per\s+day)?,\s*please\s+wait)/i;
+  /(?:prompt|input)\s+is\s+too\s+long|context[_\s-]?length[_\s-]?exceeded|context\s+window\s+exceeded|exceeds\s+(?:the\s+)?(?:model'?s?\s+)?(?:maximum\s+)?context\s+(?:length|window)|input\s+token\s+count.*exceeds|maximum\s+(?:prompt|context)\s+length|token\s+limit\s+exceeded|model_context_window_exceeded|too\s+many\s+tokens(?!\s*(?:per\s+day)?,\s*please\s+wait)|\[400001\]\s*Input tokens\s*\(\d+\)\s*(?:exceed|plus\s+max_tokens)|Input too long.*context limit\s+\d+\s+tokens\s+exceeded/i;
 const RATE_EXCLUSION_RE = /rate[_\s-]?limit|too\s+many\s+requests|throttling\s+error/i;
 
 type ErrorMatch = { readonly statusCode: number; readonly errorCode: string; readonly retryAfter?: number };
@@ -180,5 +180,5 @@ const STOP_REASONS: Record<string, UnifiedFinishReason> = {
 /** Maps an ACP stopReason into an AI SDK v3 unified finish reason while preserving the raw string. */
 export function mapAcpStopReason(raw?: string): { readonly unified: UnifiedFinishReason; readonly raw: string } {
   const trimmed = typeof raw === "string" ? raw.trim() : "";
-  return trimmed ? { unified: STOP_REASONS[trimmed] ?? "stop", raw: trimmed } : { unified: "stop", raw: "end_turn" };
+  return trimmed ? { unified: (Object.hasOwn(STOP_REASONS, trimmed) ? STOP_REASONS[trimmed] : undefined) ?? "stop", raw: trimmed } : { unified: "stop", raw: "end_turn" };
 }

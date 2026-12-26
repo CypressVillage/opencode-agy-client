@@ -13,9 +13,9 @@ export function canonicalizePluginMcpToolName(name: string): string {
   return trimmed ? trimmed.replace(PLUGIN_MCP_HASH_SUFFIX_RE, "$1") : "";
 }
 
-export const isCodeModeToolName = (name: string): boolean =>
+export const isCodeModeToolName = (name: string, canonicalized = false): boolean =>
   /^(?:(?:mcp_)?code_execute|(?:mcp_)?opencode[-_]code[-_]mode(?:[_-]execute)?|(?:antigravity\.)?opencode[_-]execute)$/i.test(
-    canonicalizePluginMcpToolName(name),
+    canonicalized ? name : canonicalizePluginMcpToolName(name),
   );
 
 type WorktreeToolKind = "list" | "create" | "remove" | "session_move";
@@ -25,9 +25,6 @@ const WORKTREE_KIND_SUFFIXES: ReadonlyArray<readonly [string, WorktreeToolKind]>
   [`_${WORKTREE_TOOL_LIST}`, "list"],
   [`_${WORKTREE_TOOL_CREATE}`, "create"],
   [`_${WORKTREE_TOOL_REMOVE}`, "remove"],
-  ["_list", "list"],
-  ["_create", "create"],
-  ["_remove", "remove"],
 ];
 
 /** Resolves the `opencode-worktree` tool behind an ACP or MCP tool name. */
@@ -220,7 +217,9 @@ export function deriveSafeShellSavePattern(command: string, cwd?: string): strin
   if (UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Key) || (cmd0Base && cmd0Base !== cmd0Key && UNSAFE_SHELL_SAVE_COMMANDS.has(cmd0Base))) return undefined;
 
   const lowerTokens = [cmd0Key, ...tokens.slice(1).map((t) => t.toLowerCase())];
-  const arity = (lowerTokens.length >= 2 ? SHELL_COMMAND_ARITY[lowerTokens.slice(0, 2).join(" ")] : undefined) ?? SHELL_COMMAND_ARITY[cmd0Key] ?? 1;
+  const twoWord = lowerTokens.length >= 2 ? lowerTokens.slice(0, 2).join(" ") : "";
+  const arity = (Object.hasOwn(SHELL_COMMAND_ARITY, twoWord) ? SHELL_COMMAND_ARITY[twoWord] : undefined)
+    ?? (Object.hasOwn(SHELL_COMMAND_ARITY, cmd0Key) ? SHELL_COMMAND_ARITY[cmd0Key] : undefined) ?? 1;
   if (tokens.length < arity) return undefined;
   for (let i = 1; i < arity; i += 1) if (!SHELL_SUBCOMMAND_TOKEN_RE.test(tokens[i])) return undefined;
   for (let len = 2; len <= Math.min(3, tokens.length); len += 1) {
@@ -269,7 +268,7 @@ export function classifyPermissionAssertError(error: unknown): ClassifiedPermiss
   const outer = readPermissionErrorText(root?.message);
   const nodes = collectPermissionErrorNodes(error);
   for (const rec of nodes) {
-    const kind = [rec._tag, rec.name].map((r) => (typeof r === "string" ? TAG_KIND_MAP[r.trim().replace(/^.*\./, "")] : undefined)).find(Boolean);
+    const kind = [rec._tag, rec.name].map((r) => { const k = typeof r === "string" ? r.trim().replace(/^.*\./, "") : ""; return k && Object.hasOwn(TAG_KIND_MAP, k) ? TAG_KIND_MAP[k] : undefined; }).find(Boolean);
     if (!kind) continue;
     if (kind === "declined") return { kind: "declined" };
     const message = [rec[kind === "blocked" ? "reason" : "feedback"], rec.message, outer].map(readPermissionErrorText).find(Boolean);
