@@ -58,7 +58,7 @@ Each `## X.Y.Z` release body uses the OpenCode split-area format.
 Trusted publishing is also stage-only now; this fallback differs only in credential source (a short-lived token stages instead of OIDC). The approval step is the same.
 
 - Create a granular access token on npmjs.com with permission "Read and write" (stage only), the shortest available expiry, and scoped as narrowly as the UI allows.
-- Stage the package with the token supplied at stage time only (token in the environment/command, never stored in the repo): `npm stage publish`. The staged package is not public yet.
+- Stage the package with the token supplied at stage time only (token in the environment/command, never stored in the repo): `npm stage publish --access public`. The staged package is not public yet.
 - Approve the staged package on npmjs.com (Staged Packages tab) with 2FA.
 - Revoke the token immediately after approval.
 - Verify in the registry: `npm view opencode-agy-client@X.Y.Z version`.
