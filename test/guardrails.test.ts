@@ -13347,4 +13347,270 @@ describe("core parity regressions", () => {
       await proc.dispose(0);
     }
   });
+
+  test("doStream prompt rejection with NON_RETRYABLE_QUOTA_EXCEEDED or HTTP 429 trips >=60s cooldown and blocks follow-up turn", async () => {
+    await withTempDir("agy-prompt-quota-reject-", async (root) => {
+      for (const [label, errorMsg] of [
+        ["non-retryable-quota", "NON_RETRYABLE_QUOTA_EXCEEDED"],
+        ["http-429", "HTTP 429: Too Many Requests"],
+      ] as const) {
+        const storage = createReloadTestStorage();
+        let promptCalls = 0;
+        let spawnCalls = 0;
+        const ctx: any = {
+          location: { directory: root, project: { id: `proj_pq_${label}` } },
+          storage,
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async () => ({}) },
+        };
+        const bridge = new AgySessionBridge(ctx, root, {
+          disableHandover: true,
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+          resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+          createProc: () => {
+            spawnCalls += 1;
+            return makeFakeAcpProc({
+              newSession: async () => ({
+                sessionId: `acp_pq_${label}`,
+                models: { currentModelId: "gemini-4-neon" },
+              }),
+              prompt: async () => {
+                promptCalls += 1;
+                throw new Error(errorMsg);
+              },
+            });
+          },
+        } as any);
+        try {
+          const startedAt = Date.now();
+          const first = await bridge.createLanguageModel("gemini-4-neon").doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "first" }] }],
+            headers: {
+              "x-opencode-request-kind": "primary",
+              "x-opencode-session-id": `ses_pq_${label}`,
+            },
+          } as any);
+          const firstReader = first.stream.getReader();
+          let firstError: any;
+          let firstRawFinish = "";
+          for (;;) {
+            const { done, value } = await firstReader.read();
+            if (done) break;
+            if (value?.type === "error") firstError = value.error;
+            if (value?.type === "finish") firstRawFinish = String(value.finishReason?.raw ?? "");
+          }
+          expect(firstError?.statusCode).toBe(429);
+          expect(firstError?.isRetryable).toBe(false);
+          expect(firstRawFinish).toBe("quota_cooldown");
+          const cooldowns = bridge.getActiveCooldowns(startedAt);
+          const geminiCd = cooldowns.find((c) => c.bucket === "gemini");
+          expect(geminiCd).toBeDefined();
+          expect(geminiCd!.untilMs - startedAt).toBeGreaterThanOrEqual(60_000);
+
+          const second = await bridge.createLanguageModel("gemini-4-neon").doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "second" }] }],
+            headers: {
+              "x-opencode-request-kind": "primary",
+              "x-opencode-session-id": `ses_pq_${label}`,
+            },
+          } as any);
+          const secondReader = second.stream.getReader();
+          let secondError: any;
+          let secondRawFinish = "";
+          for (;;) {
+            const { done, value } = await secondReader.read();
+            if (done) break;
+            if (value?.type === "error") secondError = value.error;
+            if (value?.type === "finish") secondRawFinish = String(value.finishReason?.raw ?? "");
+          }
+          expect(secondRawFinish).toBe("circuit_open");
+          expect(secondError?.statusCode).toBe(429);
+          expect(secondError?.isRetryable).toBe(false);
+          expect(promptCalls).toBe(1);
+          expect(spawnCalls).toBe(1);
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      }
+    });
+  });
+
+  test("doStream emits model_select_failed and skips prompt when model selection fails on stale proc revival", async () => {
+    await withTempDir("agy-revival-model-fail-", async (root) => {
+      const storage = createReloadTestStorage();
+      let spawnCount = 0;
+      let firstProcPrompts = 0;
+      let secondProcPrompts = 0;
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_revival_model_fail" } },
+        storage,
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({}) },
+      };
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        createProc: () => {
+          spawnCount += 1;
+          const idx = spawnCount;
+          const proc: any = makeFakeAcpProc({
+            newSession: async () => ({
+              sessionId: `acp_rev_mf_${idx}`,
+              models: { currentModelId: "gemini-4-pro-high" },
+            }),
+            setConfigOption: async () => {
+              if (idx === 2) throw new Error("model unavailable on revival");
+              return { configOptions: [] };
+            },
+            setModel: async () => {
+              if (idx === 1) {
+                proc.isClosed = true;
+                return {};
+              }
+              throw new Error("model unavailable on revival");
+            },
+            prompt: async () => {
+              if (idx === 1) firstProcPrompts += 1;
+              else secondProcPrompts += 1;
+              return { stopReason: "end_turn" };
+            },
+          });
+          return proc;
+        },
+      } as any);
+      try {
+        const streamRes = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+          headers: {
+            "x-opencode-request-kind": "primary",
+            "x-opencode-session-id": "ses_revival_model_fail",
+          },
+        } as any);
+        const reader = streamRes.stream.getReader();
+        let text = "";
+        let finishUnified = "";
+        let finishRaw = "";
+        let errorSeen: unknown;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value?.type === "text-delta") text += String(value.delta ?? "");
+          if (value?.type === "finish") {
+            finishUnified = String(value.finishReason?.unified ?? "");
+            finishRaw = String(value.finishReason?.raw ?? "");
+          }
+          if (value?.type === "error") errorSeen = value.error;
+        }
+        expect(errorSeen).toBeUndefined();
+        expect(spawnCount).toBe(2);
+        expect(firstProcPrompts).toBe(0);
+        expect(secondProcPrompts).toBe(0);
+        expect(finishUnified).toBe("stop");
+        expect(finishRaw).toBe("model_select_failed");
+        expect(text).toContain("Failed to select Antigravity model");
+        expect(text).toContain("model unavailable on revival");
+        const sess = (bridge as any).sessions.get("ses_revival_model_fail");
+        expect(sess?.activeTurn).toBeUndefined();
+        expect(sess?.lastError).toContain("model unavailable on revival");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("disposeAll immediately disposes a claimed warmProc while runPrep is suspended", async () => {
+    await withTempDir("agy-claimed-warm-dispose-", async (root) => {
+      const storage = createReloadTestStorage();
+      let spawnCount = 0;
+      let disposeCount = 0;
+      let markEntered!: () => void;
+      const enteredRunPrep = new Promise<void>((resolve) => { markEntered = resolve; });
+      let releaseRunPrep!: () => void;
+      const runPrepGate = new Promise<void>((resolve) => { releaseRunPrep = resolve; });
+      const procs: any[] = [];
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_claimed_warm_dispose" } },
+        storage,
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: {
+          get: async () => {
+            markEntered();
+            await runPrepGate;
+            return {};
+          },
+        },
+      };
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        warmProcIdleMs: 5_000,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        createProc: () => {
+          spawnCount += 1;
+          const proc: any = makeFakeAcpProc({
+            newSession: async () => ({
+              sessionId: `acp_cw_${spawnCount}`,
+              models: { currentModelId: "gemini-4-neon" },
+            }),
+            dispose: async () => {
+              disposeCount += 1;
+              proc.disposed = true;
+              proc.isClosed = true;
+            },
+          });
+          proc.disposed = false;
+          procs.push(proc);
+          return proc;
+        },
+      } as any);
+      try {
+        const probeRes = await bridge.probeCatalogAndHealth({ force: true });
+        expect(probeRes.status).toBe("ok");
+        expect(spawnCount).toBe(1);
+        const warmProc = procs[0];
+        expect((bridge as any).warmProc?.proc).toBe(warmProc);
+
+        const turnPromise = bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+          headers: {
+            "x-opencode-request-kind": "primary",
+            "x-opencode-session-id": "ses_claimed_warm_dispose",
+          },
+        } as any).then(async (res) => {
+          const reader = res.stream.getReader();
+          for (;;) {
+            const { done } = await reader.read();
+            if (done) break;
+          }
+        }).catch(() => {});
+
+        await enteredRunPrep;
+        expect((bridge as any).warmProc).toBeUndefined();
+        expect((bridge as any).activeProcs.has(warmProc)).toBe(true);
+
+        await bridge.disposeAll({ allowHandover: false });
+        expect(warmProc.disposed).toBe(true);
+        expect(disposeCount).toBe(1);
+        expect((bridge as any).activeProcs.size).toBe(0);
+
+        releaseRunPrep();
+        await turnPromise;
+        expect(spawnCount).toBe(1);
+        expect(warmProc.disposed).toBe(true);
+      } finally {
+        releaseRunPrep();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
 });

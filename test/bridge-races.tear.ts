@@ -6,6 +6,7 @@ const COOLDOWN_KEY = "opencode-agy-client:cooldowns:v1";
 const TOS_DISABLED_ERROR =
   "Google Antigravity is disabled in this account for violation of Terms of Service (code 403)";
 const QUOTA_429_ERROR = "RESOURCE_EXHAUSTED (code 429): RetryDelay: 120s";
+const NON_RETRYABLE_QUOTA_ERROR = "NON_RETRYABLE_QUOTA_EXCEEDED";
 
 type CooldownBucket = "none" | "gemini" | "global" | "claude-gpt";
 type ModelID = "gemini-4-neon" | "claude-sonnet-4-6";
@@ -48,6 +49,8 @@ interface CooldownApp {
   reconcileClearedPrematurely: number;
   reconcileFailedToClear: number;
   reconcileClearedCount: number;
+  promptQuotaChecked: number;
+  promptQuotaIssue: string | null;
   readonly inFlightUncoveredBySession: Map<string, number>;
   readonly inFlightNonTosBySession: Map<string, number>;
   readonly compactDiscoveryBySession: Map<string, number>;
@@ -86,6 +89,8 @@ interface CooldownSnapshot {
   readonly reconcileClearedPrematurely: number;
   readonly reconcileFailedToClear: number;
   readonly reconcileClearedCount: number;
+  readonly promptQuotaChecked: number;
+  readonly promptQuotaIssue: string | null;
 }
 
 type Action =
@@ -97,6 +102,7 @@ type Action =
   | { readonly op: "expireCooldownPast60s" }
   | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider" }
   | { readonly op: "establishQuota429"; readonly sessionID: SessionID; readonly modelID: ModelID }
+  | { readonly op: "promptNonRetryableQuota"; readonly sessionID: SessionID; readonly modelID: ModelID }
   | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos" }
   | { readonly op: "parkWarmSlots" }
   | {
@@ -121,6 +127,7 @@ type Reply =
   | { readonly op: "expireCooldownPast60s"; readonly blockKind: string }
   | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider"; readonly blockKind: string }
   | { readonly op: "establishQuota429"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly rawFinish: string }
+  | { readonly op: "promptNonRetryableQuota"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly ok: boolean }
   | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos"; readonly blockKind: string }
   | { readonly op: "parkWarmSlots"; readonly parkedWarm: boolean; readonly parkedBtw: boolean }
   | {
@@ -340,6 +347,8 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       reconcileClearedPrematurely: 0,
       reconcileFailedToClear: 0,
       reconcileClearedCount: 0,
+      promptQuotaChecked: 0,
+      promptQuotaIssue: null,
       inFlightUncoveredBySession: new Map(),
       inFlightNonTosBySession: new Map(),
       compactDiscoveryBySession: new Map(),
@@ -519,6 +528,98 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       if (!cooldowns.has(bucket)) app.session429Untripped += 1;
       app.quota429Bucket = bucket;
       return { op: "establishQuota429", sessionID: action.sessionID, modelID: action.modelID, rawFinish };
+    }
+
+    if (action.op === "promptNonRetryableQuota") {
+      const bucket: "gemini" | "claude-gpt" = action.modelID.includes("gemini") ? "gemini" : "claude-gpt";
+      let spawnCount = 0;
+      let promptCount = 0;
+      const isolated = new AgySessionBridge(
+        createTearBridgeContext({ store: new Map(), beforeGet: () => new Promise<void>((resolve) => setImmediate(resolve)) }),
+        process.cwd(),
+        {
+          codeMode: { enabled: false },
+          disableHandover: true,
+          resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+          createProc: (options: any) => {
+            spawnCount += 1;
+            const handlers: any = createFakeAcpHandlers(options);
+            const proc: Record<string, any> = {
+              isClosed: false,
+              agentVersion: "1.6.0",
+              dispose: async () => {
+                proc.isClosed = true;
+                handlers.onExit?.(0, null, "");
+              },
+              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+              authenticateIfConfigured: async () => false,
+              withAuthRetry: async <T>(fn: () => Promise<T>): Promise<T> => await fn(),
+              newSession: async () => ({ sessionId: "acp-nrq", models: { currentModelId: action.modelID } }),
+              setConfigOption: async () => ({ configOptions: [] }),
+              setModel: async () => ({}),
+              prompt: async () => {
+                promptCount += 1;
+                throw new Error(NON_RETRYABLE_QUOTA_ERROR);
+              },
+              notifyCancel: () => {},
+              cancel: () => {},
+              closeSession: async () => ({}),
+              setMcpServers: () => {},
+              rebindHandlers: (next: any) => { Object.assign(handlers, next); },
+              ...createFakeAcpCapabilities(),
+            };
+            return proc;
+          },
+        },
+      );
+      try {
+        const startedAt = Date.now();
+        const runOnce = async (text: string) => {
+          let rawFinish = "missing_finish";
+          let statusCode: number | undefined;
+          let isRetryable: boolean | undefined;
+          const result = await isolated.createLanguageModel(action.modelID).doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text }] }],
+            headers: {
+              "x-opencode-request-kind": "primary",
+              "x-opencode-session-id": action.sessionID,
+            },
+          } as any);
+          const reader = result.stream.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value?.type === "finish") rawFinish = String(value.finishReason?.raw ?? "unknown");
+            if (value?.type === "error") {
+              const s = (value.error as { readonly statusCode?: unknown })?.statusCode;
+              const r = (value.error as { readonly isRetryable?: unknown })?.isRetryable;
+              statusCode = typeof s === "number" ? s : undefined;
+              isRetryable = typeof r === "boolean" ? r : undefined;
+            }
+          }
+          return { rawFinish, statusCode, isRetryable };
+        };
+        const first = await runOnce("first");
+        const cd = isolated.getActiveCooldowns(startedAt).find((c) => c.bucket === bucket);
+        const second = await runOnce("second");
+        const ok =
+          first.statusCode === 429 &&
+          first.isRetryable === false &&
+          cd !== undefined &&
+          cd.untilMs - startedAt >= COOLDOWN_MIN_MS &&
+          second.rawFinish === "circuit_open" &&
+          second.statusCode === 429 &&
+          second.isRetryable === false &&
+          promptCount === 1 &&
+          spawnCount === 1;
+        if (!ok) {
+          app.promptQuotaIssue ??= `first=${JSON.stringify(first)} cd=${cd ? cd.untilMs - startedAt : "none"} second=${JSON.stringify(second)} prompts=${promptCount} spawns=${spawnCount}`;
+        }
+        app.promptQuotaChecked += 1;
+        return { op: "promptNonRetryableQuota", sessionID: action.sessionID, modelID: action.modelID, ok };
+      } finally {
+        await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+      }
     }
 
     if (action.op === "triggerTosDisable") {
@@ -802,6 +903,8 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       reconcileClearedPrematurely: app.reconcileClearedPrematurely,
       reconcileFailedToClear: app.reconcileFailedToClear,
       reconcileClearedCount: app.reconcileClearedCount,
+      promptQuotaChecked: app.promptQuotaChecked,
+      promptQuotaIssue: app.promptQuotaIssue,
     };
   },
   async close(app) {
@@ -818,6 +921,7 @@ export default test<Action>({
     "tos-latch-past-60s": 2,
     "session-429-bucket": 5,
     "quota-reconciled": 5,
+    "prompt-nrq-checked": 5,
   },
   hosts: { bridge: cooldownHost },
   choices(w): Choice<Action>[] {
@@ -829,6 +933,7 @@ export default test<Action>({
         choice({ op: "seedAndReload", bucket: "global" }, 1),
         choice({ op: "triggerTosDisable", sessionID: "s1", modelID: "gemini-4-neon" }, 3),
         choice({ op: "establishQuota429", sessionID: "s2", modelID: "gemini-4-neon" }, 3),
+        choice({ op: "promptNonRetryableQuota", sessionID: "s2", modelID: "gemini-4-neon" }, 3),
         choice({ op: "recordUsageFailure", kind: "quota" }, 2),
         choice({ op: "recordUsageFailure", kind: "tos" }, 2),
         choice({ op: "switchCredential", target: snap.activeConnId === "conn-a" ? "conn-b" : "conn-a", integrationID: "agy-client" }, 2),
@@ -901,6 +1006,12 @@ export default test<Action>({
     if (snap.warmSlotsParkedCount > 0) w.collect("warm-slots-parked");
     if (snap.reconcileClearedCount > 0) w.collect("quota-reconciled");
     if (snap.compactCheckedCount > 0) w.collect("compact-blocked-checked");
+    if (snap.promptQuotaChecked > 0) w.collect("prompt-nrq-checked");
+    assert(
+      snap.promptQuotaIssue === null,
+      "non-retryable-quota-prompt-trips-cooldown",
+      `NON_RETRYABLE_QUOTA_EXCEEDED prompt check failed: ${snap.promptQuotaIssue ?? ""}`,
+    );
     assert(
       snap.compactBypassed === 0,
       "cooldown-blocks-compact-session",

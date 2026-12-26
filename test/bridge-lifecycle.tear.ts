@@ -73,6 +73,8 @@ interface LifecycleApp {
   quota429Issue: string | null;
   scopedPermOk: boolean;
   scopedPermIssue: string | null;
+  claimedWarmDisposeChecked: boolean;
+  claimedWarmDisposeIssue: string | null;
 }
 
 interface LifecycleSnapshot {
@@ -105,6 +107,8 @@ interface LifecycleSnapshot {
   readonly quota429Issue: string | null;
   readonly scopedPermOk: boolean;
   readonly scopedPermIssue: string | null;
+  readonly claimedWarmDisposeChecked: boolean;
+  readonly claimedWarmDisposeIssue: string | null;
 }
 
 type Action =
@@ -126,6 +130,7 @@ type Action =
   | { readonly op: "restartHoldAndDrain" }
   | { readonly op: "quota429StreamNotice"; readonly mode: "settle" | "hang" | "replaced" }
   | { readonly op: "scopedPermissionCancel" }
+  | { readonly op: "disposeDuringClaimedWarmPrep" }
   | { readonly op: "dispose" };
 
 type Reply =
@@ -147,6 +152,7 @@ type Reply =
   | { readonly op: "restartHoldAndDrain"; readonly ok: boolean }
   | { readonly op: "quota429StreamNotice"; readonly mode: "settle" | "hang" | "replaced"; readonly ok: boolean }
   | { readonly op: "scopedPermissionCancel"; readonly ok: boolean }
+  | { readonly op: "disposeDuringClaimedWarmPrep"; readonly ok: boolean }
   | { readonly op: "dispose" };
 
 function yieldTick(): Promise<void> {
@@ -423,6 +429,8 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       quota429Issue: null,
       scopedPermOk: false,
       scopedPermIssue: null,
+      claimedWarmDisposeChecked: false,
+      claimedWarmDisposeIssue: null,
     };
     const bridge = new AgySessionBridge(makeBridgeContext(store, app), process.cwd(), {
       codeMode: { enabled: false },
@@ -897,6 +905,68 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       }
     }
 
+    if (action.op === "disposeDuringClaimedWarmPrep") {
+      const sid = `iso-cw-${++app.nextIsolatedId}`;
+      const spawned: FakeProc[] = [];
+      let markEntered!: () => void;
+      const enteredRunPrep = new Promise<void>((resolve) => { markEntered = resolve; });
+      let releaseRunPrep!: () => void;
+      const runPrepGate = new Promise<void>((resolve) => { releaseRunPrep = resolve; });
+      const ctx = createTearBridgeContext({
+        store: new Map(),
+        beforeGet: yieldTick,
+        session: {
+          async get(): Promise<unknown> {
+            markEntered();
+            await runPrepGate;
+            return undefined;
+          },
+          async interrupt(): Promise<void> {},
+          async synthetic(): Promise<void> {},
+        },
+        agent: { async get(): Promise<unknown> { return undefined; } },
+        skill: { async list(): Promise<unknown> { return []; } },
+      });
+      const isolated = new AgySessionBridge(ctx, process.cwd(), {
+        codeMode: { enabled: false },
+        disableHandover: true,
+        warmProcIdleMs: 5_000,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        createProc: fakeCreateProc(app, spawned),
+      });
+      try {
+        const probeRes = await isolated.probeCatalogAndHealth({ force: true });
+        if (probeRes.status !== "ok" || spawned.length !== 1 || (isolated as any).warmProc?.proc !== spawned[0]) {
+          app.claimedWarmDisposeIssue ??= `probe setup failed status=${probeRes.status} spawns=${spawned.length}`;
+          return { op: "disposeDuringClaimedWarmPrep", ok: false };
+        }
+        const warmProc = spawned[0]!;
+        const turnPromise = runTurn(isolated, sid, "gemini-4-neon", "claimed-dispose");
+        let entered = false;
+        const timer = new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+        await Promise.race([enteredRunPrep.then(() => { entered = true; }), timer]);
+        if (!entered) {
+          releaseRunPrep();
+          await turnPromise;
+          app.claimedWarmDisposeIssue ??= "did not enter suspended runPrep within 1s";
+          return { op: "disposeDuringClaimedWarmPrep", ok: false };
+        }
+        await isolated.disposeAll({ allowHandover: false });
+        const disposedImmediately = warmProc.disposed && !app.liveProcs.has(warmProc.id) && (isolated as any).activeProcs.size === 0 && (isolated as any).warmProc === undefined;
+        releaseRunPrep();
+        await turnPromise;
+        const ok = disposedImmediately && spawned.length === 1 && !app.liveProcs.has(warmProc.id);
+        if (!ok) {
+          app.claimedWarmDisposeIssue ??= `disposedImmediately=${disposedImmediately} disposed=${warmProc.disposed} live=${app.liveProcs.has(warmProc.id)} activeProcs=${(isolated as any).activeProcs.size} warmSet=${Boolean((isolated as any).warmProc)} spawns=${spawned.length}`;
+        }
+        app.claimedWarmDisposeChecked = true;
+        return { op: "disposeDuringClaimedWarmPrep", ok };
+      } finally {
+        releaseRunPrep();
+        await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    }
+
     app.disposed = true;
     await app.bridge.disposeAll({ allowHandover: false });
     if ((app.bridge as any).warmProc !== undefined || (app.bridge as any).btwWarmProc !== undefined) {
@@ -961,6 +1031,8 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       quota429Issue: app.quota429Issue,
       scopedPermOk: app.scopedPermOk,
       scopedPermIssue: app.scopedPermIssue,
+      claimedWarmDisposeChecked: app.claimedWarmDisposeChecked,
+      claimedWarmDisposeIssue: app.claimedWarmDisposeIssue,
     };
   },
   async close(app) {
@@ -978,6 +1050,7 @@ export default test<Action>({
     "serialized-fork": 5,
     "multi-session-live": 10,
     "disposed-clean": 5,
+    "claimed-warm-dispose-checked": 5,
   },
   hosts: { bridge: lifecycleHost },
   choices(w): Choice<Action>[] {
@@ -1022,6 +1095,7 @@ export default test<Action>({
     options.push(choice({ op: "quota429StreamNotice", mode: "hang" }, 2));
     options.push(choice({ op: "quota429StreamNotice", mode: "replaced" }, 1));
     options.push(choice({ op: "scopedPermissionCancel" }, 2));
+    options.push(choice({ op: "disposeDuringClaimedWarmPrep" }, 2));
     if (!snap.disposed) options.push(choice({ op: "dispose" }, 1));
     return options;
   },
@@ -1043,6 +1117,8 @@ export default test<Action>({
     if (snap.quota429SettleOk) w.collect("quota-429-settle");
     if (snap.quota429HangRecycled) w.collect("quota-429-hang-recycled");
     if (snap.scopedPermOk) w.collect("scoped-perm-ok");
+    if (snap.claimedWarmDisposeChecked) w.collect("claimed-warm-dispose-checked");
+    assert(snap.claimedWarmDisposeIssue === null, "claimed-warm-proc-disposed-during-prep", `claimed warmProc dispose check failed: ${snap.claimedWarmDisposeIssue ?? ""}`);
     assert(snap.scopedPermIssue === null, "scoped-permission-cancel-contract", `scoped permission cancellation failed: ${snap.scopedPermIssue ?? ""}`);
     assert(
       snap.maxConcurrentProcsPerSession <= 1,

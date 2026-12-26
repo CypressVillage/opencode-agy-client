@@ -2577,7 +2577,9 @@ export class AgySessionBridge {
   private async claimWarmProc(auth: ResolvedBridgeAuth, cwd: string, binaryPath?: string): Promise<{ proc: AcpProcess; canonicalCwd: string } | undefined> {
     const normCwd = await canonicalPathForCompareAsync(cwd), key = this.warmProcAuthKey(auth, binaryPath);
     const entry = this.claimSlotProc("warmProc", (e) => e.cwd === normCwd && e.authKey === key);
-    return entry ? { proc: entry.proc, canonicalCwd: normCwd } : undefined;
+    if (!entry) return undefined;
+    this.addActiveProc(entry.proc);
+    return { proc: entry.proc, canonicalCwd: normCwd };
   }
   private async claimBtwWarmProc(sessionID: string, cwd: string, authKey: string): Promise<{ proc: AcpProcess; authed: boolean } | undefined> {
     const normCwd = await canonicalPathForCompareAsync(cwd), entry = this.claimSlotProc("btwWarmProc", (e) => e.sessionID === sessionID && e.cwd === normCwd && e.authKey === authKey);
@@ -6444,13 +6446,20 @@ export class AgySessionBridge {
                   }
                   liveProc = revived.proc; liveAcpSid = revived.acpSessionId;
                   if (revived.sessionState === "fresh") { const h = buildPlainTextHandoffBlock(priorPrompt, { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS }); if (h) promptBlocks = [h, ...promptBlocks]; }
+                  let modelErr: string | undefined;
                   try {
-                    await bridge.applyModelSelection(s, liveProc, liveAcpSid, target, raceAbort, abortSignal);
+                    modelErr = await bridge.applyModelSelection(s, liveProc, liveAcpSid, target, raceAbort, abortSignal);
                   } catch (err) {
                     if (!(turn.cancelled || abortSignal?.aborted)) throw err;
                   }
                   if (turn.cancelled || abortSignal?.aborted) {
                     finishInterruptedTurn();
+                    return;
+                  }
+                  if (modelErr) {
+                    if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { finishInterruptedTurn(); return; }
+                    s.lastError = modelErr;
+                    bridge.emitFinishTurn(s, turn, "model_select_failed", "stop", true, modelErr);
                     return;
                   }
                 }
@@ -6482,7 +6491,7 @@ export class AgySessionBridge {
               })().catch(async (err) => {
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { finishInterruptedTurn(); return; }
                 const error = err instanceof Error ? err : new Error(String(err));
-                if (API_ERROR_ABORT_PATTERN.test(error.message)) return bridge.handleUpstreamApiError(s, turn, error.message, liveProc, liveAcpSid, modelID, false);
+                if (API_ERROR_ABORT_PATTERN.test(error.message) || isQuotaFailureError(error.message) || isGlobalBreakerError(error.message)) return bridge.handleUpstreamApiError(s, turn, error.message, liveProc, liveAcpSid, modelID, false);
                 if (turn.cancelled && turn.promptInFlight) await bridge.persistTurnHistoryCheckpoints(s, turn, true);
                 if (turn.cancelled && turn.cancelReason !== "Session execution failed") { finishCancelledTurn("cancelled"); return; }
                 s.lastError = error.message; bridge.finishControllerWithError(s, turn, error);
