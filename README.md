@@ -65,7 +65,7 @@ Everything works with zero configuration. New Antigravity models appear automati
 ### OpenCode Desktop (Rune), Web, and TUI
 
 - **Desktop (Rune) and OpenCode Web (`v2.6.7+`)**: Loads automatically with an **Antigravity** Settings page, a live composer quota pill (with pace details and one-click refresh), quota badges in the model picker, a titlebar update indicator, and alerts.
-- **TUI**: Adds command-palette dialogs (**Antigravity: Settings**, **Antigravity: Show status**, **Antigravity: Show quota**), a footer quota badge, a sidebar quota and alert panel, and daily update checks.
+- **TUI**: Adds command-palette dialogs (**Antigravity: Settings**, **Antigravity: Show status**, **Antigravity: Show verbose status**, **Antigravity: Show quota**, **Antigravity: Refresh session**, **Antigravity: Check for updates**, **Antigravity: Automatic update checks**, plus client slash commands), a footer quota badge, a sidebar quota and alert panel, and daily update checks.
 
 ![Antigravity Settings dialog in OpenCode TUI](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/tui.png)
 
@@ -165,7 +165,7 @@ To change settings, open **Settings → Antigravity** in Desktop or Web, or run 
 | **TUI command palette** | on | Shows Antigravity actions in the TUI command palette (**Antigravity: Settings** stays available). |
 | **TUI quota badge** | `Auto` | Footer quota badge: `Auto` (hides when `opencode-quota` is active), `Always`, or `Off`. |
 | **TUI sidebar quota panel** | on | Shows the sidebar quota and alert panel in the TUI. |
-| **Desktop command palette** | on | Shows Antigravity actions in the Desktop command palette. |
+| **Desktop command palette** | on | Shows Antigravity actions in the Desktop command palette (turning this off also hides `/agy-settings` in Desktop). |
 | **Desktop quota pill** | `Auto` | Composer quota pill in Desktop: `Auto` (Antigravity models only), `Always`, or `Off`. |
 | **Automatic update checks** | on | Checks npm for plugin updates every 24 hours. |
 | **Quota bridge** | on | Serves local quota data on `127.0.0.1` at `/quota`. |
@@ -198,7 +198,7 @@ If you skip `/connect`, the plugin uses your saved **Fallback sign-in method** o
 - **`agy` version too old**: Upgrade `agy` to `1.5.1+` (`1.6.4+` recommended).
 - **Code Mode runtime missing**: Install Node.js `24+` or Bun `1.4+`, or turn off **Code Mode** in Antigravity Settings. Run `/agy-status` for exact steps.
 - **Subagent model errors**: Pick a non-Orchestrator `agy-client/*` model or another model from your OpenCode provider plan.
-- **Claude models capped at 432k context in OpenCode 2.6+**: OpenCode's built-in `opencode.provider.claude-context-caps` plugin caps 1M-context Claude models at `432,000` tokens. Add `"-opencode.provider.claude-context-caps"` to `plugins` in `opencode.json` to opt out.
+- **Claude models capped at 432k context in OpenCode 2.6+**: OpenCode's built-in `opencode.provider.claude-context-caps` plugin caps 1M-context Claude models at `432,000` tokens. Add `"-opencode.provider.claude-context-caps"` to `plugins` in `opencode.json(c)` to opt out.
 
 </details>
 

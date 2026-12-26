@@ -23,7 +23,7 @@ PRs that violate these rules will be closed.
 
 Prerequisites:
 
-- Node.js 24 or later (required for Code Mode workers)
+- Node.js 22 or later (Node.js 24+ or Bun 1.4+ required for Code Mode workers)
 - Bun 1.4 or later
 - `agy` CLI installed locally (needed only for live verification)
 
@@ -50,6 +50,7 @@ Run these additional checks when touching the listed files:
 - `src/rune/*`, `src/rune-helpers-entry.ts`, or `src/rpc.ts`: `npx tsc --noEmit -p src/rune/tsconfig.json` and `bun test test/rune-plugin.test.ts`
 - `src/tui-helpers.ts`, `src/gui-helpers.ts`, `src/rpc-events.ts`, or `src/rune-helpers-entry.ts`: `npm run build:rune`
 - Stateful or concurrent `src/` modules: `npx tear test test/<affected>.tear.ts --runs 200`
+- Changed JS/MJS runtime files (`src/rune/init.js`, `src/rune/helpers.js`, `src/code-mode-mcp.mjs`, `src/security.mjs`): `node --check <file>`
 
 Contributors do not need a separate live worktree (`opencode-agy-client-live`) to submit a unit-tested PR. Maintainer live-worktree and release workflows are documented in [`AGENTS.md`](./AGENTS.md) and [`RELEASING.md`](./RELEASING.md).
 

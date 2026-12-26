@@ -40,24 +40,17 @@ jobs:
       - name: Install dependencies
         run: npm install --no-package-lock
 
-      - name: Typecheck
+      - name: Typecheck Rune GUI and check MJS runtime syntax
         run: |
-          npm run typecheck
           npx tsc --noEmit -p src/rune/tsconfig.json
-
-      - name: Check TUI bundle and JS runtime syntax
-        run: |
-          npm run check:tui
-          node --check src/rune/init.js
-          node --check src/rune/helpers.js
           node --check src/code-mode-mcp.mjs
           node --check src/security.mjs
+
+      - name: Run offline release check (typecheck, TUI, Rune JS, pack)
+        run: node scripts/release-check.mjs --skip-git --skip-tests
 
       - name: Run unit tests
         run: bun test
 
       - name: Run tear model tests
         run: npx tear test --runs 50
-
-      - name: Run offline release check
-        run: node scripts/release-check.mjs --skip-git --skip-pack --skip-tests

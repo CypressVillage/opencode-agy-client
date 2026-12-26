@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Plain version tag to release (for example 0.3.0, no leading v)"
+        description: "Plain version tag to release (for example 0.12.3, no leading v)"
         required: true
         type: string
 
@@ -67,6 +67,12 @@ jobs:
 
       - name: Install dependencies
         run: npm install --no-package-lock
+
+      - name: Typecheck Rune GUI and check MJS runtime syntax
+        run: |
+          npx tsc --noEmit -p src/rune/tsconfig.json
+          node --check src/code-mode-mcp.mjs
+          node --check src/security.mjs
 
       # --skip-git in CI: the checkout is clean by construction, and a shallow
       # checkout may not carry the local tag ref the git tag-vs-HEAD check

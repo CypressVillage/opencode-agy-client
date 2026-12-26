@@ -15,7 +15,7 @@ On npmjs.com, open the `opencode-agy-client` package settings and add a Trusted 
 - Environment name: blank
 - Allowed actions: direct `npm publish` stays UNCHECKED; enable only `npm stage publish`. Trusted publishing for this package is stage-only per the npm package settings, so the workflow stages and a maintainer approves each staged version on npmjs.com with 2FA.
 
-Requirements (per npm docs): npm CLI 11.5.1 or later, Node 22.14.0 or later, GitHub-hosted runners, and `id-token: write` in the workflow. Provenance attestations are generated automatically for trusted-publishing publishes from GitHub Actions; no token secret is stored in the repository.
+Requirements (per npm docs): npm CLI 11.5.1 or later (workflow pins 12.2.3 for reproducible OIDC staging), Node 22.14.0 or later, GitHub-hosted runners, and `id-token: write` in the workflow. Provenance attestations are generated automatically for trusted-publishing publishes from GitHub Actions; no token secret is stored in the repository.
 
 Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Expiry rule: a newly created trusted-publisher configuration must complete its first publish within 2 days or it expires and must be recreated.
 
