@@ -60,4 +60,4 @@ jobs:
         run: npx tear test --runs 50
 
       - name: Run offline release check
-        run: node scripts/release-check.mjs --skip-git --skip-pack
+        run: node scripts/release-check.mjs --skip-git --skip-pack --skip-tests

@@ -23,8 +23,8 @@ Also confirm the maintainer npm account has 2FA with auth-and-writes enabled. Ex
 
 1. Update `CHANGELOG.md`: rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD` and write the entries in the split-area format (see [Release notes format](#release-notes-format)).
 2. Bump the version: `node scripts/bump-version.mjs X.Y.Z` (plain number, no leading `v`). This also restores an empty `## Unreleased` heading above the new release section in `CHANGELOG.md`.
-3. Run tests and the pre-commit gate: `bun test` (and `npm run test:tear` when concurrency or lifecycle code changed), plus `npm run build:rune`, `bun test test/rune-plugin.test.ts test/tui.test.ts`, and `npm run check:tui` whenever UI, RPC, or shared helper files changed, then `node scripts/release-check.mjs --online --skip-git`. It must PASS all checks (git status and tag checks are skipped here and verified in step 5).
-   - The gate runs `tsc --noEmit` as check `3b` when `typescript` is installed in `node_modules` and `npm run check:tui` as check `3c` when `bun` is installed. When either tool is missing, the gate warns and skips that check, so install devDependencies and Bun before running the local gate.
+3. Run tests and the pre-commit gate: `npm run build:rune` whenever UI, RPC, or shared helper files changed, plus `npm run test:tear` (200 runs) when concurrency or lifecycle code changed, then `node scripts/release-check.mjs --online --skip-git`. It must PASS all checks (git status and tag checks are skipped here and verified in step 5).
+   - The gate runs `tsc --noEmit` (`3b`), `npm run check:tui` (`3c`), `bun test` (`3d`), and `tear test --runs 50` (`3e`) by default (pass `--skip-tests` to skip both `3d` and `3e`, or `--skip-tear` to skip `3e` when CI already ran them separately). When `typescript`, `bun`, or `@anomaly/tear` is missing, the gate warns and skips that check, so install devDependencies and Bun before running the local gate.
 4. Live smoke test on the maintainer machine, in a session that prompts the model:
    - `/agy-status verbose` shows the `agy` binary, auth, Code Mode worker, and quota bridge lines.
    - The prompted-session `/agy-quota` delivers the quota table.

@@ -2,13 +2,33 @@
 
 ## Unreleased
 
+### Provider
+
+#### Improvements
+
+- Cached session instruction hashes, added in-memory resume fallbacks, armed the idle session reaper lazily, switched `/agy-quota` last-seen lookups to async binary resolution, bounded quota caches, eliminated O(N^2) sync-boundary slicing, deferred non-terminal diff-block formatting, and consolidated bridge, binary, prompt-guard, and tool helpers. ([`586fe27`](https://github.com/bukanpeneliti/opencode-agy-client/commit/586fe27))
+- Switched async path canonicalization to `fs.realpath.native`, cut cache-miss `opencode-skill` `load` stats to a single call, coalesced `worktree_remove` refreshes, and reused `scrubDeepValue` and lexical-first worktree matching. ([`1cd80fe`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1cd80fe))
+- Cleared expired TUI cooldown banners and alerts on poll wakeup, replaced `localeCompare` key sorting in Rune snapshot signatures with code-unit comparison, synced Code Mode settings descriptions across TUI and Rune, and consolidated UI formatting helpers. ([`331042c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/331042c))
+
+### Code Mode
+
+#### Improvements
+
+- Skipped idle dummy worker warmup on cold runs, cached canonical worker workspace roots, added a plain-JS fast path to TypeScript stripping, sliced windowed `read` ranges directly with CRLF normalization, cached per-server `search` indexes, unified `scrubSecrets` prefix prechecks, and consolidated shared security, pool, schema, and runtime-probe helpers. ([`dd0cd64`](https://github.com/bukanpeneliti/opencode-agy-client/commit/dd0cd64))
+
+### Subagents
+
+#### Improvements
+
+- Parallelized child-directory canonicalization during active-run reconciliation, bounded `agentCatalogCache`, deduplicated permission resource checks, and factored shared sync and async resource-path helpers. ([`1cd80fe`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1cd80fe))
+
 ## 0.12.3 - 2026-12-26
 
 ### Highlights
 
 - **Code Mode External-Path Permission Gating**: Allows Code Mode `read`, `glob`, and `grep` to access paths outside the workspace when OpenCode V2 `external_directory` and tool permissions permit, keeping relative paths workspace-anchored, hard-blocking sensitive files, and canonicalizing Windows 8.3 paths. ([`18d8e6f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/18d8e6f), [`5e32e8d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/5e32e8d))
 - **Live Quota Cooldown Recovery and Reload Continuity**: Clears stale per-group quota cooldowns when fresh `agy usage` shows recovered quota, re-injects lost instructions after silent native compaction, preserves skill titles across reloads, and detaches reloaded non-`agy-client` subagents cleanly. ([`4329ae6`](https://github.com/bukanpeneliti/opencode-agy-client/commit/4329ae6), [`e106901`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e106901), [`b71e208`](https://github.com/bukanpeneliti/opencode-agy-client/commit/b71e208), [`e7e35c2`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e7e35c2))
-- **Bridge, Code Mode, and UI Performance Upgrades**: Shards session event queues, defers Code Mode prewarming, decays burst workers to 2 idle processes, optimizes `grep`/`read` and async subagent path checks, deduplicates TUI and Rune quota refreshes, and updates minimum requirements to `agy` 1.6.4+. ([`a1d7dbd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a1d7dbd), [`27b6562`](https://github.com/bukanpeneliti/opencode-agy-client/commit/27b6562), [`e2c086b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e2c086b), [`365663d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/365663d), [`cbf5854`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cbf5854))
+- **Bridge, Code Mode, and UI Performance Upgrades**: Shards session event queues, defers Code Mode prewarming, decays burst workers to 2 idle processes, optimizes `grep`/`read` and async subagent path checks, deduplicates TUI and Rune quota refreshes, and updates recommended requirements to `agy` 1.6.4+. ([`a1d7dbd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a1d7dbd), [`27b6562`](https://github.com/bukanpeneliti/opencode-agy-client/commit/27b6562), [`e2c086b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e2c086b), [`365663d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/365663d), [`cbf5854`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cbf5854))
 - **Search-Pattern and Permission Guard Fixes**: Exempts search patterns and fallback UI titles from false-positive sensitive-path and shell save-pattern blocks while keeping secret-file globs blocked and mapping ACP `grep`/`glob` permission metadata accurately. ([`8814aa6`](https://github.com/bukanpeneliti/opencode-agy-client/commit/8814aa6), [`e297977`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e297977), [`f3eea25`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f3eea25))
 
 ### Provider
@@ -18,7 +38,7 @@
 - Sharded session bus event handling onto per-session queues (with ordered parent/child pairing on forks), deferred Code Mode runtime prewarming to first bridge use, overlapped startup binary discovery with hook registration, persisted a 24-hour cooldown for scheduled orphan storage sweeps, parallelized `runPrep` instruction lookups and async binary PATH probing, and optimized trailing-user extraction, copy-on-write prompt sanitization, tool-chunk streaming, and ACP `-32002` (`404`) error classification. ([`a1d7dbd`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a1d7dbd))
 - Deduplicated TUI quota entry cloning and startup hydration refreshes, removed unused Rune composer pill alert and timezone-offset recomputation, and deduplicated same-route and in-flight Rune quota refreshes. ([`365663d`](https://github.com/bukanpeneliti/opencode-agy-client/commit/365663d))
 - Cached short-lived `resolveSkillDirectory` stat checks for `opencode-skill` `list` calls and reused canonicalized worktree paths across `worktree_remove` validation steps. ([`e2c086b`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e2c086b))
-- Updated minimum documented requirements to `agy` 1.6.4+ and OpenCode v2.6.7+. ([`cbf5854`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cbf5854))
+- Updated recommended documented requirements to `agy` 1.6.4+ and OpenCode v2.6.7+. ([`cbf5854`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cbf5854))
 
 #### Bug fixes
 
