@@ -5932,4 +5932,14 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
       await harness.broker.dispose();
     }
   });
+
+  test("shell sensitive token scan handles commands with and without backslashes consistently", () => {
+    expect(hasSensitiveShellToken("cat README.md")).toBe(false);
+    expect(hasSensitiveShellToken("cat .env")).toBe(true);
+    expect(hasSensitiveShellToken("cat \\.env")).toBe(true);
+    expect(hasSensitiveShellToken("cat .\\.env")).toBe(true);
+    expect(hasSensitiveShellToken("cat allowed.txt", (p) => p === "allowed.txt")).toBe(false);
+    expect(isAgyCommand("echo hello")).toBe(false);
+    expect(isAgyCommand("agy acp")).toBe(true);
+  });
 });

@@ -195,7 +195,7 @@ const nativeSkillDirCache = new Map<string, { readonly expiresAt: number; readon
 const nativeSkillDirRefreshInFlight = new Map<string, number>();
 const nativeSkillDirScanInFlight = new Map<string, Promise<ReadonlyMap<string, string>>>();
 const strippedSkillFileCache = new Map<string, StrippedSkillFileCacheEntry>();
-const skillDirCache = new Map<string, { readonly mtimeMs: number; readonly dir: string | undefined; readonly checkedAt: number }>();
+const skillDirCache = new Map<string, { readonly mtimeMs: number; readonly dir: string | undefined; readonly checkedAt: number; readonly size?: number; readonly realpathKey?: string }>();
 const skillInstructionBlockCache = new Map<string, { readonly expiresAt: number; readonly value: string | undefined }>();
 const skillBodyCache = new Map<string, SkillBodyCacheEntry>();
 const companionListingCache = new Map<string, CompanionListingCacheEntry>();
@@ -630,7 +630,8 @@ async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill, options?: { r
   }
   const checkedAt = Date.now();
   if (cached && cached.mtimeMs === stat.mtimeMs) {
-    setBoundedMapEntry(skillDirCache, skill.path, { mtimeMs: cached.mtimeMs, dir: cached.dir, checkedAt }, MAX_SKILL_DIR_CACHE);
+    const extra = cached.size === stat.size && cached.realpathKey !== undefined ? { size: cached.size, realpathKey: cached.realpathKey } : {};
+    setBoundedMapEntry(skillDirCache, skill.path, { mtimeMs: cached.mtimeMs, dir: cached.dir, checkedAt, ...extra }, MAX_SKILL_DIR_CACHE);
     return cached.dir;
   }
   let dir: string | undefined;
@@ -735,8 +736,14 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
   if (rawContent === undefined && skill.path) {
     if (!fileStat) return formatFileReadError("stat", "skill", skill.id);
     if (fileStat.isFile() && fileStat.size <= MAX_SKILL_CONTENT_BYTES) {
-      let realpathKey: string | undefined;
-      try { realpathKey = normalizePathKey(await fs.promises.realpath(skill.path)); } catch {}
+      const dc = skillDirCache.get(skill.path);
+      let realpathKey = dc?.mtimeMs === fileStat.mtimeMs && dc.size === fileStat.size ? dc.realpathKey : undefined;
+      if (realpathKey === undefined) {
+        realpathKey = await readCachedRealpathKeyAsync(skill.path, fileStat);
+        if (realpathKey !== undefined && dc?.mtimeMs === fileStat.mtimeMs) {
+          setBoundedMapEntry(skillDirCache, skill.path, { ...dc, size: fileStat.size, realpathKey }, MAX_SKILL_DIR_CACHE);
+        }
+      }
       if (realpathKey !== undefined) {
         const cached = skillBodyCache.get(realpathKey);
         if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {

@@ -9,7 +9,7 @@ import {
   mcpErrorResult, mcpObjectSchema, mcpTextResult, normalizePathKey, readToolArguments, setBoundedMapEntry,
   type McpSessionCapability,
 } from "./mcp-http.js";
-import { ACP_PROVIDER_ID, isOrchestratorModel } from "./prompt-guard.js";
+import { ACP_PROVIDER_ID, isOrchestratorModel, parseBackgroundResultTags } from "./prompt-guard.js";
 import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
 
 const SUBAGENT_SERVER_NAME = "opencode-subagent";
@@ -487,7 +487,8 @@ function redactAllowedStepOutputPaths(text: string, isAllowedPath: (candidate: s
 function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string) => boolean): boolean {
   const cleaned = token.replace(/^["'`]+|["'`,;]+$/g, "");
   if (!cleaned) return false;
-  for (const cand of [cleaned, cleaned.replace(/\\(.)/g, "$1")]) {
+  const cands = cleaned.includes("\\") ? [cleaned, cleaned.replace(/\\(.)/g, "$1")] : [cleaned];
+  for (const cand of cands) {
     if (isAllowedPath?.(cand)) return false;
     const eq = cand.indexOf("=");
     if (eq > 0 && eq < cand.length - 1) {
@@ -625,11 +626,10 @@ function scanShellSegments(
         if (isAllowedPath?.(value)) continue;
         const effectiveValue = isAllowedPath ? redactAllowedStepOutputPaths(value, isAllowedPath) : value;
         if (isSensitiveShellToken(effectiveValue, isAllowedPath)) return { kind: "sensitive" };
-        const eq = effectiveValue.indexOf("=");
+        const eq = isAllowedPath ? effectiveValue.indexOf("=") : -1;
         if (eq > 0 && eq < effectiveValue.length - 1) {
-          const key = effectiveValue.slice(0, eq);
-          const val = effectiveValue.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
-          if (val && isAllowedPath?.(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key)) continue;
+          const key = effectiveValue.slice(0, eq), val = effectiveValue.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
+          if (val && isAllowedPath!(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key)) continue;
         }
         for (const fragment of effectiveValue.split(/[\s"'`()[\]{},;]+/)) {
           if (fragment && isSensitiveShellToken(fragment, isAllowedPath)) return { kind: "sensitive" };
@@ -1343,18 +1343,8 @@ export class SubagentBroker {
       .find((v): v is number => typeof v === "number" && Number.isFinite(v));
     const deliveredAfterLastAssistant = new Set<string>();
     const scanText = (text: string) => {
-      if (!text || !text.includes("<background-result")) return;
-      const tagRe = /<background-result\b([^>]*)>/g;
-      let tagMatch: RegExpExecArray | null;
-      while ((tagMatch = tagRe.exec(text)) !== null) {
-        let kind = "", sid = "";
-        const attrRe = /\b([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-        let attrMatch: RegExpExecArray | null;
-        while ((attrMatch = attrRe.exec(tagMatch[1] ?? "")) !== null) {
-          if (attrMatch[1] === "kind") kind = (attrMatch[2] ?? attrMatch[3] ?? "").trim();
-          else if (attrMatch[1] === "sessionID") sid = (attrMatch[2] ?? attrMatch[3] ?? "").trim();
-        }
-        if (kind === "subagent" && sid) deliveredAfterLastAssistant.add(sid);
+      for (const tag of parseBackgroundResultTags(text)) {
+        if (tag.kind === "subagent" && tag.sessionID) deliveredAfterLastAssistant.add(tag.sessionID);
       }
     };
     if (lastAssistantIdx >= 0) {

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AcpContentBlock } from "./acp-client.js";
-import { scrubSecrets, utf8SafeSuffixStart } from "./security.mjs";
+import { scrubSecrets, utf8SafePrefixEnd, utf8SafeSuffixStart } from "./security.mjs";
 
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
@@ -15,7 +15,7 @@ export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|disabled in this account for violation of Terms of Service|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i;
 export const ACP_STREAM_API_ERROR_NOTICE_PATTERN =
   /^\s*(?:⚠\uFE0F?\s*)?(?:API error \(attempt \d+\)|RESOURCE_EXHAUSTED\b|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|[^\n]*disabled in this account for violation of Terms of Service|Error:\s*(?:API error|.*(?:RESOURCE_EXHAUSTED|PERMISSION_DENIED|\(code (?:403|429)\)|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|disabled in this account for violation of Terms of Service)))/i;
-export const ACP_STREAM_WARNING_RATE_LIMIT_PATTERN =
+const ACP_STREAM_WARNING_RATE_LIMIT_PATTERN =
   /^\s*⚠\uFE0F?\s*(?:API error \(attempt \d+\):[^\n]*|RESOURCE_EXHAUSTED\s*\(code 429\)[^\n]*|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached[^\n]*|[^\n]*disabled in this account for violation of Terms of Service[^\n]*)\s*$/i;
 export function isAcpStreamApiErrorNotice(
   text: string,
@@ -40,7 +40,7 @@ const TOS_DISABLED_PATTERN = /disabled in this account for violation of Terms of
 export const isTosDisabledError = (message: string): boolean => TOS_DISABLED_PATTERN.test(message);
 export const isGlobalBreakerError = (message: string): boolean => /\(code 403\)|PERMISSION_DENIED/i.test(message) || isTosDisabledError(message);
 export const isQuotaFailureError = (message: string): boolean =>
-  typeof message === "string" && /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i.test(message);
+  typeof message === "string" && /\(code 429\)|\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|quota[\s_-]*(?:exceeded|exhausted|reached|unavailable)|rate[\s_-]*limit|too\s+many\s+requests|usage\s+limit\s+reached|throttl/i.test(message);
 /** Identifies 401 authentication and expired-login failures while excluding quota and rate-limit errors. */
 export const isAuthFailureText = (message: string): boolean =>
   typeof message === "string" && !isQuotaFailureError(message) &&
@@ -75,7 +75,7 @@ const CONTEXTUAL_ISO_RE = new RegExp(`(?:reset(?:s|ting|Time(?:Stamp)?)?|quotaRe
 const ANY_ISO_RE = new RegExp(`(${ISO_TS})`, "g");
 
 const QUOTA_UNAVAILABLE_RE = /\blimit\s*:\s*0\b|\bzero[- ]quota\b|\bquota\s+(?:is\s+)?0\b|\bno\s+(?:remaining\s+)?quota\s+(?:available|allocated|granted)\b|\bmodel_not_available\b|\bmodel\b[^\n.]{0,80}\b(?:not\s+available|unavailable|not\s+supported|not\s+enabled|restricted)\b|\b(?:not\s+available|unavailable)\s+(?:on|for|in)\s+(?:your|this)\s+(?:plan|tier|account|region|subscription)\b|\b(?:tier\s+upgrade|upgrade\s+(?:to|your)\s+(?:a\s+)?(?:paid|pro|ultra|higher|plan|tier)|requires?\s+(?:a\s+)?(?:paid|pro|ultra|billing|upgrade)|enable\s+billing|billing\s+(?:account\s+)?required)\b|\bfree\s+tier\b[^\n.]{0,80}\b(?:not\s+available|unavailable|restricted|unsupported)\b/i;
-const QUOTA_LONG_RE = /(?:5-hour\s+(?:third-party\s+)?)?usage\s+limit\s+reached|individual\s+quota\s+reached|\b(?:daily|weekly|hourly|monthly|plan|account|model)\s+(?:quota|limit|allowance)\s+(?:reached|exceeded|exhausted)\b|\b(?:allowance|credits?)\s+(?:exhausted|exceeded|reached)\b|\bout\s+of\s+(?:quota|credits?|allowance)\b|\bQUOTA_EXHAUSTED\b|\bthird-party\s+quota\s+(?:reached|exceeded|exhausted)\b/i;
+const QUOTA_LONG_RE = /(?:5-hour\s+(?:third-party\s+)?)?usage\s+limit\s+reached|individual\s+quota\s+reached|\b(?:daily|weekly|hourly|monthly|plan|account|model)\s+(?:quota|limit|allowance)\s+(?:reached|exceeded|exhausted)\b|\b(?:allowance|credits?)\s+(?:exhausted|exceeded|reached)\b|\bout\s+of\s+(?:quota|credits?|allowance)\b|\b(?:NON_RETRYABLE_QUOTA_EXCEEDED|QUOTA_EXHAUSTED)\b|\bthird-party\s+quota\s+(?:reached|exceeded|exhausted)\b/i;
 const QUOTA_BURST_RE = /\b(?:per\s+(?:minute|second)|requests?\s+per\s+min(?:ute)?|tokens?\s+per\s+min(?:ute)?|RPM|TPM|QPM|QPS|RequestsPerMinute|TokensPerMinute|too\s+many\s+requests|rate\s+limit(?:ed)?|burst)\b/i;
 const QUOTA_GENERIC_RE = /\bquota\s+(?:exhausted|depleted|exceeded|reached|will\s+reset|resets?)\b|\b(?:resets?\s+(?:in|at)|will\s+reset)\b/i;
 
@@ -215,35 +215,24 @@ export function extractTrailingUserMessages(prompt: readonly any[]): any[] {
 
 const STILL_RUNNING_MARKER = "\n\nBackground work still running:\n";
 const BACKGROUND_RESULT_RE = /<background-result\b([^>]*)>([\s\S]*?)<\/background-result>/g;
+const BACKGROUND_RESULT_OPEN_TAG_RE = /<background-result\b([^>]*)>/g;
 
 function trimUtf8(str: string, maxBytes: number): string {
-  if (maxBytes <= 0) return "";
+  if (maxBytes <= 0 || !str) return "";
   let end = str.length > maxBytes ? maxBytes : str.length;
-  if (end > 0 && end < str.length) {
-    const prev = str.charCodeAt(end - 1);
-    const next = str.charCodeAt(end);
-    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
-  }
+  if (end > 0 && end < str.length && str.charCodeAt(end - 1) >= 0xd800 && str.charCodeAt(end - 1) <= 0xdbff && str.charCodeAt(end) >= 0xdc00 && str.charCodeAt(end) <= 0xdfff) end -= 1;
   const capped = end < str.length ? str.slice(0, end) : str;
-  let trimmed = Buffer.from(capped, "utf8").subarray(0, maxBytes).toString("utf8").replace(/\uFFFD+$/u, "");
-  while (Buffer.byteLength(trimmed, "utf8") > maxBytes) trimmed = trimmed.slice(0, -1).replace(/\uFFFD+$/u, "");
-  return trimmed;
+  const buf = Buffer.from(capped, "utf8");
+  return buf.byteLength <= maxBytes ? capped : buf.subarray(0, utf8SafePrefixEnd(buf, maxBytes)).toString("utf8");
 }
 
 function trimUtf8Tail(str: string, maxBytes: number): string {
-  if (maxBytes <= 0) return "";
+  if (maxBytes <= 0 || !str) return "";
   let start = str.length > maxBytes ? str.length - maxBytes : 0;
-  if (start > 0 && start < str.length) {
-    const prev = str.charCodeAt(start - 1);
-    const curr = str.charCodeAt(start);
-    if (curr >= 0xdc00 && curr <= 0xdfff && prev >= 0xd800 && prev <= 0xdbff) start += 1;
-  }
+  if (start > 0 && start < str.length && str.charCodeAt(start - 1) >= 0xd800 && str.charCodeAt(start - 1) <= 0xdbff && str.charCodeAt(start) >= 0xdc00 && str.charCodeAt(start) <= 0xdfff) start += 1;
   const capped = start > 0 ? str.slice(start) : str;
   const buf = Buffer.from(capped, "utf8");
-  const offset = utf8SafeSuffixStart(buf, maxBytes);
-  let trimmed = buf.subarray(offset).toString("utf8");
-  while (Buffer.byteLength(trimmed, "utf8") > maxBytes) trimmed = trimmed.slice(1).replace(/^\uFFFD+/u, "");
-  return trimmed;
+  return buf.byteLength <= maxBytes ? capped : buf.subarray(utf8SafeSuffixStart(buf, maxBytes)).toString("utf8");
 }
 
 function truncateMiddleUtf8(body: string, maxBytes: number, marker: string): string {
@@ -256,7 +245,7 @@ function truncateMiddleUtf8(body: string, maxBytes: number, marker: string): str
 }
 
 const backgroundAttrRes = new Map<string, RegExp>();
-function readBackgroundAttr(attrs: string, name: string): string {
+export function readBackgroundAttr(attrs: string, name: string): string {
   let re = backgroundAttrRes.get(name);
   if (!re) {
     re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);
@@ -266,67 +255,65 @@ function readBackgroundAttr(attrs: string, name: string): string {
   return (m?.[1] ?? m?.[2] ?? "").trim();
 }
 
-/** Caps oversized `<background-result kind="subagent">` blocks while preserving child session pointers, trailing conclusions, and any still-running list. */
-export function capSubagentBackgroundResults(text: string, maxBytes = DEFAULT_BACKGROUND_RESULT_MAX_BYTES): string {
+export function parseBackgroundResultTags(text: string): Array<{ readonly kind: string; readonly sessionID: string; readonly state: string }> {
+  if (!text || !text.includes("<background-result")) return [];
+  const out: Array<{ readonly kind: string; readonly sessionID: string; readonly state: string }> = [];
+  BACKGROUND_RESULT_OPEN_TAG_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = BACKGROUND_RESULT_OPEN_TAG_RE.exec(text)) !== null) {
+    const attrs = m[1] ?? "";
+    out.push({
+      kind: readBackgroundAttr(attrs, "kind"),
+      sessionID: readBackgroundAttr(attrs, "sessionID"),
+      state: readBackgroundAttr(attrs, "state"),
+    });
+  }
+  return out;
+}
+
+function transformSubagentBackgroundResults(text: string, capBytes?: number, annotateRunning = false): string {
   if (!text.includes("<background-result")) return text;
   return text.replace(BACKGROUND_RESULT_RE, (full, attrs: string, body: string) => {
-    const kind = readBackgroundAttr(attrs, "kind");
-    if (kind !== "subagent" || Buffer.byteLength(body, "utf8") <= maxBytes) return full;
-    const sid = readBackgroundAttr(attrs, "sessionID");
-    const marker = `\n... [truncated to ${maxBytes} bytes; full output remains in OpenCode child session ${sid || "unknown"}]\n`;
-    const availAfterMarker = Math.max(0, maxBytes - Buffer.byteLength(marker, "utf8"));
-    const markerIdx = body.lastIndexOf(STILL_RUNNING_MARKER);
-    if (markerIdx >= 0) {
-      const mainBody = body.slice(0, markerIdx);
-      const stillRunning = body.slice(markerIdx);
-      const maxStillBudget = Math.min(availAfterMarker, Math.max(Math.floor(availAfterMarker / 3), 2048));
-      const stillSuffix = "\n... [truncated]";
-      let preservedStill = "";
-      if (Buffer.byteLength(stillRunning, "utf8") <= maxStillBudget) {
-        preservedStill = stillRunning;
-      } else if (
-        maxStillBudget >= Buffer.byteLength(STILL_RUNNING_MARKER, "utf8") + Buffer.byteLength(stillSuffix, "utf8") + 16
-      ) {
-        const clipped = trimUtf8(stillRunning, maxStillBudget - Buffer.byteLength(stillSuffix, "utf8")).replace(/\n+$/, "");
-        preservedStill = `${clipped}${stillSuffix}`;
-      }
-      const mainBudget = Math.max(0, maxBytes - Buffer.byteLength(preservedStill, "utf8"));
-      return `<background-result${attrs}>${truncateMiddleUtf8(mainBody, mainBudget, marker)}${preservedStill}</background-result>`;
+    if (readBackgroundAttr(attrs, "kind") !== "subagent") return full;
+    let nextBody = body, sid: string | undefined;
+    if (capBytes !== undefined && Buffer.byteLength(nextBody, "utf8") > capBytes) {
+      sid = readBackgroundAttr(attrs, "sessionID");
+      const marker = `\n... [truncated to ${capBytes} bytes; full output remains in OpenCode child session ${sid || "unknown"}]\n`;
+      const avail = Math.max(0, capBytes - Buffer.byteLength(marker, "utf8"));
+      const idx = nextBody.lastIndexOf(STILL_RUNNING_MARKER);
+      if (idx >= 0) {
+        const still = nextBody.slice(idx), maxStill = Math.min(avail, Math.max(Math.floor(avail / 3), 2048));
+        const suffix = "\n... [truncated]";
+        const preserved = Buffer.byteLength(still, "utf8") <= maxStill
+          ? still
+          : maxStill >= Buffer.byteLength(STILL_RUNNING_MARKER, "utf8") + Buffer.byteLength(suffix, "utf8") + 16
+            ? `${trimUtf8(still, maxStill - Buffer.byteLength(suffix, "utf8")).replace(/\n+$/, "")}${suffix}`
+            : "";
+        nextBody = `${truncateMiddleUtf8(nextBody.slice(0, idx), Math.max(0, capBytes - Buffer.byteLength(preserved, "utf8")), marker)}${preserved}`;
+      } else nextBody = truncateMiddleUtf8(nextBody, capBytes, marker);
     }
-    return `<background-result${attrs}>${truncateMiddleUtf8(body, maxBytes, marker)}</background-result>`;
+    if (annotateRunning && readBackgroundAttr(attrs, "state") === "running" && !nextBody.includes("[STATUS: STILL RUNNING:")) {
+      const sidLabel = (sid ?? readBackgroundAttr(attrs, "sessionID")) || "unknown";
+      const idx = nextBody.lastIndexOf(STILL_RUNNING_MARKER);
+      const lines = idx >= 0
+        ? nextBody.slice(idx + STILL_RUNNING_MARKER.length).split(/\r?\n/).map((l) => l.trim()).filter((l) => l && l !== "... [truncated]")
+        : [];
+      const items = lines.slice(0, 3).map((l) => (l.length > 180 ? `${l.slice(0, 177)}...` : l));
+      if (lines.length > 3) items.push(`- ... (+${lines.length - 3} more)`);
+      const summary = items.length > 0 ? `\n${items.join("\n")}` : "";
+      nextBody = `\n[STATUS: STILL RUNNING: Subagent ${sidLabel} has not finished; background work is still active.${summary}\nWait for a later <background-result kind="subagent" sessionID="${sidLabel}" state="completed"> message before treating this subagent as finished, or call cancel with sessionID "${sidLabel}" if this interim output is already sufficient.]\n\n${nextBody.replace(/^\n+/, "")}`;
+    }
+    return nextBody === body ? full : `<background-result${attrs}>${nextBody}</background-result>`;
   });
 }
 
+/** Caps oversized `<background-result kind="subagent">` blocks while preserving child session pointers, trailing conclusions, and any still-running list. */
+export const capSubagentBackgroundResults = (text: string, maxBytes = DEFAULT_BACKGROUND_RESULT_MAX_BYTES): string =>
+  transformSubagentBackgroundResults(text, maxBytes);
+
 /** Prepends a top-of-block banner on `state="running"` subagent notifications so active child background work is immediately visible. */
-export function annotateRunningSubagentResults(text: string): string {
-  if (!text.includes("<background-result")) return text;
-  return text.replace(BACKGROUND_RESULT_RE, (full, attrs: string, body: string) => {
-    const kind = readBackgroundAttr(attrs, "kind");
-    const state = readBackgroundAttr(attrs, "state");
-    if (kind !== "subagent" || state !== "running") return full;
-    if (body.includes("[STATUS: STILL RUNNING:")) return full;
-    const sidLabel = readBackgroundAttr(attrs, "sessionID") || "unknown";
-    const markerIdx = body.lastIndexOf(STILL_RUNNING_MARKER);
-    const items: string[] = [];
-    if (markerIdx >= 0) {
-      const lines = body
-        .slice(markerIdx + STILL_RUNNING_MARKER.length)
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0 && line !== "... [truncated]");
-      for (const line of lines.slice(0, 3)) {
-        items.push(line.length > 180 ? `${line.slice(0, 177)}...` : line);
-      }
-      if (lines.length > 3) items.push(`- ... (+${lines.length - 3} more)`);
-    }
-    const summaryBlock = items.length > 0 ? `\n${items.join("\n")}` : "";
-    const banner =
-      `[STATUS: STILL RUNNING: Subagent ${sidLabel} has not finished; background work is still active.${summaryBlock}\n` +
-      `Wait for a later <background-result kind="subagent" sessionID="${sidLabel}" state="completed"> message before treating this subagent as finished, ` +
-      `or call cancel with sessionID "${sidLabel}" if this interim output is already sufficient.]\n\n`;
-    return `<background-result${attrs}>\n${banner}${body.replace(/^\n+/, "")}</background-result>`;
-  });
-}
+export const annotateRunningSubagentResults = (text: string): string =>
+  transformSubagentBackgroundResults(text, undefined, true);
 
 const ATTACHED_SKILL_CONTENT_RE = /^\s*<skill_content\b[^>]*>[\s\S]*<\/skill_content>\s*$/i;
 const INLINE_SKILL_CONTENT_RE = /<skill_content\b[^>]*>[\s\S]*?<\/skill_content>/gi;
@@ -343,7 +330,7 @@ export function buildThinPromptBlocks(prompt: readonly any[], options?: { readon
     let lastNonSkillTextIdx = -1;
     for (const part of userMsg.content) {
       if (part?.type === "text" && typeof part.text === "string" && part.text.length > 0) {
-        const text = annotateRunningSubagentResults(capSubagentBackgroundResults(part.text));
+        const text = transformSubagentBackgroundResults(part.text, DEFAULT_BACKGROUND_RESULT_MAX_BYTES, true);
         if (ATTACHED_SKILL_CONTENT_RE.test(text)) {
           deferredSkillBlocks.push({ type: "text", text });
         } else {
@@ -539,8 +526,15 @@ const isToolMediaMessage = (msg: any) =>
   msg?.role === "user" && Array.isArray(msg.content) && msg.content.length >= 2 && msg.content[0]?.type === "text" &&
   typeof msg.content[0]?.text === "string" && msg.content[0].text.trim().startsWith("Attached media from tool result:") && msg.content.slice(1).every((p: any) => p?.type === "file");
 
-const hashSortedCanonicalMembers = (role: HistoryCheckpoint["role"], sortedCanonical: readonly string[]): string =>
-  createHash("sha256").update(`{"members":[${sortedCanonical.join(",")}],"role":${JSON.stringify(role)}}`).digest("hex");
+const hashSortedCanonicalMembers = (role: HistoryCheckpoint["role"], sortedCanonical: readonly string[]): string => {
+  const hasher = createHash("sha256");
+  hasher.update('{"members":[');
+  for (let i = 0; i < sortedCanonical.length; i++) {
+    if (i > 0) hasher.update(",");
+    hasher.update(sortedCanonical[i]);
+  }
+  return hasher.update(`],"role":${JSON.stringify(role)}}`).digest("hex");
+};
 
 const groupHash = (role: HistoryCheckpoint["role"], members: readonly unknown[]): string => {
   const sortedCanonical = members.map((member) => canonicalParts(member as unknown[])).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -567,10 +561,9 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
       continue;
     }
     if (role === "user") {
-      const start = i, members: unknown[][] = [parts];
+      const start = i, members: unknown[][] | undefined = prefix[groups.length]?.role === "user" ? undefined : [parts];
       let end = ++i, hash = "";
-      const exp = prefix[groups.length];
-      const checkPrefix = exp?.role === "user" ? exp : undefined;
+      const checkPrefix = members === undefined ? prefix[groups.length] : undefined;
       const sortedCanonical: string[] = [];
       let matchedPrefix = false;
       if (checkPrefix) {
@@ -584,7 +577,6 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
         if (cur.role !== "user" || isToolMediaMessage(cur)) break;
         const cp = visibleMessageParts(cur);
         if (cp.length === 0) { i++; continue; }
-        members.push(cp);
         end = ++i;
         if (checkPrefix) {
           const canonical = canonicalParts(cp);
@@ -597,10 +589,12 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
           sortedCanonical.splice(lo, 0, canonical);
           hash = hashSortedCanonicalMembers("user", sortedCanonical);
           if (checkPrefix.hash === hash) break;
+        } else {
+          members!.push(cp);
         }
       }
-      if (!checkPrefix) hash = groupHash("user", members);
-      groups.push({ hash, role: "user", start, end, members });
+      if (!checkPrefix) hash = groupHash("user", members!);
+      groups.push({ hash, role: "user", start, end, members: members ?? [] });
       continue;
     }
     groups.push({ hash: groupHash(role, [parts]), role, start: i, end: ++i, members: [parts] });
@@ -616,11 +610,9 @@ function areCanonicalValuesEquivalent(a: unknown, b: unknown, omitProviderOption
   if (Object.is(a, b)) return true;
   if (isUndefinedCanonicalValue(a) || isUndefinedCanonicalValue(b)) return isUndefinedCanonicalValue(a) && isUndefinedCanonicalValue(b);
   if (typeof a === "number" || typeof b === "number") {
-    if (typeof a !== "number" || typeof b !== "number") return false;
-    return (!Number.isFinite(a) && !Number.isFinite(b)) || a === b;
+    return typeof a === "number" && typeof b === "number" && ((!Number.isFinite(a) && !Number.isFinite(b)) || a === b);
   }
-  if (typeof a !== typeof b) return false;
-  if (a === null || b === null) return a === b;
+  if (typeof a !== typeof b || a === null || b === null) return false;
   if (typeof a !== "object") return a === b;
   if (a instanceof Date || b instanceof Date) {
     if (!(a instanceof Date) || !(b instanceof Date)) return false;
@@ -974,13 +966,8 @@ export function buildPlainTextHandoffBlock(messages: readonly any[], options: { 
     body = suffix.map((entry) => entry.text).join("\n");
   } else if (isDelta) {
     const marker = "[... earlier external turns omitted to stay within handoff budget ...]";
-    if (suffix.length === 1) {
-      const first = findFirstNonEmpty();
-      if (first && first.index === suffix[0].index) body = truncateHandoff(suffix[0].text, budget);
-      else {
-        const tb = budget - (marker.length + 1);
-        body = tb <= 20 ? truncateHandoff(lastText, budget) : [marker, ...fitTailEntries(suffix.map((entry) => entry.text), 0, tb).tail].join("\n");
-      }
+    if (suffix.length === 1 && findFirstNonEmpty()?.index === suffix[0].index) {
+      body = truncateHandoff(suffix[0].text, budget);
     } else {
       const tb = budget - (marker.length + 1);
       body = tb <= 20 ? truncateHandoff(lastText, budget) : [marker, ...fitTailEntries(suffix.map((entry) => entry.text), 0, tb).tail].join("\n");

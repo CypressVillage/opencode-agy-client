@@ -12,6 +12,7 @@ import {
   closeNodeHttpServer,
   isAllowedLoopbackOrigin,
   isLoopbackHostHeader,
+  listenLoopback,
   sha256,
   verifyBearerAuthorization,
   writeJsonHttpResponse,
@@ -106,16 +107,6 @@ export function toQuotaV1Payload(buckets: readonly AgyQuotaBucket[]): QuotaV1Res
     };
   });
   return { version: "quota-v1", entries };
-}
-
-function listenOnce(server: Server, port: number): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const onError = (err: Error) => { server.off("listening", onListening); reject(err); };
-    const onListening = () => { server.off("error", onError); resolve(); };
-    server.once("error", onError);
-    server.once("listening", onListening);
-    server.listen(port, "127.0.0.1");
-  });
 }
 
 function resolveToken(optionsToken: string | undefined): { readonly token: string; readonly wroteEnvToken: boolean; readonly release: () => void } {
@@ -228,12 +219,13 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   };
 
   const server: Server = createServer((req, res) => void handleRequest(req, res));
+  let boundPort: number;
   try {
-    await listenOnce(server, requestedPort);
+    boundPort = await listenLoopback(server, requestedPort, "Quota bridge");
   } catch (err) {
     if ((err as { readonly code?: unknown })?.code === "EADDRINUSE" && requestedPort !== 0) {
       try {
-        await listenOnce(server, 0);
+        boundPort = await listenLoopback(server, 0, "Quota bridge");
       } catch (fallbackErr) {
         release();
         throw fallbackErr;
@@ -245,8 +237,6 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
   }
   server.unref();
 
-  const address = server.address();
-  const boundPort = address && typeof address === "object" ? address.port : requestedPort;
   let closePromise: Promise<void> | undefined;
 
   return {

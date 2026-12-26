@@ -5081,3 +5081,41 @@ describe("isAcpStreamApiErrorNotice", () => {
     expect(isAcpStreamApiErrorNotice("", { hasStreamedContent: false, hasVisibleTextInOpenBlock: false })).toBe(false);
   });
 });
+
+describe("bridges perf and parity regressions", () => {
+  test("classifies NON_RETRYABLE_QUOTA_EXCEEDED as quota failure and allowance bucket", () => {
+    expect(isQuotaFailureError("NON_RETRYABLE_QUOTA_EXCEEDED")).toBe(true);
+    expect(isQuotaFailureError("upstream error: non_retryable_quota_exceeded")).toBe(true);
+    expect(classifyQuotaError("NON_RETRYABLE_QUOTA_EXCEEDED")).toEqual({ kind: "allowance" });
+    expect(classifyQuotaError("NON_RETRYABLE_QUOTA_EXCEEDED: retry in 10s")).toEqual({
+      kind: "allowance",
+      retrySeconds: 10,
+    });
+  });
+
+  test("buildThinPromptBlocks caps oversized running subagent background results and prepends banner in one pass", () => {
+    const body = `${"x".repeat(40_000)}\n\nBackground work still running:\n- shell: pytest\n`;
+    const raw = `<background-result kind="subagent" sessionID="ses_child_1" state="running">${body}</background-result>`;
+    const blocks = buildThinPromptBlocks([{ role: "user", content: [{ type: "text", text: raw }] }]);
+    expect(blocks).toHaveLength(1);
+    const out = (blocks[0] as { type: "text"; text: string }).text;
+    const expected = annotateRunningSubagentResults(capSubagentBackgroundResults(raw));
+    expect(out).toBe(expected);
+    expect(out).toContain("[STATUS: STILL RUNNING: Subagent ses_child_1");
+    expect(out).toContain("[truncated to 32768 bytes; full output remains in OpenCode child session ses_child_1]");
+  });
+
+  test("buildPlainTextHandoffBlock delta mode preserves single-entry truncation and falls back to marker for non-first single suffix", () => {
+    const single = [{ role: "user", content: [{ type: "text", text: "a".repeat(500) }] }];
+    const singleBlock = buildPlainTextHandoffBlock(single, { mode: "delta", maxChars: 220 }) as { text: string };
+    expect(singleBlock.text).not.toContain("earlier external turns omitted");
+    expect(singleBlock.text.length).toBeLessThanOrEqual(220);
+
+    const multi = [
+      { role: "user", content: [{ type: "text", text: "first turn context" }] },
+      { role: "user", content: [{ type: "text", text: "b".repeat(500) }] },
+    ];
+    const multiBlock = buildPlainTextHandoffBlock(multi, { mode: "delta", maxChars: 280 }) as { text: string };
+    expect(multiBlock.text).toContain("earlier external turns omitted");
+  });
+});

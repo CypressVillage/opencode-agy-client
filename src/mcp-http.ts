@@ -267,6 +267,20 @@ export function writeJsonHttpResponse(res: http.ServerResponse, status: number, 
   res.end(body);
 }
 
+export function listenLoopback(server: http.Server, port: number, label = "Loopback HTTP server"): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const done = (fn: () => void) => { server.off("error", onErr); server.off("close", onClose); server.off("listening", onListen); fn(); };
+    const onErr = (err: Error) => done(() => reject(err));
+    const onClose = () => done(() => reject(new Error(`${label} HTTP server closed during startup`)));
+    const onListen = () => done(() => {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") reject(new Error(`${label} failed to bind loopback port`));
+      else resolve(addr.port);
+    });
+    server.once("error", onErr).once("close", onClose).once("listening", onListen).listen(port, "127.0.0.1");
+  });
+}
+
 export async function closeNodeHttpServer(server: http.Server, timeoutMs = 1_000): Promise<void> {
   try {
     (server as any).closeIdleConnections?.();
@@ -428,30 +442,10 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
       server.headersTimeout = 125_000;
       server.requestTimeout = 0;
       this.server = server;
-      this.startPromise = new Promise<void>((resolve, reject) => {
-        const fail = (err: Error) => {
-          server.off("error", fail);
-          server.off("close", onClose);
-          this.startPromise = undefined;
-          if (this.server === server) this.server = undefined;
-          reject(err);
-        };
-        const onClose = () => fail(new Error(`${this.options.label} HTTP server closed during startup`));
-        server.once("error", fail);
-        server.once("close", onClose);
-        server.listen(0, "127.0.0.1", () => {
-          server.off("error", fail);
-          server.off("close", onClose);
-          const addr = server.address();
-          this.startPromise = undefined;
-          if (!addr || typeof addr === "string") {
-            reject(new Error(`${this.options.label} failed to bind ephemeral loopback port`));
-            return;
-          }
-          this.boundPort = addr.port;
-          resolve();
-        });
-      });
+      this.startPromise = listenLoopback(server, 0, this.options.label).then(
+        (port) => { this.startPromise = undefined; this.boundPort = port; },
+        (err) => { this.startPromise = undefined; if (this.server === server) this.server = undefined; throw err; },
+      );
     }
     await this.startPromise;
     if (this.isDisposed || !this.server || this.boundPort <= 0) throw new Error(`${this.options.label} has been disposed`);

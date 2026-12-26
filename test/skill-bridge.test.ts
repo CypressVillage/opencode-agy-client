@@ -2355,4 +2355,68 @@ describe("skill bridge perf caches and async companion walk", () => {
       await host.dispose();
     }
   });
+
+  test("cached skill body hit skips redundant realpath and readFile until mtime or size changes", async () => {
+    await withTempDir("agy-skill-body-cache-", async (root) => {
+      clearNativeSkillCaches();
+      const skillDir = path.join(root, "cached-skill");
+      fs.mkdirSync(skillDir, { recursive: true });
+      const skillMd = path.join(skillDir, "SKILL.md");
+      fs.writeFileSync(skillMd, "# Cached v1\n", "utf8");
+      const t1 = new Date("2025-01-01T00:00:00Z");
+      fs.utimesSync(skillMd, t1, t1);
+
+      const host = new SkillBridgeHost(() => [{ id: "cached-skill", description: "Cached", path: skillMd }]);
+      const readSpy = spyOn(fs.promises, "readFile");
+      const realpathPromiseSpy = spyOn(fs.promises, "realpath");
+      const realpathNativeSpy = spyOn(fs.realpath, "native");
+      try {
+        const server = await host.buildMcpServer("ses_body_cache", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+        const load = async () => {
+          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "cached-skill" } });
+          expect(res.status).toBe(200);
+          return res.body.result.content[0].text as string;
+        };
+
+        const first = await load();
+        expect(first).toContain("# Cached v1");
+        readSpy.mockClear();
+        realpathPromiseSpy.mockClear();
+        realpathNativeSpy.mockClear();
+
+        const second = await load();
+        expect(second).toContain("# Cached v1");
+        expect(readSpy).not.toHaveBeenCalled();
+        expect(realpathPromiseSpy).not.toHaveBeenCalled();
+        expect(realpathNativeSpy).not.toHaveBeenCalled();
+
+        fs.writeFileSync(skillMd, "# Cached v2!\n", "utf8");
+        const t2 = new Date("2025-01-01T00:00:05Z");
+        fs.utimesSync(skillMd, t2, t2);
+        const afterMtimeAndSize = await load();
+        expect(afterMtimeAndSize).toContain("# Cached v2!");
+        expect(readSpy).toHaveBeenCalledTimes(1);
+
+        readSpy.mockClear();
+        fs.writeFileSync(skillMd, "# Cached v3!\n", "utf8");
+        fs.utimesSync(skillMd, t2, t2);
+        const afterSameSizeSameMtime = await load();
+        expect(afterSameSizeSameMtime).toContain("# Cached v2!");
+        expect(readSpy).not.toHaveBeenCalled();
+
+        fs.writeFileSync(skillMd, "# Cached v3 longer\n", "utf8");
+        fs.utimesSync(skillMd, t2, t2);
+        const afterSizeOnly = await load();
+        expect(afterSizeOnly).toContain("# Cached v3 longer");
+        expect(readSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        readSpy.mockRestore();
+        realpathPromiseSpy.mockRestore();
+        realpathNativeSpy.mockRestore();
+        await host.dispose();
+        clearNativeSkillCaches();
+      }
+    });
+  });
 });
