@@ -738,10 +738,6 @@ export default Plugin.define({
       }
     }
 
-    const CLIENT_SLASH_NAMES: Partial<Record<AgyCommandId, string>> = {
-      "status.verbose": "agy-status-verbose", "update.check": "agy-update-check", "update.auto": "agy-update-auto",
-    };
-
     const COMMAND_RUNNERS: Record<AgyCommandId, () => Promise<void>> = {
       status: () => runStatus(false), "status.verbose": () => runStatus(true), quota: () => fetchQuota({ force: true, dialog: true }),
       refresh: () => runRefresh(), "update.check": () => runCheckForUpdates({ manual: true }),
@@ -754,7 +750,7 @@ export default Plugin.define({
     context.keymap.layer(() => ({
       mode: "global",
       commands: [
-        { id: "agy-client.settings", title: "Antigravity: Settings", description: "Configure Antigravity settings, quota display, and updates", group: "Antigravity", palette: true as const, enabled: () => tuiOpts().enabled, slash: { name: "agy-settings" }, run: () => openSettingsDialog() },
+        { id: "agy-client.settings", title: "Antigravity: Settings", description: "Configure Antigravity settings, quota display, and updates", group: "Antigravity", palette: true as const, enabled: () => tuiOpts().enabled, run: () => openSettingsDialog() },
         ...AGY_COMMAND_DESCRIPTORS.map((d) => {
           const command: Record<string, unknown> = {
             id: `agy-client.${d.id}`,
@@ -762,8 +758,6 @@ export default Plugin.define({
             description: d.description,
             group: d.group, palette: true as const, enabled: () => areUtilityCommandsEnabled(tuiOpts()), run: COMMAND_RUNNERS[d.id],
           };
-          const slashName = CLIENT_SLASH_NAMES[d.id];
-          if (slashName) command.slash = { name: slashName };
           if (d.id === "update.auto") {
             Object.defineProperty(command, "title", { enumerable: true, get: () => (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) });
           }

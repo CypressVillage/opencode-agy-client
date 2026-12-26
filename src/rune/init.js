@@ -1186,13 +1186,12 @@ module.exports = plugin.defineWindow((ctx) => {
         status: () => runStatus(false), "status.verbose": () => runStatus(true), quota: () => runQuota(),
         refresh: () => runRefresh(), "update.check": () => runCheckForUpdates(true), "update.auto": () => toggleAutoUpdateCheck(),
     });
-    const CLIENT_SLASH_IDS = new Set(["settings", "status.verbose", "update.check", "update.auto"]);
     const RUNE_COMMAND_DESCRIPTORS = [
         { id: "settings", title: "Antigravity: Settings", description: "Configure Antigravity settings, quota display, and updates", keywords: "antigravity agy settings configure preferences", group: "Antigravity", section: "general" },
         ...helpers.AGY_COMMAND_DESCRIPTORS,
     ];
     for (const d of RUNE_COMMAND_DESCRIPTORS) {
-        ctx.AddCommand({ id: d.id, title: d.title, description: d.description, keywords: d.keywords, group: d.group, section: d.section, enabled: isCommandsEnabled, hidden: () => !isCommandsEnabled(), ...(d.id === "refresh" ? { requiresSession: true } : {}), ...(CLIENT_SLASH_IDS.has(d.id) ? { slash: { name: "agy-" + d.id.replace(/\./g, "-"), arguments: false } } : {}), run: COMMAND_RUNNERS[d.id] });
+        ctx.AddCommand({ id: d.id, title: d.title, description: d.description, keywords: d.keywords, group: d.group, section: d.section, enabled: isCommandsEnabled, hidden: () => !isCommandsEnabled(), ...(d.id === "refresh" ? { requiresSession: true } : {}), run: COMMAND_RUNNERS[d.id] });
     }
 
     /** @param {any} opts @returns {any} */

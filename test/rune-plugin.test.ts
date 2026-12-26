@@ -2393,20 +2393,10 @@ describe("Rune host runtime", () => {
     ]);
     expect(harness.commands.every((command) => command.enabled() === true)).toBe(true);
     expect(harness.commands.every((command) => command.hidden() === false)).toBe(true);
-    const expectedSlash: Record<string, { name: string; arguments: boolean } | undefined> = {
-      settings: { name: "agy-settings", arguments: false },
-      status: undefined,
-      "status.verbose": { name: "agy-status-verbose", arguments: false },
-      quota: undefined,
-      refresh: undefined,
-      "update.check": { name: "agy-update-check", arguments: false },
-      "update.auto": { name: "agy-update-auto", arguments: false },
-    };
     for (const command of harness.commands) {
       if (command.id === "refresh") expect(command.requiresSession).toBe(true);
       else expect(command.requiresSession).toBeUndefined();
-      if (expectedSlash[command.id]) expect(command.slash).toEqual(expectedSlash[command.id]);
-      else expect(command).not.toHaveProperty("slash");
+      expect(command).not.toHaveProperty("slash");
     }
 
     harness.commands.find((command) => command.id === "status").run();
@@ -4695,20 +4685,13 @@ describe("Rune host runtime", () => {
     expect(harness.signalFires() - firesBeforeReload).toBe(1);
   });
 
-  test("client slash commands register only non-colliding agy-* names with arguments: false", async () => {
+  test("registers client palette commands without slash metadata and runs settings command safely", async () => {
     const harness = await bootWithSettings();
     const byId = new Map(harness.commands.map((c) => [c.id, c]));
-    expect(byId.get("settings")?.slash).toEqual({ name: "agy-settings", arguments: false });
-    expect(byId.get("status.verbose")?.slash).toEqual({ name: "agy-status-verbose", arguments: false });
-    expect(byId.get("update.check")?.slash).toEqual({ name: "agy-update-check", arguments: false });
-    expect(byId.get("update.auto")?.slash).toEqual({ name: "agy-update-auto", arguments: false });
-    for (const id of ["status", "quota", "refresh"]) {
-      expect(byId.get(id)).toBeDefined();
-      expect(byId.get(id)).not.toHaveProperty("slash");
+    for (const command of harness.commands) {
+      expect(command).not.toHaveProperty("slash");
     }
-    const slashNames = harness.commands.filter((c) => c.slash).map((c) => c.slash.name);
-    expect(slashNames.toSorted()).toEqual(["agy-settings", "agy-status-verbose", "agy-update-auto", "agy-update-check"]);
-    expect(slashNames.some((name: string) => ["agy-status", "agy-quota", "agy-refresh"].includes(name))).toBe(false);
+    expect(byId.get("settings")).toBeDefined();
     expect(() => byId.get("settings")?.run()).not.toThrow();
   });
 

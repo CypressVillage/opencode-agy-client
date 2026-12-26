@@ -64,29 +64,13 @@ describe("src/tui.tsx", () => {
         ["agy-client.update.auto", "Turn daily Antigravity plugin update checks on or off"],
       ];
       expect(globalLayer.commands.map((c: any) => c.id).toSorted()).toEqual(expectedCommands.map(([id]) => id).toSorted());
-      const expectedSlash: Record<string, string | undefined> = {
-        "agy-client.settings": "agy-settings",
-        "agy-client.status": undefined,
-        "agy-client.status.verbose": "agy-status-verbose",
-        "agy-client.quota": undefined,
-        "agy-client.refresh": undefined,
-        "agy-client.update.check": "agy-update-check",
-        "agy-client.update.auto": "agy-update-auto",
-      };
-      const slashNames: string[] = [];
       for (const [id, description] of expectedCommands) {
         const command = globalLayer.commands.find((c: any) => c.id === id);
         expect(command).toBeDefined();
         expect(typeof command.run).toBe("function");
-        if (expectedSlash[id]) {
-          expect(command.slash).toEqual({ name: expectedSlash[id] });
-          slashNames.push(command.slash.name);
-        } else {
-          expect(command).not.toHaveProperty("slash");
-        }
+        expect(command).not.toHaveProperty("slash");
         expect(command.description).toBe(description);
       }
-      expect(slashNames.toSorted()).toEqual(["agy-settings", "agy-status-verbose", "agy-update-auto", "agy-update-check"]);
       expect(coreState.calls).toHaveLength(0);
       await globalLayer.commands.find((c: any) => c.id === "agy-client.status").run();
       await flushMicrotasks(25);
