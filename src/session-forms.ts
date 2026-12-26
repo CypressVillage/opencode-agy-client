@@ -136,7 +136,7 @@ export function extractQuestionAnswersFromForm(fields: readonly any[], answer: R
 
 const cleanOneLine = (s: string) => scrubSecrets(s).replace(/\s+/g, " ").trim();
 const formatPairs = (items: readonly ResolvedQuestionItem[], esc?: boolean) =>
-  items.map((item) => [cleanOneLine(item.question), (item.answers.length > 0 ? cleanOneLine(item.answers.join(", ")) : "Unanswered").replace(/\*/g, esc ? "\\*" : "*")] as const);
+  items.map((item) => { const a = item.answers.length > 0 ? cleanOneLine(item.answers.join(", ")) : "Unanswered"; return [cleanOneLine(item.question), esc ? a.replace(/\*/g, "\\*") : a] as const; });
 
 export const formatQuestionToolOutput = (items: readonly ResolvedQuestionItem[]): string =>
   `User has answered your questions: ${formatPairs(items).map(([q, a]) => `"${q}"="${a}"`).join(", ")}.`;

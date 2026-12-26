@@ -23,6 +23,8 @@ import {
   deriveToolTitle,
   extractEditPermissionMetadata,
   extractToolContentText,
+  extractToolExitCode,
+  extractToolResult,
   formatCodeModeToolOutput,
   mapCodeModeInnerToolName,
   normalizeToolDisplayName,
@@ -48,7 +50,7 @@ import {
 } from "../src/session-bridge.js";
 import { createAcpApiCallError, toUpstreamApiCallError } from "../src/session-errors.js";
 import { formatStatusMarkdown, formatStatusPlain, type AgyStatusSnapshot } from "../src/session-status.js";
-import { isOpenCodeSkillToolName } from "../src/skill-bridge.js";
+import { SkillBridgeHost, isOpenCodeSkillToolName } from "../src/skill-bridge.js";
 import { SubagentBroker, hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../src/subagent-broker.js";
 import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
 import * as binaryModule from "../src/binary.js";
@@ -6717,6 +6719,73 @@ describe("scoped permission save patterns", () => {
     ).toBe("--- c.ts\n+++ c.ts\n+ only new");
   });
 
+  test("extractToolResult and extractToolExitCode parse structured JSON once and preserve fallbacks", () => {
+    const parseSpy = spyOn(JSON, "parse");
+    try {
+      const rawUpdate = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "sh-raw",
+        rawOutput: JSON.stringify({ output: "done", exitCode: 0 }),
+      } as any;
+      parseSpy.mockClear();
+      const rawRes = extractToolResult(rawUpdate);
+      expect(rawRes.output).toBe("done");
+      expect(extractToolExitCode(rawUpdate, rawRes.output, rawRes)).toBe(0);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+
+      const contentUpdate = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "sh-content",
+        content: [{ type: "text", text: JSON.stringify({ stdout: "out", stderr: "err", exit_code: 2 }) }],
+      } as any;
+      parseSpy.mockClear();
+      const contentRes = extractToolResult(contentUpdate);
+      expect(contentRes.output).toBe("out\nerr\n[exit code: 2]");
+      expect(extractToolExitCode(contentUpdate, contentRes.output, contentRes)).toBe(2);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+
+      const mixedUpdate = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "sh-mixed",
+        rawOutput: JSON.stringify({ output: "partial" }),
+        content: [{ type: "text", text: JSON.stringify({ exitCode: 3 }) }],
+      } as any;
+      parseSpy.mockClear();
+      const mixedRes = extractToolResult(mixedUpdate);
+      expect(mixedRes.output).toBe("partial");
+      expect(extractToolExitCode(mixedUpdate, mixedRes.output, mixedRes)).toBe(3);
+      expect(parseSpy).toHaveBeenCalledTimes(2);
+
+      // Standalone signature without preParsed remains backwards-compatible.
+      expect(extractToolExitCode(rawUpdate, "done")).toBe(0);
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
+
+  test("fetchAgyQuotaStructured reads stderr once on non-zero exit", async () => {
+    const prevAgyBin = process.env.AGY_BIN;
+    const concatSpy = spyOn(Buffer, "concat");
+    const stderrConcatCount = (argsList: unknown[][]) =>
+      argsList.filter((args) => {
+        const bufs = args[0] as Buffer[] | undefined;
+        return Array.isArray(bufs) && bufs.length > 0 && bufs.some((b) => Buffer.isBuffer(b) && b.toString("utf8").includes("usage"));
+      }).length;
+    try {
+      clearAgyQuotaCache();
+      process.env.AGY_BIN = process.execPath;
+      concatSpy.mockClear();
+      await expect(fetchAgyQuotaStructured({ agyVersion: "1.5.29", timeoutMs: 5_000 })).rejects.toThrow(/exited with code/i);
+      const callsWithStderr = stderrConcatCount(concatSpy.mock.calls);
+      expect(callsWithStderr).toBe(1);
+    } finally {
+      concatSpy.mockRestore();
+      clearAgyQuotaCache();
+      if (prevAgyBin === undefined) delete process.env.AGY_BIN;
+      else process.env.AGY_BIN = prevAgyBin;
+    }
+  });
+
   test("AcpProcess normalizes an unlisted permission optionId and never falls back to reject_always", async () => {
     const fakeChildScript = `
 const pending = new Map();
@@ -12822,6 +12891,190 @@ describe("core parity regressions", () => {
     const expected = 'Duplicate Google login (personal, Work, or Enterprise) accounts found ("A" active, "B" unused). Remove "B" in Provider settings or with /connect.';
     for (const methodID of ["oauth-personal", "oauth-business"]) {
       expect(formatDuplicateConnectionsWarning([{ methodID, entries: [{ label: "A", active: true }, { label: "B", active: false }] }])).toBe(expected);
+    }
+  });
+
+  test("parkWarmProc and parkBtwWarmProc stay in activeProcs during async realpath and check explicit authIdentity ToS latch", async () => {
+    await withTempDir("agy-park-warm-tos-", async (root) => {
+      const bridge = createReloadTestBridge({ directory: root, storage: createReloadTestStorage(), session: { get: async () => ({}) } } as any);
+      const originalRealpath = fs.promises.realpath;
+      let releaseRealpath!: () => void;
+      let enteredRealpath!: () => void;
+      const realpathGate = new Promise<void>((resolve) => { releaseRealpath = resolve; });
+      const realpathEntered = new Promise<void>((resolve) => { enteredRealpath = resolve; });
+      let gateEnabled = false;
+      const realpathSpy = spyOn(fs.promises, "realpath").mockImplementation(async (...args: Parameters<typeof originalRealpath>) => {
+        if (gateEnabled) {
+          enteredRealpath();
+          await realpathGate;
+        }
+        return originalRealpath(...args);
+      });
+      try {
+        (bridge as any).lastAuthIdentity = "acct-other";
+        let warmDisposeCalls = 0;
+        const warmProc = makeFakeAcpProc({ dispose: async () => { warmDisposeCalls += 1; } });
+        (bridge as any).addActiveProc(warmProc);
+        gateEnabled = true;
+        const parkPromise = (bridge as any).parkWarmProc(warmProc, root, "k-warm", "acct-tos");
+        await realpathEntered;
+        expect((bridge as any).activeProcs.has(warmProc)).toBe(true);
+        (bridge as any).latchTosDisabled("acct-tos", "Terms of Service disabled");
+        expect((bridge as any).getGlobalBlockState("acct-other").kind).toBe("none");
+        expect((bridge as any).getGlobalBlockState("acct-tos").kind).toBe("tos_disabled");
+        releaseRealpath();
+        await parkPromise;
+        expect((bridge as any).warmProc).toBeUndefined();
+        expect(warmDisposeCalls).toBe(1);
+        expect((bridge as any).activeProcs.has(warmProc)).toBe(false);
+
+        gateEnabled = false;
+        let btwDisposeCalls = 0;
+        const btwProc = makeFakeAcpProc({ dispose: async () => { btwDisposeCalls += 1; } });
+        let btwEntered!: () => void;
+        let btwRelease!: () => void;
+        const btwEnteredP = new Promise<void>((resolve) => { btwEntered = resolve; });
+        const btwGateP = new Promise<void>((resolve) => { btwRelease = resolve; });
+        realpathSpy.mockImplementation(async (...args: Parameters<typeof originalRealpath>) => {
+          btwEntered();
+          await btwGateP;
+          return originalRealpath(...args);
+        });
+        (bridge as any).addActiveProc(btwProc);
+        const btwParkPromise = (bridge as any).parkBtwWarmProc(btwProc, "ses_btw", root, "k-btw", true, "acct-tos");
+        await btwEnteredP;
+        expect((bridge as any).activeProcs.has(btwProc)).toBe(true);
+        btwRelease();
+        await btwParkPromise;
+        expect((bridge as any).btwWarmProc).toBeUndefined();
+        expect(btwDisposeCalls).toBe(1);
+        expect((bridge as any).activeProcs.has(btwProc)).toBe(false);
+      } finally {
+        releaseRealpath();
+        realpathSpy.mockRestore();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("AcpProcess caps total retained stderr chars at 256 KiB while keeping newest lines", async () => {
+    const script = [
+      'for (let i = 0; i < 6; i++) {',
+      '  process.stderr.write(`L${i}:` + "x".repeat(60000) + "\\n");',
+      '}',
+      'process.exit(1);',
+    ].join("");
+    let capturedTail = "";
+    const exited = new Promise<void>((resolve) => {
+      new AcpProcess({
+        command: process.execPath,
+        args: ["-e", script],
+        onExit: (_code, _signal, tail) => {
+          capturedTail = tail;
+          resolve();
+        },
+      });
+    });
+    await exited;
+    expect(capturedTail.length).toBeLessThanOrEqual(256 * 1024);
+    expect(capturedTail).toContain("L5:");
+    expect(capturedTail).not.toContain("L0:");
+  });
+
+  test("clearPersistedInterruptedTurn marks loadedInterruptedTurnKeys on empty storage so repeated cancels skip storage", async () => {
+    await withTempDir("agy-clear-interrupted-empty-", async (root) => {
+      let gets = 0;
+      const kv = new Map<string, unknown>();
+      const storage = {
+        get: async (key: string) => { gets += 1; return kv.get(key); },
+        set: async (key: string, value: unknown) => { kv.set(key, value); },
+        remove: async (key: string) => { kv.delete(key); },
+      };
+      const bridge = createReloadTestBridge({ directory: root, storage, session: { get: async () => undefined } } as any);
+      try {
+        (bridge as any).getOrCreateSession("ses_active_cancel");
+        await bridge.clearPersistedInterruptedTurn("ses_active_cancel");
+        expect(gets).toBe(2);
+        gets = 0;
+        await bridge.clearPersistedInterruptedTurn("ses_followup_cancel");
+        expect(gets).toBe(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("config.updated invalidates skill cache only once", async () => {
+    const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async () => {});
+    const maybeProbeSpy = spyOn(AgySessionBridge.prototype, "maybeStartEmptyCatalogProbe").mockImplementation(async () => ({ status: "skipped", reason: "stubbed" }));
+    const skillInvalidateSpy = spyOn(SkillBridgeHost.prototype, "invalidateSkillCache");
+    let releaseEvent!: () => void;
+    const eventGate = new Promise<void>((resolve) => { releaseEvent = resolve; });
+    let configAuthInvalidated!: () => void;
+    const configDone = new Promise<void>((resolve) => { configAuthInvalidated = resolve; });
+    let armed = false;
+    const authSpy = spyOn(AgySessionBridge.prototype, "invalidateAuthCache").mockImplementation(() => {
+      if (armed) configAuthInvalidated();
+    });
+    const ctx: any = {
+      location: { directory: process.cwd(), project: { id: "proj_cfg_single_skill_inv" } },
+      storage: createReloadTestStorage(),
+      options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: true, worktrees: false },
+      command: { transform: async () => ({ dispose: async () => {} }) },
+      integration: {
+        transform: async () => ({ dispose: async () => {} }),
+        connection: { active: async () => undefined, list: async () => [], resolve: async () => undefined, status: async () => {} },
+      },
+      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      aisdk: { hook: async () => ({ dispose: async () => {} }) },
+      websearch: { transform: async () => ({ dispose: async () => {} }) },
+      mcp: { list: async () => [], transform: async () => ({ dispose: async () => {} }) },
+      permission: { assert: async () => {} },
+      tool: { list: async () => [], transform: async () => ({ dispose: async () => {} }) },
+      skill: { list: async () => [] },
+      rpc: { register: async () => ({ dispose: async () => {}, events: { emit: async () => {} } }) },
+      event: {
+        subscribe: ({ signal }: { signal?: AbortSignal }) => ({
+          async *[Symbol.asyncIterator]() {
+            await eventGate;
+            if (signal?.aborted) return;
+            yield { type: "config.updated" };
+            await new Promise<void>((resolve) => {
+              if (signal?.aborted) resolve();
+              else signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+          },
+        }),
+      },
+      agent: { get: async () => undefined },
+      model: { default: async () => ({ data: { providerID: "agy-client", modelID: "gemini-4-neon" } }) },
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        get: async () => ({}),
+        synthetic: async () => {},
+        prompt: async () => {},
+        message: { create: async () => {} },
+      },
+    };
+    let dispose: (() => Promise<void>) | undefined;
+    try {
+      dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
+      skillInvalidateSpy.mockClear();
+      armed = true;
+      releaseEvent();
+      await Promise.race([
+        configDone,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Timed out waiting for config.updated")), 5_000)),
+      ]);
+      expect(skillInvalidateSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      armed = false;
+      releaseEvent();
+      await dispose?.();
+      authSpy.mockRestore();
+      skillInvalidateSpy.mockRestore();
+      maybeProbeSpy.mockRestore();
+      hydrateSpy.mockRestore();
     }
   });
 });

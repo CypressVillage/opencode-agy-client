@@ -94,14 +94,10 @@ export const DEFAULT_EFFECTIVE_SETTINGS: AgyEffectiveSettings = {
 };
 
 type Err = { readonly ok: false; readonly code: AgySettingsErrorCode; readonly message: string };
-type ValidationResult<T> = { readonly ok: true; readonly value: T } | Err;
 export type OverridesMutationResult = { readonly ok: true; readonly next: StoredSettingsOverrides } | Err;
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const err = (code: AgySettingsErrorCode, message: string): Err => ({ ok: false, code, message });
-const isQuotaIndicator = (raw: unknown): raw is AgyQuotaIndicatorSetting => raw === "auto" || typeof raw === "boolean";
-const normalizeGuiQuotaPillValue = (raw: unknown): AgyGuiQuotaPillSetting | undefined =>
-  raw === "auto" || raw === "always" || raw === "off" ? raw : raw === true ? "auto" : raw === false ? "off" : undefined;
 const normalizeStoredPort = (raw: unknown): number | undefined => (isValidQuotaBridgePort(raw) && raw >= 1 ? raw : undefined);
 const maskSecretToken = (token: string): string => (token.length >= 16 ? `••••••••${token.slice(-4)}` : "••••••••");
 
@@ -122,8 +118,8 @@ function normalizeAuthMethodValue(raw: unknown): AgyAuthMethodSetting | undefine
 
 const SPEC_HANDLERS: Record<SettingFieldKind, { sanitize: (v: unknown) => unknown; error: (k: string) => [AgySettingsErrorCode, string] }> = {
   boolean: { sanitize: (v) => (typeof v === "boolean" ? v : undefined), error: (k) => ["invalid_input", `${k} must be a boolean.`] },
-  quotaIndicator: { sanitize: (v) => (isQuotaIndicator(v) ? v : undefined), error: (k) => ["invalid_input", `${k} must be "auto", true, or false.`] },
-  guiQuotaPill: { sanitize: normalizeGuiQuotaPillValue, error: (k) => ["invalid_input", `${k} must be "auto", "always", or "off".`] },
+  quotaIndicator: { sanitize: (v) => (v === "auto" || typeof v === "boolean" ? v : undefined), error: (k) => ["invalid_input", `${k} must be "auto", true, or false.`] },
+  guiQuotaPill: { sanitize: (v) => (v === "auto" || v === "always" || v === "off" ? v : v === true ? "auto" : v === false ? "off" : undefined), error: (k) => ["invalid_input", `${k} must be "auto", "always", or "off".`] },
   stringList: { sanitize: (v) => (Array.isArray(v) ? normalizeStringList(v) : undefined), error: (k) => ["invalid_input", `${k} must be an array of server names.`] },
   authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `authMethod must be ${AUTH_METHODS.slice(0, -1).map((method) => `"${method}"`).join(", ")}, or "${AUTH_METHODS[AUTH_METHODS.length - 1]}".`] },
   port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Enter a whole number from 1 to 65535, or leave empty for automatic."] },
@@ -142,12 +138,6 @@ function writeSpec(obj: Record<string, any>, spec: SettingFieldSpec, value: unkn
 }
 
 const cloneSpec = (spec: SettingFieldSpec, value: unknown): unknown => (spec.kind === "stringList" && Array.isArray(value) ? [...value] : value);
-
-function validatePatchSpec(spec: SettingFieldSpec, raw: unknown): ValidationResult<unknown> {
-  const h = SPEC_HANDLERS[spec.kind];
-  const value = h.sanitize(raw);
-  return value !== undefined ? { ok: true, value } : err(...h.error(spec.key));
-}
 
 function copyOverrides(raw: unknown, sanitize: boolean, publicOnly = false): Record<string, any> {
   if (!isPlainRecord(raw)) return {};
@@ -337,41 +327,34 @@ export function applyPatchToOverrides(
 
     if (!NESTED_SECTIONS.has(section)) {
       if (!specs[0]) continue;
-      const validated = validatePatchSpec(specs[0], sectionPatch);
-      if (validated.ok === false) return validated;
-      writeSpec(next, specs[0], validated.value);
+      const h = SPEC_HANDLERS[specs[0].kind], val = h.sanitize(sectionPatch);
+      if (val === undefined) return err(...h.error(specs[0].key));
+      writeSpec(next, specs[0], val);
       continue;
     }
 
     if (!isPlainRecord(sectionPatch)) return err("invalid_input", `${section} settings must be an object.`);
 
-    if (section === "quotaBridge") {
-      const extPort = getExternalEnvQuotaPort?.(), extToken = getExternalEnvQuotaToken();
-      for (const spec of specs) {
-        if (!spec.field || (spec.kind !== "port" && !spec.secret)) continue;
-        const rawField = sectionPatch[spec.field];
-        if (rawField === undefined) continue;
-        const isPort = spec.kind === "port", label = isPort ? "port" : "token";
+    const isQb = section === "quotaBridge";
+    const extPort = isQb ? getExternalEnvQuotaPort?.() : undefined;
+    const extToken = isQb ? getExternalEnvQuotaToken() : undefined;
+    for (const spec of specs) {
+      if (!spec.field) continue;
+      const rawField = sectionPatch[spec.field];
+      if (rawField === undefined) continue;
+      if (isQb && (spec.kind === "port" || spec.secret)) {
+        const isPort = spec.kind === "port";
         if (isPort ? extPort !== undefined : Boolean(extToken)) {
-          return err(isPort ? "port_env_locked" : "token_env_locked", `Quota bridge ${label} is read-only while ${isPort ? QUOTA_BRIDGE_PORT_ENV : QUOTA_BRIDGE_TOKEN_ENV} is set.`);
+          return err(isPort ? "port_env_locked" : "token_env_locked", `Quota bridge ${isPort ? "port" : "token"} is read-only while ${isPort ? QUOTA_BRIDGE_PORT_ENV : QUOTA_BRIDGE_TOKEN_ENV} is set.`);
         }
         if (rawField === null || (isPort ? rawField === 0 : rawField === "")) {
           if (isPlainRecord(next.quotaBridge)) delete next.quotaBridge[spec.field];
           continue;
         }
-        const validated = validatePatchSpec(spec, rawField);
-        if (validated.ok === false) return validated;
-        writeSpec(next, spec, validated.value);
       }
-    }
-
-    for (const spec of specs) {
-      if (!spec.field || (section === "quotaBridge" && (spec.kind === "port" || spec.secret))) continue;
-      const rawField = sectionPatch[spec.field];
-      if (rawField === undefined) continue;
-      const validated = validatePatchSpec(spec, rawField);
-      if (validated.ok === false) return validated;
-      writeSpec(next, spec, validated.value);
+      const h = SPEC_HANDLERS[spec.kind], val = h.sanitize(rawField);
+      if (val === undefined) return err(...h.error(spec.key));
+      writeSpec(next, spec, val);
     }
   }
 

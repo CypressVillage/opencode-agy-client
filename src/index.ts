@@ -1,4 +1,3 @@
-import path from "node:path";
 import * as Plugin from "@opencode/plugin/promise/plugin";
 import type { Integration, Provider } from "@opencode/plugin";
 import type { RpcCallContext, RpcRegistration } from "@opencode/plugin/promise/rpc";
@@ -8,7 +7,7 @@ import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuota
 import { isGeneratedQuotaBridgeToken, isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
 import { setBoundedMapEntry } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
-import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructionsAsync, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
+import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructionsAsync, handoverLocationKey, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
 import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import {
@@ -224,7 +223,7 @@ export default Plugin.define({
 
     let providerFallbackEnabled = false;
     const settingsMutationQueue = createSettingsMutationQueue();
-    const buildCurrentSettingsSnapshot = async (signal?: AbortSignal): Promise<AgySettingsSnapshot> => {
+    const buildCurrentSettingsSnapshot = async (signal?: AbortSignal, opts?: { readonly skipDuplicateRefresh?: boolean }): Promise<AgySettingsSnapshot> => {
       if (signal?.aborted) throw abortError(signal);
       if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
       if (signal?.aborted) throw abortError(signal);
@@ -232,7 +231,9 @@ export default Plugin.define({
       const [liveList, liveTools, duplicateConnectionsNotice] = await Promise.all([
         ctx.mcp.list(undefined, signal ? { signal } : undefined).catch(() => undefined),
         ctx.tool?.list?.().catch(() => []) ?? Promise.resolve([]),
-        bridge.refreshDuplicateConnectionWarning().catch(() => bridge.getDuplicateConnectionWarning()),
+        opts?.skipDuplicateRefresh
+          ? Promise.resolve(bridge.getDuplicateConnectionWarning())
+          : bridge.refreshDuplicateConnectionWarning().catch(() => bridge.getDuplicateConnectionWarning()),
       ]);
       const liveToolNamespaces = [...new Set(
         (Array.isArray(liveTools) ? liveTools : [])
@@ -264,7 +265,7 @@ export default Plugin.define({
         : false;
       if (!stopped && activationChanged && !reloaded) await ctx.provider.reload().catch(() => {});
       if (!stopped && opts?.emitNoticeChange && bridge.getDuplicateConnectionWarning() !== prevDup) {
-        const snap = await buildCurrentSettingsSnapshot().catch(() => undefined);
+        const snap = await buildCurrentSettingsSnapshot(undefined, opts?.refreshCredentials ? { skipDuplicateRefresh: true } : undefined).catch(() => undefined);
         if (snap && !stopped) await rpcRegistration?.events.emit("settings_changed", { ...snap, requiresRefresh: false, changedKeys: [] }).catch(() => {});
       }
     };
@@ -647,7 +648,7 @@ export default Plugin.define({
     const lifecycleAbort = new AbortController();
     let resumeTimer: ReturnType<typeof setTimeout> | undefined, disposePromise: Promise<void> | undefined, escalatePromise: Promise<void> | undefined;
     let disposeMode: { allowHandover: boolean; reason: "reload" | "shutdown" } | undefined;
-    const normLocDir = (d: unknown) => typeof d === "string" && d.trim() ? (process.platform === "win32" ? path.resolve(d.trim()).toLowerCase() : path.resolve(d.trim())) : undefined;
+    const normLocDir = (d: unknown) => typeof d === "string" && d.trim() ? handoverLocationKey(d.trim()) : undefined;
     const normWsId = (loc: any) => typeof (loc?.workspaceID ?? loc?.workspace) === "string" && (loc?.workspaceID ?? loc?.workspace).trim() ? (loc.workspaceID ?? loc.workspace).trim() : undefined;
     const curDir = normLocDir(ctx.location?.directory), curWs = normWsId(ctx.location);
     const disposePlugin = (opts?: { readonly allowHandover?: boolean; readonly reason?: "reload" | "shutdown" }): Promise<void> => {
@@ -745,7 +746,6 @@ export default Plugin.define({
                 if (evt.type === "config.updated") {
                   bridge.clearInstructionRuleCache();
                   bridge.invalidateManualSkillsCache();
-                  bridge.invalidateSkillCache();
                   bridge.invalidateAuthCache();
                   await enqueueEvent("websearch", async () => { await bridge.refreshCodeModeWebsearchState().catch(() => {}); });
                 }

@@ -531,7 +531,7 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
     const child = spawn(binary, [...args], { cwd: cwd?.trim() ? cwd : os.tmpdir(), env, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, detached: process.platform !== "win32" });
     const stdout: Buffer[] = [], stderr: Buffer[] = [];
     let outBytes = 0, errBytes = 0, settled = false, aborting = false;
-    const stderrTail = () => scrubSecrets(Buffer.concat(stderr).toString("utf8").trim().slice(-600), secrets);
+    const stderrTail = () => (!errBytes ? "" : scrubSecrets(Buffer.concat(stderr).toString("utf8").trim().slice(-600), secrets));
     const onAbort = () => abortWith(abortError(signal!));
     const done = (err?: Error, text?: string) => {
       if (settled) return;
@@ -541,7 +541,7 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
       if (err) reject(err); else resolve(text ?? "");
     };
     const abortWith = (err: Error) => { if (!settled && !aborting) { aborting = true; clearTimeout(timer); void terminateProcessTree(child, 0).finally(() => done(err)); } };
-    const timer = setTimeout(() => abortWith(new Error(`agy ${args.join(" ")} timed out after ${timeoutMs}ms${stderrTail() ? `\n${stderrTail()}` : ""}`)), timeoutMs);
+    const timer = setTimeout(() => { const tail = stderrTail(); abortWith(new Error(`agy ${args.join(" ")} timed out after ${timeoutMs}ms${tail ? `\n${tail}` : ""}`)); }, timeoutMs);
     timer.unref?.();
     signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -567,7 +567,8 @@ function runAgyUsage(binary: string, args: readonly string[], cwd: string | unde
       if (aborting) return;
       if (code === 0) return done(undefined, Buffer.concat(stdout).toString("utf8"));
       const detail = signal ? `agy ${args.join(" ")} terminated by signal ${signal}` : `agy ${args.join(" ")} exited with code ${code ?? "unknown"}`;
-      done(new Error(scrubSecrets(stderrTail() ? `${detail}\n${stderrTail()}` : detail, secrets)));
+      const tail = stderrTail();
+      done(new Error(tail ? `${detail}\n${tail}` : detail));
     });
   });
 }
@@ -594,7 +595,7 @@ export function shouldFallbackToPlainAgyUsage(error: unknown): boolean {
 const quotaKeyFp = (apiKey?: string, fp?: string) =>
   typeof fp === "string" && fp.trim() ? fp.trim() : typeof apiKey === "string" && apiKey.trim() ? createHash("sha256").update(apiKey.trim()).digest("hex").slice(0, 16) : "";
 
-export interface LastSeenAgyQuotaOptions {
+interface LastSeenAgyQuotaOptions {
   readonly authMethod?: string; readonly apiKey?: string; readonly apiKeyFingerprint?: string;
   readonly maxAgeMs?: number; readonly nowMs?: number; readonly binary?: string; readonly env?: NodeJS.ProcessEnv;
 }

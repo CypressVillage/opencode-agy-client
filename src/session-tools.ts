@@ -357,6 +357,12 @@ function preCapStringForScrub(value: string, cap: number): string {
   return `${value.slice(0, safeHeadEnd(value, limit))}...[truncated]`;
 }
 
+function appendTruncSuffix(text: string, maxChars: number, suffix: string, force = false): string {
+  if (!force && text.length <= maxChars) return text;
+  const bodyLimit = Math.max(0, maxChars - suffix.length);
+  return `${text.length > bodyLimit ? text.slice(0, safeHeadEnd(text, bodyLimit)) : text}${suffix}`;
+}
+
 export function serializeCappedToolInput(normalized: unknown, options?: { readonly scrub?: boolean; readonly maxChars?: number }): string {
   const max = Math.max(0, Math.trunc(options?.maxChars ?? DEFAULT_TOOL_INPUT_MAX_CHARS));
   const shouldScrub = options?.scrub ?? true;
@@ -366,7 +372,7 @@ export function serializeCappedToolInput(normalized: unknown, options?: { readon
   let current: unknown = shouldScrub ? mapStrings(input, (s) => scrubSecrets(preCapStringForScrub(s, max))) : input;
   let raw = shouldScrub ? (JSON.stringify(current) ?? "{}") : initial;
   if (raw.length <= max) return raw;
-  const capTo = (cap: number) => mapStrings(current, (s) => (s.length > cap ? `${s.slice(0, safeHeadEnd(s, Math.max(0, cap - 14)))}...[truncated]` : s));
+  const capTo = (cap: number) => mapStrings(current, (s) => appendTruncSuffix(s, cap, "...[truncated]"));
   const firstCap = Math.max(256, Math.min(4_096, Math.floor(max * 0.75)));
   current = capTo(firstCap);
   let json = JSON.stringify(current) ?? "{}";
@@ -487,32 +493,43 @@ export function formatCodeModeToolOutput(raw: unknown, isError = false): string 
 }
 
 const readBlockText = (b: any): string | undefined => b?.type === "text" && typeof b.text === "string" ? b.text : b?.content?.type === "text" && typeof b.content.text === "string" ? b.content.text : undefined;
-const exitCodeOf = (v: unknown) => {
-  const rec = parseJsonRecord(v);
+const exitCodeOfRecord = (rec: Record<string, unknown> | undefined): number | undefined => {
   const c = rec?.exitCode ?? rec?.exit_code;
   return typeof c === "number" && Number.isFinite(c) ? c : undefined;
 };
+const exitCodeOf = (v: unknown) => exitCodeOfRecord(parseJsonRecord(v));
 
-export function extractToolExitCode(update: AcpSessionUpdate, unwrapped?: unknown): number | undefined {
-  const direct = exitCodeOf(update.rawOutput);
+export interface ExtractedToolResult {
+  readonly output: unknown;
+  readonly exitCode?: number;
+  readonly parsedRawOutput?: boolean;
+  readonly parsedContent?: boolean;
+}
+
+export function extractToolExitCode(update: AcpSessionUpdate, unwrapped?: unknown, preParsed?: ExtractedToolResult): number | undefined {
+  if (preParsed?.exitCode !== undefined) return preParsed.exitCode;
+  const direct = preParsed?.parsedRawOutput ? undefined : exitCodeOf(update.rawOutput);
   if (direct !== undefined) return direct;
-  for (const b of Array.isArray(update.content) ? (update.content as any[]) : []) {
-    const txt = readBlockText(b), c = txt !== undefined ? exitCodeOf(txt) : undefined;
-    if (c !== undefined) return c;
+  if (!preParsed?.parsedContent) {
+    for (const b of Array.isArray(update.content) ? (update.content as any[]) : []) {
+      const txt = readBlockText(b), c = txt !== undefined ? exitCodeOf(txt) : undefined;
+      if (c !== undefined) return c;
+    }
   }
   const m = typeof unwrapped === "string" ? /\[exit code:\s*(-?\d+)\]\s*$/.exec(unwrapped.slice(-64)) : null;
   return m?.[1] !== undefined && Number.isFinite(Number(m[1])) ? Number(m[1]) : undefined;
 }
 
-function unwrapStructuredToolOutput(value: unknown): unknown {
+function unwrapStructuredToolOutput(value: unknown): { readonly value: unknown; readonly exitCode?: number } {
   const obj = parseJsonRecord(value);
-  if (!obj) return value;
-  const code = obj.exit_code ?? obj.exitCode, suf = typeof code === "number" && Number.isFinite(code) && code !== 0 ? `\n[exit code: ${code}]` : "";
-  if (typeof obj.output === "string") return `${obj.output.trimEnd()}${suf}`;
+  if (!obj) return { value };
+  const exitCode = exitCodeOfRecord(obj);
+  const suf = exitCode !== undefined && exitCode !== 0 ? `\n[exit code: ${exitCode}]` : "";
+  if (typeof obj.output === "string") return { value: `${obj.output.trimEnd()}${suf}`, exitCode };
   if (typeof obj.stdout === "string" || typeof obj.stderr === "string") {
-    return `${[obj.stdout, obj.stderr].filter((s): s is string => typeof s === "string" && s.trimEnd().length > 0).map((s) => s.trimEnd()).join("\n")}${suf}`;
+    return { value: `${[obj.stdout, obj.stderr].filter((s): s is string => typeof s === "string" && s.trimEnd().length > 0).map((s) => s.trimEnd()).join("\n")}${suf}`, exitCode };
   }
-  return value;
+  return { value, exitCode };
 }
 
 const EDIT_DIFF_MAX_CHARS = 64 * 1024;
@@ -539,10 +556,7 @@ function assembleDiffBlock(b: any, maxChars: number): { readonly text: string; r
 
 function formatDiffBlock(b: any): string {
   const res = assembleDiffBlock(b, EDIT_DIFF_PRECAP_CHARS);
-  if (!res.truncated) return res.text;
-  const maxBody = EDIT_DIFF_PRECAP_CHARS - EDIT_DIFF_TRUNC_SUFFIX.length;
-  const body = res.text.length > maxBody ? res.text.slice(0, safeHeadEnd(res.text, maxBody)) : res.text;
-  return `${body}${EDIT_DIFF_TRUNC_SUFFIX}`;
+  return res.truncated ? appendTruncSuffix(res.text, EDIT_DIFF_PRECAP_CHARS, EDIT_DIFF_TRUNC_SUFFIX, true) : res.text;
 }
 
 function formatCappedDiffLines(raw: string, prefix: string, maxChars: number): { text: string; truncated: boolean } {
@@ -624,29 +638,32 @@ export function extractEditPermissionMetadata(toolCall: AcpPermissionRequestPara
     assembledLen += sepLen + res.text.length;
     if (res.truncated) { wasTruncated = true; break; }
   }
-  let diff = blocks.length > 0 ? scrubSecrets(blocks.join("\n\n")) : "";
-  if (diff.length > EDIT_DIFF_MAX_CHARS || wasTruncated) {
-    const maxBody = EDIT_DIFF_MAX_CHARS - EDIT_DIFF_TRUNC_SUFFIX.length;
-    const body = diff.length > maxBody ? diff.slice(0, safeHeadEnd(diff, maxBody)) : diff;
-    diff = `${body}${EDIT_DIFF_TRUNC_SUFFIX}`;
-  }
+  const diff = appendTruncSuffix(blocks.length > 0 ? scrubSecrets(blocks.join("\n\n")) : "", EDIT_DIFF_MAX_CHARS, EDIT_DIFF_TRUNC_SUFFIX, wasTruncated);
   return { ...(filepath ? { filepath } : {}), ...(diff ? { diff } : {}) };
 }
 
-export function extractToolContentText(update: AcpSessionUpdate, options?: { readonly includeRawOutput?: boolean; readonly parseStructured?: boolean }): unknown {
+export function extractToolResult(update: AcpSessionUpdate, options?: { readonly includeRawOutput?: boolean; readonly parseStructured?: boolean }): ExtractedToolResult {
   if (options?.includeRawOutput !== false && update.rawOutput !== undefined && update.rawOutput !== null) {
-    return options?.parseStructured === false ? update.rawOutput : unwrapStructuredToolOutput(update.rawOutput);
+    if (options?.parseStructured === false) return { output: update.rawOutput };
+    const res = unwrapStructuredToolOutput(update.rawOutput);
+    return { output: res.value, exitCode: res.exitCode, parsedRawOutput: true };
   }
-  if (Array.isArray(update.content)) {
-    const parseStructured = options?.parseStructured !== false;
-    const texts = (update.content as any[]).map((b) => {
-      const txt = readBlockText(b);
-      if (txt !== undefined) return txt;
-      if (b?.type === "diff") return formatDiffBlock(b);
-      return JSON.stringify(b);
+  if (Array.isArray(update.content) && update.content.length > 0) {
+    const parseStructured = options?.parseStructured !== false, items = update.content as any[];
+    let exitCode: number | undefined, parsedContent = false;
+    const parts = items.map((b) => {
+      const raw = readBlockText(b), isText = raw !== undefined;
+      const text = isText ? raw : b?.type === "diff" ? formatDiffBlock(b) : JSON.stringify(b);
+      if (!parseStructured) return text;
+      if (isText) parsedContent = true;
+      const res = unwrapStructuredToolOutput(text);
+      if (isText && exitCode === undefined && res.exitCode !== undefined) exitCode = res.exitCode;
+      return items.length === 1 ? res.value : (typeof res.value === "string" ? res.value : JSON.stringify(res.value));
     });
-    if (texts.length === 1) return parseStructured ? unwrapStructuredToolOutput(texts[0]) : texts[0];
-    if (texts.length > 1) return texts.map((t) => { const u = parseStructured ? unwrapStructuredToolOutput(t) : t; return typeof u === "string" ? u : JSON.stringify(u); }).join("\n");
+    return { output: items.length === 1 ? parts[0] : parts.join("\n"), ...(exitCode !== undefined ? { exitCode } : {}), ...(parsedContent ? { parsedContent } : {}) };
   }
-  return { status: update.status ?? "completed", title: update.title };
+  return { output: { status: update.status ?? "completed", title: update.title } };
 }
+
+export const extractToolContentText = (update: AcpSessionUpdate, options?: { readonly includeRawOutput?: boolean; readonly parseStructured?: boolean }): unknown =>
+  extractToolResult(update, options).output;

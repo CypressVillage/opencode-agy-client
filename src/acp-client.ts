@@ -155,7 +155,7 @@ export function resolveAcpModelTarget(models: readonly AcpDiscoveredModel[], bas
 interface PendingRpc { readonly resolve: (v: any) => void; readonly reject: (r?: any) => void; readonly timer?: ReturnType<typeof setTimeout>; readonly signal?: AbortSignal; readonly onAbort?: () => void; }
 
 const DEFAULT_ACP_ARGS = ["acp", "--stdio"] as const;
-const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024, MAX_STDERR_LINES = 200, MAX_STDERR_BUFFER_CHARS = 64 * 1024;
+const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024, MAX_STDERR_LINES = 200, MAX_STDERR_BUFFER_CHARS = 64 * 1024, MAX_STDERR_TOTAL_CHARS = 256 * 1024;
 
 const SENSITIVE_HTTP_HEADER_RE = /authorization|cookie|token|secret|key|auth/i;
 
@@ -192,6 +192,7 @@ export class AcpProcess {
   private stderrDecoder = new StringDecoder("utf8");
   private stderrBuffer = "";
   private stderrLines: string[] = [];
+  private stderrTotalChars = 0;
   private closed = false;
   private exitNotified = false;
   private disposePromise?: Promise<void>;
@@ -247,8 +248,7 @@ export class AcpProcess {
         const raw = i === 0 ? firstLine : parts[i];
         const line = raw.length > MAX_STDERR_BUFFER_CHARS ? raw.slice(-MAX_STDERR_BUFFER_CHARS) : raw;
         if (!line.trim()) continue;
-        this.stderrLines.push(scrubSecrets(line, this.stderrSecrets));
-        if (this.stderrLines.length > MAX_STDERR_LINES) this.stderrLines.shift();
+        this.pushStderrLine(line);
       }
     });
     this.proc.on("error", (err) => {
@@ -261,11 +261,10 @@ export class AcpProcess {
       const rest = this.stderrDecoder.end();
       if (rest) this.stderrBuffer += rest;
       if (this.stderrBuffer.length > 0) {
-        this.stderrLines.push(scrubSecrets(this.stderrBuffer, this.stderrSecrets));
+        this.pushStderrLine(this.stderrBuffer);
         this.stderrBuffer = "";
-        if (this.stderrLines.length > MAX_STDERR_LINES) this.stderrLines.splice(0, this.stderrLines.length - MAX_STDERR_LINES);
       }
-      const tail = scrubSecrets(this.stderrLines.join("\n"), this.stderrSecrets);
+      const tail = this.stderrLines.join("\n");
       this.failAllPending(new Error(`agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`));
       if (!this.exitNotified) { this.exitNotified = true; this.options.onExit?.(code, signal, tail); }
     });
@@ -296,6 +295,23 @@ export class AcpProcess {
   supportsAudio = () => Boolean(this._agentCapabilities?.promptCapabilities?.audio);
   supportsEmbeddedContext = () => Boolean(this._agentCapabilities?.promptCapabilities?.embeddedContext);
   supportsSystemPromptAppend = () => Boolean((this._agentCapabilities as any)?._meta?.antigravity?.systemPrompt?.append);
+
+  private pushStderrLine(rawLine: string): void {
+    const scrubbed = scrubSecrets(rawLine, this.stderrSecrets);
+    this.stderrLines.push(scrubbed);
+    this.stderrTotalChars += scrubbed.length;
+    while (
+      this.stderrLines.length > 0
+      && (this.stderrLines.length > MAX_STDERR_LINES || (this.stderrLines.length > 1 && this.stderrTotalChars > MAX_STDERR_TOTAL_CHARS))
+    ) {
+      this.stderrTotalChars -= this.stderrLines.shift()!.length;
+    }
+    if (this.stderrLines.length === 1 && this.stderrTotalChars > MAX_STDERR_TOTAL_CHARS) {
+      const trimmed = this.stderrLines[0]!.slice(-MAX_STDERR_TOTAL_CHARS);
+      this.stderrLines[0] = trimmed;
+      this.stderrTotalChars = trimmed.length;
+    }
+  }
 
   private destroyStreams(): void {
     try { this.proc.stdin.end?.(); } catch {}
