@@ -508,7 +508,7 @@ export default Plugin.define({
           });
           const second = await ctx.session.hook("compaction", async (input) => {
             if (input.result) return;
-            const res = await bridge.compactSession(input.sessionID).catch(() => ({ compacted: false, summary: "", tokens: undefined }));
+            const res = await bridge.compactSession(input.sessionID, { modelID: input.model?.id }).catch(() => ({ compacted: false, summary: "", tokens: undefined }));
             input.result = res.compacted
               ? { summary: res.summary, metadata: { [ACP_PROVIDER_ID]: { localStatus: true, nativeCompacted: true } }, ...(res.tokens ? { tokens: res.tokens } : {}) }
               : { summary: "Antigravity manages conversation context directly. Local compaction was skipped.", metadata: { [ACP_PROVIDER_ID]: { localStatus: true, compactionSkipped: true } } };

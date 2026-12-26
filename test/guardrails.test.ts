@@ -13077,4 +13077,274 @@ describe("core parity regressions", () => {
       hydrateSpy.mockRestore();
     }
   });
+
+  test("compactSession blocks persisted per-bucket cooldown when modelID is passed and lastModelId is unset", async () => {
+    await withTempDir("agy-compact-cooldown-arg-", async (root) => {
+      const storage = createReloadTestStorage();
+      const now = Date.now();
+      await storage.set("opencode-agy-client:cooldowns:v1", {
+        gemini: { until: now + 600_000, startedAt: now, reason: "RESOURCE_EXHAUSTED (code 429)", kind: "allowance" },
+      });
+      await storage.set("opencode-agy-client:session:ses_compact_cd_arg", "acp_compact_cd_arg");
+      let spawnCount = 0;
+      let promptCount = 0;
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_compact_cd_arg" } },
+        storage,
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({}) },
+      };
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        createProc: () => {
+          spawnCount += 1;
+          return makeFakeAcpProc({
+            prompt: async () => {
+              promptCount += 1;
+              return { stopReason: "end_turn" };
+            },
+          });
+        },
+      } as any);
+      try {
+        const res = await bridge.compactSession("ses_compact_cd_arg", { modelID: "gemini-4-neon" });
+        expect(res).toEqual({ compacted: false, summary: "" });
+        expect(spawnCount).toBe(0);
+        expect(promptCount).toBe(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("compactSession checks resumed currentModelId against active per-bucket cooldown before sending /compact", async () => {
+    await withTempDir("agy-compact-cooldown-resume-", async (root) => {
+      const storage = createReloadTestStorage();
+      const now = Date.now();
+      await storage.set("opencode-agy-client:cooldowns:v1", {
+        gemini: { until: now + 600_000, startedAt: now, reason: "RESOURCE_EXHAUSTED (code 429)", kind: "allowance" },
+      });
+      await storage.set("opencode-agy-client:session:ses_compact_cd_resume", "acp_compact_cd_resume");
+      let promptCount = 0;
+      const ctxBlocked: any = {
+        location: { directory: root, project: { id: "proj_compact_cd_resume" } },
+        storage,
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({}) },
+      };
+      const bridge = new AgySessionBridge(ctxBlocked, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        createProc: () =>
+          makeFakeAcpProc({
+            supportsResumeSession: () => true,
+            resumeSession: async () => ({
+              sessionId: "acp_compact_cd_resume",
+              models: { currentModelId: "gemini-4-neon" },
+            }),
+            prompt: async () => {
+              promptCount += 1;
+              return { stopReason: "end_turn" };
+            },
+          }),
+      } as any);
+      try {
+        const blockedRes = await bridge.compactSession("ses_compact_cd_resume");
+        expect(blockedRes).toEqual({ compacted: false, summary: "" });
+        expect(promptCount).toBe(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+
+      const storageAllowed = createReloadTestStorage();
+      await storageAllowed.set("opencode-agy-client:cooldowns:v1", {
+        "claude-gpt": { until: now + 600_000, startedAt: now, reason: "RESOURCE_EXHAUSTED (code 429)", kind: "allowance" },
+      });
+      await storageAllowed.set("opencode-agy-client:session:ses_compact_cd_allowed", "acp_compact_cd_allowed");
+      let allowedPrompts = 0;
+      const ctxAllowed: any = {
+        location: { directory: root, project: { id: "proj_compact_cd_allowed" } },
+        storage: storageAllowed,
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({}) },
+      };
+      const allowedBridge = new AgySessionBridge(ctxAllowed, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        createProc: () =>
+          makeFakeAcpProc({
+            supportsResumeSession: () => true,
+            resumeSession: async () => ({
+              sessionId: "acp_compact_cd_allowed",
+              models: { currentModelId: "gemini-4-neon" },
+            }),
+            prompt: async () => {
+              allowedPrompts += 1;
+              return { stopReason: "end_turn" };
+            },
+          }),
+      } as any);
+      try {
+        const allowedRes = await allowedBridge.compactSession("ses_compact_cd_allowed");
+        expect(allowedRes.compacted).toBe(true);
+        expect(allowedPrompts).toBe(1);
+      } finally {
+        await allowedBridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("doStream revives a stale proc whose isClosed flipped before onExit without self-wait deadlock", async () => {
+    await withTempDir("agy-stale-revival-", async (root) => {
+      const storage = createReloadTestStorage();
+      let spawnCount = 0;
+      let firstProcPrompts = 0;
+      let secondProcPrompts = 0;
+      const ctx: any = {
+        location: { directory: root, project: { id: "proj_stale_revival" } },
+        storage,
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({}) },
+      };
+      const bridge = new AgySessionBridge(ctx, root, {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        cancelSettleTimeoutMs: 2_500,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        createProc: (options: any) => {
+          spawnCount += 1;
+          const idx = spawnCount;
+          let onUpdate = options?.onUpdate;
+          const proc: any = makeFakeAcpProc({
+            rebindHandlers: (next: any) => {
+              onUpdate = next?.onUpdate ?? onUpdate;
+            },
+            newSession: async () => ({
+              sessionId: `acp_revive_${idx}`,
+              models: { currentModelId: idx === 1 ? "gemini-4-pro-high" : "gemini-4-neon" },
+            }),
+            setModel: async () => {
+              if (idx === 1) proc.isClosed = true;
+              return {};
+            },
+            prompt: async (sid: string) => {
+              if (idx === 1) {
+                firstProcPrompts += 1;
+                return { stopReason: "end_turn" };
+              }
+              secondProcPrompts += 1;
+              onUpdate?.(sid, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "revived response" },
+              });
+              return { stopReason: "end_turn" };
+            },
+          });
+          return proc;
+        },
+      } as any);
+      try {
+        const startedAt = Date.now();
+        const streamRes = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+          headers: {
+            "x-opencode-request-kind": "primary",
+            "x-opencode-session-id": "ses_stale_revival",
+          },
+        } as any);
+        const reader = streamRes.stream.getReader();
+        let text = "";
+        let finishUnified = "";
+        let finishRaw = "";
+        let errorSeen: unknown;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value?.type === "text-delta") text += String(value.delta ?? "");
+          if (value?.type === "finish") {
+            finishUnified = String(value.finishReason?.unified ?? "");
+            finishRaw = String(value.finishReason?.raw ?? "");
+          }
+          if (value?.type === "error") errorSeen = value.error;
+        }
+        const elapsedMs = Date.now() - startedAt;
+        expect(errorSeen).toBeUndefined();
+        expect(text).toBe("revived response");
+        expect(finishUnified).toBe("stop");
+        expect(finishRaw).not.toBe("cancelled");
+        expect(spawnCount).toBe(2);
+        expect(firstProcPrompts).toBe(0);
+        expect(secondProcPrompts).toBe(1);
+        expect(elapsedMs).toBeLessThan(2_000);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("AcpProcess finalizes exit when a descendant holds stdout/stderr open past exitCloseGraceMs", async () => {
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      'let buf = "";',
+      'let handled = false;',
+      'process.stdin.setEncoding("utf8");',
+      'process.stdin.on("data", (chunk) => {',
+      '  buf += chunk;',
+      '  if (handled || !buf.includes("\\n")) return;',
+      '  if (!buf.includes("session/prompt")) return;',
+      '  handled = true;',
+      '  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 4_000)"], { stdio: ["ignore", "inherit", "inherit"], detached: true });',
+      '  child.unref();',
+      '  process.stderr.write(`GRANDCHILD_PID=${child.pid}\\n`, () => process.exit(1));',
+      '});',
+    ].join("\n");
+    let exitCount = 0;
+    let grandchildPid: number | undefined;
+    const proc = new AcpProcess({
+      command: process.execPath,
+      args: ["-e", script],
+      exitCloseGraceMs: 120,
+      onExit: (_code, _signal, tail) => {
+        exitCount += 1;
+        const m = /GRANDCHILD_PID=(\d+)/.exec(tail);
+        if (m) grandchildPid = Number(m[1]);
+      },
+    });
+    const startedAt = Date.now();
+    try {
+      let caught: unknown;
+      try {
+        await proc.prompt("s1", [{ type: "text", text: "hi" }]);
+      } catch (err) {
+        caught = err;
+      }
+      const elapsedMs = Date.now() - startedAt;
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toMatch(/agy acp exited unexpectedly/);
+      expect(elapsedMs).toBeLessThan(2_000);
+      expect(exitCount).toBe(1);
+      expect(proc.isClosed).toBe(true);
+    } finally {
+      if (grandchildPid !== undefined && Number.isInteger(grandchildPid) && grandchildPid > 0) {
+        try { process.kill(grandchildPid); } catch {}
+      }
+      await proc.dispose(0);
+    }
+  });
 });

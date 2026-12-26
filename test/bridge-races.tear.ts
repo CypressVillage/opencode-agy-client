@@ -33,6 +33,10 @@ interface CooldownApp {
   backgroundProbeSpawnsDuringTos: number;
   bypassedRequests: number;
   tosBypassedRequests: number;
+  compactBypassed: number;
+  compactSpawnsDuringBlocked: number;
+  compactPromptsDuringCooldown: number;
+  compactCheckedCount: number;
   tosClearedWithoutIdentityChange: boolean;
   tosRemainedAfterIdentitySwitch: boolean;
   cleanGenerateInFlight: number;
@@ -46,6 +50,8 @@ interface CooldownApp {
   reconcileClearedCount: number;
   readonly inFlightUncoveredBySession: Map<string, number>;
   readonly inFlightNonTosBySession: Map<string, number>;
+  readonly compactDiscoveryBySession: Map<string, number>;
+  readonly compactPromptCallsBySession: Map<string, number>;
 }
 
 interface CooldownSnapshot {
@@ -66,6 +72,10 @@ interface CooldownSnapshot {
   readonly liveBlockKind: string;
   readonly bypassedRequests: number;
   readonly tosBypassedRequests: number;
+  readonly compactBypassed: number;
+  readonly compactSpawnsDuringBlocked: number;
+  readonly compactPromptsDuringCooldown: number;
+  readonly compactCheckedCount: number;
   readonly tosClearedWithoutIdentityChange: boolean;
   readonly tosRemainedAfterIdentitySwitch: boolean;
   readonly warmSlotsParkedCount: number;
@@ -81,6 +91,7 @@ interface CooldownSnapshot {
 type Action =
   | { readonly op: "seedAndReload"; readonly bucket: "gemini" | "global" }
   | { readonly op: "sendPrompt"; readonly sessionID: SessionID; readonly modelID: ModelID }
+  | { readonly op: "compactSession"; readonly sessionID: SessionID; readonly modelID?: ModelID }
   | { readonly op: "clearCooldown" }
   | { readonly op: "triggerTosDisable"; readonly sessionID: SessionID; readonly modelID: ModelID }
   | { readonly op: "expireCooldownPast60s" }
@@ -104,6 +115,7 @@ type Reply =
       readonly errorStatusCode?: number;
       readonly errorIsRetryable?: boolean;
     }
+  | { readonly op: "compactSession"; readonly sessionID: SessionID; readonly modelID?: ModelID; readonly compacted: boolean }
   | { readonly op: "clearCooldown" }
   | { readonly op: "triggerTosDisable"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly rawFinish: string }
   | { readonly op: "expireCooldownPast60s"; readonly blockKind: string }
@@ -208,6 +220,33 @@ function fakeCreateProc(app: CooldownApp) {
     if (options?.onExit === undefined && app.cleanGenerateInFlight > 0) {
       return makeParkableProc(app, options, "btw");
     }
+    if ((app.compactDiscoveryBySession.get(sessionID) ?? 0) > 0) {
+      const resumedModel: ModelID =
+        app.activeCooldownBucket === "claude-gpt" || app.quota429Bucket === "claude-gpt"
+          ? "claude-sonnet-4-6"
+          : "gemini-4-neon";
+      const proc = makeParkableProc(app, options, `acp-${sessionID}`);
+      proc.supportsResumeSession = () => true;
+      proc.resumeSession = async () => ({
+        sessionId: `acp-${sessionID}`,
+        models: { currentModelId: resumedModel },
+      });
+      const origPrompt = proc.prompt;
+      proc.prompt = async (_sid: string, blocks: unknown) => {
+        const isCompact =
+          Array.isArray(blocks) &&
+          blocks.some((b: any) => b?.type === "text" && b.text === "/compact");
+        if (isCompact) {
+          app.compactPromptCallsBySession.set(
+            sessionID,
+            (app.compactPromptCallsBySession.get(sessionID) ?? 0) + 1,
+          );
+          return { stopReason: "end_turn" };
+        }
+        return await origPrompt();
+      };
+      return proc;
+    }
     app.procSpawns += 1;
     if (app.activeCooldownBucket === "global" && app.tosTriggerInFlight === 0) {
       app.procSpawnsDuringCooldown += 1;
@@ -286,6 +325,10 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       backgroundProbeSpawnsDuringTos: 0,
       bypassedRequests: 0,
       tosBypassedRequests: 0,
+      compactBypassed: 0,
+      compactSpawnsDuringBlocked: 0,
+      compactPromptsDuringCooldown: 0,
+      compactCheckedCount: 0,
       tosClearedWithoutIdentityChange: false,
       tosRemainedAfterIdentitySwitch: false,
       cleanGenerateInFlight: 0,
@@ -299,6 +342,8 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       reconcileClearedCount: 0,
       inFlightUncoveredBySession: new Map(),
       inFlightNonTosBySession: new Map(),
+      compactDiscoveryBySession: new Map(),
+      compactPromptCallsBySession: new Map(),
     };
     app.bridge = makeBridge(app);
     return app;
@@ -581,6 +626,67 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       return { op: "switchCredential", target: action.target, integrationID: action.integrationID, blockKind: block.kind };
     }
 
+    if (action.op === "compactSession") {
+      const bridge = app.bridge;
+      const sessionKey = `opencode-agy-client:session:${action.sessionID}`;
+      if (!app.store.has(sessionKey)) {
+        app.store.set(sessionKey, `acp-${action.sessionID}`);
+      }
+      const liveLastModelId = (bridge as any).sessions?.get(action.sessionID)?.lastModelId as ModelID | undefined;
+      const resumedModel: ModelID =
+        app.activeCooldownBucket === "claude-gpt" || app.quota429Bucket === "claude-gpt"
+          ? "claude-sonnet-4-6"
+          : "gemini-4-neon";
+      const effectiveModel = action.modelID ?? liveLastModelId ?? resumedModel;
+      const globalOrTosAtStart =
+        app.activeCooldownBucket === "global" || app.tosLatchedForConn === app.activeConnId;
+      const coveredAtStart =
+        globalOrTosAtStart ||
+        cooldownCovers(app.activeCooldownBucket, effectiveModel) ||
+        cooldownCovers(app.quota429Bucket, effectiveModel);
+      const discoveryAllowed = action.modelID === undefined && !globalOrTosAtStart;
+      const blockedSpawnsBefore = app.procSpawnsDuringCooldown + app.procSpawnsDuringTos;
+      const promptsBefore = app.compactPromptCallsBySession.get(action.sessionID) ?? 0;
+      if (discoveryAllowed) {
+        app.compactDiscoveryBySession.set(
+          action.sessionID,
+          (app.compactDiscoveryBySession.get(action.sessionID) ?? 0) + 1,
+        );
+      }
+      let compacted = false;
+      try {
+        const res =
+          action.modelID !== undefined
+            ? await bridge.compactSession(action.sessionID, { modelID: action.modelID })
+            : await bridge.compactSession(action.sessionID);
+        compacted = res.compacted;
+      } finally {
+        if (discoveryAllowed) {
+          const remaining = (app.compactDiscoveryBySession.get(action.sessionID) ?? 0) - 1;
+          if (remaining <= 0) app.compactDiscoveryBySession.delete(action.sessionID);
+          else app.compactDiscoveryBySession.set(action.sessionID, remaining);
+        }
+      }
+      const liveLastModelIdAtEnd = (bridge as any).sessions?.get(action.sessionID)?.lastModelId as ModelID | undefined;
+      const effectiveModelAtEnd = action.modelID ?? liveLastModelIdAtEnd ?? resumedModel;
+      const globalOrTosAtEnd =
+        app.activeCooldownBucket === "global" || app.tosLatchedForConn === app.activeConnId;
+      const coveredAtEnd =
+        globalOrTosAtEnd ||
+        cooldownCovers(app.activeCooldownBucket, effectiveModelAtEnd) ||
+        cooldownCovers(app.quota429Bucket, effectiveModelAtEnd);
+      const promptDelta = (app.compactPromptCallsBySession.get(action.sessionID) ?? 0) - promptsBefore;
+      if (coveredAtStart && coveredAtEnd) {
+        app.compactCheckedCount += 1;
+        if (compacted) app.compactBypassed += 1;
+        if (promptDelta > 0) app.compactPromptsDuringCooldown += promptDelta;
+        if (!discoveryAllowed && app.procSpawnsDuringCooldown + app.procSpawnsDuringTos > blockedSpawnsBefore) {
+          app.compactSpawnsDuringBlocked += app.procSpawnsDuringCooldown + app.procSpawnsDuringTos - blockedSpawnsBefore;
+        }
+      }
+      return { op: "compactSession", sessionID: action.sessionID, modelID: action.modelID, compacted };
+    }
+
     const coveredAtStart = cooldownCovers(app.activeCooldownBucket, action.modelID);
     const tosActiveAtStart = app.tosLatchedForConn === app.activeConnId;
     const quota429CoveredAtStart = cooldownCovers(app.quota429Bucket, action.modelID);
@@ -682,6 +788,10 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       liveBlockKind: app.bridge?.getGlobalBlockState?.().kind ?? "none",
       bypassedRequests: app.bypassedRequests,
       tosBypassedRequests: app.tosBypassedRequests,
+      compactBypassed: app.compactBypassed,
+      compactSpawnsDuringBlocked: app.compactSpawnsDuringBlocked,
+      compactPromptsDuringCooldown: app.compactPromptsDuringCooldown,
+      compactCheckedCount: app.compactCheckedCount,
       tosClearedWithoutIdentityChange: app.tosClearedWithoutIdentityChange,
       tosRemainedAfterIdentitySwitch: app.tosRemainedAfterIdentitySwitch,
       warmSlotsParkedCount: app.warmSlotsParkedCount,
@@ -739,6 +849,13 @@ export default test<Action>({
           cooldownCovers(snap.quota429Bucket, modelID);
         options.push(choice({ op: "sendPrompt", sessionID, modelID }, blocked ? 3 : 1));
       }
+      const compactBucket =
+        snap.activeCooldownBucket === "claude-gpt" || snap.quota429Bucket === "claude-gpt"
+          ? "claude-gpt"
+          : "gemini";
+      const blockedModel: ModelID = compactBucket === "claude-gpt" ? "claude-sonnet-4-6" : "gemini-4-neon";
+      options.push(choice({ op: "compactSession", sessionID, modelID: blockedModel }, 2));
+      options.push(choice({ op: "compactSession", sessionID }, 2));
     }
     const reconcileBucket: "gemini" | "claude-gpt" =
       snap.activeCooldownBucket === "claude-gpt" || snap.quota429Bucket === "claude-gpt"
@@ -783,6 +900,22 @@ export default test<Action>({
     if (snap.quota429Bucket !== "none" && snap.activeCooldownBucket === "none") w.collect("session-429-bucket");
     if (snap.warmSlotsParkedCount > 0) w.collect("warm-slots-parked");
     if (snap.reconcileClearedCount > 0) w.collect("quota-reconciled");
+    if (snap.compactCheckedCount > 0) w.collect("compact-blocked-checked");
+    assert(
+      snap.compactBypassed === 0,
+      "cooldown-blocks-compact-session",
+      `${snap.compactBypassed} compactSession call(s) compacted during an active cooldown or ToS block`,
+    );
+    assert(
+      snap.compactPromptsDuringCooldown === 0,
+      "no-compact-prompt-during-cooldown",
+      `${snap.compactPromptsDuringCooldown} /compact prompt(s) dispatched upstream during an active cooldown or ToS block`,
+    );
+    assert(
+      snap.compactSpawnsDuringBlocked === 0,
+      "no-compact-spawn-when-blocked-before-resume",
+      `${snap.compactSpawnsDuringBlocked} ACP process spawn(s) started during a pre-resume blocked compactSession call`,
+    );
     assert(
       snap.reconcileClearedGlobalOrTos === 0,
       "reconcile-preserves-global-and-tos-blocks",

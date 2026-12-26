@@ -64,6 +64,7 @@ export interface AcpProcessOptions {
   readonly onPermissionRequest?: (params: AcpPermissionRequestParams) => Promise<AcpPermissionOutcome>;
   readonly onElicitationRequest?: (params: AcpElicitationRequestParams) => Promise<AcpElicitationOutcome>;
   readonly onExit?: (code: number | null, signal: NodeJS.Signals | null, stderrTail: string) => void;
+  readonly exitCloseGraceMs?: number;
 }
 
 const cleanDisplayName = (raw: string | undefined, fallback: string) => (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback;
@@ -155,6 +156,7 @@ export function resolveAcpModelTarget(models: readonly AcpDiscoveredModel[], bas
 interface PendingRpc { readonly resolve: (v: any) => void; readonly reject: (r?: any) => void; readonly timer?: ReturnType<typeof setTimeout>; readonly signal?: AbortSignal; readonly onAbort?: () => void; }
 
 const DEFAULT_ACP_ARGS = ["acp", "--stdio"] as const;
+const DEFAULT_EXIT_CLOSE_GRACE_MS = 750;
 const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024, MAX_STDERR_LINES = 200, MAX_STDERR_BUFFER_CHARS = 64 * 1024, MAX_STDERR_TOTAL_CHARS = 256 * 1024;
 
 const SENSITIVE_HTTP_HEADER_RE = /authorization|cookie|token|secret|key|auth/i;
@@ -195,6 +197,8 @@ export class AcpProcess {
   private stderrTotalChars = 0;
   private closed = false;
   private exitNotified = false;
+  private exitCloseTimer?: ReturnType<typeof setTimeout>;
+  private exitFinalized = false;
   private disposePromise?: Promise<void>;
   private disposeImmediate = false;
   private binary: string;
@@ -255,19 +259,45 @@ export class AcpProcess {
       this.closed = true;
       this.failAllPending((err as NodeJS.ErrnoException)?.code === "ENOENT" ? new AgyNotFoundError(this.binary) : err);
     });
-    this.proc.on("exit", () => { this.closed = true; });
-    this.proc.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+    this.proc.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
       this.closed = true;
-      const rest = this.stderrDecoder.end();
-      if (rest) this.stderrBuffer += rest;
-      if (this.stderrBuffer.length > 0) {
-        this.pushStderrLine(this.stderrBuffer);
-        this.stderrBuffer = "";
+      if (!this.exitFinalized && !this.exitCloseTimer) {
+        const graceMs = typeof options.exitCloseGraceMs === "number" && Number.isFinite(options.exitCloseGraceMs) && options.exitCloseGraceMs >= 0
+          ? options.exitCloseGraceMs
+          : DEFAULT_EXIT_CLOSE_GRACE_MS;
+        this.exitCloseTimer = setTimeout(() => this.finalizeExit(code, signal, true), graceMs);
+        this.exitCloseTimer.unref?.();
       }
-      const tail = this.stderrLines.join("\n");
-      this.failAllPending(new Error(`agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`));
-      if (!this.exitNotified) { this.exitNotified = true; this.options.onExit?.(code, signal, tail); }
     });
+    this.proc.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      this.finalizeExit(code, signal, false);
+    });
+  }
+
+  private finalizeExit(code: number | null, signal: NodeJS.Signals | null, fromExitTimer: boolean): void {
+    if (this.exitCloseTimer) {
+      clearTimeout(this.exitCloseTimer);
+      this.exitCloseTimer = undefined;
+    }
+    this.closed = true;
+    if (this.exitFinalized) return;
+    this.exitFinalized = true;
+    const rest = this.stderrDecoder.end();
+    if (rest) this.stderrBuffer += rest;
+    if (this.stderrBuffer.length > 0) {
+      this.pushStderrLine(this.stderrBuffer);
+      this.stderrBuffer = "";
+    }
+    const tail = this.stderrLines.join("\n");
+    this.failAllPending(new Error(`agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`));
+    if (!this.exitNotified) {
+      this.exitNotified = true;
+      this.options.onExit?.(code, signal, tail);
+    }
+    if (fromExitTimer) {
+      void terminateProcessTree(this.proc, 0).catch(() => {});
+      this.destroyStreams();
+    }
   }
 
   get isClosed(): boolean { return this.closed; }
@@ -488,6 +518,10 @@ export class AcpProcess {
         return terminateProcessTree(this.proc, 0).catch(() => {}).then(() => this.disposePromise!);
       }
       return this.disposePromise;
+    }
+    if (this.exitCloseTimer) {
+      clearTimeout(this.exitCloseTimer);
+      this.exitCloseTimer = undefined;
     }
     const immediate = this.closed || this.proc.exitCode !== null || this.proc.signalCode !== null || graceMs <= 0;
     this.disposeImmediate = immediate;

@@ -150,6 +150,18 @@ function handle(message) {
     process.stderr.write(b.subarray(cut), () => { setImmediate(() => process.exit(5)); });
     return;
   }
+  if (message.method === "test/crashHeldStdio") {
+    const child = require("node:child_process").spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 10000)"],
+      { stdio: ["ignore", "inherit", "inherit"], detached: true }
+    );
+    child.unref();
+    process.stderr.write("HELD_STDIO_PID=" + child.pid + "\\n", () => {
+      process.exit(7);
+    });
+    return;
+  }
   if (message.method === "test/crash") {
     process.exit(1);
   }
@@ -189,6 +201,7 @@ type Action =
   | { readonly op: "serverRequestReplies" }
   | { readonly op: "rebindMidFlight" }
   | { readonly op: "crashChild" }
+  | { readonly op: "crashWithHeldStdio" }
   | { readonly op: "initializeAuth" }
   | { readonly op: "closeStderrTail" }
   | { readonly op: "disposeNow" };
@@ -199,6 +212,7 @@ interface AcpApp {
   crashed: boolean;
   exitCount: number;
   exitEvents: Array<{ readonly code: number | null; readonly tail: string }>;
+  heldChildPids: number[];
   closeStderrChecked: boolean;
   initializeAuthChecked: boolean;
   inFlightRequests: number;
@@ -267,6 +281,7 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       crashed: false,
       exitCount: 0,
       exitEvents: [],
+      heldChildPids: [],
       closeStderrChecked: false,
       initializeAuthChecked: false,
       inFlightRequests: 0,
@@ -278,11 +293,14 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
     app.proc = new AcpProcess({
       command: process.execPath,
       args: ["-e", FAKE_CHILD_SCRIPT],
+      exitCloseGraceMs: 80,
       onUpdate: (sessionID, update) => {
         app.updateCalls.push({ handler: "initial", sessionID: String(sessionID ?? ""), text: String((update as any)?.content?.text ?? "") });
       },
       onExit: (code, _sig, tail) => {
         app.exitCount += 1; app.exitEvents.push({ code, tail });
+        const m = /HELD_STDIO_PID=(\d+)/.exec(tail);
+        if (m) app.heldChildPids.push(Number(m[1]));
       },
     });
     return app;
@@ -552,6 +570,18 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
       return;
     }
 
+    if (action.op === "crashWithHeldStdio") {
+      app.crashed = true;
+      let outcome: "resolved" | "rejected" = "resolved";
+      try {
+        await track(app, app.proc.request("test/crashHeldStdio", {}, 3000));
+      } catch {
+        outcome = "rejected";
+      }
+      assert(outcome === "rejected", "crash-held-stdio-rejects-pending", "test/crashHeldStdio request unexpectedly resolved");
+      return;
+    }
+
     if (action.op === "crashChild") {
       app.crashed = true;
       let outcome: "resolved" | "rejected" = "resolved";
@@ -581,6 +611,11 @@ const acpHost = host<AcpApp, Action, void, AcpSnapshot>({
     };
   },
   async close(app) {
+    for (const pid of app.heldChildPids) {
+      if (Number.isInteger(pid) && pid > 0) {
+        try { process.kill(pid); } catch {}
+      }
+    }
     await app.proc.dispose(0);
   },
 });
@@ -614,6 +649,7 @@ export default test<Action>({
       choice({ op: "serverRequestReplies" }, 3),
       choice({ op: "rebindMidFlight" }, 3),
       choice({ op: "crashChild" }, 1),
+      choice({ op: "crashWithHeldStdio" }, 1),
       choice({ op: "disposeNow" }, 1),
     ];
   },

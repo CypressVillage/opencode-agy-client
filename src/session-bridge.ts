@@ -3482,7 +3482,7 @@ export class AgySessionBridge {
     return Boolean(this.bridgeOptions.subagentBroker?.isChildSession?.(sessionID) || (metadata && typeof metadata === "object" && Object.prototype.hasOwnProperty.call(metadata, "opencodeAgyClientSubagent")));
   }
 
-  private async ensureAcpSession(s: BridgeSession, targetModelId?: string, turnCtx?: AcpTurnContext, storedCtx?: AcpTurnContext): Promise<{
+  private async ensureAcpSession(s: BridgeSession, targetModelId?: string, turnCtx?: AcpTurnContext, storedCtx?: AcpTurnContext, options?: { readonly preserveActiveTurn?: boolean }): Promise<{
     proc: AcpProcess;
     acpSessionId: string;
     sessionState: "live" | "resumed" | "fresh";
@@ -3511,7 +3511,14 @@ export class AgySessionBridge {
       await this.withSessionLock(s, async () => {
         let infoModelId: string | undefined, forkParentId: string | undefined, infoIsChild = false, infoIsReadOnlyChild = false;
         let warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId && (!s.authIdentity || s.authIdentity === auth.identity) ? s.proc : undefined;
-        if (s.proc && !warmProc) await this.disposeSessionProcess(s.sessionID).catch(() => {});
+        if (s.proc && !warmProc) {
+          if (options?.preserveActiveTurn) {
+            await this.revokeSessionCapabilities(s.sessionID).catch(() => {});
+            if (s.proc) await this.clearSessionProc(s, s.proc).catch(() => {});
+          } else {
+            await this.disposeSessionProcess(s.sessionID).catch(() => {});
+          }
+        }
 
         let disposedByBridge = false, skillAttached = false, worktreeAttached = false, hasPluginMcp = false, nextMcpSig = "", proc: AcpProcess | undefined = warmProc, eagerServerNames: readonly string[] = [];
         const claimedWarm = !warmProc && !s.proc ? await this.claimWarmProc(auth, s.cwd, (await this.resolveBinaryDiagnosticAsync()).path ?? undefined) : undefined;
@@ -4299,7 +4306,7 @@ export class AgySessionBridge {
     }
   }
 
-  async compactSession(sessionID: string): Promise<{ compacted: boolean; summary: string; reason?: string; tokens?: ReturnType<typeof buildTokenUsage> }> {
+  async compactSession(sessionID: string, options?: { readonly modelID?: string }): Promise<{ compacted: boolean; summary: string; reason?: string; tokens?: ReturnType<typeof buildTokenUsage> }> {
     if (this.disposed || !sessionID) return { compacted: false, summary: "" };
     await this.loadPersistedCooldown();
     if (this.getGlobalBlockReason()) return { compacted: false, summary: "" };
@@ -4309,7 +4316,8 @@ export class AgySessionBridge {
     if (s.activeTurn || s.sessionOpLock) return { compacted: false, summary: "" };
     if (s.cancelWaitLock) await s.cancelWaitLock;
     if (s.activeTurn || s.sessionOpLock) return { compacted: false, summary: "" };
-    const prevUsed = s.lastContextUsed, modelId = s.lastModelId;
+    const requestedModelId = typeof options?.modelID === "string" && options.modelID.trim() ? options.modelID.trim() : undefined;
+    const prevUsed = s.lastContextUsed, modelId = requestedModelId ?? s.lastModelId;
     if (modelId && this.cooldownForModel(modelId)) return { compacted: false, summary: "" };
     let releaseSessionOpLock!: () => void;
     const sessionOpLock = new Promise<void>((resolve) => { releaseSessionOpLock = resolve; });
@@ -4323,6 +4331,8 @@ export class AgySessionBridge {
         if (s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
         return { compacted: false, summary: "", reason: "Previous Antigravity session could not be resumed for native compaction." };
       }
+      const effectiveModelId = s.lastModelId ?? modelId;
+      if (this.getGlobalBlockReason() || (effectiveModelId && this.cooldownForModel(effectiveModelId))) return { compacted: false, summary: "" };
       if (s.availableCommands && !s.availableCommands.has("compact")) return { compacted: false, summary: "" };
       s.lastContextUsed = undefined;
       const capture: string[] = []; s.compactCapture = capture;
@@ -4341,7 +4351,7 @@ export class AgySessionBridge {
       } finally { if (s.compactCapture === capture) s.compactCapture = undefined; }
       const summary = capture.join("").trim();
       if (summary && ACP_STREAM_API_ERROR_NOTICE_PATTERN.test(summary)) {
-        this.recordUpstreamFailure(summary, { modelID: modelId ?? s.lastModelId });
+        this.recordUpstreamFailure(summary, { modelID: s.lastModelId ?? modelId });
         if (s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
         return { compacted: false, summary: "" };
       }
@@ -4353,7 +4363,7 @@ export class AgySessionBridge {
       this.clearAuthConnectionStatus();
       return { compacted: true, summary: summary || "Antigravity natively compacted the ACP session.", ...(tokens ? { tokens } : {}) };
     } catch (err) {
-      this.recordUpstreamFailure(err instanceof Error ? err.message : String(err), { modelID: modelId ?? s.lastModelId });
+      this.recordUpstreamFailure(err instanceof Error ? err.message : String(err), { modelID: s.lastModelId ?? modelId });
       if (s.lastContextUsed === undefined) s.lastContextUsed = prevUsed;
       return { compacted: false, summary: "" };
     }
@@ -6425,7 +6435,7 @@ export class AgySessionBridge {
               turn.promptPromise = (async () => {
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed || turn.cancelled) { finishInterruptedTurn(); return; }
                 if (bridge.isPromptTargetStale(s, liveProc, liveAcpSid)) {
-                  const revived = await bridge.ensureAcpSession(s, target.acpModelId, turnContext, storedCtx).catch(() => undefined);
+                  const revived = await bridge.ensureAcpSession(s, target.acpModelId, turnContext, storedCtx, { preserveActiveTurn: true }).catch(() => undefined);
                   if (!revived || revived.proc.isClosed) {
                     const msg = "The Antigravity session ended before this turn started. Send your message again."; s.lastError = msg;
                     bridge.finishControllerWithError(s, turn, createAcpApiCallError({ message: msg, statusCode: 500, errorCode: "session_replaced" }), { rawFinish: "session_replaced", local: true, contextUsed: s.lastContextUsed });
