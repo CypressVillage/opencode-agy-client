@@ -42,6 +42,7 @@ import {
   clearAgyQuotaCache,
   fetchAgyQuotaStructured,
   getLastSeenAgyQuota,
+  getLastSeenAgyQuotaAsync,
   resolveAgyBinary,
   resolveAgyBinaryAsync,
   resolveAgyBinaryDiagnostic,
@@ -4908,5 +4909,96 @@ describe("core performance and classification regressions", () => {
         clearAgyBinaryCache();
       }
     });
+  });
+
+  test("findSafeSyncBoundary and capHistoryWindowAtToolBoundary preserve multi-group balance parity", () => {
+    const prompt: any[] = [
+      { role: "user", content: [{ type: "text", text: "u1" }] },
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "t1", toolName: "read", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "t1", toolName: "read", output: { type: "text", value: "ok" } }] },
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "t2", toolName: "read", input: {} }] },
+      { role: "user", content: [{ type: "text", text: "u2" }] },
+    ];
+    const groups = fingerprintPromptGroups(prompt);
+    const saved = groups.map(({ hash, role }) => ({ hash, role }));
+    expect(findSafeSyncBoundary(prompt, saved, { groups })).toEqual({
+      start: groups[2].end,
+      matchedGroups: 3,
+      history: saved.slice(0, 3),
+    });
+    expect(findSafeSyncBoundary(prompt, saved, { includeFinalUserGroup: true, groups })).toEqual({
+      start: groups[2].end,
+      matchedGroups: 3,
+      history: saved.slice(0, 3),
+    });
+    const fullWin = buildHistoryCheckpointWindow(prompt, { groups });
+    const capped = capHistoryWindowAtToolBoundary(prompt, fullWin, { groups });
+    expect(capped.checkpoints).toEqual(saved.slice(0, 3));
+  });
+
+  test("getLastSeenAgyQuotaAsync resolves binary without sync call and quota caches stay bounded at 16", async () => {
+    clearAgyQuotaCache();
+    let now = 5_000;
+    const tsv = (label: string) => `${label}\t5 Hour Remaining\t80\t2026-12-12T05:00:00Z\n`;
+    for (let i = 0; i < 20; i++) {
+      now += 10;
+      await fetchAgyQuotaStructured({
+        authMethod: "gemini-api-key",
+        apiKey: `key-${i}`,
+        agyVersion: "1.5.0",
+        nowMs: () => now,
+        usageRunner: async () => tsv(`G${i}`),
+      });
+    }
+    const oldest = await getLastSeenAgyQuotaAsync({ authMethod: "gemini-api-key", apiKey: "key-0", nowMs: now, maxAgeMs: 60_000 });
+    const newest = await getLastSeenAgyQuotaAsync({ authMethod: "gemini-api-key", apiKey: "key-19", nowMs: now, maxAgeMs: 60_000 });
+    expect(oldest).toBeUndefined();
+    expect(newest?.snapshot.buckets[0]?.group).toBe("G19");
+
+    let refetchedOldest = false;
+    await fetchAgyQuotaStructured({
+      authMethod: "gemini-api-key",
+      apiKey: "key-0",
+      agyVersion: "1.5.0",
+      nowMs: () => now,
+      usageRunner: async () => { refetchedOldest = true; return tsv("G0-fresh"); },
+    });
+    expect(refetchedOldest).toBe(true);
+
+    for (let i = 0; i < 20; i++) {
+      await expect(fetchAgyQuotaStructured({
+        authMethod: "gemini-api-key",
+        apiKey: `fail-${i}`,
+        agyVersion: "1.5.0",
+        nowMs: () => now,
+        usageRunner: async () => { throw new Error(`err-${i}`); },
+      })).rejects.toThrow(`err-${i}`);
+    }
+    await expect(fetchAgyQuotaStructured({
+      authMethod: "gemini-api-key",
+      apiKey: "fail-0",
+      agyVersion: "1.5.0",
+      nowMs: () => now,
+      usageRunner: async () => { throw new Error("err-0-fresh"); },
+    })).rejects.toThrow("err-0-fresh");
+
+    const explicit = await getLastSeenAgyQuotaAsync({
+      binary: "missing-binary-for-test",
+      authMethod: "gemini-api-key",
+      apiKey: "key-19",
+      nowMs: now,
+      maxAgeMs: 60_000,
+    });
+    expect(explicit).toBeUndefined();
+
+    const syncSpy = spyOn(fs, "statSync");
+    try {
+      const hit = await getLastSeenAgyQuotaAsync({ authMethod: "gemini-api-key", apiKey: "key-19", nowMs: now, maxAgeMs: 60_000 });
+      expect(hit?.snapshot.buckets[0]?.group).toBe("G19");
+      expect(syncSpy).not.toHaveBeenCalled();
+    } finally {
+      syncSpy.mockRestore();
+      clearAgyQuotaCache();
+    }
   });
 });

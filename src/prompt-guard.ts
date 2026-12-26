@@ -733,28 +733,11 @@ function collectEligiblePromptMessages(prompt: readonly any[], end?: number, max
   return out;
 }
 
-function collectPrefixMessageHashes(prompt: readonly any[], groups: readonly HistoryGroup[], prefixCount: number): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < prefixCount; i++) {
-    const g = groups[i];
-    if (g.end - g.start === 1) {
-      out.push(g.hash);
-      continue;
-    }
-    for (let j = g.start; j < g.end; j++) {
-      const msg = prompt[j];
-      if (isSkippedHistoryMsg(msg)) continue;
-      const parts = visibleMessageParts(msg);
-      if (parts.length > 0) out.push(groupHash(msg.role, [parts]));
-    }
-  }
-  return out;
-}
-
-function collectEligibleFromGroups(prompt: readonly any[], groups: readonly HistoryGroup[], maxCount: number): Array<{ index: number; hash: string }> {
+function collectEligibleFromGroups(prompt: readonly any[], groups: readonly HistoryGroup[], maxCount: number, groupLimit = groups.length): Array<{ index: number; hash: string }> {
   const out: Array<{ index: number; hash: string }> = [];
   if (maxCount <= 0) return out;
-  for (let i = 0; i < groups.length && out.length < maxCount; i++) {
+  const limit = Math.min(groupLimit, groups.length);
+  for (let i = 0; i < limit && out.length < maxCount; i++) {
     const g = groups[i];
     if (g.end - g.start === 1) {
       out.push({ index: g.start, hash: g.hash });
@@ -783,7 +766,7 @@ export function buildHistoryCheckpointWindow(prompt: readonly any[], options?: {
   const groups = options?.groups ?? fingerprintPromptGroups(prompt, options?.savedPrefix ?? []), checkpoints = groups.map(({ hash, role }) => ({ hash, role }));
   const maxEntries = Math.max(1, Math.trunc(options?.maxEntries ?? HISTORY_CHECKPOINT_MAX_PERSISTED));
   if (checkpoints.length <= maxEntries) return { checkpoints, prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
-  const prefixCount = checkpoints.length - maxEntries, prefixHashes = collectPrefixMessageHashes(prompt, groups, prefixCount);
+  const prefixCount = checkpoints.length - maxEntries, prefixHashes = collectEligibleFromGroups(prompt, groups, Infinity, prefixCount).map((e) => e.hash);
   return { checkpoints: checkpoints.slice(prefixCount), prefixCount, prefixDigest: sha256Hex({ messages: prefixHashes }), prefixMessages: prefixHashes.length };
 }
 
@@ -876,21 +859,21 @@ interface SafeSyncBoundary { readonly start: number; readonly matchedGroups: num
 export function findSafeSyncBoundary(prompt: readonly any[], saved: readonly HistoryCheckpoint[], options?: { readonly includeFinalUserGroup?: boolean; readonly groups?: readonly HistoryGroup[] }): SafeSyncBoundary | undefined {
   if (!Array.isArray(saved) || saved.length === 0) return undefined;
   const groups = options?.groups ?? fingerprintPromptGroups(prompt, saved), pending = new Set<string>();
-  let found: SafeSyncBoundary | undefined;
+  let bestMatch = 0, bestStart = 0;
   for (let i = 0; i < groups.length; i++) {
     const g = groups[i], cp = saved[i];
     if (options?.includeFinalUserGroup !== true && i === groups.length - 1 && g.role === "user") break;
     if (!cp || cp.hash !== g.hash || cp.role !== g.role) break;
-    applyToolCallBalance(pending, prompt.slice(g.start, g.end));
-    if (pending.size === 0) found = { start: g.end, matchedGroups: i + 1, history: saved.slice(0, i + 1) };
+    applyToolCallBalance(pending, prompt, g.start, g.end);
+    if (pending.size === 0) { bestMatch = i + 1; bestStart = g.end; }
   }
-  return found;
+  return bestMatch > 0 ? { start: bestStart, matchedGroups: bestMatch, history: saved.slice(0, bestMatch) } : undefined;
 }
 
 export function capHistoryWindowAtToolBoundary(prompt: readonly any[], window: PersistedHistoryWindow, options?: { readonly savedPrefix?: readonly HistoryCheckpoint[]; readonly groups?: readonly HistoryGroup[] }): PersistedHistoryWindow {
   const savedPrefix = options?.savedPrefix ?? [], groups = options?.groups ?? fingerprintPromptGroups(prompt, savedPrefix);
   if (groups.length === 0) return window;
-  const safe = findSafeSyncBoundary(prompt, groups.map(({ hash, role }) => ({ hash, role })), { includeFinalUserGroup: true, groups });
+  const safe = findSafeSyncBoundary(prompt, groups, { includeFinalUserGroup: true, groups });
   if (!safe || safe.matchedGroups >= groups.length) return window;
   if (safe.matchedGroups === 0) return { checkpoints: [], prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
   return buildHistoryCheckpointWindow(prompt.slice(0, safe.start), { savedPrefix, groups: groups.slice(0, safe.matchedGroups) });
@@ -917,13 +900,13 @@ function summarizeToolResultValue(result: any, maxLen = 6000): string {
 
 function fitTailEntries(entries: readonly string[], start: number, budget: number) {
   const tail: string[] = [];
-  let len = 0, first = entries.length;
+  let len = 0, first = entries.length, truncatedLast = false;
   for (let i = entries.length - 1; i >= start; i--) {
     const add = (tail.length > 0 ? 1 : 0) + entries[i].length;
     if (len + add <= budget) { tail.unshift(entries[i]); len += add; first = i; }
-    else { if (tail.length === 0) { tail.unshift(truncateHandoff(entries[i], budget)); first = i; } break; }
+    else { if (tail.length === 0) { tail.unshift(truncateHandoff(entries[i], budget)); first = i; truncatedLast = true; } break; }
   }
-  return { tail, omitted: first > start };
+  return { tail, omitted: first > start, truncatedLast };
 }
 
 /** Formats prior user and assistant text turns into a capped plain-text ACP handoff block. */
@@ -965,16 +948,6 @@ export function buildPlainTextHandoffBlock(messages: readonly any[], options: { 
     }
     return undefined;
   };
-  const fitSuffixEntries = (texts: readonly string[], tailBudget: number) => {
-    const tail: string[] = [];
-    let len = 0, truncatedLast = false;
-    for (let i = texts.length - 1; i >= 0; i--) {
-      const add = (tail.length > 0 ? 1 : 0) + texts[i].length;
-      if (len + add <= tailBudget) { tail.unshift(texts[i]); len += add; }
-      else { if (tail.length === 0) { tail.unshift(truncateHandoff(texts[i], tailBudget)); truncatedLast = true; } break; }
-    }
-    return { tail, truncatedLast };
-  };
 
   const suffix: Array<{ index: number; text: string }> = [];
   let suffixLength = 0, stoppedEarly = false;
@@ -998,11 +971,11 @@ export function buildPlainTextHandoffBlock(messages: readonly any[], options: { 
       if (first && first.index === suffix[0].index) body = truncateHandoff(suffix[0].text, budget);
       else {
         const tb = budget - (marker.length + 1);
-        body = tb <= 20 ? truncateHandoff(lastText, budget) : [marker, ...fitSuffixEntries(suffix.map((entry) => entry.text), tb).tail].join("\n");
+        body = tb <= 20 ? truncateHandoff(lastText, budget) : [marker, ...fitTailEntries(suffix.map((entry) => entry.text), 0, tb).tail].join("\n");
       }
     } else {
       const tb = budget - (marker.length + 1);
-      body = tb <= 20 ? truncateHandoff(lastText, budget) : [marker, ...fitSuffixEntries(suffix.map((entry) => entry.text), tb).tail].join("\n");
+      body = tb <= 20 ? truncateHandoff(lastText, budget) : [marker, ...fitTailEntries(suffix.map((entry) => entry.text), 0, tb).tail].join("\n");
     }
   } else {
     const first = findFirstNonEmpty();
@@ -1020,7 +993,7 @@ export function buildPlainTextHandoffBlock(messages: readonly any[], options: { 
         body = (omitted ? [head, marker, ...tail] : [head, ...tail]).join("\n");
       } else {
         const texts = suffix.map((entry) => entry.text);
-        const { tail, truncatedLast } = fitSuffixEntries(texts, tb);
+        const { tail, truncatedLast } = fitTailEntries(texts, 0, tb);
         let omitted = true;
         if (truncatedLast && texts.length === 1) {
           omitted = false;

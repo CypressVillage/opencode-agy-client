@@ -193,8 +193,9 @@ export class AcpProcess {
   private _agentCapabilities?: Record<string, any>;
 
   constructor(private options: AcpProcessOptions) {
-    const baseEnv = options.env ?? process.env;
-    this.binary = options.command ?? options.binaryPath ?? resolveAgyBinary(baseEnv);
+    const envOverrides = options.env;
+    const resolveEnv = envOverrides && (envOverrides.AGY_BIN !== undefined || envOverrides.PATH !== undefined || envOverrides.Path !== undefined) ? envOverrides : process.env;
+    this.binary = options.command ?? options.binaryPath ?? resolveAgyBinary(resolveEnv);
     this.stderrSecrets = collectProcessSecrets(options);
     this.stdoutParser = createNdjsonLineParser((line) => this.handleLine(line), {
       maxBytes: MAX_STDOUT_BUFFER_BYTES,
@@ -206,7 +207,7 @@ export class AcpProcess {
     this.proc = spawn(this.binary, options.args ? [...options.args] : [...DEFAULT_ACP_ARGS], {
       cwd: typeof options.spawnCwd === "string" && options.spawnCwd.trim() ? options.spawnCwd : os.tmpdir(),
       stdio: ["pipe", "pipe", "pipe"],
-      env: buildAgySpawnEnv(baseEnv, process.platform, options.authMethod, options.apiKey),
+      env: buildAgySpawnEnv(process.env, process.platform, options.authMethod, options.apiKey, envOverrides),
       shell: false,
       windowsHide: true,
       detached: process.platform !== "win32",

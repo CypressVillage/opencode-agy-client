@@ -77,12 +77,22 @@ async function findExecutableInPathAsync(candidates: readonly string[], env: Nod
 }
 
 const MAX_BINARY_CACHE_ENTRIES = 16;
+const MAX_QUOTA_CACHE_ENTRIES = 16;
 const AGY_BINARY_CACHE_TTL_MS = 30_000;
 const AGY_BINARY_NEGATIVE_CACHE_TTL_MS = 5_000;
 const agyBinaryCache = new Map<string, { readonly path: string; checkedAt: number }>();
 const agyBinaryNegativeCache = new Map<string, number>();
 const agyBinaryInFlight = new Map<string, Promise<AgyBinaryDiagnostic>>();
 let agyBinaryCacheGeneration = 0;
+
+function setBoundedCacheEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 /** Drops cached `agy` resolutions pointing at `binaryPath`, after a spawn ENOENT for that path. */
 function invalidateAgyBinaryCacheForPath(binaryPath: string): void {
@@ -107,20 +117,56 @@ export function clearAgyBinaryCache(): void {
 
 function cacheResolvedAgyBinary(key: string, resolvedPath: string): void {
   agyBinaryNegativeCache.delete(key);
-  if (!agyBinaryCache.has(key) && agyBinaryCache.size >= MAX_BINARY_CACHE_ENTRIES) {
-    const oldest = agyBinaryCache.keys().next().value;
-    if (oldest !== undefined) agyBinaryCache.delete(oldest);
-  }
-  agyBinaryCache.set(key, { path: resolvedPath, checkedAt: Date.now() });
+  setBoundedCacheEntry(agyBinaryCache, key, { path: resolvedPath, checkedAt: Date.now() }, MAX_BINARY_CACHE_ENTRIES);
 }
 
 function cacheMissingAgyBinary(key: string): void {
-  if (!agyBinaryNegativeCache.has(key) && agyBinaryNegativeCache.size >= MAX_BINARY_CACHE_ENTRIES) {
-    const oldest = agyBinaryNegativeCache.keys().next().value;
-    if (oldest !== undefined) agyBinaryNegativeCache.delete(oldest);
-  }
-  agyBinaryNegativeCache.set(key, Date.now());
+  setBoundedCacheEntry(agyBinaryNegativeCache, key, Date.now(), MAX_BINARY_CACHE_ENTRIES);
 }
+
+function parseAgyBinOverride(env: NodeJS.ProcessEnv): string | undefined {
+  const rawOverride = typeof env.AGY_BIN === "string" ? env.AGY_BIN.trim() : "";
+  if (!rawOverride) return undefined;
+  return rawOverride.length >= 2 && (rawOverride[0] === '"' || rawOverride[0] === "'") && rawOverride[0] === rawOverride[rawOverride.length - 1]
+    ? rawOverride.slice(1, -1)
+    : rawOverride;
+}
+
+function fallbackAgyCandidates(env: NodeJS.ProcessEnv, isWin: boolean): string[] {
+  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const homebrewPrefix = typeof env.HOMEBREW_PREFIX === "string" ? env.HOMEBREW_PREFIX.trim() : "";
+  return isWin
+    ? [
+        ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"), path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")] : []),
+        ...(home ? [path.join(home, ".local", "bin", "agy.exe")] : []),
+      ]
+    : [...new Set([
+        ...(home ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")] : []),
+        ...(homebrewPrefix ? [path.join(homebrewPrefix, "bin", "agy")] : []),
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+        "/home/linuxbrew/.linuxbrew/bin/agy",
+        "/usr/bin/agy",
+      ])];
+}
+
+function checkFreshBinaryCache(cacheKey: string): AgyBinaryDiagnostic | undefined {
+  const cached = agyBinaryCache.get(cacheKey);
+  if (cached !== undefined && Date.now() - cached.checkedAt < AGY_BINARY_CACHE_TTL_MS) return { path: cached.path, error: null };
+  const negativeCheckedAt = agyBinaryNegativeCache.get(cacheKey);
+  if (negativeCheckedAt !== undefined && Date.now() - negativeCheckedAt < AGY_BINARY_NEGATIVE_CACHE_TTL_MS) return { path: null, error: null };
+  return undefined;
+}
+
+const invalidOverrideDiagnostic = (override: string): AgyBinaryDiagnostic => ({
+  path: null,
+  error: `AGY_BIN is not an executable file: ${override}. Set AGY_BIN to the agy program path or remove it.`,
+});
+const shimDiagnostic = (shimPath: string): AgyBinaryDiagnostic => ({
+  path: null,
+  error: `Found an agy shim at ${shimPath}, but Antigravity requires the native agy.exe file. Add agy.exe to PATH or set AGY_BIN to it.`,
+});
+const binaryErrorDiagnostic = (err: unknown): AgyBinaryDiagnostic => ({ path: null, error: err instanceof Error ? err.message : String(err) });
 
 function windowsPathDirs(env: NodeJS.ProcessEnv): string[] {
   const dirs: string[] = [];
@@ -200,77 +246,40 @@ async function searchWindowsPathForAgyAsync(env: NodeJS.ProcessEnv) {
 /** Resolves the `agy` binary without throwing for AGY_BIN or Windows shim problems, for status display. */
 export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): AgyBinaryDiagnostic {
   try {
-    const isWin = platform === "win32";
-    const cacheKey = binaryCacheKey(env, platform);
+    const isWin = platform === "win32", cacheKey = binaryCacheKey(env, platform);
+    const fresh = checkFreshBinaryCache(cacheKey);
+    if (fresh) return fresh;
     const cached = agyBinaryCache.get(cacheKey);
     if (cached !== undefined) {
-      if (Date.now() - cached.checkedAt < AGY_BINARY_CACHE_TTL_MS) return { path: cached.path, error: null };
-      if (isExecutableFile(cached.path, isWin)) {
-        cached.checkedAt = Date.now();
-        return { path: cached.path, error: null };
-      }
+      if (isExecutableFile(cached.path, isWin)) { cached.checkedAt = Date.now(); return { path: cached.path, error: null }; }
       agyBinaryCache.delete(cacheKey);
     }
-    const negativeCheckedAt = agyBinaryNegativeCache.get(cacheKey);
-    if (negativeCheckedAt !== undefined) {
-      if (Date.now() - negativeCheckedAt < AGY_BINARY_NEGATIVE_CACHE_TTL_MS) return { path: null, error: null };
-      agyBinaryNegativeCache.delete(cacheKey);
-    }
+    agyBinaryNegativeCache.delete(cacheKey);
 
-    const rawOverride = typeof env.AGY_BIN === "string" ? env.AGY_BIN.trim() : "";
-    if (rawOverride) {
-      const override = rawOverride.length >= 2 && (rawOverride[0] === '"' || rawOverride[0] === "'") && rawOverride[0] === rawOverride[rawOverride.length - 1]
-        ? rawOverride.slice(1, -1)
-        : rawOverride;
-      if (override && isExecutableFile(override, isWin)) {
-        cacheResolvedAgyBinary(cacheKey, override);
-        return { path: override, error: null };
-      }
-      return { path: null, error: `AGY_BIN is not an executable file: ${override}. Set AGY_BIN to the agy program path or remove it.` };
+    const override = parseAgyBinOverride(env);
+    if (override !== undefined) {
+      if (override && isExecutableFile(override, isWin)) { cacheResolvedAgyBinary(cacheKey, override); return { path: override, error: null }; }
+      return invalidOverrideDiagnostic(override);
     }
 
     let shimPath: string | undefined;
     if (isWin) {
       const found = searchWindowsPathForAgy(env);
       const native = found.exe ?? found.other ?? found.extensionless;
-      if (native) {
-        cacheResolvedAgyBinary(cacheKey, native);
-        return { path: native, error: null };
-      }
+      if (native) { cacheResolvedAgyBinary(cacheKey, native); return { path: native, error: null }; }
       shimPath = found.shim;
     } else {
       const inPath = findExecutableInPath(["agy"], env, isWin);
-      if (inPath) {
-        cacheResolvedAgyBinary(cacheKey, inPath);
-        return { path: inPath, error: null };
-      }
+      if (inPath) { cacheResolvedAgyBinary(cacheKey, inPath); return { path: inPath, error: null }; }
     }
 
-    const home = env.HOME || env.USERPROFILE || os.homedir();
-    const homebrewPrefix = typeof env.HOMEBREW_PREFIX === "string" ? env.HOMEBREW_PREFIX.trim() : "";
-    const fallbacks = isWin
-      ? [
-          ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"), path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")] : []),
-          ...(home ? [path.join(home, ".local", "bin", "agy.exe")] : []),
-        ]
-      : [...new Set([
-          ...(home ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")] : []),
-          ...(homebrewPrefix ? [path.join(homebrewPrefix, "bin", "agy")] : []),
-          "/opt/homebrew/bin/agy",
-          "/usr/local/bin/agy",
-          "/home/linuxbrew/.linuxbrew/bin/agy",
-          "/usr/bin/agy",
-        ])];
-    const fallback = fallbacks.find((c) => isExecutableFile(c, isWin));
-    if (fallback) {
-      cacheResolvedAgyBinary(cacheKey, fallback);
-      return { path: fallback, error: null };
-    }
-    if (shimPath) return { path: null, error: `Found an agy shim at ${shimPath}, but Antigravity requires the native agy.exe file. Add agy.exe to PATH or set AGY_BIN to it.` };
+    const fallback = fallbackAgyCandidates(env, isWin).find((c) => isExecutableFile(c, isWin));
+    if (fallback) { cacheResolvedAgyBinary(cacheKey, fallback); return { path: fallback, error: null }; }
+    if (shimPath) return shimDiagnostic(shimPath);
     cacheMissingAgyBinary(cacheKey);
     return { path: null, error: null };
   } catch (err) {
-    return { path: null, error: err instanceof Error ? err.message : String(err) };
+    return binaryErrorDiagnostic(err);
   }
 }
 
@@ -284,14 +293,8 @@ export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env, platform:
 /** Resolves the `agy` binary without blocking the event loop, sharing caches with the sync resolver. */
 export function resolveAgyBinaryDiagnosticAsync(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Promise<AgyBinaryDiagnostic> {
   const cacheKey = binaryCacheKey(env, platform);
-  const cached = agyBinaryCache.get(cacheKey);
-  if (cached !== undefined && Date.now() - cached.checkedAt < AGY_BINARY_CACHE_TTL_MS) {
-    return Promise.resolve({ path: cached.path, error: null });
-  }
-  const negativeCheckedAt = agyBinaryNegativeCache.get(cacheKey);
-  if (negativeCheckedAt !== undefined && Date.now() - negativeCheckedAt < AGY_BINARY_NEGATIVE_CACHE_TTL_MS) {
-    return Promise.resolve({ path: null, error: null });
-  }
+  const fresh = checkFreshBinaryCache(cacheKey);
+  if (fresh) return Promise.resolve(fresh);
   const inFlight = agyBinaryInFlight.get(cacheKey);
   if (inFlight) return inFlight;
 
@@ -303,10 +306,7 @@ export function resolveAgyBinaryDiagnosticAsync(env: NodeJS.ProcessEnv = process
       const stale = agyBinaryCache.get(cacheKey);
       if (stale !== undefined) {
         if (Date.now() - stale.checkedAt < AGY_BINARY_CACHE_TTL_MS) return { path: stale.path, error: null };
-        if (await isExecutableFileAsync(stale.path, isWin)) {
-          if (isCurrent()) stale.checkedAt = Date.now();
-          return { path: stale.path, error: null };
-        }
+        if (await isExecutableFileAsync(stale.path, isWin)) { if (isCurrent()) stale.checkedAt = Date.now(); return { path: stale.path, error: null }; }
         if (isCurrent()) agyBinaryCache.delete(cacheKey);
       }
       const negative = agyBinaryNegativeCache.get(cacheKey);
@@ -315,64 +315,36 @@ export function resolveAgyBinaryDiagnosticAsync(env: NodeJS.ProcessEnv = process
         if (isCurrent()) agyBinaryNegativeCache.delete(cacheKey);
       }
 
-      const rawOverride = typeof env.AGY_BIN === "string" ? env.AGY_BIN.trim() : "";
-      if (rawOverride) {
-        const override = rawOverride.length >= 2 && (rawOverride[0] === '"' || rawOverride[0] === "'") && rawOverride[0] === rawOverride[rawOverride.length - 1]
-          ? rawOverride.slice(1, -1)
-          : rawOverride;
-        if (override && (await isExecutableFileAsync(override, isWin))) {
-          if (isCurrent()) cacheResolvedAgyBinary(cacheKey, override);
-          return { path: override, error: null };
-        }
-        return { path: null, error: `AGY_BIN is not an executable file: ${override}. Set AGY_BIN to the agy program path or remove it.` };
+      const override = parseAgyBinOverride(env);
+      if (override !== undefined) {
+        if (override && (await isExecutableFileAsync(override, isWin))) { if (isCurrent()) cacheResolvedAgyBinary(cacheKey, override); return { path: override, error: null }; }
+        return invalidOverrideDiagnostic(override);
       }
 
       let shimPath: string | undefined;
       if (isWin) {
         const found = await searchWindowsPathForAgyAsync(env);
         const native = found.exe ?? found.other ?? found.extensionless;
-        if (native) {
-          if (isCurrent()) cacheResolvedAgyBinary(cacheKey, native);
-          return { path: native, error: null };
-        }
+        if (native) { if (isCurrent()) cacheResolvedAgyBinary(cacheKey, native); return { path: native, error: null }; }
         shimPath = found.shim;
       } else {
         const inPath = await findExecutableInPathAsync(["agy"], env, isWin);
-        if (inPath) {
-          if (isCurrent()) cacheResolvedAgyBinary(cacheKey, inPath);
-          return { path: inPath, error: null };
-        }
+        if (inPath) { if (isCurrent()) cacheResolvedAgyBinary(cacheKey, inPath); return { path: inPath, error: null }; }
       }
 
-      const home = env.HOME || env.USERPROFILE || os.homedir();
-      const homebrewPrefix = typeof env.HOMEBREW_PREFIX === "string" ? env.HOMEBREW_PREFIX.trim() : "";
-      const fallbacks = isWin
-        ? [
-            ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"), path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")] : []),
-            ...(home ? [path.join(home, ".local", "bin", "agy.exe")] : []),
-          ]
-        : [...new Set([
-            ...(home ? [path.join(home, ".local", "bin", "agy"), path.join(home, "bin", "agy")] : []),
-            ...(homebrewPrefix ? [path.join(homebrewPrefix, "bin", "agy")] : []),
-            "/opt/homebrew/bin/agy",
-            "/usr/local/bin/agy",
-            "/home/linuxbrew/.linuxbrew/bin/agy",
-            "/usr/bin/agy",
-          ])];
+      const fallbacks = fallbackAgyCandidates(env, isWin);
       if (fallbacks.length > 0) {
-        const matches = await Promise.all(fallbacks.map((candidate) => isExecutableFileAsync(candidate, isWin)));
-        const index = matches.indexOf(true);
+        const index = (await Promise.all(fallbacks.map((candidate) => isExecutableFileAsync(candidate, isWin)))).indexOf(true);
         if (index !== -1) {
-          const candidate = fallbacks[index];
-          if (isCurrent()) cacheResolvedAgyBinary(cacheKey, candidate);
-          return { path: candidate, error: null };
+          if (isCurrent()) cacheResolvedAgyBinary(cacheKey, fallbacks[index]);
+          return { path: fallbacks[index], error: null };
         }
       }
-      if (shimPath) return { path: null, error: `Found an agy shim at ${shimPath}, but Antigravity requires the native agy.exe file. Add agy.exe to PATH or set AGY_BIN to it.` };
+      if (shimPath) return shimDiagnostic(shimPath);
       if (isCurrent()) cacheMissingAgyBinary(cacheKey);
       return { path: null, error: null };
     } catch (err) {
-      return { path: null, error: err instanceof Error ? err.message : String(err) };
+      return binaryErrorDiagnostic(err);
     }
   })();
   agyBinaryInFlight.set(cacheKey, promise);
@@ -426,8 +398,9 @@ export function buildAgySpawnEnv(
   platform: NodeJS.Platform = process.platform,
   configuredMethod?: string,
   apiKey?: string,
+  overrides?: NodeJS.ProcessEnv,
 ): Record<string, string | undefined> {
-  const isWin = platform === "win32", env: Record<string, string | undefined> = { ...source };
+  const isWin = platform === "win32", env: Record<string, string | undefined> = overrides ? { ...source, ...overrides } : { ...source };
   const method = resolveExplicitAcpAuthMethod(source, configuredMethod, platform);
   const doomed = new Set(["OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"]);
   if (method !== "gemini-api-key") {
@@ -698,17 +671,30 @@ export function shouldFallbackToPlainAgyUsage(error: unknown): boolean {
 const quotaKeyFp = (apiKey?: string, fp?: string) =>
   typeof fp === "string" && fp.trim() ? fp.trim() : typeof apiKey === "string" && apiKey.trim() ? createHash("sha256").update(apiKey.trim()).digest("hex").slice(0, 16) : "";
 
-export function getLastSeenAgyQuota(options?: {
-  readonly authMethod?: string; readonly apiKey?: string; readonly apiKeyFingerprint?: string; readonly maxAgeMs?: number; readonly nowMs?: number;
-}) {
-  let binary: string;
-  try { binary = resolveAgyBinary(process.env); } catch { return undefined; }
+export interface LastSeenAgyQuotaOptions {
+  readonly authMethod?: string; readonly apiKey?: string; readonly apiKeyFingerprint?: string;
+  readonly maxAgeMs?: number; readonly nowMs?: number; readonly binary?: string; readonly env?: NodeJS.ProcessEnv;
+}
+
+function lookupLastSeenAgyQuota(binary: string, options?: LastSeenAgyQuotaOptions) {
   const key = `${binary}\0${options?.authMethod ?? ""}\0${quotaKeyFp(options?.apiKey, options?.apiKeyFingerprint)}`;
   const entry = agyQuotaLastSeen.get(key);
   if (!entry) return undefined;
   const ageMs = Math.max(0, (options?.nowMs ?? Date.now()) - entry.fetchedAtMs);
   if (ageMs > (options?.maxAgeMs ?? DEFAULT_LAST_SEEN_MAX_AGE_MS)) { agyQuotaLastSeen.delete(key); return undefined; }
   return { snapshot: entry.snapshot, fetchedAtMs: entry.fetchedAtMs, ageMs };
+}
+
+export function getLastSeenAgyQuota(options?: LastSeenAgyQuotaOptions) {
+  let binary = options?.binary;
+  if (!binary) { try { binary = resolveAgyBinary(options?.env ?? process.env); } catch { return undefined; } }
+  return lookupLastSeenAgyQuota(binary, options);
+}
+
+export async function getLastSeenAgyQuotaAsync(options?: LastSeenAgyQuotaOptions) {
+  let binary = options?.binary;
+  if (!binary) { try { binary = await resolveAgyBinaryAsync(options?.env ?? process.env); } catch { return undefined; } }
+  return lookupLastSeenAgyQuota(binary, options);
 }
 
 /** Fetches `agy usage` as a structured snapshot, with a short-lived in-process cache and request coalescing. */
@@ -769,12 +755,12 @@ export async function fetchAgyQuotaStructured(options?: {
           const now = nowMs();
           if (parsedJson) text = formatParsedAgyUsage(parsedJson, now);
           const snapshot: AgyQuotaSnapshot = { buckets, ...(text !== undefined ? { text } : {}), fetchedAtMs: now };
-          agyQuotaLastSeen.set(lastSeenKey, { fetchedAtMs: now, snapshot });
+          setBoundedCacheEntry(agyQuotaLastSeen, lastSeenKey, { fetchedAtMs: now, snapshot }, MAX_QUOTA_CACHE_ENTRIES);
           agyQuotaFailureCache.delete(cacheKey);
-          if (cacheTtlMs > 0) agyQuotaCache.set(cacheKey, { expiresAtMs: now + cacheTtlMs, snapshot });
+          if (cacheTtlMs > 0) setBoundedCacheEntry(agyQuotaCache, cacheKey, { expiresAtMs: now + cacheTtlMs, snapshot }, MAX_QUOTA_CACHE_ENTRIES);
           return snapshot;
         } catch (err) {
-          if (!controller.signal.aborted && !isAbortError(err) && !(err instanceof AgyNotFoundError) && failureTtlMs > 0) agyQuotaFailureCache.set(cacheKey, { expiresAtMs: nowMs() + failureTtlMs, message: err instanceof Error ? err.message : String(err) });
+          if (!controller.signal.aborted && !isAbortError(err) && !(err instanceof AgyNotFoundError) && failureTtlMs > 0) setBoundedCacheEntry(agyQuotaFailureCache, cacheKey, { expiresAtMs: nowMs() + failureTtlMs, message: err instanceof Error ? err.message : String(err) }, MAX_QUOTA_CACHE_ENTRIES);
           throw err;
         }
       })(),

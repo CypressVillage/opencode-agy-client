@@ -9914,4 +9914,147 @@ describe("core perf regressions", () => {
       }
     });
   });
+
+  test("computeSessionInstructions reuses cached hashes and object when baseText and bridgeText match", async () => {
+    await withTempDir("agy-perf-ins-cache-", async (directory) => {
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_ins_cache" } },
+          storage: createStorage(),
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async () => undefined, context: async () => [] },
+        } as any,
+        directory,
+        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
+      );
+      try {
+        const s = (bridge as any).getOrCreateSession("ses_ins_cache");
+        const first = await (bridge as any).computeSessionInstructions(s, { instructions: "Rule A\n\nRule B" });
+        const second = await (bridge as any).computeSessionInstructions(s, { instructions: "Rule A\n\nRule B" });
+        expect(second).toBe(first);
+        expect(second.hash).toBe(first.hash);
+        expect(second.baseHash).toBe(first.baseHash);
+        expect(second.baseChunkHashes).toEqual(first.baseChunkHashes);
+
+        const third = await (bridge as any).computeSessionInstructions(s, { instructions: "Rule A\n\nRule C" });
+        expect(third).not.toBe(first);
+        expect(third.hash).not.toBe(first.hash);
+        expect(third.baseHash).not.toBe(first.baseHash);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("reaperTimer starts lazily when a session is active and clears when idle or disposed", async () => {
+    await withTempDir("agy-perf-lazy-reaper-", async (directory) => {
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_lazy_reaper" } },
+          storage: createStorage(),
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async () => undefined, context: async () => [] },
+        } as any,
+        directory,
+        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
+      );
+      try {
+        expect((bridge as any).reaperTimer).toBeUndefined();
+        (bridge as any).getOrCreateSession("ses_lazy_1");
+        expect((bridge as any).reaperTimer).toBeDefined();
+        await bridge.deleteSession("ses_lazy_1");
+        expect((bridge as any).reaperTimer).toBeUndefined();
+
+        (bridge as any).getOrCreateSession("ses_lazy_2");
+        expect((bridge as any).reaperTimer).toBeDefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+      expect((bridge as any).reaperTimer).toBeUndefined();
+    });
+  });
+
+  test("non-terminal diff chunks stay raw when terminal supplies rawOutput and format on fallback", async () => {
+    await withTempDir("agy-perf-lazy-diff-", async (directory) => {
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_lazy_diff" } },
+          storage: createStorage(),
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async () => undefined, context: async () => [] },
+        } as any,
+        directory,
+        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
+      );
+      try {
+        const s = (bridge as any).getOrCreateSession("ses_diff_1");
+        const events: any[] = [];
+        const makeTurn = () => ({
+          modelID: "gemini-4-hydrogen-low",
+          partSeq: 0,
+          activeNativeTools: new Map(),
+          codeModeExecutions: new Map(),
+          emittedStepCallIds: new Set(),
+          pendingStepCallIds: new Set(),
+          resolvedQuestionsByCallId: new Map(),
+          resolvedQuestionQueue: [],
+          controller: { enqueue: (ev: any) => events.push(ev) },
+        });
+        const turn1 = makeTurn();
+        s.activeTurn = turn1;
+        (bridge as any).handleAcpUpdate(s, { sessionUpdate: "tool_call", toolCallId: "tc_1", name: "edit", kind: "edit", status: "pending", rawInput: { path: "a.ts" } });
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_1",
+          status: "in_progress",
+          content: [{ type: "diff", path: "a.ts", oldText: "old", newText: "new" }],
+        });
+        const state1 = turn1.activeNativeTools.get("tc_1");
+        expect(state1.chunks).toEqual([]);
+        expect(state1.rawNonTerminalContents?.length).toBe(1);
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_1",
+          status: "completed",
+          rawOutput: "done",
+        });
+        const res1 = events.find((e) => e.type === "tool-result" && e.toolCallId === "tc_1");
+        expect(res1?.result).toEqual({ type: "text", value: "done" });
+        expect(state1.rawNonTerminalContents).toBeUndefined();
+
+        events.length = 0;
+        const turn2 = makeTurn();
+        s.activeTurn = turn2;
+        (bridge as any).handleAcpUpdate(s, { sessionUpdate: "tool_call", toolCallId: "tc_2", name: "edit", kind: "edit", status: "pending", rawInput: { path: "b.ts" } });
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_2",
+          status: "in_progress",
+          content: [{ type: "text", text: "preparing" }],
+        });
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_2",
+          status: "in_progress",
+          content: [{ type: "diff", path: "b.ts", oldText: "oldLine", newText: "newLine" }],
+        });
+        (bridge as any).handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_2",
+          status: "completed",
+        });
+        const res2 = events.find((e) => e.type === "tool-result" && e.toolCallId === "tc_2");
+        const text2 = String(res2?.result?.value ?? "");
+        expect(text2).toContain("preparing");
+        expect(text2).toContain("--- b.ts");
+        expect(text2).toContain("- oldLine");
+        expect(text2).toContain("+ newLine");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
 });

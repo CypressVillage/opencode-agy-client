@@ -241,66 +241,65 @@ function formatTruncationMarker(omitted: number): string {
   return `\n...[truncated ${omitted} chars by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]...\n`;
 }
 
-export function joinHeadTailWithCap(head: string, tail: string, extraOmitted = 0): string {
-  let omitted = Math.max(0, extraOmitted + head.length + tail.length - TOOL_OUTPUT_MAX_CHARS);
+function fitHeadTailWithMarker(
+  headLenTotal: number,
+  tailLenTotal: number,
+  extraOmitted: number,
+  headEndAt: (len: number) => number,
+  tailStartAt: (offset: number) => number,
+  sliceHead: (end: number) => string,
+  sliceTail: (start: number) => string,
+  singleSource: boolean,
+): string {
+  const computeOmitted = (he: number, ts: number) =>
+    singleSource ? Math.max(0, ts - he) : extraOmitted + (headLenTotal - he) + ts;
+  let omitted = Math.max(0, extraOmitted + headLenTotal + tailLenTotal - TOOL_OUTPUT_MAX_CHARS);
   let marker = formatTruncationMarker(omitted);
   for (let i = 0; i < 6; i++) {
     const budget = Math.max(0, TOOL_OUTPUT_MAX_CHARS - marker.length);
-    let headLen = Math.min(head.length, Math.floor(budget / 2));
-    const tailLen = Math.min(tail.length, budget - headLen);
-    if (headLen + tailLen < budget) headLen = Math.min(head.length, budget - tailLen);
-    const headEnd = safeHeadEnd(head, headLen);
-    const tailStart = safeTailStart(tail, tail.length - tailLen);
-    const nextOmitted = extraOmitted + (head.length - headEnd) + tailStart;
+    let headLen = Math.min(headLenTotal, Math.floor(budget / 2));
+    const tailLen = Math.min(tailLenTotal, budget - headLen);
+    if (!singleSource && headLen + tailLen < budget) headLen = Math.min(headLenTotal, budget - tailLen);
+    const headEnd = headEndAt(headLen);
+    const tailStart = tailStartAt(tailLenTotal - tailLen);
+    const nextOmitted = computeOmitted(headEnd, tailStart);
     const nextMarker = formatTruncationMarker(nextOmitted);
     if (
       nextOmitted === omitted &&
       nextMarker.length === marker.length &&
-      headEnd + nextMarker.length + (tail.length - tailStart) <= TOOL_OUTPUT_MAX_CHARS
+      headEnd + nextMarker.length + (tailLenTotal - tailStart) <= TOOL_OUTPUT_MAX_CHARS
     ) {
-      return `${head.slice(0, headEnd)}${nextMarker}${tail.slice(tailStart)}`;
+      return `${sliceHead(headEnd)}${nextMarker}${sliceTail(tailStart)}`;
     }
     omitted = nextOmitted;
     marker = nextMarker;
   }
   const budget = Math.max(0, TOOL_OUTPUT_MAX_CHARS - marker.length);
-  const headEnd = safeHeadEnd(head, Math.min(head.length, Math.floor(budget / 2)));
-  const tailStart = safeTailStart(tail, tail.length - Math.min(tail.length, budget - headEnd));
-  const finalMarker = formatTruncationMarker(extraOmitted + (head.length - headEnd) + tailStart);
-  const out = `${head.slice(0, headEnd)}${finalMarker}${tail.slice(tailStart)}`;
+  const headEnd = headEndAt(Math.min(headLenTotal, Math.floor(budget / 2)));
+  const tailStart = tailStartAt(tailLenTotal - Math.min(tailLenTotal, budget - headEnd));
+  const finalMarker = formatTruncationMarker(computeOmitted(headEnd, tailStart));
+  const out = `${sliceHead(headEnd)}${finalMarker}${sliceTail(tailStart)}`;
   if (out.length <= TOOL_OUTPUT_MAX_CHARS) return out;
-  const trimmedHeadEnd = safeHeadEnd(head, Math.max(0, headEnd - (out.length - TOOL_OUTPUT_MAX_CHARS)));
-  return `${head.slice(0, trimmedHeadEnd)}${formatTruncationMarker(extraOmitted + (head.length - trimmedHeadEnd) + tailStart)}${tail.slice(tailStart)}`.slice(0, TOOL_OUTPUT_MAX_CHARS);
+  const trimmedHeadEnd = headEndAt(Math.max(0, headEnd - (out.length - TOOL_OUTPUT_MAX_CHARS)));
+  const result = `${sliceHead(trimmedHeadEnd)}${formatTruncationMarker(computeOmitted(trimmedHeadEnd, tailStart))}${sliceTail(tailStart)}`;
+  return singleSource ? result : result.slice(0, TOOL_OUTPUT_MAX_CHARS);
+}
+
+export function joinHeadTailWithCap(head: string, tail: string, extraOmitted = 0): string {
+  return fitHeadTailWithMarker(
+    head.length, tail.length, extraOmitted,
+    (len) => safeHeadEnd(head, len), (off) => safeTailStart(tail, off),
+    (end) => head.slice(0, end), (start) => tail.slice(start), false,
+  );
 }
 
 export function truncateToolOutput(text: string): string {
   if (text.length <= TOOL_OUTPUT_MAX_CHARS) return text;
-  let omitted = text.length - TOOL_OUTPUT_MAX_CHARS;
-  let marker = formatTruncationMarker(omitted);
-  for (let i = 0; i < 6; i++) {
-    const budget = Math.max(0, TOOL_OUTPUT_MAX_CHARS - marker.length);
-    const headEnd = safeHeadEnd(text, Math.floor(budget / 2));
-    const tailStart = safeTailStart(text, text.length - (budget - headEnd));
-    const nextOmitted = Math.max(0, tailStart - headEnd);
-    const nextMarker = formatTruncationMarker(nextOmitted);
-    if (
-      nextOmitted === omitted &&
-      nextMarker.length === marker.length &&
-      headEnd + nextMarker.length + (text.length - tailStart) <= TOOL_OUTPUT_MAX_CHARS
-    ) {
-      return `${text.slice(0, headEnd)}${nextMarker}${text.slice(tailStart)}`;
-    }
-    omitted = nextOmitted;
-    marker = nextMarker;
-  }
-  const budget = Math.max(0, TOOL_OUTPUT_MAX_CHARS - marker.length);
-  const headEnd = safeHeadEnd(text, Math.floor(budget / 2));
-  const tailStart = safeTailStart(text, text.length - (budget - headEnd));
-  const finalMarker = formatTruncationMarker(Math.max(0, tailStart - headEnd));
-  const out = `${text.slice(0, headEnd)}${finalMarker}${text.slice(tailStart)}`;
-  if (out.length <= TOOL_OUTPUT_MAX_CHARS) return out;
-  const trimmedHeadEnd = safeHeadEnd(text, Math.max(0, headEnd - (out.length - TOOL_OUTPUT_MAX_CHARS)));
-  return `${text.slice(0, trimmedHeadEnd)}${formatTruncationMarker(Math.max(0, tailStart - trimmedHeadEnd))}${text.slice(tailStart)}`;
+  return fitHeadTailWithMarker(
+    text.length, text.length, -text.length,
+    (len) => safeHeadEnd(text, len), (off) => safeTailStart(text, off),
+    (end) => text.slice(0, end), (start) => text.slice(start), true,
+  );
 }
 
 export function scrubAndTruncateToolOutput(text: string): string {
@@ -482,37 +481,29 @@ const EDIT_DIFF_MAX_CHARS = 64 * 1024;
 const EDIT_DIFF_TRUNC_SUFFIX = "\n... [truncated]";
 const EDIT_DIFF_PRECAP_CHARS = EDIT_DIFF_MAX_CHARS + SCRUB_BOUNDARY_MARGIN_CHARS;
 
-function formatDiffBlock(b: any): string {
+function assembleDiffBlock(b: any, maxChars: number): { readonly text: string; readonly truncated: boolean } {
   const file = b.path ? String(b.path) : "(file)";
   const header = `--- ${file}\n+++ ${file}`;
-  if (header.length > EDIT_DIFF_PRECAP_CHARS) {
-    const maxBody = EDIT_DIFF_PRECAP_CHARS - EDIT_DIFF_TRUNC_SUFFIX.length;
-    return `${header.slice(0, safeHeadEnd(header, maxBody))}${EDIT_DIFF_TRUNC_SUFFIX}`;
-  }
+  if (header.length > maxChars) return { text: header.slice(0, safeHeadEnd(header, maxChars)), truncated: true };
   const parts = [header];
-  let remaining = EDIT_DIFF_PRECAP_CHARS - header.length;
+  let remaining = maxChars - header.length;
   let truncated = false;
   for (const [raw, prefix] of [[b.oldText, "-"], [b.newText, "+"]] as const) {
     if (typeof raw !== "string") continue;
-    if (remaining <= 1) {
-      truncated = true;
-      break;
-    }
+    if (remaining <= 1) { truncated = true; break; }
     remaining -= 1;
     const res = formatCappedDiffLines(raw, prefix, remaining);
-    if (res.text) {
-      parts.push(res.text);
-      remaining -= res.text.length;
-    }
-    if (res.truncated) {
-      truncated = true;
-      break;
-    }
+    if (res.text) { parts.push(res.text); remaining -= res.text.length; }
+    if (res.truncated) { truncated = true; break; }
   }
-  const rawBody = parts.join("\n");
-  if (!truncated) return rawBody;
+  return { text: parts.join("\n"), truncated };
+}
+
+function formatDiffBlock(b: any): string {
+  const res = assembleDiffBlock(b, EDIT_DIFF_PRECAP_CHARS);
+  if (!res.truncated) return res.text;
   const maxBody = EDIT_DIFF_PRECAP_CHARS - EDIT_DIFF_TRUNC_SUFFIX.length;
-  const body = rawBody.length > maxBody ? rawBody.slice(0, safeHeadEnd(rawBody, maxBody)) : rawBody;
+  const body = res.text.length > maxBody ? res.text.slice(0, safeHeadEnd(res.text, maxBody)) : res.text;
   return `${body}${EDIT_DIFF_TRUNC_SUFFIX}`;
 }
 
@@ -590,41 +581,10 @@ export function extractEditPermissionMetadata(toolCall: AcpPermissionRequestPara
       wasTruncated = true;
       break;
     }
-    let remaining = EDIT_DIFF_PRECAP_CHARS - assembledLen - sepLen;
-    const file = b.path ? String(b.path) : "(file)";
-    const header = `--- ${file}\n+++ ${file}`;
-    if (header.length > remaining) {
-      const part = header.slice(0, safeHeadEnd(header, remaining));
-      blocks.push(part);
-      assembledLen += sepLen + part.length;
-      wasTruncated = true;
-      break;
-    }
-    const parts = [header];
-    remaining -= header.length;
-    for (const [raw, prefix] of [[b.oldText, "-"], [b.newText, "+"]] as const) {
-      if (typeof raw !== "string") continue;
-      if (remaining <= 1) {
-        wasTruncated = true;
-        remaining = 0;
-        break;
-      }
-      remaining -= 1;
-      const res = formatCappedDiffLines(raw, prefix, remaining);
-      if (res.text) {
-        parts.push(res.text);
-        remaining -= res.text.length;
-      }
-      if (res.truncated) {
-        wasTruncated = true;
-        remaining = 0;
-        break;
-      }
-    }
-    const block = parts.join("\n");
-    blocks.push(block);
-    assembledLen += sepLen + block.length;
-    if (wasTruncated) break;
+    const res = assembleDiffBlock(b, EDIT_DIFF_PRECAP_CHARS - assembledLen - sepLen);
+    blocks.push(res.text);
+    assembledLen += sepLen + res.text.length;
+    if (res.truncated) { wasTruncated = true; break; }
   }
   let diff = blocks.length > 0 ? scrubSecrets(blocks.join("\n\n")) : "";
   if (diff.length > EDIT_DIFF_MAX_CHARS || wasTruncated) {
