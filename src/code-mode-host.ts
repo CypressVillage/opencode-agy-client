@@ -18,7 +18,7 @@ import {
   dispatchMcpRpc, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
-import { SECRET_ENV_KEY_RE, buildSanitizedEnv, isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd, utf8SafeSuffixStart } from "./security.mjs";
+import { SECRET_ENV_KEY_RE, buildSanitizedEnv, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, utf8SafePrefixEnd, utf8SafeSuffixStart } from "./security.mjs";
 import { isVirtualSkillPath } from "./skill-bridge.js";
 import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
@@ -32,8 +32,6 @@ const MCP_IDLE_TIMEOUT_MS = 15 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_M
 const STDIO_ANNOTATION_PROBE_FAILURE_TTL_MS = 10_000;
 const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
 const CODE_MODE_PRETTY_THRESHOLD_BYTES = 16_000;
-const toPosixPath = (p: string): string => p.replaceAll("\\", "/");
-const hasNonDriveColon = (p: string): boolean => p.replace(/^[A-Za-z]:(?:[\\/]|$)/, "").includes(":");
 const realpathNativeAsync = typeof fs.realpath?.native === "function" ? promisify(fs.realpath.native) : undefined;
 const realpathCanonical = (targetPath: string): Promise<string> =>
   realpathNativeAsync ? realpathNativeAsync(targetPath) : fs.promises.realpath(targetPath);
@@ -175,7 +173,6 @@ function copyCompactSearchItem(item: Record<string, unknown>): Record<string, un
   return copy;
 }
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-const formatError = (error: unknown, secrets?: Iterable<string>) => scrubSecrets(error instanceof Error ? error.message : String(error), secrets).slice(0, 4_000);
 
 function truncateUtf8(text: string, maxBytes: number, marker = "\n...[truncated middle]...\n"): string {
   const buffer = Buffer.from(text, "utf8");
@@ -216,6 +213,57 @@ const intProp = (minimum: number, maximum: number | undefined, description: stri
 const inputSchemaSummaryCache = new WeakMap<Record<string, unknown>, Record<string, string>>();
 const inputSchemaSignatureCache = new WeakMap<Record<string, unknown>, string>();
 
+interface SchemaWalkOptions {
+  readonly maxDepth: number;
+  readonly inclusiveDepth: boolean;
+  readonly maxProps: number;
+  readonly includeDescriptions: boolean;
+  readonly signatureStyle: boolean;
+}
+
+const schemaRequiredSet = (d: any): Set<string> => new Set(Array.isArray(d?.required) ? d.required.filter((r: unknown): r is string => typeof r === "string") : []);
+const schemaDescriptionSuffix = (d: any, includeDescriptions: boolean): string => {
+  if (!includeDescriptions || !d || typeof d !== "object" || typeof d.description !== "string") return "";
+  const text = scrubSecrets(d.description.trim()).slice(0, 60);
+  return text ? ` - ${text}` : "";
+};
+
+function formatSchemaObjectProps(d: any, depth: number, opts: SchemaWalkOptions): string {
+  const req = schemaRequiredSet(d);
+  const entries = Object.entries(d.properties as Record<string, unknown>);
+  const inner = entries.slice(0, opts.maxProps).map(([k, v]) => opts.signatureStyle
+    ? `${k}${req.has(k) ? "" : "?"}: ${walkSchemaType(v, depth + 1, opts)}`
+    : `${k}: ${walkSchemaType(v, depth + 1, opts)}${req.has(k) ? " (required)" : ""}${schemaDescriptionSuffix(v, opts.includeDescriptions)}`);
+  const body = `${inner.join(", ")}${entries.length > opts.maxProps ? ", ..." : ""}`;
+  return opts.signatureStyle ? `{ ${body} }` : `{${body}}`;
+}
+
+function walkSchemaType(d: any, depth: number, opts: SchemaWalkOptions): string {
+  if (!d || typeof d !== "object") return "unknown";
+  const normType = (t: string): string => (opts.signatureStyle && t === "integer" ? "number" : t);
+  if (Array.isArray(d.enum)) {
+    if (d.enum.length === 0) return "never";
+    return `${d.enum.slice(0, 8).map((v: unknown) => JSON.stringify(v) ?? "unknown").join(" | ")}${d.enum.length > 8 ? " | ..." : ""}`;
+  }
+  for (const [key, sep] of [["anyOf", " | "], ["oneOf", " | "], ["allOf", " & "]] as const) {
+    if (Array.isArray(d[key]) && d[key].length > 0) return d[key].slice(0, 3).map((item: any) => walkSchemaType(item, depth + 1, opts)).join(sep);
+  }
+  if (Array.isArray(d.type)) return d.type.map((t: unknown) => (opts.signatureStyle ? (typeof t === "string" ? normType(t) : "unknown") : t)).join(" | ");
+  const withinDepth = opts.inclusiveDepth ? depth <= opts.maxDepth : depth < opts.maxDepth;
+  if (d.type === "array") {
+    if (!d.items || !withinDepth) return opts.signatureStyle ? "unknown[]" : "array";
+    const inner = walkSchemaType(d.items, depth + 1, opts);
+    return opts.signatureStyle ? (/[|&]/.test(inner) && !inner.startsWith("{") ? `(${inner})[]` : `${inner}[]`) : `array<${inner}>`;
+  }
+  if (d.type === "object" || isPlainObject(d.properties)) {
+    if (withinDepth && isPlainObject(d.properties) && Object.keys(d.properties).length > 0) return formatSchemaObjectProps(d, depth, opts);
+    if (withinDepth && isPlainObject(d.additionalProperties)) return `Record<string, ${walkSchemaType(d.additionalProperties, depth + 1, opts)}>`;
+    if (opts.signatureStyle && d.additionalProperties === true) return "Record<string, unknown>";
+    return "object";
+  }
+  return typeof d.type === "string" ? normType(d.type) : (opts.signatureStyle ? "unknown" : "any");
+}
+
 function summarizeInputSchema(schema: Record<string, unknown>): Record<string, string> {
   if (!isPlainObject(schema)) return {};
   const cached = inputSchemaSummaryCache.get(schema);
@@ -225,40 +273,12 @@ function summarizeInputSchema(schema: Record<string, unknown>): Record<string, s
     inputSchemaSummaryCache.set(schema, {});
     return {};
   }
-  const MAX_SUMMARY_CHARS = 900, MAX_TYPE_ONLY_CHARS = 1_200, MAX_DESCRIPTION_CHARS = 60, MAX_DEPTH = 2;
-  const descriptionSuffix = (d: any, includeDescriptions: boolean): string => {
-    if (!includeDescriptions || !d || typeof d !== "object" || typeof d.description !== "string") return "";
-    const text = scrubSecrets(d.description.trim()).slice(0, MAX_DESCRIPTION_CHARS);
-    return text ? ` - ${text}` : "";
-  };
-  const requiredSet = (d: any): Set<string> => new Set(Array.isArray(d?.required) ? d.required.filter((r: unknown): r is string => typeof r === "string") : []);
-  const describeInner = (d: any, req: Set<string>, depth: number, includeDescriptions: boolean): string => {
-    const entries = Object.entries(d.properties as Record<string, unknown>);
-    const inner = entries.slice(0, 10).map(([k, v]) => `${k}: ${describe(v, depth + 1, includeDescriptions)}${req.has(k) ? " (required)" : ""}${descriptionSuffix(v, includeDescriptions)}`);
-    return `{${inner.join(", ")}${entries.length > 10 ? ", ..." : ""}}`;
-  };
-  function describe(d: any, depth: number, includeDescriptions = true): string {
-    if (!d || typeof d !== "object") return "unknown";
-    if (Array.isArray(d.enum)) {
-      if (d.enum.length === 0) return "never";
-      return `${d.enum.slice(0, 8).map((v: unknown) => JSON.stringify(v) ?? "unknown").join(" | ")}${d.enum.length > 8 ? " | ..." : ""}`;
-    }
-    if (Array.isArray(d.anyOf) && d.anyOf.length > 0) return d.anyOf.slice(0, 3).map((item: any) => describe(item, depth + 1, includeDescriptions)).join(" | ");
-    if (Array.isArray(d.oneOf) && d.oneOf.length > 0) return d.oneOf.slice(0, 3).map((item: any) => describe(item, depth + 1, includeDescriptions)).join(" | ");
-    if (Array.isArray(d.allOf) && d.allOf.length > 0) return d.allOf.slice(0, 3).map((item: any) => describe(item, depth + 1, includeDescriptions)).join(" & ");
-    if (Array.isArray(d.type)) return d.type.join(" | ");
-    if (d.type === "array") return d.items && depth <= MAX_DEPTH ? `array<${describe(d.items, depth + 1, includeDescriptions)}>` : "array";
-    if (d.type === "object" || isPlainObject(d.properties)) {
-      if (depth <= MAX_DEPTH && isPlainObject(d.properties) && Object.keys(d.properties).length > 0) return describeInner(d, requiredSet(d), depth, includeDescriptions);
-      if (depth <= MAX_DEPTH && isPlainObject(d.additionalProperties)) return `Record<string, ${describe(d.additionalProperties, depth + 1, includeDescriptions)}>`;
-      return "object";
-    }
-    return typeof d.type === "string" ? d.type : "any";
-  }
-  const req = requiredSet(schema);
+  const MAX_SUMMARY_CHARS = 900, MAX_TYPE_ONLY_CHARS = 1_200;
+  const req = schemaRequiredSet(schema);
   const buildOut = (includeDescriptions: boolean): Record<string, string> => {
+    const opts: SchemaWalkOptions = { maxDepth: 2, inclusiveDepth: true, maxProps: 10, includeDescriptions, signatureStyle: false };
     const built: Record<string, string> = {};
-    for (const [k, d] of Object.entries(props)) built[k] = `${describe(d, 0, includeDescriptions)}${req.has(k) ? " (required)" : ""}${descriptionSuffix(d, includeDescriptions)}`;
+    for (const [k, d] of Object.entries(props)) built[k] = `${walkSchemaType(d, 0, opts)}${req.has(k) ? " (required)" : ""}${schemaDescriptionSuffix(d, includeDescriptions)}`;
     return built;
   };
   let out = buildOut(true);
@@ -283,39 +303,9 @@ function renderInputSignature(schema: unknown): string {
   if (!isPlainObject(schema)) return "{}";
   const cached = inputSchemaSignatureCache.get(schema);
   if (cached !== undefined) return cached;
-  const MAX_SIGNATURE_CHARS = 800, MAX_DEPTH = 3;
-  const requiredSet = (d: any): Set<string> => new Set(Array.isArray(d?.required) ? d.required.filter((r: unknown): r is string => typeof r === "string") : []);
-  const typeName = (t: string): string => (t === "integer" ? "number" : t);
-  const describeInner = (d: any, req: Set<string>, depth: number): string => {
-    const entries = Object.entries(d.properties as Record<string, unknown>);
-    const inner = entries.slice(0, 12).map(([k, v]) => `${k}${req.has(k) ? "" : "?"}: ${describe(v, depth + 1)}`);
-    return `{ ${inner.join(", ")}${entries.length > 12 ? ", ..." : ""} }`;
-  };
-  function describe(d: any, depth: number): string {
-    if (!d || typeof d !== "object") return "unknown";
-    if (Array.isArray(d.enum)) {
-      if (d.enum.length === 0) return "never";
-      return `${d.enum.slice(0, 8).map((v: unknown) => JSON.stringify(v) ?? "unknown").join(" | ")}${d.enum.length > 8 ? " | ..." : ""}`;
-    }
-    if (Array.isArray(d.anyOf) && d.anyOf.length > 0) return d.anyOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" | ");
-    if (Array.isArray(d.oneOf) && d.oneOf.length > 0) return d.oneOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" | ");
-    if (Array.isArray(d.allOf) && d.allOf.length > 0) return d.allOf.slice(0, 3).map((item: any) => describe(item, depth + 1)).join(" & ");
-    if (Array.isArray(d.type)) return d.type.map((t: unknown): string => (typeof t === "string" ? typeName(t) : "unknown")).join(" | ");
-    if (d.type === "array") {
-      if (!d.items || depth >= MAX_DEPTH) return "unknown[]";
-      const inner = describe(d.items, depth + 1);
-      return /[|&]/.test(inner) && !inner.startsWith("{") ? `(${inner})[]` : `${inner}[]`;
-    }
-    if (d.type === "object" || isPlainObject(d.properties)) {
-      if (depth < MAX_DEPTH && isPlainObject(d.properties) && Object.keys(d.properties).length > 0) return describeInner(d, requiredSet(d), depth);
-      if (depth < MAX_DEPTH && isPlainObject(d.additionalProperties)) return `Record<string, ${describe(d.additionalProperties, depth + 1)}>`;
-      if (d.additionalProperties === true) return "Record<string, unknown>";
-      return "object";
-    }
-    return typeof d.type === "string" ? typeName(d.type) : "unknown";
-  }
-  let signature = "{}";
-  if (isPlainObject(schema.properties) && Object.keys(schema.properties).length > 0) signature = describeInner(schema, requiredSet(schema), 0);
+  const MAX_SIGNATURE_CHARS = 800;
+  const opts: SchemaWalkOptions = { maxDepth: 3, inclusiveDepth: false, maxProps: 12, includeDescriptions: false, signatureStyle: true };
+  let signature = isPlainObject(schema.properties) && Object.keys(schema.properties).length > 0 ? formatSchemaObjectProps(schema, 0, opts) : "{}";
   if (signature.length > MAX_SIGNATURE_CHARS) signature = signature.slice(0, MAX_SIGNATURE_CHARS);
   inputSchemaSignatureCache.set(schema, signature);
   return signature;
@@ -441,27 +431,6 @@ function stemToolWord(word: string): string {
   if (stemToolWordCache.size >= MAX_TOOL_WORD_CACHE_ENTRIES) stemToolWordCache.clear();
   stemToolWordCache.set(word, stem);
   return stem;
-}
-
-function editDistanceText(left: string, right: string): number {
-  if (left === right) return 0;
-  if (!left.length || !right.length) return left.length || right.length;
-  let prev = Array.from({ length: right.length + 1 }, (_, i) => i);
-  for (let i = 1, cur: number[] = []; i <= left.length; i += 1, prev = cur) {
-    cur = [i];
-    for (let j = 1; j <= right.length; j += 1) cur.push(Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1)));
-  }
-  return prev[right.length];
-}
-
-function closestToolNames(target: string, candidates: readonly string[], max = 3): string[] {
-  const lowered = target.toLowerCase();
-  const scored = [...new Set(candidates.filter((candidate) => typeof candidate === "string" && candidate.length > 0))].map((candidate) => {
-    const candidateLc = candidate.toLowerCase();
-    return { candidate, rank: lowered && candidateLc.startsWith(lowered) ? 0 : lowered && candidateLc.includes(lowered) ? 1 : 2, distance: editDistanceText(target, candidate) };
-  });
-  scored.sort((a, b) => a.rank - b.rank || a.distance - b.distance || a.candidate.localeCompare(b.candidate));
-  return scored.slice(0, Math.max(0, max)).map((entry) => entry.candidate);
 }
 
 function isReadOnlyMcpTool(tool: { readonly name?: unknown; readonly annotations?: { readonly readOnlyHint?: unknown; readonly destructiveHint?: unknown; readonly idempotentHint?: unknown; readonly openWorldHint?: unknown } }): boolean {
@@ -938,6 +907,7 @@ export class CodeModeHost {
   private readonly stdioAnnotationCache = new Map<string, { readonly annotations?: ReadonlyMap<string, McpToolAnnotations>; readonly expiresAt?: number }>();
   private readonly stdioAnnotationProbeLocks = new Map<string, { readonly signature: string; readonly controller: AbortController; readonly promise: Promise<boolean>; stale: boolean }>();
   private readonly searchCatalogCache = new Map<string, readonly IndexedSearchTool[]>();
+  private readonly searchServerIndexCache = new Map<string, readonly IndexedSearchTool[]>();
   private searchCatalogOptionsVersion = 0;
   private openCodeToolListCache?: { readonly expiresAt: number; readonly tools: readonly RegisteredOpenCodeTool[] }; private openCodeToolListVersion = 0;
   private openCodeToolListInFlight?: { readonly version: number; readonly promise: Promise<readonly RegisteredOpenCodeTool[]> };
@@ -982,12 +952,16 @@ export class CodeModeHost {
     await this.getOpenCodeRegisteredTools().catch(() => []);
     return this.getProxiedMcpNames();
   }
+  private clearSearchCaches(): void {
+    this.searchCatalogCache.clear();
+    this.searchServerIndexCache.clear();
+  }
   updateOptions = (rawOptions: CodeModeOptions | undefined) => {
     this.limits = normalizeCodeModeOptions(rawOptions);
     this.searchCatalogOptionsVersion += 1;
     this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
-    this.searchCatalogCache.clear();
+    this.clearSearchCaches();
     this.openCodeVirtualToolsCache = undefined;
     this.toolDefinitionCache = undefined;
     this.instructionBlockCache = undefined;
@@ -1204,7 +1178,6 @@ export class CodeModeHost {
     revokeSessionCapability(this.server, sessionID);
     this.rejectWaiters("Code Mode session was revoked", sessionID);
     this.rejectJobWaiters("Code Mode session was revoked", sessionID);
-    for (const [jobId, completed] of [...this.completedJobs]) if (completed.sessionID === sessionID) this.completedJobs.delete(jobId);
     const jobs = [...this.activeJobs.values()].filter((job) => job.sessionID === sessionID);
     for (const job of jobs) job.cancel();
     for (const [jobId, completed] of [...this.completedJobs]) if (completed.sessionID === sessionID) this.completedJobs.delete(jobId);
@@ -1228,7 +1201,7 @@ export class CodeModeHost {
     const pendingConnects: Promise<unknown>[] = [];
     for (const lock of this.proxiedConnectLocks.values()) { lock.stale = true; lock.controller.abort(); pendingConnects.push(lock.promise); }
     for (const lock of this.stdioAnnotationProbeLocks.values()) { lock.stale = true; lock.controller.abort(); pendingConnects.push(lock.promise); }
-    this.activeWorkers.clear(); this.activeWorkspaceExecutions.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.proxiedCatalogCache.clear(); this.stdioAnnotationCache.clear(); this.stdioAnnotationProbeLocks.clear(); this.searchCatalogCache.clear(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.clearOpenCodeListCaches(); this.proxiedConnectLocks.clear();
+    this.activeWorkers.clear(); this.activeWorkspaceExecutions.clear(); this.activeJobs.clear(); this.proxiedClients.clear(); this.proxiedCatalogCache.clear(); this.stdioAnnotationCache.clear(); this.stdioAnnotationProbeLocks.clear(); this.clearSearchCaches(); this.activeCallsByExecution.clear(); this.invalidateOpenCodeToolListCache(); this.clearOpenCodeListCaches(); this.proxiedConnectLocks.clear();
     this.disposePromise = Promise.allSettled([...allWorkers.map((w) => terminateProcessTree(w, 0)), ...warmChildren.map((w) => terminateProcessTree(w, 0)), ...this.pendingTerminations, ...clients.map((c) => c.close()), ...pendingConnects, serverDispose]).then(() => undefined);
     return this.disposePromise;
   }
@@ -1329,14 +1302,18 @@ export class CodeModeHost {
 
   private formatToolResult(payload: unknown, isError = false, cachedSecrets?: readonly string[]) {
     const compact = JSON.stringify(payload);
-    const compactBytes = Buffer.byteLength(compact, "utf8");
-    if (compactBytes > CODE_MODE_MAX_OUTPUT_BYTES) {
-      return mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true);
-    }
     let text = compact;
-    if (compactBytes > CODE_MODE_PRETTY_THRESHOLD_BYTES && payload !== null && typeof payload === "object") {
-      const pretty = JSON.stringify(payload, null, 2);
-      if (Buffer.byteLength(pretty, "utf8") <= CODE_MODE_MAX_OUTPUT_BYTES) text = pretty;
+    if (compact.length * 3 > CODE_MODE_PRETTY_THRESHOLD_BYTES) {
+      const compactBytes = compact.length > CODE_MODE_MAX_OUTPUT_BYTES ? compact.length : Buffer.byteLength(compact, "utf8");
+      if (compactBytes > CODE_MODE_MAX_OUTPUT_BYTES) {
+        return mcpTextResult(JSON.stringify({ error: `Code Mode result exceeds the ${CODE_MODE_MAX_OUTPUT_BYTES}-byte output limit` }), true);
+      }
+      if (compactBytes > CODE_MODE_PRETTY_THRESHOLD_BYTES && payload !== null && typeof payload === "object") {
+        const pretty = JSON.stringify(payload, null, 2);
+        if (pretty.length <= CODE_MODE_MAX_OUTPUT_BYTES && (pretty.length * 3 <= CODE_MODE_MAX_OUTPUT_BYTES || Buffer.byteLength(pretty, "utf8") <= CODE_MODE_MAX_OUTPUT_BYTES)) {
+          text = pretty;
+        }
+      }
     }
     return mcpTextResult(scrubSecrets(text, cachedSecrets ?? this.collectProxiedEnvSecrets()), isError);
   }
@@ -1379,7 +1356,7 @@ export class CodeModeHost {
     this.openCodeToolListSignature = undefined;
     this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
-    this.searchCatalogCache.clear();
+    this.clearSearchCaches();
     this.openCodeVirtualToolsCache = undefined;
     this.toolDefinitionCache = undefined;
     this.instructionBlockCache = undefined;
@@ -1410,7 +1387,7 @@ export class CodeModeHost {
           this.lastRegisteredNamespaces = extractRegisteredNamespaces(tools);
           this.proxiedTargetsCache = undefined;
           this.registeredMcpToolsCache.clear();
-          this.searchCatalogCache.clear();
+          this.clearSearchCaches();
           this.openCodeVirtualToolsCache = undefined;
           this.toolDefinitionCache = undefined;
           this.instructionBlockCache = undefined;
@@ -1460,7 +1437,7 @@ export class CodeModeHost {
         if (lock.stale || this.server.disposed) return false;
         this.stdioAnnotationCache.set(sig, { annotations: new Map(client.allAnnotations) });
         this.registeredMcpToolsCache.delete(target.name);
-        this.searchCatalogCache.clear();
+        this.clearSearchCaches();
         return true;
       } catch {
         if (!lock.stale && !this.server.disposed) {
@@ -1871,20 +1848,37 @@ export class CodeModeHost {
     }
     if (!indexedCatalog) {
       const built: IndexedSearchTool[] = [];
-      for (const { server, tools } of resolved) {
-        const serverLc = server.toLowerCase(), serverSegments = new Set(splitToolWords(server)), serverStems = new Set([...serverSegments].map((segment) => stemToolWord(segment)));
-        for (const tool of tools) {
-          const nameLc = tool.name.toLowerCase(), descLc = tool.description.toLowerCase();
-          const nameSegments = splitToolWords(tool.name), nameSegmentSet = new Set(nameSegments), nameStems = new Set(nameSegments.map((segment) => stemToolWord(segment)));
-          const descSegments = splitToolWords(tool.description), descSegmentSet = new Set(descSegments), descStems = new Set(descSegments.map((segment) => stemToolWord(segment)));
-          const parameters = collectSchemaPropertyNames(tool.inputSchema), paramSegments = parameters.flatMap((name) => splitToolWords(name)), paramSegmentSet = new Set(paramSegments), paramStems = new Set(paramSegments.map((segment) => stemToolWord(segment))), paramLc = parameters.join(" ").toLowerCase();
-          built.push({
-            server, serverLc, serverSegments, serverStems, tool, nameLc, nameSegments, nameSegmentSet, nameStems,
-            descLc, descSegmentSet, descStems, paramSegmentSet, paramStems, paramLc,
-            compactItem: { server, tool: tool.name, description: tool.description, params: summarizeInputSchema(tool.inputSchema), signature: renderInputSignature(tool.inputSchema) },
-            fullItem: { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema },
-          });
+      for (const { server, tools, identity } of resolved) {
+        const isFixedNs = server === BUILTIN_NAMESPACE || server === OPENCODE_NAMESPACE;
+        const serverCacheKey = `${server}:${this.catalogIdentityId(identity)}:${isFixedNs ? 0 : (readOnlyOnly ? 1 : 0)}:${isFixedNs ? "" : toolSubPrefix}:${tools.length}`;
+        let serverEntries = this.searchServerIndexCache.get(serverCacheKey);
+        if (serverEntries) {
+          this.searchServerIndexCache.delete(serverCacheKey);
+          this.searchServerIndexCache.set(serverCacheKey, serverEntries);
+        } else {
+          const slice: IndexedSearchTool[] = [];
+          const serverLc = server.toLowerCase(), serverSegments = new Set(splitToolWords(server)), serverStems = new Set([...serverSegments].map((segment) => stemToolWord(segment)));
+          for (const tool of tools) {
+            const nameLc = tool.name.toLowerCase(), descLc = tool.description.toLowerCase();
+            const nameSegments = splitToolWords(tool.name), nameSegmentSet = new Set(nameSegments), nameStems = new Set(nameSegments.map((segment) => stemToolWord(segment)));
+            const descSegments = splitToolWords(tool.description), descSegmentSet = new Set(descSegments), descStems = new Set(descSegments.map((segment) => stemToolWord(segment)));
+            const parameters = collectSchemaPropertyNames(tool.inputSchema), paramSegments = parameters.flatMap((name) => splitToolWords(name)), paramSegmentSet = new Set(paramSegments), paramStems = new Set(paramSegments.map((segment) => stemToolWord(segment))), paramLc = parameters.join(" ").toLowerCase();
+            slice.push({
+              server, serverLc, serverSegments, serverStems, tool, nameLc, nameSegments, nameSegmentSet, nameStems,
+              descLc, descSegmentSet, descStems, paramSegmentSet, paramStems, paramLc,
+              compactItem: { server, tool: tool.name, description: tool.description, params: summarizeInputSchema(tool.inputSchema), signature: renderInputSignature(tool.inputSchema) },
+              fullItem: { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema },
+            });
+          }
+          while (this.searchServerIndexCache.size >= MAX_SEARCH_CATALOG_CACHE_ENTRIES) {
+            const oldest = this.searchServerIndexCache.keys().next().value as string | undefined;
+            if (oldest === undefined) break;
+            this.searchServerIndexCache.delete(oldest);
+          }
+          this.searchServerIndexCache.set(serverCacheKey, slice);
+          serverEntries = slice;
         }
+        built.push(...serverEntries);
       }
       while (this.searchCatalogCache.size >= MAX_SEARCH_CATALOG_CACHE_ENTRIES) {
         const oldest = this.searchCatalogCache.keys().next().value as string | undefined;
@@ -2064,9 +2058,7 @@ export class CodeModeHost {
     if (!isPathInsideRoot(canonicalBoundaryDir, canonicalTarget)) {
       throw new Error("External path target resolves outside its boundary directory");
     }
-    const isSensitive = (p: string): boolean =>
-      isSensitiveRelativePath(p, { allowDrivePrefix: true, blockGitDir: true, blockColonSegments: true }) || isSensitiveResource(p);
-    if (isSensitive(canonicalBoundaryDir) || isSensitive(canonicalTarget)) {
+    if (isSensitiveExternalPath(canonicalBoundaryDir) || isSensitiveExternalPath(canonicalTarget)) {
       throw new Error("Refusing to read a sensitive file");
     }
     const boundaryPosix = toPosixPath(canonicalBoundaryDir);
@@ -2117,7 +2109,7 @@ export class CodeModeHost {
     const serverName = nonEmptyStr(input.server) ?? "", toolName = nonEmptyStr(input.tool) ?? "";
     if (!serverName || !toolName) throw new TypeError("Proxied MCP call requires non-empty server and tool names");
     const unavailableErr = (kind: string, label: string, avail: readonly string[], readOnlyOnly = true) => {
-      const ranked = closestToolNames(toolName, avail, 3);
+      const ranked = suggestNames(toolName, avail, 3);
       const shown = ranked.length > 0 ? ranked : [...avail].slice(0, 3);
       const remaining = Math.max(0, avail.length - shown.length);
       const reason = readOnlyOnly ? "is unavailable or blocked as non-read-only" : "is unavailable";
@@ -2344,6 +2336,69 @@ export class CodeModeHost {
     return children;
   }
 
+  private ensureWarmPool(key: string, targetDepth: number): WarmWorkspacePool {
+    let pool = this.warmWorkers.get(key);
+    if (!pool) {
+      if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
+        const oldest = this.warmWorkers.keys().next().value as string | undefined;
+        if (oldest !== undefined) {
+          for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
+        }
+      }
+      pool = { slots: [], targetDepth };
+      this.warmWorkers.set(key, pool);
+    }
+    return pool;
+  }
+
+  private registerWarmSlot(
+    key: string,
+    pool: WarmWorkspacePool,
+    child: ChildProcessWithoutNullStreams,
+    nodeBinary: string,
+    spawnedAt: number,
+    spawnSeq: number,
+  ): void {
+    const onStdinError = () => {};
+    child.stdin.on("error", onStdinError);
+    const onIdleExit = () => { this.removeWarmSlot(key, slot); };
+    child.on("exit", onIdleExit);
+    child.on("error", onIdleExit);
+    const detach = () => {
+      child.off("exit", onIdleExit);
+      child.off("error", onIdleExit);
+      child.stdin.off("error", onStdinError);
+    };
+    const timer = this.createWarmWorkerTimer(key, child);
+    const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt, spawnSeq, timer, detach };
+    this.warmWorkerSpawnedAt.set(child, spawnedAt);
+    this.warmWorkerSpawnSeqs.set(child, spawnSeq);
+    pool.slots.push(slot);
+  }
+
+  private waitForWorkerExit(child: ChildProcessWithoutNullStreams, graceMs: number): void {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    void this.trackTermination(new Promise<void>((resolve) => {
+      let settled = false;
+      const onExit = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(graceTimer);
+        child.off("exit", onExit);
+        resolve();
+      };
+      const graceTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        child.off("exit", onExit);
+        void terminateProcessTree(child, 0).catch(() => {}).finally(resolve);
+      }, graceMs);
+      graceTimer.unref?.();
+      if (child.exitCode !== null || child.signalCode !== null) onExit();
+      else child.once("exit", onExit);
+    }));
+  }
+
   private hasActiveCapabilityForWorkspace(workspaceKey: string): boolean {
     return [...this.server.capabilities.values()].some((c) => normalizePathKey(path.resolve(c.cwd)) === workspaceKey);
   }
@@ -2382,13 +2437,7 @@ export class CodeModeHost {
       }
     }
     if (active > 0 && !pool && !this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(key)) {
-      if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
-        const oldest = this.warmWorkers.keys().next().value as string | undefined;
-        if (oldest !== undefined) {
-          for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
-        }
-      }
-      this.warmWorkers.set(key, { slots: [], targetDepth: burstTarget });
+      this.ensureWarmPool(key, burstTarget);
     }
     return undefined;
   }
@@ -2403,33 +2452,9 @@ export class CodeModeHost {
     const key = normalizePathKey(workspaceRoot);
     if (this.server.disposed || !this.limits.enabled || !this.hasActiveCapabilityForWorkspace(key)) return false;
     if (child.killed || child.exitCode !== null || child.signalCode !== null || child.stdin.destroyed || !child.stdin.writable) return false;
-    let pool = this.warmWorkers.get(key);
-    if (!pool) {
-      if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
-        const oldest = this.warmWorkers.keys().next().value as string | undefined;
-        if (oldest !== undefined) {
-          for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
-        }
-      }
-      pool = { slots: [], targetDepth: 1 };
-      this.warmWorkers.set(key, pool);
-    }
+    const pool = this.ensureWarmPool(key, 1);
     if (pool.slots.length >= pool.targetDepth) return false;
-    const onStdinError = () => {};
-    child.stdin.on("error", onStdinError);
-    const onIdleExit = () => { this.removeWarmSlot(key, slot); };
-    child.on("exit", onIdleExit);
-    child.on("error", onIdleExit);
-    const detach = () => {
-      child.off("exit", onIdleExit);
-      child.off("error", onIdleExit);
-      child.stdin.off("error", onStdinError);
-    };
-    const timer = this.createWarmWorkerTimer(key, child);
-    const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt, spawnSeq, timer, detach };
-    this.warmWorkerSpawnedAt.set(child, spawnedAt);
-    this.warmWorkerSpawnSeqs.set(child, spawnSeq);
-    pool.slots.push(slot);
+    this.registerWarmSlot(key, pool, child, nodeBinary, spawnedAt, spawnSeq);
     this.touchWarmWorkerPool(key, pool);
     return true;
   }
@@ -2438,17 +2463,9 @@ export class CodeModeHost {
     if (this.server.disposed || !this.limits.enabled) return;
     const key = normalizePathKey(workspaceRoot);
     if (!this.hasActiveCapabilityForWorkspace(key)) return;
-    let pool = this.warmWorkers.get(key);
-    if (!pool) {
-      if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
-        const oldest = this.warmWorkers.keys().next().value as string | undefined;
-        if (oldest !== undefined) {
-          for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
-        }
-      }
-      pool = { slots: [], targetDepth: Math.min(MAX_BURST_WARM_DEPTH, targetDepth ?? 1) };
-      this.warmWorkers.set(key, pool);
-    } else {
+    const existed = this.warmWorkers.has(key);
+    const pool = this.ensureWarmPool(key, Math.min(MAX_BURST_WARM_DEPTH, targetDepth ?? 1));
+    if (existed) {
       if (targetDepth !== undefined) pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, targetDepth));
       if (pool.slots.length > 0) this.refreshWarmWorkerPool(key, pool);
     }
@@ -2457,22 +2474,7 @@ export class CodeModeHost {
     while (pool.slots.length + inFlight < pool.targetDepth) {
       let child: ChildProcessWithoutNullStreams;
       try { child = this.spawnWorkerProcess(nodeBinary, workspaceRoot); } catch { break; }
-      const onStdinError = () => {};
-      child.stdin.on("error", onStdinError);
-      const onIdleExit = () => { this.removeWarmSlot(key, slot); };
-      child.on("exit", onIdleExit);
-      child.on("error", onIdleExit);
-      const detach = () => {
-        child.off("exit", onIdleExit);
-        child.off("error", onIdleExit);
-        child.stdin.off("error", onStdinError);
-      };
-      const timer = this.createWarmWorkerTimer(key, child);
-      const spawnSeq = ++this.warmWorkerSpawnSeq;
-      const slot: WarmWorkerSlot = { child, nodeBinary, spawnedAt: Date.now(), spawnSeq, timer, detach };
-      this.warmWorkerSpawnedAt.set(child, slot.spawnedAt);
-      this.warmWorkerSpawnSeqs.set(child, spawnSeq);
-      pool.slots.push(slot);
+      this.registerWarmSlot(key, pool, child, nodeBinary, Date.now(), ++this.warmWorkerSpawnSeq);
     }
   }
 
@@ -2525,13 +2527,7 @@ export class CodeModeHost {
       if (pool) {
         pool.targetDepth = Math.min(MAX_BURST_WARM_DEPTH, Math.max(pool.targetDepth, burstTarget));
       } else if (!this.server.disposed && this.limits.enabled && this.hasActiveCapabilityForWorkspace(workspaceKey)) {
-        if (this.warmWorkers.size >= MAX_WARM_WORKERS) {
-          const oldest = this.warmWorkers.keys().next().value as string | undefined;
-          if (oldest !== undefined) {
-            for (const evicted of this.evictWarmWorker(oldest)) void this.trackTermination(terminateProcessTree(evicted, 0));
-          }
-        }
-        this.warmWorkers.set(workspaceKey, { slots: [], targetDepth: burstTarget });
+        this.ensureWarmPool(workspaceKey, burstTarget);
       }
     }
     const executionId = "exec-" + ++this.executionSeq, executionCalls = new Map<string, CodeModeLiveToolCallRecord>(), startedAt = Date.now();
@@ -2611,50 +2607,10 @@ export class CodeModeHost {
           child.on("error", () => {});
           child.stdin.on("error", () => {});
           if (cleanDone && !reusable) {
-            if (child.exitCode === null && child.signalCode === null) {
-              void this.trackTermination(new Promise<void>((resolve) => {
-                let settled = false;
-                const onExit = () => {
-                  if (settled) return;
-                  settled = true;
-                  clearTimeout(graceTimer);
-                  child.off("exit", onExit);
-                  resolve();
-                };
-                const graceTimer = setTimeout(() => {
-                  if (settled) return;
-                  settled = true;
-                  child.off("exit", onExit);
-                  void terminateProcessTree(child, 0).catch(() => {}).finally(resolve);
-                }, CLEAN_WORKER_EXIT_GRACE_MS);
-                graceTimer.unref?.();
-                if (child.exitCode !== null || child.signalCode !== null) onExit();
-                else child.once("exit", onExit);
-              }));
-            }
+            this.waitForWorkerExit(child, CLEAN_WORKER_EXIT_GRACE_MS);
           } else if (cleanDone && reusable) {
             try { child.stdin.end(); } catch {}
-            if (child.exitCode === null && child.signalCode === null) {
-              void this.trackTermination(new Promise<void>((resolve) => {
-                let settled = false;
-                const onExit = () => {
-                  if (settled) return;
-                  settled = true;
-                  clearTimeout(graceTimer);
-                  child.off("exit", onExit);
-                  resolve();
-                };
-                const graceTimer = setTimeout(() => {
-                  if (settled) return;
-                  settled = true;
-                  child.off("exit", onExit);
-                  void terminateProcessTree(child, 0).catch(() => {}).finally(resolve);
-                }, 500);
-                graceTimer.unref?.();
-                if (child.exitCode !== null || child.signalCode !== null) onExit();
-                else child.once("exit", onExit);
-              }));
-            }
+            this.waitForWorkerExit(child, 500);
           } else {
             void this.trackTermination(terminateProcessTree(child, 0));
           }

@@ -69,14 +69,23 @@ export const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|c
 const BEARER_TRIGGER_RE = /\bBearer\s/i;
 const AUTH_HEADER_TRIGGER_RE = /\b(?:authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:/i;
 const KEY_VALUE_TRIGGER_RE = /\b(?:password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]/i;
-const SECRET_PREFIXES = [
-  "eyJ", "ya29.", "1//", "sk-", "AIza",
-  "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
-  "github_pat_", "sk_live_", "sk_test_", "npm_", "hf_",
-  "glpat-", "AKIA", "ASIA",
-  "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-",
+const SECRET_PREFIX_RULES = [
+  [["eyJ"], /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g],
+  [["ya29."], /\bya29\.[A-Za-z0-9._-]{10,}\b/g],
+  [["1//"], /\b1\/\/[A-Za-z0-9._-]{10,}\b/g],
+  [["sk-"], /\bsk-[A-Za-z0-9_-]{10,}/g],
+  [["AIza"], /\bAIza[0-9A-Za-z_-]{6,}/g],
+  [["ghp_", "gho_", "ghu_", "ghs_", "ghr_"], /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g],
+  [["github_pat_"], /\bgithub_pat_[A-Za-z0-9_]{22,}/g],
+  [["sk_live_", "sk_test_"], /\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g],
+  [["npm_", "hf_"], /\b(?:npm|hf)_[A-Za-z0-9]{16,}\b/g],
+  [["glpat-"], /\bglpat-[A-Za-z0-9_-]{16,}\b/g],
+  [["AKIA", "ASIA"], /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
+  [["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"], /\bxox[baprs]-[A-Za-z0-9-]{4,}/g],
 ];
-const SECRET_PREFIX_RE = new RegExp(SECRET_PREFIXES.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"));
+const SECRET_PREFIXES_SOURCE = SECRET_PREFIX_RULES.flatMap(([tokens]) => tokens).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+const SECRET_PREFIX_RE = new RegExp(SECRET_PREFIXES_SOURCE);
+const NON_PUNCT_TRIGGER_RE = new RegExp(`-----[Bb][Ee][Gg][Ii][Nn]|\\b[Bb][Ee][Aa][Rr][Ee][Rr]\\s|${SECRET_PREFIXES_SOURCE}`);
 function hasSecretPrefix(text) {
   return SECRET_PREFIX_RE.test(text);
 }
@@ -89,17 +98,13 @@ const KEY_VALUE_HINT_RE = /password|passwd|pwd|token|secret|_key|apikey/i;
 /** Returns true if `text` matches any built-in secret trigger checked by `scrubSecrets`. */
 export function mightContainSecret(text) {
   if (!text) return false;
-  if (
-    PEM_TRIGGER_RE.test(text) ||
+  return (
+    NON_PUNCT_TRIGGER_RE.test(text) ||
     (text.includes("://") && text.includes("@") && URL_USERINFO_PRECHECK_RE.test(text)) ||
     ((text.includes("?") || text.includes("&")) && QUERY_PARAM_ASSIGN_RE.test(text)) ||
-    BEARER_TRIGGER_RE.test(text) ||
     AUTH_HEADER_TRIGGER_RE.test(text) ||
     KEY_VALUE_TRIGGER_RE.test(text)
-  ) {
-    return true;
-  }
-  return hasSecretPrefix(text);
+  );
 }
 
 /** Returns the largest byte offset `<= maxBytes` that does not split a UTF-8 sequence in `buffer`. */
@@ -216,66 +221,79 @@ function scrubSecretsWithSorted(text, sorted) {
       if (scrubbed.includes(v)) scrubbed = scrubbed.split(v).join("[REDACTED]");
     }
   }
-  if (PEM_TRIGGER_RE.test(scrubbed)) {
+  const hasColon = scrubbed.includes(":");
+  const hasColonOrEq = hasColon || scrubbed.includes("=");
+  const hasQuerySep = scrubbed.includes("?") || scrubbed.includes("&");
+  const hasNonPunctTrigger = NON_PUNCT_TRIGGER_RE.test(scrubbed);
+  if (!hasColonOrEq && !hasQuerySep && !hasNonPunctTrigger) return scrubbed;
+  if (hasNonPunctTrigger && PEM_TRIGGER_RE.test(scrubbed)) {
     scrubbed = scrubbed.replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]");
   }
-  if (scrubbed.includes("://") && scrubbed.includes("@") && URL_USERINFO_PRECHECK_RE.test(scrubbed)) {
+  if (hasColon && scrubbed.includes("@") && scrubbed.includes("://") && URL_USERINFO_PRECHECK_RE.test(scrubbed)) {
     scrubbed = scrubbed.replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m, scheme, _user, password) =>
       password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
     );
   }
-  if (scrubbed.includes("?") || scrubbed.includes("&")) {
+  if (hasQuerySep) {
     scrubbed = redactSensitiveQueryParams(scrubbed);
   }
-  if (BEARER_TRIGGER_RE.test(scrubbed)) {
+  if (hasNonPunctTrigger && BEARER_TRIGGER_RE.test(scrubbed)) {
     scrubbed = scrubbed.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
   }
-  if (scrubbed.includes(":")) {
-    let authCandidate = true;
-    if (scrubbed.length > 256) {
-      authCandidate = AUTH_HEADER_HINT_RE.test(scrubbed);
-    }
-    if (authCandidate) {
-      scrubbed = scrubbed.replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`);
+  if (hasColon && (scrubbed.length <= 256 || AUTH_HEADER_HINT_RE.test(scrubbed))) {
+    scrubbed = scrubbed.replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`);
+  }
+  if (hasNonPunctTrigger && hasSecretPrefix(scrubbed)) {
+    for (let i = 0; i < SECRET_PREFIX_RULES.length; i += 1) {
+      const [tokens, re] = SECRET_PREFIX_RULES[i];
+      for (let j = 0; j < tokens.length; j += 1) {
+        if (scrubbed.includes(tokens[j])) {
+          scrubbed = scrubbed.replace(re, "[REDACTED]");
+          break;
+        }
+      }
     }
   }
-  if (hasSecretPrefix(scrubbed)) {
-    if (scrubbed.includes("eyJ")) scrubbed = scrubbed.replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]");
-    if (scrubbed.includes("ya29.")) scrubbed = scrubbed.replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]");
-    if (scrubbed.includes("1//")) scrubbed = scrubbed.replace(/\b1\/\/[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]");
-    if (scrubbed.includes("sk-")) scrubbed = scrubbed.replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]");
-    if (scrubbed.includes("AIza")) scrubbed = scrubbed.replace(/\bAIza[0-9A-Za-z_-]{6,}/g, "[REDACTED]");
-    if (scrubbed.includes("ghp_") || scrubbed.includes("gho_") || scrubbed.includes("ghu_") || scrubbed.includes("ghs_") || scrubbed.includes("ghr_")) {
-      scrubbed = scrubbed.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g, "[REDACTED]");
-    }
-    if (scrubbed.includes("github_pat_")) scrubbed = scrubbed.replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]");
-    if (scrubbed.includes("sk_live_") || scrubbed.includes("sk_test_")) {
-      scrubbed = scrubbed.replace(/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED]");
-    }
-    if (scrubbed.includes("npm_") || scrubbed.includes("hf_")) {
-      scrubbed = scrubbed.replace(/\b(?:npm|hf)_[A-Za-z0-9]{16,}\b/g, "[REDACTED]");
-    }
-    if (scrubbed.includes("glpat-")) scrubbed = scrubbed.replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]");
-    if (scrubbed.includes("AKIA") || scrubbed.includes("ASIA")) {
-      scrubbed = scrubbed.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]");
-    }
-    if (scrubbed.includes("xoxb-") || scrubbed.includes("xoxa-") || scrubbed.includes("xoxp-") || scrubbed.includes("xoxr-") || scrubbed.includes("xoxs-")) {
-      scrubbed = scrubbed.replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]");
-    }
-  }
-  if (scrubbed.includes(":") || scrubbed.includes("=")) {
-    let keyValueCandidate = true;
-    if (scrubbed.length > 256) {
-      keyValueCandidate = KEY_VALUE_HINT_RE.test(scrubbed);
-    }
-    if (keyValueCandidate) {
-      scrubbed = scrubbed.replace(
-        /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
-        (_m, name) => `${name}=[REDACTED]`,
-      );
-    }
+  if (hasColonOrEq && (scrubbed.length <= 256 || KEY_VALUE_HINT_RE.test(scrubbed))) {
+    scrubbed = scrubbed.replace(
+      /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+      (_m, name) => `${name}=[REDACTED]`,
+    );
   }
   return scrubbed;
+}
+
+/** Normalizes backslashes to POSIX forward slashes. */
+export const toPosixPath = (p) => String(p).replaceAll("\\", "/");
+
+/** Returns true when `p` contains a colon outside a leading Windows drive prefix. */
+export const hasNonDriveColon = (p) => String(p).replace(/^[A-Za-z]:(?:[\\/]|$)/, "").includes(":");
+
+/** Formats and scrubs an error message, capped at 4000 characters. */
+export const formatError = (error, secrets) => scrubSecrets(error instanceof Error ? error.message : String(error), secrets).slice(0, 4_000);
+
+/** Computes Levenshtein edit distance between two strings. */
+export function editDistance(a, b) {
+  const l = String(a ?? ""), r = String(b ?? "");
+  if (l === r) return 0;
+  if (!l.length || !r.length) return l.length || r.length;
+  let prev = Array.from({ length: r.length + 1 }, (_, i) => i);
+  for (let i = 1, cur; i <= l.length; i += 1, prev = cur) {
+    cur = [i];
+    for (let j = 1; j <= r.length; j += 1) cur.push(Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (l[i - 1] === r[j - 1] ? 0 : 1)));
+  }
+  return prev[r.length];
+}
+
+/** Ranks candidate names closest to `target` using prefix, substring, and edit distance. */
+export function suggestNames(target, candidates, max = 5) {
+  const text = typeof target === "string" ? target : String(target ?? ""), lowered = text.toLowerCase();
+  const scored = [...new Set((candidates ?? []).filter((c) => typeof c === "string" && c.length > 0))].map((candidate) => {
+    const lc = candidate.toLowerCase();
+    return { candidate, rank: lowered && lc.startsWith(lowered) ? 0 : lowered && lc.includes(lowered) ? 1 : 2, distance: editDistance(text, candidate) };
+  });
+  scored.sort((x, y) => x.rank - y.rank || x.distance - y.distance || x.candidate.localeCompare(y.candidate));
+  return scored.slice(0, typeof max === "number" && Number.isFinite(max) ? Math.max(0, Math.trunc(max)) : 5).map((e) => e.candidate);
 }
 
 const ENV_TEMPLATE_BASENAMES = new Set([".env.example", ".env.sample", ".env.template"]);
@@ -515,4 +533,9 @@ export function isSensitiveResource(resource) {
     return true;
   }
   return isSensitiveRelativePath(norm, { blockGitDir: true, allowDrivePrefix: true });
+}
+
+/** Returns true when an absolute external path matches sensitive path or resource rules. */
+export function isSensitiveExternalPath(absolute) {
+  return isSensitiveRelativePath(absolute, { allowDrivePrefix: true, blockGitDir: true, blockColonSegments: true }) || isSensitiveResource(absolute);
 }

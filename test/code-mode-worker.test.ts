@@ -4847,3 +4847,151 @@ describe("external path permissions (OpenCode V2)", () => {
     WORKER_TEST_TIMEOUT_MS,
   );
 });
+
+describe("Code Mode worker hot-path optimizations", () => {
+  test(
+    "cold immediate run skips the idle dummy warmup script",
+    async () => {
+      const ws = fs.mkdtempSync(path.join(os.tmpdir(), "cm-skip-warm-"));
+      const nodeBin = resolveCodeModeRuntimeDiagnostic().path ?? process.execPath;
+      const child = spawn(nodeBin, [WORKER_PATH], {
+        cwd: os.tmpdir(),
+        windowsHide: true,
+        shell: false,
+        env: {
+          ...process.env,
+          OPENCODE_AGY_CLIENT_WORKSPACE_ROOT: ws,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      }) as ChildProcessWithoutNullStreams;
+      try {
+        const searchQueries: string[] = [];
+        const done = await new Promise<any>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("worker timed out")), WORKER_TEST_TIMEOUT_MS);
+          const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+          rl.on("line", (line) => {
+            let msg: any;
+            try { msg = JSON.parse(line); } catch { return; }
+            if (msg.type === "mcp_search") {
+              searchQueries.push(String(msg.query ?? ""));
+              child.stdin.write(JSON.stringify({ type: "mcp_response", id: msg.id, ok: true, value: [] }) + "\n");
+            } else if (msg.type === "done") {
+              clearTimeout(timer);
+              resolve(msg);
+            }
+          });
+          child.on("error", (err) => { clearTimeout(timer); reject(err); });
+          child.stdin.write(JSON.stringify({ type: "run", code: "await search({ query: 'ping' }); return 'ok';", keepAlive: false }) + "\n");
+        });
+        expect(done.ok).toBe(true);
+        expect(done.output?.result).toBe("ok");
+        expect(searchQueries).toEqual(["ping"]);
+      } finally {
+        try { child.kill(); } catch {}
+        fs.rmSync(ws, { recursive: true, force: true });
+      }
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "stripErasableTypeScript fast path handles plain JS and strips TypeScript syntax identically",
+    async () => {
+      const ws = fs.mkdtempSync(path.join(os.tmpdir(), "cm-ts-fast-"));
+      try {
+        const bridge = { search: async () => [], call: async () => null };
+        const plain = await executeCodeModeScript(
+          { code: "const a = 2; const b = 3; return a + b;", workspaceRoot: ws, timeoutMs: 5_000, maxOutputBytes: 65_536, maxFileBytes: 65_536 },
+          bridge,
+        );
+        expect(plain.output.result).toBe(5);
+
+        const typeofJs = await executeCodeModeScript(
+          { code: "const v = 42; return typeof v;", workspaceRoot: ws, timeoutMs: 5_000, maxOutputBytes: 65_536, maxFileBytes: 65_536 },
+          bridge,
+        );
+        expect(typeofJs.output.result).toBe("number");
+
+        const tsCode = [
+          "interface Item { n: number }",
+          "type Out = { sum: number; kind: string };",
+          "const item: Item = { n: 7 };",
+          "const out = { sum: (item.n as number) + 1, kind: 'ok' } satisfies Out;",
+          "return out;",
+        ].join("\n");
+        const tsRes = await executeCodeModeScript(
+          { code: tsCode, workspaceRoot: ws, timeoutMs: 5_000, maxOutputBytes: 65_536, maxFileBytes: 65_536 },
+          bridge,
+        );
+        expect(tsRes.output.result).toEqual({ sum: 8, kind: "ok" });
+      } finally {
+        fs.rmSync(ws, { recursive: true, force: true });
+      }
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "readTool windowed raw-range slicing preserves CRLF lines, line numbers, and multiline secret redaction",
+    async () => {
+      const ws = fs.mkdtempSync(path.join(os.tmpdir(), "cm-read-win-"));
+      try {
+        const lines = Array.from({ length: 220 }, (_, i) => `line-${i + 1}`);
+        lines[99] = "token=" + "topsecretvalue123";
+        lines[101] = "-----BEGIN PRIVATE KEY-----";
+        lines[102] = "MIIEsecretBody";
+        lines[103] = "-----END PRIVATE KEY-----";
+        lines[104] = "after-pem";
+        fs.writeFileSync(path.join(ws, "big.txt"), lines.join("\r\n"), "utf8");
+        const res = await executeCodeModeScript(
+          { code: 'return await tools.read({ path: "big.txt", offset: 99, limit: 8, lineNumbers: true });', workspaceRoot: ws, timeoutMs: 5_000, maxOutputBytes: 65_536, maxFileBytes: 65_536 },
+          { search: async () => [], call: async () => null },
+        );
+        const data = res.output.result;
+        expect(data.totalLines).toBe(220);
+        expect(data.truncated).toBe(true);
+        expect(data.next).toBe(107);
+        const contentLines = String(data.content).split("\n");
+        expect(contentLines).toEqual([
+          "99: line-99",
+          "100: token=[REDACTED]",
+          "101: line-101",
+          "102: [REDACTED]",
+          "103: [REDACTED]",
+          "104: [REDACTED]",
+          "105: after-pem",
+          "106: line-106",
+        ]);
+        expect(String(data.content)).not.toContain("topsecretvalue123");
+        expect(String(data.content)).not.toContain("MIIEsecretBody");
+        expect(String(data.content)).not.toContain("\r");
+
+        const eofRes = await executeCodeModeScript(
+          { code: 'return await tools.read({ path: "big.txt", offset: 215, limit: 10, lineNumbers: true });', workspaceRoot: ws, timeoutMs: 5_000, maxOutputBytes: 65_536, maxFileBytes: 65_536 },
+          { search: async () => [], call: async () => null },
+        );
+        const eofData = eofRes.output.result;
+        expect(eofData.totalLines).toBe(220);
+        expect(eofData.truncated).toBe(false);
+        expect(String(eofData.content)).toBe(
+          ["215: line-215", "216: line-216", "217: line-217", "218: line-218", "219: line-219", "220: line-220"].join("\n"),
+        );
+        expect(String(eofData.content)).not.toContain("\r");
+
+        fs.writeFileSync(path.join(ws, "small.txt"), "alpha\r\nbeta\r\ngamma\r\n", "utf8");
+        const smallRes = await executeCodeModeScript(
+          { code: 'return await tools.read({ path: "small.txt", lineNumbers: true });', workspaceRoot: ws, timeoutMs: 5_000, maxOutputBytes: 65_536, maxFileBytes: 65_536 },
+          { search: async () => [], call: async () => null },
+        );
+        const smallData = smallRes.output.result;
+        expect(smallData.totalLines).toBe(4);
+        expect(smallData.truncated).toBe(false);
+        expect(String(smallData.content)).toBe(["1: alpha", "2: beta", "3: gamma", "4: "].join("\n"));
+        expect(String(smallData.content)).not.toContain("\r");
+      } finally {
+        fs.rmSync(ws, { recursive: true, force: true });
+      }
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+});

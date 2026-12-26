@@ -3,7 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
-import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, mightContainSecret, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd, utf8SafeSuffixStart } from "../src/security.mjs";
+import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, mightContainSecret, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, utf8SafePrefixEnd, utf8SafeSuffixStart } from "../src/security.mjs";
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
 import { requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 
@@ -1504,6 +1504,48 @@ describe("scoped permission save patterns", () => {
       'cat "process\\.env"',
     ]) {
       expect(deriveSafeShellSavePattern(blocked, cwd)).toBeUndefined();
+    }
+  });
+});
+
+describe("security.mjs shared helpers and scrubSecrets fast-path parity", () => {
+  test("shared path, error, and suggestion helpers match expected contracts", () => {
+    expect(toPosixPath("D:\\a\\b\\c.ts")).toBe("D:/a/b/c.ts");
+    expect(hasNonDriveColon("C:\\Users\\demo\\file.txt")).toBe(false);
+    expect(hasNonDriveColon("C:\\Users\\demo\\file.txt:stream")).toBe(true);
+    expect(hasNonDriveColon("relative:ads")).toBe(true);
+    expect(isSensitiveExternalPath("C:\\Users\\demo\\.env")).toBe(true);
+    expect(isSensitiveExternalPath("C:\\Users\\demo\\.git\\config")).toBe(true);
+    expect(isSensitiveExternalPath("https://example.com/?token=abc")).toBe(true);
+    expect(isSensitiveExternalPath("C:\\Users\\demo\\notes.md")).toBe(false);
+    expect(formatError(new Error("leak " + "sk-" + "1234567890abcdef"))).toBe("leak [REDACTED]");
+    expect(formatError("x".repeat(5_000)).length).toBe(4_000);
+    expect(editDistance("kitten", "sitting")).toBe(3);
+    expect(editDistance("same", "same")).toBe(0);
+    expect(suggestNames("rea", ["grep", "glob", "read", "stream"], 2)).toEqual(["read", "stream"]);
+  });
+
+  test("scrubSecrets fast-path leaves clean and punctuation-only text intact while redacting every secret class", () => {
+    const clean = ["", "plain ascii summary", "no markers here 12345", "a + b - c * d / e"];
+    for (const s of clean) expect(scrubSecrets(s)).toBe(s);
+    expect(scrubSecrets("no markers with custom-env-secret", ["custom-env-secret"])).toBe("no markers with [REDACTED]");
+    expect(scrubSecrets("a=1 b:2 c?d=3&e=4")).toBe("a=1 b:2 c?d=3&e=4");
+    const samples: Array<[string, string]> = [
+      ["-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----", "abc"],
+      ["https://alice:hunter2@example.com/path", "hunter2"],
+      ["https://example.com/?api_key=mykey123&ok=1", "mykey123"],
+      ["Bearer abcdefghijklmnop", "abcdefghijklmnop"],
+      ["Authorization: SecretHeaderVal", "SecretHeaderVal"],
+      ["tok " + ["sk", "-", "1234567890abcdef"].join(""), "1234567890abcdef"],
+      ["gh " + ["gh", "p_", "1234567890abcdef"].join(""), "1234567890abcdef"],
+      ["aws " + ["AK", "IA", "IOSFODNN7EXAMPLE"].join(""), "IOSFODNN7EXAMPLE"],
+      ["slack " + ["xox", "b-", "123456-abcdef"].join(""), "123456-abcdef"],
+      ["password=supersecretvalue", "supersecretvalue"],
+    ];
+    for (const [input, needle] of samples) {
+      const out = scrubSecrets(input);
+      expect(out).not.toContain(needle);
+      expect(out).toContain("[REDACTED]");
     }
   });
 });

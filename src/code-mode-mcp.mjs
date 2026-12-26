@@ -8,14 +8,15 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import nodeModule from "node:module";
 import { Host, Runtime } from "psychoscript";
-import { PEM_TRIGGER_RE, isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, mightContainSecret, sanitizeProcessEnv, scrubDeepValue, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
+import { PEM_TRIGGER_RE, editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, mightContainSecret, sanitizeProcessEnv, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, utf8SafePrefixEnd } from "./security.mjs";
 
 const stripTypeScriptTypes = typeof nodeModule?.stripTypeScriptTypes === "function" ? nodeModule.stripTypeScriptTypes : undefined;
 const TS_STRIP_PREFIX = "async function __codeModeScriptBody() {\n";
 const TS_STRIP_SUFFIX = "\n}";
+const TS_SYNTAX_MARKER_RE = /:|<|\bas\s|\bsatisfies\b|\b(?:interface|type|enum|declare|readonly|private|public|protected|override|abstract|implements)\s/;
 
 function stripErasableTypeScript(code) {
-  if (!stripTypeScriptTypes || typeof code !== "string" || !code) return code;
+  if (!stripTypeScriptTypes || typeof code !== "string" || !code || !TS_SYNTAX_MARKER_RE.test(code)) return code;
   try {
     const stripped = stripTypeScriptTypes(`${TS_STRIP_PREFIX}${code}${TS_STRIP_SUFFIX}`);
     if (typeof stripped !== "string") return code;
@@ -59,7 +60,6 @@ const DIAGNOSTIC_KINDS = new Set(["ParseError", "UnsupportedSyntax", "UnknownToo
 const NAMED_HTML_ENTITIES = { "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&ndash;": "-", "&mdash;": "--", "&hellip;": "...", "&copy;": "(c)", "&rarr;": "->", "&larr;": "<-" };
 
 const readEnvNumber = (name, fallback, min, max) => { const value = Number(process.env[name]); return process.env[name] !== undefined && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback; };
-const formatError = (error) => scrubSecrets(error instanceof Error ? error.message : String(error)).slice(0, 4_000);
 const boundedNumber = (value, fallback, min, max) => typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
 
 function normalizeDiagnostic(raw) {
@@ -88,28 +88,6 @@ function normalizeDiagnostic(raw) {
   return { kind, message, ...(loc ? { location: loc } : {}), ...(suggestions.length > 0 ? { suggestions } : {}) };
 }
 
-function editDistance(a, b) {
-  const l = String(a ?? ""), r = String(b ?? "");
-  if (l === r) return 0;
-  if (!l.length || !r.length) return l.length || r.length;
-  let prev = Array.from({ length: r.length + 1 }, (_, i) => i);
-  for (let i = 1, cur; i <= l.length; i++, prev = cur) {
-    cur = [i];
-    for (let j = 1; j <= r.length; j++) cur.push(Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (l[i - 1] === r[j - 1] ? 0 : 1)));
-  }
-  return prev[r.length];
-}
-
-function suggestNames(target, candidates, max = 5) {
-  const text = typeof target === "string" ? target : String(target ?? ""), lowered = text.toLowerCase();
-  const scored = [...new Set((candidates ?? []).filter((c) => typeof c === "string" && c.length > 0))].map((candidate) => {
-    const lc = candidate.toLowerCase();
-    return { candidate, rank: lowered && lc.startsWith(lowered) ? 0 : lowered && lc.includes(lowered) ? 1 : 2, distance: editDistance(text, candidate) };
-  });
-  scored.sort((x, y) => x.rank - y.rank || x.distance - y.distance || x.candidate.localeCompare(y.candidate));
-  return scored.slice(0, typeof max === "number" && Number.isFinite(max) ? Math.max(0, Math.trunc(max)) : 5).map((e) => e.candidate);
-}
-
 export class DiagnosticError extends Error {
   constructor(diagnostic, logs, logsTruncated, toolCalls) {
     super(diagnostic?.message ?? "Code Mode execution failed");
@@ -131,16 +109,9 @@ export function scrubJsonValue(rawText) {
   return scrubDeepValue(JSON.parse(rawText));
 }
 
-const toPosixPath = (p) => String(p).replaceAll("\\", "/");
-const hasNonDriveColon = (p) => String(p).replace(/^[A-Za-z]:(?:[\\/]|$)/, "").includes(":");
-
 function assertReadablePath(root, absolute) {
   const relative = path.relative(root, absolute);
   if (isSensitiveRelativePath(relative, { blockGitDir: true, blockColonSegments: true })) throw new Error(`Refusing to read a sensitive file: ${relative}`);
-}
-
-function isSensitiveExternalPath(absolute) {
-  return isSensitiveRelativePath(absolute, { allowDrivePrefix: true, blockGitDir: true, blockColonSegments: true }) || isSensitiveResource(absolute);
 }
 
 function assertExternalReadablePath(absolute, display) {
@@ -705,30 +676,25 @@ function scanReadLineWindow(text, offset, limit) {
   const windowed = totalLines > limit + 128;
   const winStart = windowed ? Math.max(0, startIdx - 64) : 0;
   const winEnd = windowed ? Math.min(totalLines, endIdx + 64) : totalLines;
-  const lines = [];
   const from = Math.max(0, winStart), to = Math.min(totalLines, winEnd);
-  const starts = [];
-  if (from === 0 && to > 0) starts.push(0);
-  let line = 0, scanPos = 0;
-  while (line < to) {
-    const nl = text.indexOf("\n", scanPos);
-    if (nl === -1) break;
-    line += 1;
-    scanPos = nl + 1;
-    if (line >= from && line <= to) starts.push(scanPos);
-  }
-  for (let i = from; i < to; i += 1) {
-    const start = starts[i - from];
-    let end;
-    if (i + 1 < totalLines) {
-      end = starts[i + 1 - from] - 1;
-      if (end > start && text.charCodeAt(end - 1) === 13) end -= 1;
-    } else {
-      end = text.length;
+  let rangeStart = 0, rangeEnd = text.length;
+  if (windowed) {
+    let line = 0, scanPos = 0;
+    while (line < to) {
+      const nl = text.indexOf("\n", scanPos);
+      if (nl === -1) break;
+      line += 1;
+      if (line === from) rangeStart = nl + 1;
+      if (line === to) {
+        rangeEnd = nl > rangeStart && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+        break;
+      }
+      scanPos = nl + 1;
     }
-    lines.push(text.slice(start, end));
   }
-  return { totalLines, startOffset, tail, startIdx, endIdx, winStart, winEnd, windowed, lines };
+  const rawSlice = windowed ? text.slice(rangeStart, rangeEnd) : text;
+  const rawText = rawSlice.includes("\r") ? rawSlice.replaceAll("\r\n", "\n") : rawSlice;
+  return { totalLines, startOffset, tail, startIdx, endIdx, winStart, winEnd, windowed, rawText };
 }
 
 async function readTool(input, root, limits, checkExternalPath) {
@@ -763,14 +729,8 @@ async function readTool(input, root, limits, checkExternalPath) {
   if (!stat.isFile()) throw new Error(`Path is not a file: ${displayPath}`);
   const text = await readTextFile(boundary, absolute, limits.maxFileBytes, stat, isExternal), lineNumbers = assertBoolean(input, "lineNumbers", false);
   const scanned = scanReadLineWindow(text, offset, limit);
-  const { totalLines, startOffset, tail, startIdx, endIdx } = scanned;
-  let selectedRaw;
-  if (scanned.windowed) {
-    const redactedWindow = redactMultilineSecrets(scanned.lines.join("\n")).split("\n");
-    selectedRaw = redactedWindow.slice(startIdx - scanned.winStart, endIdx - scanned.winStart);
-  } else {
-    selectedRaw = redactMultilineSecrets(scanned.lines.join("\n")).split("\n").slice(startIdx, endIdx);
-  }
+  const { totalLines, startOffset, tail, startIdx, endIdx, winStart } = scanned;
+  const selectedRaw = redactMultilineSecrets(scanned.rawText).split("\n").slice(startIdx - winStart, endIdx - winStart);
   const oversized = [];
   const selected = selectedRaw.map((line, idx) => {
     if (line.length <= 2_000) return line;
@@ -1479,7 +1439,7 @@ export async function fetchTool(rawUrl, init, limits) {
 }
 
 async function runCodeMode(options, hostBridge, onToolEvent) {
-  const root = await fs.realpath(options.workspaceRoot);
+  const root = options.canonicalWorkspaceRoot ?? await fs.realpath(options.workspaceRoot);
   const limits = { maxFileBytes: options.maxFileBytes, maxOutputBytes: options.maxOutputBytes, maxToolCalls: options.maxToolCalls, timeoutMs: options.timeoutMs };
   const logs = [], recordedCalls = [];
   let logBytes = 0, logsTruncated = false, toolCalls = 0, nextCallId = 0;
@@ -1488,10 +1448,12 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     const json = JSON.stringify(obj) ?? "{}";
     if (json.length <= maxChars) return obj;
     let preview = json.slice(0, Math.max(0, maxChars - 32)), out = { truncated: true, preview };
-    while ((JSON.stringify(out)?.length ?? 0) > maxChars && preview.length > 0) {
-      const overflow = (JSON.stringify(out)?.length ?? 0) - maxChars;
+    let len = JSON.stringify(out)?.length ?? 0;
+    while (len > maxChars && preview.length > 0) {
+      const overflow = len - maxChars;
       preview = preview.slice(0, Math.max(0, preview.length - Math.max(1, overflow)));
       out = { truncated: true, preview };
+      len = JSON.stringify(out)?.length ?? 0;
     }
     return out;
   };
@@ -1646,7 +1608,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     if (logs.length >= 100) { logsTruncated = true; return; }
     const rendered = scrubSecrets(args.map((v) => (typeof v === "string" ? v : JSON.stringify(v))).join(" "));
     const size = Buffer.byteLength(rendered, "utf8");
-    if (!logsTruncated && logBytes + size <= limits.maxOutputBytes && logs.length < 100) { logs.push(rendered); logBytes += size; }
+    if (logBytes + size <= limits.maxOutputBytes) { logs.push(rendered); logBytes += size; }
     else logsTruncated = true;
   });
 
@@ -1718,19 +1680,33 @@ function startCodeModeWorker() {
   };
   sanitizeProcessEnv(CODE_MODE_ENV_KEYS);
 
-  const warmPromise = (async () => {
-    try {
-      await runCodeMode(
-        { code: "await search({ query: 'w' }); return 0;", workspaceRoot, timeoutMs: 2_000, maxOutputBytes: 4_096, maxFileBytes: 4_096 },
-        { search: async () => [], call: async () => null },
-      );
-    } catch {}
-    try {
-      stripErasableTypeScript("const x: number = 1; return x;");
-    } catch {}
-  })().catch(() => {});
+  let canonicalWorkspaceRoot;
+  let canonicalWorkspaceRootPromise;
+  const getCanonicalWorkspaceRoot = () => {
+    if (canonicalWorkspaceRoot !== undefined) return Promise.resolve(canonicalWorkspaceRoot);
+    canonicalWorkspaceRootPromise ??= fs.realpath(workspaceRoot).then(
+      (real) => { canonicalWorkspaceRoot = real; return real; },
+      (err) => { canonicalWorkspaceRootPromise = undefined; throw err; },
+    );
+    return canonicalWorkspaceRootPromise;
+  };
 
-  let nextHostId = 1, running = false, runsCompleted = 0, stdinClosed = false;
+  let nextHostId = 1, running = false, runsCompleted = 0, stdinClosed = false, runReceived = false, warmPromise = null;
+  const warmTimer = setImmediate(() => {
+    if (runReceived || running || stdinClosed) return;
+    warmPromise = (async () => {
+      try {
+        const canonicalRoot = await getCanonicalWorkspaceRoot();
+        await runCodeMode(
+          { code: "await search({ query: 'w' }); return 0;", workspaceRoot, canonicalWorkspaceRoot: canonicalRoot, timeoutMs: 2_000, maxOutputBytes: 4_096, maxFileBytes: 4_096 },
+          { search: async () => [], call: async () => null },
+        );
+      } catch {}
+      try {
+        stripErasableTypeScript("const x: number = 1; return x;");
+      } catch {}
+    })().catch(() => {});
+  });
   const pendingHost = new Map();
   const requestHost = (payload) => {
     if (stdinClosed) return Promise.reject(new Error("Host closed worker stdin"));
@@ -1772,6 +1748,8 @@ function startCodeModeWorker() {
     if (msg.type === "run") {
       if (running) return;
       running = true;
+      runReceived = true;
+      clearImmediate(warmTimer);
       if (typeof msg.code !== "string") return writeNdjson({ type: "done", ok: false, reusable: false, error: "code must be a string" }, () => process.exit(0));
       if (Buffer.byteLength(msg.code, "utf8") > MAX_INPUT_BYTES) return writeNdjson({ type: "done", ok: false, reusable: false, error: "Code Mode input exceeds the 4 MB limit" }, () => process.exit(0));
       const mcpServerNames = Array.isArray(msg.mcpServerNames) ? msg.mcpServerNames.filter((s) => typeof s === "string" && s.length > 0) : [];
@@ -1782,7 +1760,8 @@ function startCodeModeWorker() {
       const runHostBridge = msg.allowExternalPaths === true
         ? { ...hostBridge, checkExternalPath: (req) => requestHost({ type: "fs_permission", ...req }) }
         : hostBridge;
-      void warmPromise.then(() => runCodeMode({ ...limits, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, runHostBridge, onToolEvent)).then(
+      const ready = warmPromise ?? Promise.resolve();
+      void ready.then(() => getCanonicalWorkspaceRoot()).then((canonicalRoot) => runCodeMode({ ...limits, canonicalWorkspaceRoot: canonicalRoot, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, runHostBridge, onToolEvent)).then(
         ({ output, toolCalls }) => {
           runsCompleted += 1;
           const reusable = msg.keepAlive === true && !stdinClosed && runsCompleted < MAX_WORKER_RUNS && process.memoryUsage().rss <= MAX_WORKER_RSS_BYTES;

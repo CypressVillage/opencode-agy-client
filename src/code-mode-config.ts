@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isExecutableFile, isExecutableFileAsync, isVersionAtLeast, parseSemver } from "./binary.js";
-import { isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
+import { isSensitiveExternalPath } from "./security.mjs";
 
 export const CODE_MODE_SERVER_NAME = "code";
 export const CODE_MODE_TOOL_NAME = "execute";
@@ -168,12 +168,13 @@ function runtimeProbeResultFromVersion(binaryPath: string, stdout: string, ok: b
   return { runtime, version, ok: true };
 }
 
+const runtimeProbeCacheKey = (binaryPath: string, stat: fs.Stats): string => `${binaryPath}\0${stat.mtimeMs}\0${stat.size}`;
+
 /** Probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
 function probeCodeModeRuntime(binaryPath: string): CodeModeRuntimeProbeResult {
   let cacheKey: string | undefined;
   try {
-    const stat = fs.statSync(binaryPath);
-    cacheKey = `${binaryPath}\0${stat.mtimeMs}\0${stat.size}`;
+    cacheKey = runtimeProbeCacheKey(binaryPath, fs.statSync(binaryPath));
     const cached = codeModeRuntimeCache.get(cacheKey);
     if (cached) return cached;
   } catch {
@@ -195,8 +196,7 @@ function probeCodeModeRuntime(binaryPath: string): CodeModeRuntimeProbeResult {
 async function probeCodeModeRuntimeAsync(binaryPath: string): Promise<CodeModeRuntimeProbeResult> {
   let cacheKey: string | undefined;
   try {
-    const stat = await fs.promises.stat(binaryPath);
-    cacheKey = `${binaryPath}\0${stat.mtimeMs}\0${stat.size}`;
+    cacheKey = runtimeProbeCacheKey(binaryPath, await fs.promises.stat(binaryPath));
     const cached = codeModeRuntimeCache.get(cacheKey);
     if (cached) return cached;
   } catch {
@@ -226,56 +226,43 @@ function runtimeDiagnosticCacheKey(env: NodeJS.ProcessEnv, platform: NodeJS.Plat
   ].join("\0");
 }
 
-function cachedRuntimeDiagnosticUsable(entry: CachedCodeModeRuntimeDiagnostic): boolean {
-  return Date.now() < entry.expiresAt;
+function getLiveDiagnosticEntry(probeFn: object, key: string): { readonly cache: Map<string, CachedCodeModeRuntimeDiagnostic>; readonly entry: CachedCodeModeRuntimeDiagnostic } | undefined {
+  const cache = diagnosticCacheByProbe.get(probeFn);
+  const entry = cache?.get(key);
+  if (!cache || !entry) return undefined;
+  if (Date.now() >= entry.expiresAt) {
+    cache.delete(key);
+    return undefined;
+  }
+  return { cache, entry };
+}
+
+function validateDiagnosticStat(cache: Map<string, CachedCodeModeRuntimeDiagnostic>, key: string, entry: CachedCodeModeRuntimeDiagnostic, stat: fs.Stats | undefined): CodeModeRuntimeDiagnostic | undefined {
+  if (!stat || stat.mtimeMs !== entry.mtimeMs || stat.size !== entry.size) {
+    cache.delete(key);
+    return undefined;
+  }
+  return { ...entry.diagnostic };
 }
 
 function getCachedRuntimeDiagnostic(probeFn: object, key: string): CodeModeRuntimeDiagnostic | undefined {
-  const cache = diagnosticCacheByProbe.get(probeFn);
-  const entry = cache?.get(key);
-  if (!entry) return undefined;
-  if (!cachedRuntimeDiagnosticUsable(entry)) {
-    cache?.delete(key);
-    return undefined;
-  }
-  const foundPath = entry.diagnostic.path;
-  if (foundPath) {
-    try {
-      const stat = fs.statSync(foundPath);
-      if (stat.mtimeMs !== entry.mtimeMs || stat.size !== entry.size) {
-        cache?.delete(key);
-        return undefined;
-      }
-    } catch {
-      cache?.delete(key);
-      return undefined;
-    }
-  }
-  return { ...entry.diagnostic };
+  const live = getLiveDiagnosticEntry(probeFn, key);
+  if (!live) return undefined;
+  const foundPath = live.entry.diagnostic.path;
+  if (!foundPath) return { ...live.entry.diagnostic };
+  let stat: fs.Stats | undefined;
+  try { stat = fs.statSync(foundPath); } catch {}
+  return validateDiagnosticStat(live.cache, key, live.entry, stat);
 }
 
 async function getCachedRuntimeDiagnosticAsync(probeFn: object, key: string): Promise<CodeModeRuntimeDiagnostic | undefined> {
-  const cache = diagnosticCacheByProbe.get(probeFn);
-  const entry = cache?.get(key);
-  if (!entry) return undefined;
-  if (!cachedRuntimeDiagnosticUsable(entry)) {
-    cache?.delete(key);
-    return undefined;
-  }
-  const foundPath = entry.diagnostic.path;
-  if (foundPath) {
-    try {
-      const stat = await fs.promises.stat(foundPath);
-      if (stat.mtimeMs !== entry.mtimeMs || stat.size !== entry.size) {
-        cache?.delete(key);
-        return undefined;
-      }
-    } catch {
-      cache?.delete(key);
-      return undefined;
-    }
-  }
-  return { ...entry.diagnostic };
+  const live = getLiveDiagnosticEntry(probeFn, key);
+  if (!live) return undefined;
+  const foundPath = live.entry.diagnostic.path;
+  if (!foundPath) return { ...live.entry.diagnostic };
+  let stat: fs.Stats | undefined;
+  try { stat = await fs.promises.stat(foundPath); } catch {}
+  return validateDiagnosticStat(live.cache, key, live.entry, stat);
 }
 
 function rememberRuntimeDiagnostic(probeFn: object, key: string, diagnostic: CodeModeRuntimeDiagnostic, mtimeMs?: number, size?: number): void {
@@ -357,6 +344,17 @@ const NO_RUNTIME_DIAGNOSTIC: CodeModeRuntimeDiagnostic = {
   error: "No Node.js 24+ or Bun 1.4+ executable was found. Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.",
 };
 
+const missingOverrideDiagnostic = (resolved: string): CodeModeRuntimeDiagnostic => ({
+  path: null,
+  error: `OPENCODE_AGY_CLIENT_NODE_BIN does not point to a Node.js or Bun executable: ${resolved}`,
+});
+
+const foundRuntimeDiagnostic = (candidate: string, probe: CodeModeRuntimeProbeResult): CodeModeRuntimeDiagnostic => ({
+  path: candidate,
+  runtime: probe.runtime,
+  ...(probe.version ? { version: probe.version } : {}),
+});
+
 /** Resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
 export function resolveCodeModeRuntimeDiagnostic(
   env: NodeJS.ProcessEnv = process.env,
@@ -372,18 +370,16 @@ export function resolveCodeModeRuntimeDiagnostic(
   let diagnostic: CodeModeRuntimeDiagnostic;
   if (override) {
     const resolved = path.resolve(override);
-    if (!isExecutableFile(resolved, isWin)) {
-      diagnostic = { path: null, error: `OPENCODE_AGY_CLIENT_NODE_BIN does not point to a Node.js or Bun executable: ${resolved}` };
-    } else {
-      diagnostic = overrideRuntimeDiagnostic(override, probeFn(resolved));
-    }
+    diagnostic = isExecutableFile(resolved, isWin)
+      ? overrideRuntimeDiagnostic(override, probeFn(resolved))
+      : missingOverrideDiagnostic(resolved);
   } else {
     let firstFailure: CodeModeRuntimeProbeResult | undefined;
     diagnostic = { ...NO_RUNTIME_DIAGNOSTIC };
     for (const candidate of collectRuntimeCandidates(env, platform)) {
       const probe = probeFn(candidate);
       if (probe.ok) {
-        diagnostic = { path: candidate, runtime: probe.runtime, ...(probe.version ? { version: probe.version } : {}) };
+        diagnostic = foundRuntimeDiagnostic(candidate, probe);
         break;
       }
       if (!firstFailure) firstFailure = probe;
@@ -391,16 +387,9 @@ export function resolveCodeModeRuntimeDiagnostic(
     if (!diagnostic.path && firstFailure) diagnostic = firstFailureDiagnostic(firstFailure);
   }
 
-  let mtimeMs: number | undefined;
-  let size: number | undefined;
-  if (diagnostic.path) {
-    try {
-      const stat = fs.statSync(diagnostic.path);
-      mtimeMs = stat.mtimeMs;
-      size = stat.size;
-    } catch {}
-  }
-  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, mtimeMs, size);
+  let stat: fs.Stats | undefined;
+  if (diagnostic.path) try { stat = fs.statSync(diagnostic.path); } catch {}
+  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, stat?.mtimeMs, stat?.size);
   return diagnostic;
 }
 
@@ -419,11 +408,9 @@ export async function resolveCodeModeRuntimeDiagnosticAsync(
   let diagnostic: CodeModeRuntimeDiagnostic;
   if (override) {
     const resolved = path.resolve(override);
-    if (!(await isExecutableFileAsync(resolved, isWin))) {
-      diagnostic = { path: null, error: `OPENCODE_AGY_CLIENT_NODE_BIN does not point to a Node.js or Bun executable: ${resolved}` };
-    } else {
-      diagnostic = overrideRuntimeDiagnostic(override, await probeFn(resolved));
-    }
+    diagnostic = (await isExecutableFileAsync(resolved, isWin))
+      ? overrideRuntimeDiagnostic(override, await probeFn(resolved))
+      : missingOverrideDiagnostic(resolved);
   } else {
     let firstFailure: CodeModeRuntimeProbeResult | undefined;
     diagnostic = { ...NO_RUNTIME_DIAGNOSTIC };
@@ -431,7 +418,7 @@ export async function resolveCodeModeRuntimeDiagnosticAsync(
       if (!(await isExecutableFileAsync(candidate, isWin))) continue;
       const probe = await probeFn(candidate);
       if (probe.ok) {
-        diagnostic = { path: candidate, runtime: probe.runtime, ...(probe.version ? { version: probe.version } : {}) };
+        diagnostic = foundRuntimeDiagnostic(candidate, probe);
         break;
       }
       if (!firstFailure) firstFailure = probe;
@@ -439,16 +426,9 @@ export async function resolveCodeModeRuntimeDiagnosticAsync(
     if (!diagnostic.path && firstFailure) diagnostic = firstFailureDiagnostic(firstFailure);
   }
 
-  let mtimeMs: number | undefined;
-  let size: number | undefined;
-  if (diagnostic.path) {
-    try {
-      const stat = await fs.promises.stat(diagnostic.path);
-      mtimeMs = stat.mtimeMs;
-      size = stat.size;
-    } catch {}
-  }
-  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, mtimeMs, size);
+  let stat: fs.Stats | undefined;
+  if (diagnostic.path) try { stat = await fs.promises.stat(diagnostic.path); } catch {}
+  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, stat?.mtimeMs, stat?.size);
   return diagnostic;
 }
 
@@ -497,9 +477,7 @@ export function resolveValidatedProxiedMcpCwd(rawCwd: string, baseDir?: string):
   if (trimmed.includes("\0")) throw new Error("Refusing MCP server working directory containing null bytes");
   if (!path.isAbsolute(trimmed) && !baseDir) throw new Error(`MCP server working directory must be an absolute path: ${trimmed}`);
   const candidate = baseDir && !path.isAbsolute(trimmed) ? path.resolve(baseDir, trimmed) : path.resolve(trimmed);
-  const isSensitive = (p: string) =>
-    isSensitiveResource(p) || isSensitiveRelativePath(p, { blockGitDir: true, allowDrivePrefix: true, blockColonSegments: true });
-  if (isSensitive(candidate)) throw new Error(`Refusing sensitive MCP server cwd: ${trimmed}`);
+  if (isSensitiveExternalPath(candidate)) throw new Error(`Refusing sensitive MCP server cwd: ${trimmed}`);
   let realPath: string;
   try {
     realPath = fs.realpathSync(candidate);
@@ -513,7 +491,7 @@ export function resolveValidatedProxiedMcpCwd(rawCwd: string, baseDir?: string):
     throw new Error(`MCP server cwd is inaccessible: ${trimmed}`);
   }
   if (!stat.isDirectory()) throw new Error(`MCP server cwd is not a directory: ${trimmed}`);
-  if (isSensitive(realPath)) throw new Error(`Refusing sensitive MCP server cwd: ${trimmed}`);
+  if (isSensitiveExternalPath(realPath)) throw new Error(`Refusing sensitive MCP server cwd: ${trimmed}`);
   return realPath;
 }
 

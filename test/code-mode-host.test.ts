@@ -7359,4 +7359,46 @@ describe("Code Mode warm worker burst decay", () => {
       await host.dispose().catch(() => {});
     }
   });
+
+  test("per-server search index cache reuses IndexedSearchTool entries when switching server filters", async () => {
+    const cwd = process.cwd();
+    const handlers = [
+      { name: "alpha_lookup", description: "Alpha search tool", options: { namespace: "alpha" }, input: { type: "object", properties: { q: { type: "string" } } }, execute: async () => ({ output: { ok: true } }) },
+      { name: "beta_fetch", description: "Beta fetch tool", options: { namespace: "beta" }, input: { type: "object", properties: { id: { type: "string" } } }, execute: async () => ({ output: { ok: true } }) },
+    ];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["alpha", "beta"] },
+      () => [["alpha", { type: "remote", url: "https://alpha.example.com" }], ["beta", { type: "remote", url: "https://beta.example.com" }]],
+      { tool: { list: async () => handlers } } as any,
+      () => "build",
+    );
+    try {
+      const hostAny = host as any;
+      const deadline = Date.now() + 10_000;
+      const alphaRes = await hostAny.handleProxiedSearch({ server: "alpha" }, deadline);
+      expect(alphaRes.map((i: any) => i.tool)).toEqual(["alpha_lookup"]);
+      const betaRes = await hostAny.handleProxiedSearch({ server: "beta" }, deadline);
+      expect(betaRes.map((i: any) => i.tool)).toEqual(["beta_fetch"]);
+
+      const alphaEntries = [...hostAny.searchServerIndexCache.entries()].find(([k]: [string, any]) => k.startsWith("alpha:"))?.[1] as any[];
+      const betaEntries = [...hostAny.searchServerIndexCache.entries()].find(([k]: [string, any]) => k.startsWith("beta:"))?.[1] as any[];
+      expect(alphaEntries).toHaveLength(1);
+      expect(betaEntries).toHaveLength(1);
+
+      const allRes = await hostAny.handleProxiedSearch({}, deadline);
+      expect(allRes.some((i: any) => i.server === "alpha" && i.tool === "alpha_lookup")).toBe(true);
+      expect(allRes.some((i: any) => i.server === "beta" && i.tool === "beta_fetch")).toBe(true);
+
+      const combinedCatalog = [...hostAny.searchCatalogCache.values()].at(-1) as any[];
+      expect(combinedCatalog.find((e) => e.server === "alpha" && e.tool.name === "alpha_lookup")).toBe(alphaEntries[0]);
+      expect(combinedCatalog.find((e) => e.server === "beta" && e.tool.name === "beta_fetch")).toBe(betaEntries[0]);
+
+      hostAny.invalidateOpenCodeToolListCache();
+      expect(hostAny.searchCatalogCache.size).toBe(0);
+      expect(hostAny.searchServerIndexCache.size).toBe(0);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
 });
