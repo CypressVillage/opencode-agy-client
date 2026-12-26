@@ -2887,6 +2887,205 @@ describe("resolveAgyBinaryDiagnosticAsync memoization, in-flight dedupe, and Win
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("expires positive cache at 30s TTL for sync and async lookups after unlink", async () => {
+    clearAgyBinaryCache();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-pos-ttl-"));
+    const realNow = Date.now;
+    try {
+      const binDir = path.join(root, "bin");
+      const emptyHome = path.join(root, "empty-home");
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.mkdirSync(emptyHome, { recursive: true });
+      const exe = path.join(binDir, "agy.exe");
+      const env: NodeJS.ProcessEnv = {
+        PATH: binDir,
+        PATHEXT: ".EXE",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: emptyHome,
+        HOME: emptyHome,
+      };
+
+      let now = 3_000_000;
+      Date.now = () => now;
+
+      fs.writeFileSync(exe, "");
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+      fs.unlinkSync(exe);
+      now += 29_999;
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+      now += 1;
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+
+      clearAgyBinaryCache();
+      fs.writeFileSync(exe, "");
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: exe, error: null });
+      fs.unlinkSync(exe);
+      now += 29_999;
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: exe, error: null });
+      now += 1;
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: null, error: null });
+    } finally {
+      Date.now = realNow;
+      clearAgyBinaryCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("refreshes checkedAt on expired-TTL fast-path re-stat without rescanning higher-priority PATH", async () => {
+    clearAgyBinaryCache();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-restat-"));
+    const realNow = Date.now;
+    try {
+      const highDir = path.join(root, "high");
+      const lowDir = path.join(root, "low");
+      const emptyHome = path.join(root, "empty-home");
+      fs.mkdirSync(highDir, { recursive: true });
+      fs.mkdirSync(lowDir, { recursive: true });
+      fs.mkdirSync(emptyHome, { recursive: true });
+      const highExe = path.join(highDir, "agy.exe");
+      const lowExe = path.join(lowDir, "agy.exe");
+      const env: NodeJS.ProcessEnv = {
+        PATH: `${highDir}${path.delimiter}${lowDir}`,
+        PATHEXT: ".EXE",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: emptyHome,
+        HOME: emptyHome,
+      };
+
+      let now = 4_000_000;
+      Date.now = () => now;
+
+      // Sync fast-path re-stat refreshes checkedAt and keeps lowExe over a newly created highExe.
+      fs.writeFileSync(lowExe, "");
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: lowExe, error: null });
+      fs.writeFileSync(highExe, "");
+      now += 30_000;
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: lowExe, error: null });
+      fs.unlinkSync(lowExe);
+      now += 29_999;
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: lowExe, error: null });
+      now += 1;
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: highExe, error: null });
+
+      // Async fast-path re-stat refreshes checkedAt and keeps lowExe until it is unlinked and expires again.
+      clearAgyBinaryCache();
+      fs.unlinkSync(highExe);
+      fs.writeFileSync(lowExe, "");
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: lowExe, error: null });
+      fs.writeFileSync(highExe, "");
+      now += 30_000;
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: lowExe, error: null });
+      fs.unlinkSync(lowExe);
+      now += 29_999;
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: lowExe, error: null });
+      now += 1;
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: highExe, error: null });
+    } finally {
+      Date.now = realNow;
+      clearAgyBinaryCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("caches AGY_BIN overrides, reports AGY_BIN diagnostic on expired miss, and shares in-flight async lookups with sync", async () => {
+    clearAgyBinaryCache();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-override-"));
+    const realNow = Date.now;
+    try {
+      const overrideDir = path.join(root, "override");
+      const onPathDir = path.join(root, "onpath");
+      const emptyHome = path.join(root, "empty-home");
+      fs.mkdirSync(overrideDir, { recursive: true });
+      fs.mkdirSync(onPathDir, { recursive: true });
+      fs.mkdirSync(emptyHome, { recursive: true });
+      const overrideExe = path.join(overrideDir, "agy.exe");
+      const env: NodeJS.ProcessEnv = {
+        AGY_BIN: overrideExe,
+        PATH: onPathDir,
+        PATHEXT: ".EXE",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: emptyHome,
+        HOME: emptyHome,
+      };
+
+      let now = 5_000_000;
+      Date.now = () => now;
+
+      // Sync cache hit within 30s, then AGY_BIN diagnostic on expiry after unlink.
+      fs.writeFileSync(overrideExe, "");
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: overrideExe, error: null });
+      fs.unlinkSync(overrideExe);
+      now += 29_999;
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: overrideExe, error: null });
+      now += 1;
+      const syncMiss = resolveAgyBinaryDiagnostic(env, "win32");
+      expect(syncMiss.path).toBeNull();
+      expect(syncMiss.error).toContain("AGY_BIN");
+
+      // Async revalidation on stale valid AGY_BIN and AGY_BIN diagnostic on stale deleted AGY_BIN.
+      clearAgyBinaryCache();
+      fs.writeFileSync(overrideExe, "");
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: overrideExe, error: null });
+      now += 30_000;
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: overrideExe, error: null });
+      fs.unlinkSync(overrideExe);
+      now += 30_000;
+      const asyncMiss = await resolveAgyBinaryDiagnosticAsync(env, "win32");
+      expect(asyncMiss.path).toBeNull();
+      expect(asyncMiss.error).toContain("AGY_BIN");
+
+      // In-flight async deduplication and sync cache sharing for AGY_BIN.
+      clearAgyBinaryCache();
+      fs.writeFileSync(overrideExe, "");
+      const p1 = resolveAgyBinaryDiagnosticAsync(env, "win32");
+      const p2 = resolveAgyBinaryDiagnosticAsync(env, "win32");
+      expect(p2).toBe(p1);
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1).toEqual({ path: overrideExe, error: null });
+      expect(r2).toEqual({ path: overrideExe, error: null });
+      fs.unlinkSync(overrideExe);
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: overrideExe, error: null });
+    } finally {
+      Date.now = realNow;
+      clearAgyBinaryCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("hands off sync negative cache entries to async lookup at the 5s expiry boundary", async () => {
+    clearAgyBinaryCache();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-neg-handoff-"));
+    const realNow = Date.now;
+    try {
+      const binDir = path.join(root, "bin");
+      const emptyHome = path.join(root, "empty-home");
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.mkdirSync(emptyHome, { recursive: true });
+      const exe = path.join(binDir, "agy.exe");
+      const env: NodeJS.ProcessEnv = {
+        PATH: binDir,
+        PATHEXT: ".EXE",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: emptyHome,
+        HOME: emptyHome,
+      };
+
+      let now = 6_000_000;
+      Date.now = () => now;
+
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+      fs.writeFileSync(exe, "");
+      now += 4_999;
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: null, error: null });
+      now += 1;
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: exe, error: null });
+    } finally {
+      Date.now = realNow;
+      clearAgyBinaryCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("fetchAgyQuotaStructured stale-while-revalidate", () => {

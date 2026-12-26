@@ -1017,8 +1017,8 @@ const AUTH_METHOD_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyAuthMethodS
   { value: "agent-platform", label: "Vertex AI / Agent Platform", description: "Sign in with Google Cloud Vertex AI / Agent Platform when no account is connected in OpenCode." },
 ];
 
-interface RuneSettingsControlSpec {
-  readonly section: GuiSectionKey; readonly id: string; readonly title: string; readonly description: string; readonly kind: "switch" | "select";
+interface RuneSettingsControlSpec<Id extends string = string> {
+  readonly section: GuiSectionKey; readonly id: Id; readonly title: string; readonly description: string; readonly kind: "switch" | "select";
   readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string; readonly description?: string }>;
   readonly read: (e: AgyEffectiveSettings) => any; readonly readSelect?: (e: AgyEffectiveSettings) => string;
   readonly patch: (next: any) => AgyUpdateSettingsInput; readonly patchSelect?: (value: string) => AgyUpdateSettingsInput; readonly toastMessage?: (next: boolean) => string;
@@ -1031,13 +1031,20 @@ interface AgySettingsControlSpec extends RuneSettingsControlSpec {
 export function describeAgyControlValue(spec: Pick<AgySettingsControlSpec, "kind" | "options" | "readSelect" | "description">, effective: AgyEffectiveSettings): string {
   return spec.kind === "select" && spec.options && spec.readSelect ? spec.options.find((o) => o.value === spec.readSelect!(effective))?.description ?? spec.description : spec.description;
 }
-const getRowValue = (obj: Record<string, any>, rowId: SettingsRowId): unknown => { const [sec, key] = rowId.split("."); return key ? (isRecord(obj[sec!]) ? obj[sec!][key] : undefined) : obj[sec!]; };
-const rsw = (section: GuiSectionKey, rowId: SettingsRowId, id: string, title: string, description: string, toastMessage?: (next: boolean) => string): RuneSettingsControlSpec => {
+const splitRowId = (rowId: SettingsRowId): readonly [string, string | undefined] => {
   const [sec, key] = rowId.split(".");
-  return { section, id, title, description, kind: "switch", ...(toastMessage ? { toastMessage } : {}), read: (e) => key ? (isRecord(e[sec!]) ? e[sec!][key] : undefined) : e[sec!], patch: (next) => (key ? { [sec!]: { [key]: next } } : { [sec!]: next }) as AgyUpdateSettingsInput };
+  return [sec!, key];
+};
+const getRowValue = (obj: Record<string, any>, rowId: SettingsRowId): unknown => {
+  const [sec, key] = splitRowId(rowId);
+  return key ? (isRecord(obj[sec]) ? obj[sec][key] : undefined) : obj[sec];
+};
+const rsw = <const Id extends string>(section: GuiSectionKey, rowId: SettingsRowId, id: Id, title: string, description: string, toastMessage?: (next: boolean) => string): RuneSettingsControlSpec<Id> => {
+  const [sec, key] = splitRowId(rowId);
+  return { section, id, title, description, kind: "switch", ...(toastMessage ? { toastMessage } : {}), read: (e) => key ? (isRecord(e[sec]) ? e[sec][key] : undefined) : e[sec], patch: (next) => (key ? { [sec]: { [key]: next } } : { [sec]: next }) as AgyUpdateSettingsInput };
 };
 
-export const RUNE_SETTINGS_CONTROL_ROWS: readonly RuneSettingsControlSpec[] = [
+export const RUNE_SETTINGS_CONTROL_ROWS = [
   {
     section: "desktop-tui", id: "agy-gui-quota-pill", title: "Desktop quota pill", description: "Show the Antigravity quota pill above the chat input box in OpenCode Desktop.",
     kind: "select", options: GUI_QUOTA_PILL_SELECT_OPTIONS, read: (e) => e.gui.quotaPill, readSelect: (e) => normalizeGuiQuotaPillSetting(e.gui.quotaPill),
@@ -1062,10 +1069,11 @@ export const RUNE_SETTINGS_CONTROL_ROWS: readonly RuneSettingsControlSpec[] = [
   },
   rsw("mcp-forward", "mcpForward.enabled", "agy-mcp-forward-enabled", "MCP forwarding", "Connect allowed OpenCode MCP servers directly to Antigravity sessions."),
   rsw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Quota bridge", "Share Antigravity quota on localhost (127.0.0.1) for tools such as opencode-quota.", (next) => (next ? "Quota bridge is on." : "Quota bridge is off.")),
-];
+] as const satisfies readonly RuneSettingsControlSpec[];
 
+type RuneSettingsControlId = (typeof RUNE_SETTINGS_CONTROL_ROWS)[number]["id"];
 type TuiControlMeta = { readonly rowId: SettingsRowId; readonly keywords: string; readonly searchDesc?: string; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string };
-const TUI_CONTROL_META: Record<string, TuiControlMeta> = {
+const TUI_CONTROL_META: Record<RuneSettingsControlId, TuiControlMeta> = {
   "agy-gui-quota-pill": { rowId: "gui.quotaPill", keywords: "antigravity agy gui desktop quota pill composer badge auto always off", formatTuiValue: (e) => formatGuiQuotaPillLabel(e.gui.quotaPill) },
   "agy-gui-commands": { rowId: "gui.commands", keywords: "antigravity agy gui desktop commands palette" },
   "agy-tui-quota-indicator": { rowId: "tui.quotaIndicator", keywords: "antigravity agy tui quota indicator footer badge auto", formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator) },
@@ -1081,7 +1089,7 @@ const TUI_CONTROL_META: Record<string, TuiControlMeta> = {
 };
 
 export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = /* @__PURE__ */ RUNE_SETTINGS_CONTROL_ROWS.map((row) => {
-  const meta = TUI_CONTROL_META[row.id]!;
+  const meta = TUI_CONTROL_META[row.id];
   return {
     ...row, rowId: meta.rowId, tuiLabel: row.title, keywords: meta.keywords, overridden: (o: AgySettingsOverrides) => getRowValue(o, meta.rowId) !== undefined,
     ...(meta.searchDesc !== undefined ? { searchDesc: meta.searchDesc } : {}), ...(meta.formatTuiValue ? { formatTuiValue: meta.formatTuiValue } : {}),

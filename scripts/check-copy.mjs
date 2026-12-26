@@ -330,7 +330,7 @@ function readStaticString(node) {
 }
 
 /**
- * Extracts `AGY_SETTINGS_CONTROL_ROWS` definitions from `src/tui-helpers.ts`.
+ * Extracts `RUNE_SETTINGS_CONTROL_ROWS` definitions (with `TUI_CONTROL_META` search descriptions) from `src/tui-helpers.ts`.
  */
 function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts") {
   const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -354,10 +354,11 @@ function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts") {
   function visit(node) {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
       if (node.name.text === "TUI_CONTROL_META" && ts.isObjectLiteralExpression(node.initializer)) metaInitializer = node.initializer;
-      if (
-        (node.name.text === "RUNE_SETTINGS_CONTROL_ROWS" || node.name.text === "AGY_SETTINGS_CONTROL_ROWS") &&
-        ts.isArrayLiteralExpression(node.initializer)
-      ) rowsInitializer = node.initializer;
+      if (node.name.text === "RUNE_SETTINGS_CONTROL_ROWS") {
+        let init = node.initializer;
+        while (ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) init = init.expression;
+        if (ts.isArrayLiteralExpression(init)) rowsInitializer = init;
+      }
     }
     ts.forEachChild(node, visit);
   }
@@ -373,14 +374,12 @@ function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts") {
   }
   for (const el of rowsInitializer ? rowsInitializer.elements : []) {
     const line = sf.getLineAndCharacterOfPosition(el.getStart(sf)).line + 1;
-    if (ts.isCallExpression(el) && (el.expression.getText(sf) === "sw" || el.expression.getText(sf) === "rsw")) {
-      const isSw = el.expression.getText(sf) === "sw";
+    if (ts.isCallExpression(el) && el.expression.getText(sf) === "rsw") {
       const args = el.arguments;
       const id = readStaticString(args[2]);
       const title = readStaticString(args[3]);
-      const description = readStaticString(args[isSw ? 5 : 4]);
-      let searchDesc = isSw ? null : metaSearchDesc.get(id) ?? null;
-      if (isSw && args[7] && ts.isObjectLiteralExpression(args[7])) searchDesc = readProps(args[7], ["searchDesc"]).searchDesc ?? null;
+      const description = readStaticString(args[4]);
+      const searchDesc = metaSearchDesc.get(id) ?? null;
       if (id) rows.push({ line, metaLine: metaLines.get(id) ?? line, id, title: title ?? "", description: description ?? "", searchDesc });
     } else if (ts.isObjectLiteralExpression(el)) {
       const fields = readProps(el, ["id", "title", "description", "searchDesc"]);
@@ -400,7 +399,7 @@ function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts") {
 }
 
 /**
- * Joins `AGY_SETTINGS_CONTROL_ROWS` against `[[settings_search]]` entries by `id`.
+ * Joins `RUNE_SETTINGS_CONTROL_ROWS` (enriched with `TUI_CONTROL_META`) against `[[settings_search]]` entries by `id`.
  */
 function buildSettingsDriftPairs(controlRows, tomlEntries) {
   const byId = new Map(tomlEntries.map((entry) => [entry.id, entry]));
@@ -478,15 +477,6 @@ function getUiContext(node, sf) {
       const callee = p.expression.getText(sf);
       if (/^(console\.|logger\.|log\.|debug|RegExp$)/.test(callee)) {
         return { skip: true, isUi: false };
-      }
-      if (callee === "sw") {
-        const argIdx = p.arguments.indexOf(cur);
-        if (argIdx === 0 || argIdx === 1 || argIdx === 2 || argIdx === 6) {
-          return { skip: true, isUi: false };
-        }
-        if (argIdx === 3 || argIdx === 4 || argIdx === 5) {
-          return { skip: false, isUi: true };
-        }
       }
     }
     if (ts.isNewExpression(p) && p.expression.getText(sf) === "RegExp") {
