@@ -34,7 +34,6 @@ import {
   drainStreamSummary,
   makeFakeAcpProc,
   makeTestActiveTurn,
-  type ReloadTestStorage,
 } from "./helpers/bridge-harness.js";
 import { withTempDir } from "./helpers/mcp-harness.js";
 

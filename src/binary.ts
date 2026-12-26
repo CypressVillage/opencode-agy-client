@@ -422,8 +422,9 @@ function parseAgyUsageTsv(rawOutput: string): AgyQuotaBucket[] {
   if (!trimmed) return [];
   const buckets: AgyQuotaBucket[] = [];
   for (const line of trimmed.split(/\r?\n/)) {
-    const [group = "", win = "", pctText = "", resetTime, ...rest] = line.split("\t");
-    if (resetTime === undefined && rest.length === 0 && line.split("\t").length < 3) continue;
+    const cols = line.split("\t");
+    if (cols.length < 3) continue;
+    const [group = "", win = "", pctText = "", resetTime] = cols;
     const parsed = Number.parseFloat(pctText);
     if (!Number.isFinite(parsed)) continue;
     const resetTimeIso = parseResetTimeIso(resetTime);

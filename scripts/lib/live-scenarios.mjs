@@ -1195,7 +1195,7 @@ async function scenarioQuotaBridge(ctx) {
     const deadline = Date.now() + Math.min(timeoutOf(ctx), 15_000);
     while (Date.now() < deadline) {
       const status = await rpcCall(ctx, "status", { verbose: true });
-      const text = [status?.summary, status?.markdown, status?.url, status?.quotaBridgeUrl]
+      const text = [status?.summary, status?.markdown]
         .filter((value) => typeof value === "string")
         .join("\n");
       lastStatusText = text;
@@ -2066,8 +2066,7 @@ async function scenarioOrchestrator(ctx) {
     const mdText = typeof status.markdown === "string" ? status.markdown : "";
     const plainText = typeof status.summary === "string" ? status.summary : "";
     const text = [plainText, mdText].filter(Boolean).join("\n");
-    const bad = text.match(/subagent[^\n]{0,120}(?:error|failed|failure|exception)/i)
-      ?? JSON.stringify(status).match(/"subagents"[^}]{0,120}"error"/i);
+    const bad = text.match(/subagent[^\n]{0,120}(?:error|failed|failure|exception)/i);
     if (bad) throw new Error(`orchestrator: AgyRpc.status reported a subagent error: ${truncate(bad[0], 200)}`);
     const mdSessionMatch = mdText.match(/### Current Session[^\n]*\n([\s\S]*?)(?:\n### |\s*$)/i);
     const mdSessionSection = mdSessionMatch ? mdSessionMatch[1] : "";

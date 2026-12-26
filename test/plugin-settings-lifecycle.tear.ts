@@ -1,7 +1,6 @@
 import net from "node:net";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import plugin from "../src/index.js";
-import { isGeneratedQuotaBridgeToken, isValidQuotaBridgeToken } from "../src/quota-bridge.js";
 import { DEFAULT_EFFECTIVE_SETTINGS, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
 
 const TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";

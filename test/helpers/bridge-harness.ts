@@ -56,7 +56,7 @@ export function createReloadTestBridge(options: {
 
 /**
  * Fills the OpenCode v2 plugin services a partial test context omits, so `plugin.setup`
- * always receives the transforms a real v2.5.1 host provides.
+ * always receives the transforms a real v2.6.7 host provides.
  */
 export function withPluginServices(ctx: any) {
   return {
@@ -102,7 +102,7 @@ export async function drainStreamSummary(
   return { text: chunks.join(""), rawFinish, unifiedFinish, error };
 }
 
-export interface TearBridgeContextOptions {
+interface TearBridgeContextOptions {
   readonly store: Map<string, unknown>;
   readonly beforeGet?: () => Promise<void>;
   readonly directory?: string;

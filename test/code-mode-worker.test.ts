@@ -29,8 +29,7 @@ import {
 } from "../src/code-mode-mcp.mjs";
 import { scrubSecrets } from "../src/security.mjs";
 import { resolveCodeModeRuntimeDiagnostic } from "../src/code-mode-config.js";
-import { CodeModeHost } from "../src/code-mode-host.js";
-import { callCodeModeRpc, withCodeModeHostSession, withTempDir } from "./helpers/mcp-harness.js";
+import { withCodeModeHostSession, withTempDir } from "./helpers/mcp-harness.js";
 
 const safeSegment = gen.constantFrom("src", "lib", "*.ts", "*.md", "a b", "file.txt", "sub", "**");
 

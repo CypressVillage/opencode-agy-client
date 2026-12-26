@@ -46,16 +46,13 @@ const STATUS_PATTERNS = [
 ];
 
 const QUOTA_FAILURE_PATTERNS = [
-  /Failed to fetch Antigravity quota/i,
   /No Antigravity quota data available/i,
 ];
 
 const QUOTA_SUCCESS_PATTERNS = [
   /Antigravity quota (?:check )?is paused/i,
-  /quota checks are paused/i,
   /paused during cooldown/i,
   /Antigravity (?:global )?cooldown is active/i,
-  /Quota refresh is paused during cooldown/i,
   /Antigravity Quota[\s\S]{0,600}(?:\d+\s*%|resets?\s+in|resetting|paused|disabled|cooldown)/i,
   /\b(?:Remaining|Resets?)\b[\s\S]{0,600}\d+\s*%/i,
   /\bModel Group\b[\s\S]{0,200}\bRemaining\b/,

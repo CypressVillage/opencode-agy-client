@@ -187,12 +187,6 @@ type Reply =
   | { readonly op: "dispose" }
   | { readonly op: "reloadAfterDispose"; readonly restoredCount: number; readonly expectedCount: number };
 
-interface ToolOutcome {
-  readonly ok: boolean;
-  readonly childSessionID: string | null;
-  readonly errorCode: string | null;
-}
-
 function makeBrokerContext(app: BrokerApp): BrokerContext {
   app.sessions.set("p1", {
     id: "p1",

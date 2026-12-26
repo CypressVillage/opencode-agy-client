@@ -379,7 +379,7 @@ const worktreeHost = host<App, Action, Reply, Snap>({
   },
 
   observe(app): Snap {
-    const internal = (app.host as any).server;
+    const internal = hostHttpServer(app.host);
     const status = app.host.getStatusInfo();
     const caps: Map<string, unknown> = internal.capabilities;
     return {
@@ -449,8 +449,22 @@ function makeListBarrier(expected: number): ListBarrier {
   };
 }
 
+function hostHttpServer(bridgeHost: WorktreeBridgeHost): {
+  readonly disposed: boolean;
+  readonly capabilities: Map<string, unknown>;
+} {
+  return (
+    bridgeHost as unknown as {
+      readonly httpServer: {
+        readonly disposed: boolean;
+        readonly capabilities: Map<string, unknown>;
+      };
+    }
+  ).httpServer;
+}
+
 function sessionActive(app: App, sid: SessionID): boolean {
-  return isMcpSessionActive((app.host as any).server, app.lastServer, sid);
+  return isMcpSessionActive(hostHttpServer(app.host), app.lastServer, sid);
 }
 
 function cwdForMode(app: App, mode: CwdMode): string {
@@ -514,7 +528,7 @@ function rawToolCall(
 
 async function runAction(app: App, action: Action): Promise<Reply> {
   if (action.op === "buildServer") {
-    const internal = (app.host as any).server;
+    const internal = hostHttpServer(app.host);
     const activeBefore = Boolean(!internal.disposed && internal.capabilities.has(action.sid));
     const cwd = cwdForMode(app, action.cwdMode);
     const normalizedCwdKey = normalizePathKey(cwd);
@@ -523,7 +537,7 @@ async function runAction(app: App, action: Action): Promise<Reply> {
       sid: action.sid,
       disposedAtStart: app.disposed,
       getDisposed: () => app.disposed,
-      getInternal: () => (app.host as any).server,
+      getInternal: () => hostHttpServer(app.host),
       previous,
       expectedReuse: Boolean(previous && activeBefore && normalizePathKey(previous.cwdKey) === normalizedCwdKey),
       build: () => app.host.buildMcpServer(action.sid, cwd),
@@ -542,12 +556,12 @@ async function runAction(app: App, action: Action): Promise<Reply> {
   }
 
   if (action.op === "revokeSession") {
-    return runMcpRevokeSessionAction(app.host, () => (app.host as any).server, action.sid);
+    return runMcpRevokeSessionAction(app.host, () => hostHttpServer(app.host), action.sid);
   }
 
   if (action.op === "dispose") {
     app.disposed = true;
-    app.disposeResult = await runMcpDisposeAction(app.host, () => (app.host as any).server);
+    app.disposeResult = await runMcpDisposeAction(app.host, () => hostHttpServer(app.host));
     app.disposeFinished = true;
     return { op: "dispose", ...app.disposeResult };
   }

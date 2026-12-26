@@ -499,7 +499,7 @@ const exitCodeOfRecord = (rec: Record<string, unknown> | undefined): number | un
 };
 const exitCodeOf = (v: unknown) => exitCodeOfRecord(parseJsonRecord(v));
 
-export interface ExtractedToolResult {
+interface ExtractedToolResult {
   readonly output: unknown;
   readonly exitCode?: number;
   readonly parsedRawOutput?: boolean;

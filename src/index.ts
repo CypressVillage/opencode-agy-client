@@ -385,9 +385,8 @@ export default Plugin.define({
       if (server) mcpServersDirty.add(server); else mcpAllServersDirty = true;
       runCoalescedEvent("mcp", async () => {
         const servers = mcpAllServersDirty ? undefined : [...mcpServersDirty]; mcpAllServersDirty = false; mcpServersDirty.clear();
-        if (!bridgeRef) return;
-        await bridgeRef.reconcileCodeModeMcpClients().catch(() => {});
-        if (servers) for (const s of servers) bridgeRef.invalidateCodeModeMcpTools(s); else bridgeRef.invalidateCodeModeMcpTools();
+        await bridge.reconcileCodeModeMcpClients().catch(() => {});
+        if (servers) for (const s of servers) bridge.invalidateCodeModeMcpTools(s); else bridge.invalidateCodeModeMcpTools();
       });
     };
 
@@ -399,15 +398,15 @@ export default Plugin.define({
     ] = await Promise.all([
       ctx.mcp.transform((ed) => {
         openCodeMcpServers = ed.list().map(([n, cfg]) => { try { return [n, structuredClone(cfg)] as const; } catch { return [n, cfg] as const; } });
-        if (bridgeReady && bridgeRef && !stopped) void bridgeRef.reconcileCodeModeMcpClients().catch(() => {});
+        if (bridgeReady && !stopped) void bridge.reconcileCodeModeMcpClients().catch(() => {});
       }),
       ctx.websearch.transform((ed) => {
         websearchDisabled = ed.default.get() === false;
-        if (bridgeReady && bridgeRef && !stopped) void bridgeRef.refreshCodeModeWebsearchState().catch(() => {});
+        if (bridgeReady && !stopped) void bridge.refreshCodeModeWebsearchState().catch(() => {});
       }),
       ctx.tool.transform((ed) => {
         todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite");
-        if (bridgeReady && bridgeRef && !stopped) scheduleMcpRefresh();
+        if (bridgeReady && !stopped) scheduleMcpRefresh();
       }),
       Promise.all([
         bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err))),

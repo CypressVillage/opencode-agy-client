@@ -12,7 +12,7 @@ const runeRequire = createRequire(import.meta.url);
 export const RUNE_NOW = 1_700_000_000_000;
 export const RUNE_PROVIDER_ID = "agy-client";
 
-export interface RuneTaskHandle {
+interface RuneTaskHandle {
   kind: "spawn" | "delay";
   seconds?: number;
   run?: () => void;
@@ -22,7 +22,7 @@ export interface RuneTaskHandle {
   cancel(): void;
 }
 
-export interface RuneHarnessOptions {
+interface RuneHarnessOptions {
   confirmResult?: boolean;
   pluginList?: any[];
   pluginListResult?: { ok: boolean; status?: number; json?: any; text?: string; error?: string };
@@ -41,7 +41,6 @@ export interface RuneHarnessOptions {
   markFirstDelayAuto?: boolean;
   stringifyMemoVersion?: boolean;
   workspaceDirectory?: string;
-  defaultFlushTimes?: number;
 }
 
 export function loadRuneHelpers(): Record<string, any> {
@@ -50,7 +49,7 @@ export function loadRuneHelpers(): Record<string, any> {
 
 const runeHelpers = loadRuneHelpers();
 
-export function makeNode(type: string, props: Record<string, any>, children: any[] = []) {
+function makeNode(type: string, props: Record<string, any>, children: any[] = []) {
   return { type, props, children };
 }
 
@@ -75,7 +74,7 @@ export async function flushMicrotasks(times = 50) {
   for (let i = 0; i < times; i += 1) await Promise.resolve();
 }
 
-export function effectiveSettings(patch: Record<string, any> = {}) {
+function effectiveSettings(patch: Record<string, any> = {}) {
   return {
     tui: { quotaIndicator: "auto", sidebar: true, commands: true, ...(patch.tui ?? {}) },
     gui: { quotaPill: "auto", commands: true, ...(patch.gui ?? {}) },
@@ -108,11 +107,10 @@ export function settingsPayload(options: Record<string, any> = {}, now = RUNE_NO
 export function createRuneHarness(options: RuneHarnessOptions = {}) {
   const confirmResult = options.confirmResult !== false;
   const workspaceDirectory = options.workspaceDirectory ?? "C:\\ws";
-  const defaultFlushTimes = options.defaultFlushTimes ?? 50;
   const rpcCalls: { rpcId: string; method: string; input: any; options: any }[] = [];
   const rpcHandlers = new Map<string, (input: any, options: any) => Promise<any>>();
   const toasts: { level: string; args: any[] }[] = [];
-  const toastShows: { spec: any; dismissed: boolean; Dismiss(): void; Update?(next: any): void }[] = [];
+  const toastShows: { spec: any; dismissed: boolean; Dismiss(): void }[] = [];
   const dialogOpens: { id: string; data: any }[] = [];
   const confirmCalls: any[] = [];
   const copied: string[] = [];
@@ -141,7 +139,6 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
   };
   let disposingHandler: (() => void) | undefined;
   let disposedFlag = false;
-  let disposeInvocations = 0;
   const modelBadgesCalls: any[][] = [];
   const notifications: any[] = [];
   const i18nDateCalls: { ms: number; style: string }[] = [];
@@ -506,9 +503,6 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       Current() {
         return { id: themeId, name: themeId, scheme: themeDark ? "dark" : "light" };
       },
-      IsDark() {
-        return themeDark;
-      },
     };
     services.I18n = {
       Locale() {
@@ -727,19 +721,15 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     async advancePoll() {
       const resolve = waitResolvers.shift();
       if (resolve) resolve();
-      await flushMicrotasks(defaultFlushTimes);
+      await flushMicrotasks(50);
     },
     dispose(includeHostCleanup = true) {
       disposedFlag = true;
-      disposeInvocations += 1;
       if (disposingHandler) disposingHandler();
       if (includeHostCleanup) for (const disconnect of hostDisconnects.splice(0)) disconnect();
     },
     isDisposed() {
       return disposedFlag;
-    },
-    getDisposeInvocations() {
-      return disposeInvocations;
     },
     signalFires() {
       return signals.reduce((total, signal) => total + signal.fireCount, 0);

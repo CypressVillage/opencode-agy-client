@@ -167,7 +167,7 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
   const normalizedEntries = normalizeQuotaEntries(input.entries);
   const capsule = computeComposerPillCapsule(input, nowMs, { normalizedEntries });
   if (!capsule) return undefined;
-  const { activeBlock, sidebarAlert, quotaBadge } = capsule;
+  const { activeBlock, sidebarAlert } = capsule;
   const getOffset = input.utcOffset ?? defaultUtcOffsetSeconds;
   const nowOffset = getOffset(nowMs);
   const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0
@@ -198,8 +198,8 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
       const resetBrief = hasValidReset
         ? formatResetBrief(resetMs, nowMs, resetOffset, nowOffset, input.formatDate)
         : undefined;
-      const percentText = percent !== undefined ? callFormatPercent(input.formatPercent, percent) : undefined;
-      return { id: `bucket-${item.index}`, label: item.label, ...(percent !== undefined ? { percent } : {}), ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
+      const percentText = callFormatPercent(input.formatPercent, percent);
+      return { id: `bucket-${item.index}`, label: item.label, percent, ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
     }),
   ];
   const actionRows = input.actions

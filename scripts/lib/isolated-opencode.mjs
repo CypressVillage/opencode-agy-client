@@ -222,12 +222,6 @@ function extractAgyModelIds(modelData) {
 }
 
 export function extractSubagentsState(statusRoot, statusOutput) {
-  const candidates = [statusRoot, statusOutput, statusRoot?.output, statusRoot?.data, statusOutput?.data, statusOutput?.snapshot];
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== "object") continue;
-    const state = candidate?.snapshot?.bridges?.subagents?.state ?? candidate?.bridges?.subagents?.state;
-    if (typeof state === "string" && state) return state;
-  }
   const text = [statusOutput?.summary, statusOutput?.markdown, statusRoot?.summary, statusRoot?.markdown]
     .filter((value) => typeof value === "string")
     .join("\n");
@@ -1300,9 +1294,6 @@ export function createIsolatedHarness(options = {}) {
     wsDirPosix,
     opencodeExe,
     isolatedEnv,
-    get port() {
-      return serverState?.port ?? null;
-    },
     get apiBase() {
       return serverState?.port !== undefined ? `http://127.0.0.1:${serverState.port}` : null;
     },
@@ -1315,11 +1306,8 @@ export function createIsolatedHarness(options = {}) {
     redact,
     addRedactedSecret,
     writeConfig,
-    acquireLock,
-    releaseLock,
     verifyIsolation,
     startServer,
-    stopServer,
     restartServer,
     isAlive,
     api,
@@ -1340,7 +1328,6 @@ export function createIsolatedHarness(options = {}) {
     replyPermission,
     listForms,
     replyForm,
-    startInteractiveWatcher,
     runTurn,
     getServerLogTail,
     cleanup,

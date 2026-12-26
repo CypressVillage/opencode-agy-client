@@ -1960,7 +1960,7 @@ describe("Rune host runtime", () => {
   });
 
   test("Reset all confirms through the dialog and calls resetSettings", async () => {
-    const harness = await bootWithSettings({ overrides: { gui: { quotaPill: false } } });
+    const harness = await bootWithSettings({ overrides: { gui: { quotaPill: "off" } } });
     harness.rpcHandlers.set("resetSettings", async () => rpcOutput(settingsPayload()));
     const page = harness.settingsPages[0];
 
@@ -1991,7 +1991,7 @@ describe("Rune host runtime", () => {
     expect(harness.toasts.at(-1)).toEqual({ level: "success", args: ["Antigravity", "Settings reset to defaults."] });
 
     const declined = createRuneHarness({ confirmResult: false });
-    declined.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ overrides: { gui: { quotaPill: false } } })));
+    declined.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ overrides: { gui: { quotaPill: "off" } } })));
     declined.boot();
     await flushMicrotasks();
     findByKey(declined.settingsPages[0].renderActions(declined.view), "agy-settings-reset-button").props.onPress();
@@ -2011,7 +2011,7 @@ describe("Rune host runtime", () => {
     expect(harness.signalFires()).toBeGreaterThan(1);
   });
 
-  test("ComposerPill hides for other providers and when gui.quotaPill is false", async () => {
+  test("ComposerPill hides for other providers and when gui.quotaPill is \"off\"", async () => {
     const harness = await bootWithSettings();
     expect(harness.composerPills).toHaveLength(1);
     expect(harness.composerPills[0].id).toBe("quota");
@@ -2022,7 +2022,7 @@ describe("Rune host runtime", () => {
     harness.sessions.byId.set("s2", { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" });
     expect(harness.composerPills[0].show({ sessionId: "s2" })).not.toBeNull();
 
-    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }));
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "off" } } }));
     expect(harness.composerPills[0].show({ sessionId: "s2" })).toBeNull();
   });
 
@@ -2450,7 +2450,7 @@ describe("Rune host runtime", () => {
     expect(versions).toHaveLength(2);
     expect(versions[1]).toBe(versions[0]);
 
-    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }));
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "off" } } }));
     page.renderActions(harness.view);
     const updated = harness.memoCalls
       .filter((call) => call.key === "agy-settings-actions")
@@ -2760,7 +2760,7 @@ describe("Rune host runtime", () => {
 
     harness.setServerKeyWithoutChanged(null as any);
 
-    pendingSettings[0](rpcOutput(settingsPayload({ effective: { gui: { quotaPill: false } } })));
+    pendingSettings[0](rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "off" } } })));
     pendingQuota[0](rpcOutput({
       entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 10 }],
       text: "",
@@ -2782,7 +2782,7 @@ describe("Rune host runtime", () => {
       entries: [{ name: "claude", label: "Claude", percentRemaining: 10 }],
       updatedAt: NOW + 5000,
     });
-    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }));
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "off" } } }));
     harness.emitModelsChanged();
 
     expect(harness.storeMemory("agy-quota-state-v1")).toEqual(memoryBefore);
@@ -2912,10 +2912,10 @@ describe("Rune host runtime", () => {
     expect(pill.show({ sessionId: "s2" }).label).toBe("AGY paused · 45s");
     expect(collectNodes(pill.renderMenu(harness.view, { sessionId: "s2" })).some((node) => node.props?.key === "agy-pill-row-alert")).toBe(true);
 
-    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }), "server-b");
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "off" } } }), "server-b");
     expect(pill.show({ sessionId: "s2" })).not.toBeNull();
 
-    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }), "server-a");
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "off" } } }), "server-a");
     expect(pill.show({ sessionId: "s2" })).toBeNull();
 
     harness.dispose();
@@ -2937,7 +2937,7 @@ describe("Rune host runtime", () => {
     ]);
 
     const fires = harness.signalFires();
-    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }));
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "off" } } }));
     harness.emitRoutedChanged();
     await flushMicrotasks();
     expect(harness.signalFires()).toBe(fires);
@@ -3216,7 +3216,7 @@ describe("Rune host runtime", () => {
       { providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", label: "55%", critical: false },
     ]);
 
-    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: false } } }));
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "off" } } }));
     expect(harness.modelBadgesCalls.at(-1)).toEqual([]);
     expect(harness.composerPills[0].show({ sessionId: "s2" })).toBeNull();
 
@@ -3967,10 +3967,10 @@ describe("Rune host runtime", () => {
     ]);
   });
 
-  test("background refreshQuota skips rpc.quota when gui.quotaPill is false while manual Show quota still fetches", async () => {
+  test("background refreshQuota skips rpc.quota when gui.quotaPill is \"off\" while manual Show quota still fetches", async () => {
     const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
     let quotaCalls = 0;
-    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ effective: { gui: { quotaPill: false } } })));
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "off" } } })));
     harness.rpcHandlers.set("quota", async () => {
       quotaCalls += 1;
       return rpcOutput({
@@ -3993,14 +3993,14 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
     expect(quotaCalls).toBe(afterBoot);
 
-    // Manual quota command still fetches when gui.quotaPill is false.
+    // Manual quota command still fetches when gui.quotaPill is "off".
     await harness.commands.find((command) => command.id === "quota").run();
     await flushMicrotasks();
     expect(quotaCalls).toBe(afterBoot + 1);
     expect(harness.dialogOpens.at(-1)?.id).toBe("quota");
 
     // Re-enabling quotaPill resumes background polling.
-    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: true } } }));
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "auto" } } }));
     harness.setNow(NOW + 130_000);
     await harness.advancePoll();
     await flushMicrotasks();
@@ -4026,7 +4026,7 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
     expect(quotaCalls).toBe(0);
 
-    resolveSettings!(rpcOutput(settingsPayload({ effective: { gui: { quotaPill: false } } })));
+    resolveSettings!(rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "off" } } })));
     await flushMicrotasks();
     expect(quotaCalls).toBe(0);
 

@@ -1,6 +1,6 @@
 import { mock } from "bun:test";
 
-export interface TuiMockState {
+interface TuiMockState {
   core: {
     calls: Array<{ styles: Record<string, unknown>; scene: unknown }>;
     styles: Array<{ destroyCount: number; destroy: () => void }>;
@@ -8,7 +8,6 @@ export interface TuiMockState {
   solid: {
     effects: Array<() => void>;
   };
-  reset(): void;
 }
 
 let cachedMockState: TuiMockState | undefined;
@@ -22,11 +21,6 @@ export function registerTuiModuleMocks(): TuiMockState {
     },
     solid: {
       effects: [],
-    },
-    reset() {
-      state.core.calls = [];
-      state.core.styles = [];
-      state.solid.effects = [];
     },
   };
   mock.module("@opentui/core", () => ({
@@ -74,7 +68,7 @@ export function registerTuiModuleMocks(): TuiMockState {
   return state;
 }
 
-export interface FakeTuiContextOptions {
+interface FakeTuiContextOptions {
   router?: any;
   model?: () => any;
   rpc?: Record<string, (...args: any[]) => Promise<any>>;
@@ -82,11 +76,6 @@ export interface FakeTuiContextOptions {
   attentionResult?: any;
   onSlotCleanup?: () => void;
   onMemoryInit?: (initial: any) => void;
-  clientPlugin?: {
-    list: (...args: any[]) => Promise<any>;
-    check: (...args: any[]) => Promise<any>;
-    update: (...args: any[]) => Promise<any>;
-  };
 }
 
 export function createFakeTuiContext(options: FakeTuiContextOptions = {}) {
@@ -99,7 +88,6 @@ export function createFakeTuiContext(options: FakeTuiContextOptions = {}) {
   const dialogSets: any[] = [];
   const handlers = new Map<string, Set<(event: any) => void>>();
   let idleCalls = 0;
-  let slotCleanups = 0;
   const rpc: Record<string, (...args: any[]) => Promise<any>> = options.rpc ?? {};
   const nativeScene = { scene: true };
   const renderer: any = {
@@ -114,11 +102,6 @@ export function createFakeTuiContext(options: FakeTuiContextOptions = {}) {
   const router = options.router ?? { type: "home" };
   const model = options.model ?? (() => undefined);
   const attentionResult = options.attentionResult ?? { ok: true, notification: true, sound: true };
-  const clientPlugin = options.clientPlugin ?? {
-    list: async () => ({ data: [] }),
-    check: async () => ({}),
-    update: async () => ({}),
-  };
 
   const context: any = {
     themeMode: "dark",
@@ -149,7 +132,11 @@ export function createFakeTuiContext(options: FakeTuiContextOptions = {}) {
     renderer,
     client: {
       rpc: () => rpc,
-      plugin: clientPlugin,
+      plugin: {
+        list: async () => ({ data: [] }),
+        check: async () => ({}),
+        update: async () => ({}),
+      },
     },
     data: {
       on: (type: string, handler: (event: any) => void) => {
@@ -165,13 +152,11 @@ export function createFakeTuiContext(options: FakeTuiContextOptions = {}) {
       },
       location: { default: () => ({ directory: "/work" }) },
       session: { get: () => undefined },
-      listen: () => () => {},
     },
     ui: {
       slot: (claim: any) => {
         slots.push(claim);
         return () => {
-          slotCleanups += 1;
           options.onSlotCleanup?.();
         };
       },
@@ -236,7 +221,6 @@ export function createFakeTuiContext(options: FakeTuiContextOptions = {}) {
     handlers,
     nativeScene: renderer.nativeScene,
     getIdleCalls: () => idleCalls,
-    getSlotCleanups: () => slotCleanups,
   };
 }
 

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AcpContentBlock } from "./acp-client.js";
-import { scrubSecrets, trimUtf8, trimUtf8Tail, truncateMiddleUtf8 } from "./security.mjs";
+import { scrubSecrets, trimUtf8, truncateMiddleUtf8 } from "./security.mjs";
 
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";

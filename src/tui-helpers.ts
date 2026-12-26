@@ -34,7 +34,7 @@ export const TOS_DISABLED_MESSAGE = "Google disabled Antigravity on this account
 export const AUTO_UPDATE_TOAST_MESSAGES = { on: "Automatic update checks are on.", off: "Automatic update checks are off." } as const;
 
 export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-export const normalizeSingleLine = (text: string): string => text.split(/\r?\n/).map((p) => p.trim()).filter(Boolean).join(" ");
+const normalizeSingleLine = (text: string): string => text.split(/\r?\n/).map((p) => p.trim()).filter(Boolean).join(" ");
 const optStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const strArr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 const unwrapData = (raw: unknown, key: string): Record<string, unknown> | undefined =>
@@ -446,7 +446,6 @@ interface ComposerTopBannerInput {
   readonly requiresRefresh?: boolean;
   readonly updateAvailable?: boolean;
   readonly alertText?: string;
-  readonly message?: string;
   readonly level?: "warn" | "low";
 }
 
@@ -455,7 +454,7 @@ const COMPOSER_BANNER_MAX_LENGTH = 160;
 /** Builds the single-line session composer banner; priority is blocked, then refresh, then update. Returns null in the normal state. */
 export function buildComposerTopBanner(input: ComposerTopBannerInput = {}): ComposerTopBannerView | null {
   if (input.blocked) {
-    const detail = normalizeSingleLine(input.alertText ?? input.message ?? "");
+    const detail = normalizeSingleLine(input.alertText ?? "");
     return { kind: "blocked", level: input.level ?? "warn", text: truncateText(detail ? `Antigravity paused: ${detail}` : "Antigravity paused. Click for status.", COMPOSER_BANNER_MAX_LENGTH) };
   }
   if (input.requiresRefresh) {

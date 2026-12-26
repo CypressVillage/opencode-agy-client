@@ -1381,8 +1381,8 @@ export class CodeModeHost {
     for (const sig of [...this.stdioAnnotationCache.keys()]) if (!desiredSignatures.has(sig)) this.stdioAnnotationCache.delete(sig);
     for (const [sig, lock] of this.stdioAnnotationProbeLocks) if (!desiredSignatures.has(sig)) { lock.stale = true; lock.controller.abort(); this.stdioAnnotationProbeLocks.delete(sig); }
     for (const [name, client] of this.proxiedClients) {
-      const sig = client.target ? proxiedTargetSignature(client.target) : undefined;
-      if (!desired.has(name) || (sig !== undefined && sig !== desired.get(name))) { this.proxiedClients.delete(name); this.proxiedCatalogCache.delete(name); closing.push(this.trackTermination(client.close())); }
+      const sig = proxiedTargetSignature(client.target);
+      if (!desired.has(name) || sig !== desired.get(name)) { this.proxiedClients.delete(name); this.proxiedCatalogCache.delete(name); closing.push(this.trackTermination(client.close())); }
     }
     for (const [name, lock] of this.proxiedConnectLocks) if (!desired.has(name) || lock.signature !== desired.get(name)) { lock.stale = true; lock.controller.abort(); this.proxiedConnectLocks.delete(name); this.proxiedCatalogCache.delete(name); }
     if (closing.length > 0) await Promise.allSettled(closing);
@@ -1553,7 +1553,7 @@ export class CodeModeHost {
     if (this.server.disposed) throw new Error("CodeModeHost disposed");
     const sig = proxiedTargetSignature(target), existing = this.proxiedClients.get(target.name);
     if (existing) {
-      if (!existing.target || proxiedTargetSignature(existing.target) === sig) { existing.lastUsedAt = Date.now(); return existing; }
+      if (proxiedTargetSignature(existing.target) === sig) { existing.lastUsedAt = Date.now(); return existing; }
       this.proxiedClients.delete(target.name); await this.trackTermination(existing.close());
       if (this.server.disposed) throw new Error("CodeModeHost disposed");
     }

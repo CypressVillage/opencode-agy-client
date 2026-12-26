@@ -190,7 +190,7 @@ export function normalizeMcpTmpText(root: string, text: string, tempPrefix: stri
   return out.replace(pattern, `${tempPrefix}TMP`);
 }
 
-export type McpToolResultKind = "ok" | "toolError" | "rpcError" | "httpError" | "networkError";
+type McpToolResultKind = "ok" | "toolError" | "rpcError" | "httpError" | "networkError";
 
 export async function rawMcpToolCall(
   target: { readonly url: string; readonly token: string } | undefined,
@@ -235,7 +235,7 @@ export async function rawMcpToolCall(
   }
 }
 
-export async function checkOldTokenStatus(target: { url: string; token: string }): Promise<number | "err"> {
+async function checkOldTokenStatus(target: { url: string; token: string }): Promise<number | "err"> {
   try {
     const response = await fetch(target.url, {
       method: "POST",
@@ -258,7 +258,7 @@ export function parseJsonText(text: string): any {
   }
 }
 
-export interface McpBuildServerReply<SID extends string = string> {
+interface McpBuildServerReply<SID extends string = string> {
   readonly op: "buildServer";
   readonly sid: SID;
   readonly ok: boolean;
@@ -344,7 +344,7 @@ export async function runMcpRevokeSessionAction<SID extends string>(
   return { op: "revokeSession", sid, activeAfter: caps.has(sid) };
 }
 
-export interface McpDisposeResult {
+interface McpDisposeResult {
   readonly clean: boolean;
   readonly activeSessions: number;
   readonly listening: boolean;

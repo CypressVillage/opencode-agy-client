@@ -176,7 +176,6 @@ const WORKTREE_TOOL_DEFINITIONS: ReadonlyArray<{ readonly name: string } & Recor
 export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCapability> {
   private readonly activeRemovals = new Set<string>();
   private readonly refreshInFlight = new Map<string, Promise<void>>();
-  private get server() { return this.httpServer; }
 
   constructor(
     private readonly openCodeCtx: OpenCodeWorktreeHostContext,

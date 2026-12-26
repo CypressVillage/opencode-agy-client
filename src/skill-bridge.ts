@@ -900,43 +900,41 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
           );
           return mcpTextResult(JSON.stringify({ skills: listed }, null, 2));
         }
-        if (toolName === SKILL_TOOL_LOAD) {
-          const rawId = typeof args.id === "string" ? args.id.trim() : "";
-          if (!rawId) return mcpErrorResult('Missing required string parameter "id".');
-          let fileArg: string | undefined;
-          if (args.file !== undefined) {
-            const validated = validateMcpStringArg(args.file, "file");
-            if ("error" in validated) return mcpErrorResult(validated.error);
-            fileArg = validated.value;
-          }
-          const targetNorm = normalizeSkillId(rawId);
-          let skill = skills.find((s) => normalizeSkillId(s.id) === targetNorm || (s.name !== undefined && normalizeSkillId(s.name) === targetNorm));
-          if (!skill) {
-            const fallback = await this.resolveExplicitManualSkill(cap, rawId);
-            if ("error" in fallback) return mcpErrorResult(fallback.error);
-            skill = fallback.skill;
-          }
-          if (fileArg !== undefined) {
-            const read = await readCompanionFile(skill, fileArg);
-            return "error" in read ? mcpErrorResult(read.error) : mcpTextResult(`<skill_file skill="${escapeXml(skill.id)}" path="${escapeXml(read.path)}">\n${read.content}\n</skill_file>`);
-          }
-          const loaded = await readSkillBody(skill);
-          if ("error" in loaded) return mcpErrorResult(loaded.error);
-          const listing = loaded.baseDir ? await listCompanionFiles(loaded.baseDir) : undefined;
-          const fileBlock = listing && listing.files.length > 0
-            ? [
-                ...(listing.truncated ? [`Note: companion file list sampled (first ${MAX_COMPANION_FILES} files).`] : []),
-                "<skill_files>",
-                ...listing.files.map((f) => `<file>${escapeXml(f)}</file>`),
-                "</skill_files>",
-              ].join("\n")
-            : undefined;
-          const meta = [
-            `<skill_content id="${escapeXml(skill.id)}">`,
-            ...(loaded.baseDir ? [`Base directory for this skill: ${loaded.baseDir}`, `To read companion files inside this skill directory, call opencode-skill "${SKILL_TOOL_LOAD}" with { "id": ${JSON.stringify(skill.id)}, "file": "<relative-path>" }.`] : []),
-          ].join("\n");
-          return mcpTextResult(`${meta}\n\n${fileBlock ? `${loaded.content}\n\n${fileBlock}` : loaded.content}\n</skill_content>`);
+        const rawId = typeof args.id === "string" ? args.id.trim() : "";
+        if (!rawId) return mcpErrorResult('Missing required string parameter "id".');
+        let fileArg: string | undefined;
+        if (args.file !== undefined) {
+          const validated = validateMcpStringArg(args.file, "file");
+          if ("error" in validated) return mcpErrorResult(validated.error);
+          fileArg = validated.value;
         }
+        const targetNorm = normalizeSkillId(rawId);
+        let skill = skills.find((s) => normalizeSkillId(s.id) === targetNorm || (s.name !== undefined && normalizeSkillId(s.name) === targetNorm));
+        if (!skill) {
+          const fallback = await this.resolveExplicitManualSkill(cap, rawId);
+          if ("error" in fallback) return mcpErrorResult(fallback.error);
+          skill = fallback.skill;
+        }
+        if (fileArg !== undefined) {
+          const read = await readCompanionFile(skill, fileArg);
+          return "error" in read ? mcpErrorResult(read.error) : mcpTextResult(`<skill_file skill="${escapeXml(skill.id)}" path="${escapeXml(read.path)}">\n${read.content}\n</skill_file>`);
+        }
+        const loaded = await readSkillBody(skill);
+        if ("error" in loaded) return mcpErrorResult(loaded.error);
+        const listing = loaded.baseDir ? await listCompanionFiles(loaded.baseDir) : undefined;
+        const fileBlock = listing && listing.files.length > 0
+          ? [
+              ...(listing.truncated ? [`Note: companion file list sampled (first ${MAX_COMPANION_FILES} files).`] : []),
+              "<skill_files>",
+              ...listing.files.map((f) => `<file>${escapeXml(f)}</file>`),
+              "</skill_files>",
+            ].join("\n")
+          : undefined;
+        const meta = [
+          `<skill_content id="${escapeXml(skill.id)}">`,
+          ...(loaded.baseDir ? [`Base directory for this skill: ${loaded.baseDir}`, `To read companion files inside this skill directory, call opencode-skill "${SKILL_TOOL_LOAD}" with { "id": ${JSON.stringify(skill.id)}, "file": "<relative-path>" }.`] : []),
+        ].join("\n");
+        return mcpTextResult(`${meta}\n\n${fileBlock ? `${loaded.content}\n\n${fileBlock}` : loaded.content}\n</skill_content>`);
       },
     });
   }

@@ -10,7 +10,6 @@ import plugin from "../src/index.js";
 import { createReloadTestStorage, withPluginServices } from "./helpers/bridge-harness.js";
 import {
   callSubagentTool,
-  errorCodeOf,
   flushWaiters,
   makeSubagentChildState,
   makeSubagentRunRecord,

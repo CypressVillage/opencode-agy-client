@@ -41,6 +41,7 @@ Run the checks matching your changes before opening a PR:
 
 ```bash
 npm run typecheck
+npm run lint:changed
 bun test
 ```
 

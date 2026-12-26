@@ -1437,7 +1437,7 @@ async function callRemoveWithThrownError(makeError: () => unknown, force = false
     () => undefined,
   );
   const cap = { sessionID: "ses_pbt", cwd, token: "pbt-token", tokenHash: Buffer.alloc(0) };
-  (host as any).server.capabilities.set(cap.sessionID, cap);
+  (host as unknown as { readonly httpServer: { readonly capabilities: Map<string, unknown> } }).httpServer.capabilities.set(cap.sessionID, cap);
   try {
     const result = await (host as any).callRemove(cap, { directory: target, force });
     return { threw: false as const, isError: result.isError === true, text: result.content[0].text as string };
