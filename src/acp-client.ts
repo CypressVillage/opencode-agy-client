@@ -229,6 +229,7 @@ export class AcpProcess {
   private closed = false;
   private exitNotified = false;
   private exitCloseTimer?: ReturnType<typeof setTimeout>;
+  private stdinErrorTimer?: ReturnType<typeof setTimeout>;
   private exitFinalized = false;
   private disposePromise?: Promise<void>;
   private disposeImmediate = false;
@@ -260,7 +261,19 @@ export class AcpProcess {
       detached: process.platform !== "win32",
     });
 
-    this.proc.stdin.on("error", (err) => { this.closed = true; this.failAllPending(err); });
+    this.proc.stdin.on("error", (err) => {
+      this.closed = true;
+      if (this.exitFinalized || this.disposePromise || this.proc.exitCode !== null || this.proc.signalCode !== null) return;
+      if (!this.stdinErrorTimer) {
+        this.stdinErrorTimer = setTimeout(() => {
+          this.stdinErrorTimer = undefined;
+          if (this.exitFinalized || this.disposePromise) return;
+          this.failAllPending(err);
+          void this.dispose(0);
+        }, this.resolveExitCloseGraceMs());
+        this.stdinErrorTimer.unref?.();
+      }
+    });
     this.proc.stdout.on("error", () => {});
     this.proc.stderr.on("error", () => {});
     this.proc.stdout.on("data", (chunk: Buffer) => this.stdoutParser.push(chunk));
@@ -291,12 +304,13 @@ export class AcpProcess {
       this.failAllPending((err as NodeJS.ErrnoException)?.code === "ENOENT" ? new AgyNotFoundError(this.binary) : err);
     });
     this.proc.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+      if (this.stdinErrorTimer) {
+        clearTimeout(this.stdinErrorTimer);
+        this.stdinErrorTimer = undefined;
+      }
       this.closed = true;
       if (!this.exitFinalized && !this.exitCloseTimer) {
-        const graceMs = typeof options.exitCloseGraceMs === "number" && Number.isFinite(options.exitCloseGraceMs) && options.exitCloseGraceMs >= 0
-          ? options.exitCloseGraceMs
-          : DEFAULT_EXIT_CLOSE_GRACE_MS;
-        this.exitCloseTimer = setTimeout(() => this.finalizeExit(code, signal, true), graceMs);
+        this.exitCloseTimer = setTimeout(() => this.finalizeExit(code, signal, true), this.resolveExitCloseGraceMs());
         this.exitCloseTimer.unref?.();
       }
     });
@@ -305,7 +319,17 @@ export class AcpProcess {
     });
   }
 
+  private resolveExitCloseGraceMs(): number {
+    return typeof this.options.exitCloseGraceMs === "number" && Number.isFinite(this.options.exitCloseGraceMs) && this.options.exitCloseGraceMs >= 0
+      ? this.options.exitCloseGraceMs
+      : DEFAULT_EXIT_CLOSE_GRACE_MS;
+  }
+
   private finalizeExit(code: number | null, signal: NodeJS.Signals | null, fromExitTimer: boolean): void {
+    if (this.stdinErrorTimer) {
+      clearTimeout(this.stdinErrorTimer);
+      this.stdinErrorTimer = undefined;
+    }
     if (this.exitCloseTimer) {
       clearTimeout(this.exitCloseTimer);
       this.exitCloseTimer = undefined;
@@ -556,6 +580,10 @@ export class AcpProcess {
         return terminateProcessTree(this.proc, 0).catch(() => {}).then(() => this.disposePromise!);
       }
       return this.disposePromise;
+    }
+    if (this.stdinErrorTimer) {
+      clearTimeout(this.stdinErrorTimer);
+      this.stdinErrorTimer = undefined;
     }
     if (this.exitCloseTimer) {
       clearTimeout(this.exitCloseTimer);

@@ -10493,9 +10493,98 @@ describe("typed ACP error classes", () => {
     expect(invalidErr.responseBody).toContain("invalid_request_error");
 
     const timeoutErr = toUpstreamApiCallError(new AcpTimeoutError("session/prompt", 5000));
-    expect(timeoutErr.statusCode).toBe(500);
+    expect(timeoutErr.statusCode).toBe(504);
     expect(timeoutErr.isRetryable).toBe(false);
     expect(timeoutErr.responseBody).toContain("server_error");
+
+    const customTimeoutErr = toUpstreamApiCallError(Object.assign(new Error("custom timeout"), { acpTimeout: true }));
+    expect(customTimeoutErr.statusCode).toBe(504);
+    expect(customTimeoutErr.isRetryable).toBe(false);
+    expect(customTimeoutErr.responseBody).toContain("server_error");
+  });
+
+  test("AcpProcess defers stdin EPIPE rejection until exit and disposes hung broken-stdin child after grace", async () => {
+    const events: string[] = [];
+    const exits: Array<{ code: number | null; signal: NodeJS.Signals | null; tail: string }> = [];
+    const exitScript = [
+      'process.stderr.write("epipe-stderr-tail\\n");',
+      'setTimeout(() => process.exit(7), 40);',
+    ].join("\n");
+    const exitingProc = new AcpProcess({
+      command: process.execPath,
+      args: ["-e", exitScript],
+      exitCloseGraceMs: 500,
+      onExit: (code, signal, tail) => {
+        events.push("exit");
+        exits.push({ code, signal, tail });
+      },
+    });
+    try {
+      const pending = exitingProc.request("test/exit-race", {}, 5_000).then(
+        () => {
+          events.push("resolve");
+          return undefined;
+        },
+        (err: unknown) => {
+          events.push("reject");
+          return err;
+        },
+      );
+      const child = (exitingProc as unknown as { proc: { stdin: { emit: (event: string, err: Error) => boolean } } }).proc;
+      child.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      expect(exitingProc.isClosed).toBe(true);
+      const err = await pending;
+      expect(err).toBeInstanceOf(Error);
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).toContain("code=7");
+      expect(msg).toContain("epipe-stderr-tail");
+      expect(msg).not.toContain("EPIPE");
+      expect(exits).toEqual([{ code: 7, signal: null, tail: "epipe-stderr-tail" }]);
+      expect(events).toEqual(["exit", "reject"]);
+    } finally {
+      await exitingProc.dispose(0);
+    }
+
+    const hungScript = "setInterval(() => {}, 1000);";
+    const hungProc = new AcpProcess({
+      command: process.execPath,
+      args: ["-e", hungScript],
+      exitCloseGraceMs: 60,
+    });
+    try {
+      const startMs = Date.now();
+      const pending = hungProc.request("test/hung-stdin", {}, 5_000);
+      const child = (hungProc as unknown as {
+        proc: {
+          exitCode: number | null;
+          signalCode: NodeJS.Signals | null;
+          stdin: { emit: (event: string, err: Error) => boolean };
+          once: (event: string, listener: () => void) => void;
+        };
+      }).proc;
+      const exited = new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once("exit", () => resolve());
+      });
+      child.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      let caught: unknown;
+      try {
+        await pending;
+      } catch (err) {
+        caught = err;
+      }
+      const elapsedMs = Date.now() - startMs;
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught instanceof Error ? caught.message : String(caught)).toContain("EPIPE");
+      expect(elapsedMs).toBeLessThan(2_000);
+      expect(hungProc.isClosed).toBe(true);
+      await Promise.race([
+        exited,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("hung child was not disposed")), 2_000)),
+      ]);
+    } finally {
+      await hungProc.dispose(0);
+    }
   });
 });
 

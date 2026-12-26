@@ -1,4 +1,5 @@
 import { APICallError, type LanguageModelV3FinishReason } from "@ai-sdk/provider";
+import { AcpTimeoutError } from "./acp-client.js";
 import { scrubSecrets } from "./binary.js";
 import { classifyQuotaError, isGlobalBreakerError, isTosDisabledError, parseQuotaRetrySeconds } from "./prompt-guard.js";
 
@@ -130,10 +131,11 @@ function classifyStructuredStatus(statusCode: number, signal: string, retryAfter
   return { statusCode, errorCode: statusCode >= 500 ? "server_error" : "invalid_request_error" };
 }
 
-function classifyUpstreamError(msg: string, retryAfter?: number, structured?: StructuredAcpError, acpCode?: unknown): ErrorMatch {
+function classifyUpstreamError(msg: string, retryAfter?: number, structured?: StructuredAcpError, acpCode?: unknown, isTimeout = false): ErrorMatch {
   const specific = classifySpecificUpstreamError(msg, retryAfter);
   if (specific) return specific;
   if (structured?.statusCode !== undefined) return classifyStructuredStatus(structured.statusCode, msg, retryAfter);
+  if (isTimeout) return { statusCode: 504, errorCode: "server_error" };
   if (acpCode === -32000) return { statusCode: 401, errorCode: "authentication_error" };
   if (acpCode === -32002) return { statusCode: 404, errorCode: "invalid_request_error" };
   if (acpCode === -32602 || acpCode === -32600) return { statusCode: 400, errorCode: "invalid_request_error" };
@@ -159,9 +161,10 @@ export function toUpstreamApiCallError(error: unknown): APICallError {
   const message = error instanceof Error ? error.message : String(error ?? "Antigravity API error");
   const structured = readStructuredAcpError(error);
   const acpCode = error && (typeof error === "object" || typeof error === "function") ? (error as { acpCode?: unknown }).acpCode : undefined;
+  const isTimeout = error instanceof AcpTimeoutError || (typeof error === "object" && error !== null && "acpTimeout" in error && (error as { acpTimeout?: unknown }).acpTimeout === true);
   const signal = structured.signal ? `${message}\n${structured.signal}` : message;
   const retryAfter = structured.retryAfter ?? parseQuotaRetrySeconds(message) ?? (structured.serializedData ? parseQuotaRetrySeconds(structured.serializedData) : undefined);
-  const matched = classifyUpstreamError(signal, retryAfter, structured, acpCode);
+  const matched = classifyUpstreamError(signal, retryAfter, structured, acpCode, isTimeout);
   return createAcpApiCallError({
     message,
     statusCode: matched.statusCode,
