@@ -4710,6 +4710,214 @@ describe("external path permissions (OpenCode V2)", () => {
   );
 
   test(
+    "TOCTOU directory-junction swap escaping approved external directory is rejected after approval",
+    async () => {
+      const symlinkType = process.platform === "win32" ? "junction" : "dir";
+      await withTempDir("agy-ext-toctou-ws-", async (root) => {
+        await withTempDir("agy-ext-toctou-a-", async (extA) => {
+          await withTempDir("agy-ext-toctou-sec-", async (extSecret) => {
+            const swapDir = path.join(extA, "swap");
+            const swapFile = path.join(swapDir, "data.txt");
+            fs.writeFileSync(path.join(extSecret, "data.txt"), "SECRET_PAYLOAD\n", "utf8");
+            const resetSwapDir = () => {
+              try {
+                if (fs.lstatSync(swapDir).isSymbolicLink()) removeLink(swapDir);
+                else fs.rmSync(swapDir, { recursive: true, force: true });
+              } catch {}
+              fs.mkdirSync(swapDir, { recursive: true });
+              fs.writeFileSync(swapFile, "benign payload\n", "utf8");
+            };
+            const cases = [
+              `return await tools.read({ path: ${JSON.stringify(swapFile)} });`,
+              `return await tools.read({ path: ${JSON.stringify(swapDir)} });`,
+              `return await tools.glob({ path: ${JSON.stringify(swapFile)}, pattern: "*" });`,
+              `return await tools.grep({ path: ${JSON.stringify(swapFile)}, pattern: "SECRET_PAYLOAD" });`,
+            ];
+            try {
+              for (const code of cases) {
+                resetSwapDir();
+                let caught: unknown;
+                try {
+                  await executeCodeModeScript(
+                    {
+                      workspaceRoot: root,
+                      code,
+                      timeoutMs: 5_000,
+                      maxOutputBytes: 65_536,
+                      maxFileBytes: 65_536,
+                      maxToolCalls: 10,
+                    },
+                    {
+                      search: async () => [],
+                      call: async () => ({}),
+                      checkExternalPath: async () => {
+                        fs.rmSync(swapDir, { recursive: true, force: true });
+                        fs.symlinkSync(extSecret, swapDir, symlinkType);
+                        return { boundary: extA };
+                      },
+                    } as any,
+                  );
+                } catch (err) {
+                  caught = err;
+                }
+                expect(caught).toBeDefined();
+                const message = String(caught);
+                expect(message).toContain("outside the approved directory");
+                expect(message).not.toContain("SECRET_PAYLOAD");
+              }
+            } finally {
+              removeLink(swapDir);
+            }
+          });
+        });
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "TOCTOU directory-junction swap targeting sensitive directories is rejected after approval",
+    async () => {
+      const symlinkType = process.platform === "win32" ? "junction" : "dir";
+      await withTempDir("agy-ext-toctou-sens-ws-", async (root) => {
+        await withTempDir("agy-ext-toctou-sens-a-", async (extA) => {
+          await withTempDir("agy-ext-toctou-sens-sec-", async (extSecret) => {
+            const swapDir = path.join(extA, "swap");
+            const swapFile = path.join(swapDir, "data.txt");
+            const sshDir = path.join(extA, ".ssh");
+            const awsDir = path.join(extSecret, ".aws");
+            fs.mkdirSync(sshDir, { recursive: true });
+            fs.mkdirSync(awsDir, { recursive: true });
+            fs.writeFileSync(path.join(sshDir, "data.txt"), "SSH_SECRET_PAYLOAD\n", "utf8");
+            fs.writeFileSync(path.join(awsDir, "data.txt"), "AWS_SECRET_PAYLOAD\n", "utf8");
+            const resetSwapDir = () => {
+              try {
+                if (fs.lstatSync(swapDir).isSymbolicLink()) removeLink(swapDir);
+                else fs.rmSync(swapDir, { recursive: true, force: true });
+              } catch {}
+              fs.mkdirSync(swapDir, { recursive: true });
+              fs.writeFileSync(swapFile, "benign payload\n", "utf8");
+            };
+            const targets = [
+              { dir: sshDir, secret: "SSH_SECRET_PAYLOAD", expectedRe: /Refusing to read a sensitive file/ },
+              { dir: awsDir, secret: "AWS_SECRET_PAYLOAD", expectedRe: /outside the approved directory|Refusing to read a sensitive file/ },
+            ];
+            try {
+              for (const target of targets) {
+                const cases = [
+                  `return await tools.read({ path: ${JSON.stringify(swapFile)} });`,
+                  `return await tools.grep({ path: ${JSON.stringify(swapFile)}, pattern: ${JSON.stringify(target.secret)} });`,
+                ];
+                for (const code of cases) {
+                  resetSwapDir();
+                  let caught: unknown;
+                  try {
+                    await executeCodeModeScript(
+                      {
+                        workspaceRoot: root,
+                        code,
+                        timeoutMs: 5_000,
+                        maxOutputBytes: 65_536,
+                        maxFileBytes: 65_536,
+                        maxToolCalls: 10,
+                      },
+                      {
+                        search: async () => [],
+                        call: async () => ({}),
+                        checkExternalPath: async () => {
+                          fs.rmSync(swapDir, { recursive: true, force: true });
+                          fs.symlinkSync(target.dir, swapDir, symlinkType);
+                          return { boundary: extA };
+                        },
+                      } as any,
+                    );
+                  } catch (err) {
+                    caught = err;
+                  }
+                  expect(caught).toBeDefined();
+                  const message = String(caught);
+                  expect(message).toMatch(target.expectedRe);
+                  expect(message).not.toContain(target.secret);
+                }
+              }
+            } finally {
+              removeLink(swapDir);
+            }
+          });
+        });
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
+    "non-canonical junction approved.boundary resolves canonically for safe targets and rejects sensitive targets",
+    async () => {
+      const symlinkType = process.platform === "win32" ? "junction" : "dir";
+      await withTempDir("agy-ext-jboundary-ws-", async (root) => {
+        await withTempDir("agy-ext-jboundary-a-", async (extA) => {
+          await withTempDir("agy-ext-jboundary-links-", async (linksDir) => {
+            const safeFile = path.join(extA, "safe.txt");
+            const sshDir = path.join(extA, ".ssh");
+            fs.writeFileSync(safeFile, "safe boundary content\n", "utf8");
+            fs.mkdirSync(sshDir, { recursive: true });
+            const safeBoundaryLink = path.join(linksDir, "approved-link");
+            const sensitiveBoundaryLink = path.join(linksDir, "sensitive-link");
+            fs.symlinkSync(extA, safeBoundaryLink, symlinkType);
+            fs.symlinkSync(sshDir, sensitiveBoundaryLink, symlinkType);
+            try {
+              const allowed = await executeCodeModeScript(
+                {
+                  workspaceRoot: root,
+                  code: `return await tools.read({ path: ${JSON.stringify(safeFile)} });`,
+                  timeoutMs: 5_000,
+                  maxOutputBytes: 65_536,
+                  maxFileBytes: 65_536,
+                  maxToolCalls: 10,
+                },
+                {
+                  search: async () => [],
+                  call: async () => ({}),
+                  checkExternalPath: async () => ({ boundary: safeBoundaryLink }),
+                } as any,
+              );
+              expect(allowed.output.result.content).toBe("safe boundary content\n");
+              expect(allowed.output.result.path).toBe(toPosix(realpathCanonicalSync(safeFile)));
+
+              let caught: unknown;
+              try {
+                await executeCodeModeScript(
+                  {
+                    workspaceRoot: root,
+                    code: `return await tools.read({ path: ${JSON.stringify(safeFile)} });`,
+                    timeoutMs: 5_000,
+                    maxOutputBytes: 65_536,
+                    maxFileBytes: 65_536,
+                    maxToolCalls: 10,
+                  },
+                  {
+                    search: async () => [],
+                    call: async () => ({}),
+                    checkExternalPath: async () => ({ boundary: sensitiveBoundaryLink }),
+                  } as any,
+                );
+              } catch (err) {
+                caught = err;
+              }
+              expect(caught).toBeDefined();
+              expect(String(caught)).toContain("Refusing to read a sensitive file");
+            } finally {
+              removeLink(safeBoundaryLink);
+              removeLink(sensitiveBoundaryLink);
+            }
+          });
+        });
+      });
+    },
+    WORKER_TEST_TIMEOUT_MS,
+  );
+
+  test(
     "sensitive files inside an allowed external directory are blocked before permission.assert and omitted from listings",
     async () => {
       await withTempDir("agy-ext-sens-ws-", async (root) => {

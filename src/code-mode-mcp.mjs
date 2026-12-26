@@ -137,7 +137,7 @@ async function resolveAccessiblePath(root, candidate, context) {
     if (!approved || typeof approved.boundary !== "string" || !path.isAbsolute(approved.boundary)) {
       throw new Error(`External path permission returned an invalid boundary for: ${candidate}`);
     }
-    const approvedBoundary = path.resolve(approved.boundary);
+    const approvedBoundary = await fs.realpath(approved.boundary);
     assertReadablePath(approvedBoundary, toPosixPath(approvedBoundary), true);
     return approvedBoundary;
   };
@@ -204,9 +204,11 @@ async function resolveAccessiblePath(root, candidate, context) {
   const stat = await fs.stat(real);
   const boundaryDir = stat.isDirectory() ? real : path.dirname(real);
   const approvedBoundary = await requestExternalApproval(real, boundaryDir);
-  if (!isPathInsideRoot(approvedBoundary, real)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
-  assertReadablePath(real, toPosixPath(real), true);
-  return { real, boundary: approvedBoundary, isExternal: true, stat };
+  const finalReal = await fs.realpath(real);
+  if (!isPathInsideRoot(approvedBoundary, finalReal)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
+  assertReadablePath(finalReal, toPosixPath(finalReal), true);
+  const finalStat = await fs.stat(finalReal);
+  return { real: finalReal, boundary: approvedBoundary, isExternal: true, stat: finalStat };
 }
 
 // Path.matchesGlob dot-segment behavior differs between Node and Bun, so calibrate it once at module load.
