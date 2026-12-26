@@ -22,11 +22,11 @@ import {
 import type { AgyBlockState, AgyCooldownInfo } from "./rpc.js";
 import type { SubagentBroker } from "./subagent-broker.js";
 import {
-  ACP_PROVIDER_ID, ACP_STREAM_API_ERROR_NOTICE_PATTERN, ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN, ACP_STREAM_WARNING_RATE_LIMIT_PATTERN,
+  ACP_PROVIDER_ID, ACP_STREAM_API_ERROR_NOTICE_PATTERN, ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN,
   ACP_UNKNOWN_MODEL_KEY_HINT, API_ERROR_ABORT_PATTERN, buildHistoryCheckpointWindow, buildPlainTextHandoffBlock, buildThinPromptBlocks,
   canonicalJson, capHistoryWindowAtToolBoundary, capSubagentBackgroundResults, classifyQuotaError, defaultContextLimitForModel,
   decideHistorySync, extendPromptGroupFingerprints, extractPriorPromptMessages, extractTrailingUserMessages, fingerprintPromptGroups, formatCooldownDuration, FULL_HANDOFF_MAX_CHARS, HISTORY_CHECKPOINT_MAX_PERSISTED,
-  hasNonAcpAssistantHistory, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, PLUGIN_VERSION, quotaBucketForModel,
+  hasNonAcpAssistantHistory, isAcpStreamApiErrorNotice, isAuthFailureText, isGlobalBreakerError, isLocalStatusMessage, isOrchestratorModel, isQuotaFailureError, isTosDisabledError, PLUGIN_VERSION, quotaBucketForModel,
   sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
 } from "./prompt-guard.js";
 import { createAcpApiCallError, mapAcpStopReason, toUpstreamApiCallError, type UnifiedFinishReason } from "./session-errors.js";
@@ -104,7 +104,7 @@ interface ActiveTurn {
   readonly emittedStepCallIds: Set<string>; readonly pendingStepCallIds: Set<string>;
   readonly resolvedQuestionsByCallId: Map<string, ResolvedQuestionResult>;
   readonly resolvedQuestionQueue: Array<{ readonly callId?: string; readonly resolved: ResolvedQuestionResult }>;
-  hasStreamedContent: boolean; hasVisibleOutput?: boolean; trimNextTextLeadingNewlines?: boolean; promptPromise?: Promise<void>;
+  hasStreamedContent: boolean; hasVisibleOutput?: boolean; hasVisibleTextInOpenBlock?: boolean; trimNextTextLeadingNewlines?: boolean; promptPromise?: Promise<void>;
   heartbeatTimer?: ReturnType<typeof setInterval>; promptInFlight?: boolean;
   cancelled?: boolean; cancelReason?: string; abortedOnApiError?: boolean; steerPivotFired?: boolean; steerPivotPendingAfterGate?: boolean;
   submittedHistory?: PersistedHistoryWindow;
@@ -5404,7 +5404,10 @@ export class AgySessionBridge {
     const pending = t.streamPending;
     if (pending && (only === undefined || pending.kind === only)) this.flushStreamDelta(t);
     if (only !== "text" && t.openReasoningId) { this.emitPart(t, { type: "reasoning-end", id: t.openReasoningId, providerMetadata: ACP_META }); t.openReasoningId = undefined; }
-    if (only !== "reasoning" && t.openTextId) { this.emitPart(t, { type: "text-end", id: t.openTextId, providerMetadata: ACP_META }); t.openTextId = undefined; }
+    if (only !== "reasoning") {
+      t.hasVisibleTextInOpenBlock = false;
+      if (t.openTextId) { this.emitPart(t, { type: "text-end", id: t.openTextId, providerMetadata: ACP_META }); t.openTextId = undefined; }
+    }
   }
   private closePendingToolsOnAbort(t: ActiveTurn, makeResult: () => unknown): void {
     this.clearToolHeartbeatTimer(t); this.closeOpenBlocks(t);
@@ -5601,7 +5604,7 @@ export class AgySessionBridge {
     if (kind === "agent_thought_chunk" || kind === "agent_message_chunk") {
       const text = (update.content as any)?.text;
       if (typeof text !== "string" || !text) return;
-      if (kind === "agent_message_chunk" && ((!turn.hasStreamedContent && ACP_STREAM_API_ERROR_NOTICE_PATTERN.test(text)) || ACP_STREAM_WARNING_RATE_LIMIT_PATTERN.test(text))) {
+      if (kind === "agent_message_chunk" && isAcpStreamApiErrorNotice(text, { hasStreamedContent: turn.hasStreamedContent, hasVisibleTextInOpenBlock: Boolean(turn.hasVisibleTextInOpenBlock) })) {
         return this.handleUpstreamApiError(s, turn, text, s.proc, s.acpSessionId, "", true);
       }
       const addHint = kind === "agent_message_chunk" && !turn.hasStreamedContent && ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN.test(text);
@@ -5616,7 +5619,10 @@ export class AgySessionBridge {
         let delta = text;
         if (!turn.openTextId && turn.trimNextTextLeadingNewlines) { delta = text.replace(/^(?:\r?\n)+/, ""); if (!delta) return; turn.trimNextTextLeadingNewlines = false; }
         if (!turn.openTextId) this.emitPart(turn, { type: "text-start", id: (turn.openTextId = `t_${++turn.partSeq}`), providerMetadata: ACP_META });
-        if (delta.trim() !== "") turn.hasVisibleOutput = true;
+        if (delta.trim() !== "") {
+          turn.hasVisibleOutput = true;
+          turn.hasVisibleTextInOpenBlock = true;
+        }
         if (addHint) {
           this.flushStreamDelta(turn);
           this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: `${delta.trimEnd()}\n\n${ACP_UNKNOWN_MODEL_KEY_HINT}\n` });

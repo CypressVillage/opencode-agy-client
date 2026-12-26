@@ -12812,3 +12812,133 @@ describe("429 stream notice cancel-settle drain and recycle", () => {
     });
   });
 });
+
+describe("handleAcpUpdate stream error notice false-positive guard", () => {
+  const warning429 = "⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).";
+  const makeTestProc = () => {
+    const state = { cancelCalls: 0, disposeCalls: 0 };
+    const proc: any = {
+      isClosed: false,
+      supportsCloseSession: () => false,
+      notifyCancel: () => { state.cancelCalls += 1; },
+      dispose: async () => { state.disposeCalls += 1; proc.isClosed = true; },
+    };
+    return Object.assign(state, { proc });
+  };
+
+  test("streams fenced code block and prose quotes containing exact warning line without tripping cooldown", async () => {
+    await withTempDir("agy-stream-quote-fenced-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({ directory: root, storage, session: { get: async () => ({}) } } as any);
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_quote_fenced");
+        const fake = makeTestProc();
+        session.proc = fake.proc;
+        session.acpSessionId = "acp-quote-fenced";
+        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
+        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+        session.activeTurn = turn;
+        const apiErrorSpy = spyOn(bridge as any, "handleUpstreamApiError");
+
+        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Example:\n```text\n" } });
+        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: warning429 } });
+        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n```" } });
+        (bridge as any).flushStreamDelta(turn);
+
+        expect(apiErrorSpy).not.toHaveBeenCalled();
+        expect(turn.abortedOnApiError).toBeUndefined();
+        expect(fake.cancelCalls).toBe(0);
+        expect(captured.error).toBeUndefined();
+        expect(captured.text).toContain(warning429);
+        expect((bridge as any).cooldownForModel("gemini-4-hydrogen-low")).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("streams inline markdown backtick-terminated warning quote without tripping cooldown", async () => {
+    await withTempDir("agy-stream-quote-inline-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({ directory: root, storage, session: { get: async () => ({}) } } as any);
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_quote_inline");
+        const fake = makeTestProc();
+        session.proc = fake.proc;
+        session.acpSessionId = "acp-quote-inline";
+        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
+        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+        session.activeTurn = turn;
+        const apiErrorSpy = spyOn(bridge as any, "handleUpstreamApiError");
+
+        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Error string: `" } });
+        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${warning429}\`` } });
+        (bridge as any).flushStreamDelta(turn);
+
+        expect(apiErrorSpy).not.toHaveBeenCalled();
+        expect(turn.abortedOnApiError).toBeUndefined();
+        expect(fake.cancelCalls).toBe(0);
+        expect(captured.error).toBeUndefined();
+        expect(captured.text).toBe(`Error string: \`${warning429}\``);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("trips quota_cooldown when warning arrives after tool_call closes open text block", async () => {
+    await withTempDir("agy-stream-after-tool-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({ directory: root, storage, session: { get: async () => ({}) } } as any);
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_after_tool");
+        const fake = makeTestProc();
+        session.proc = fake.proc;
+        session.acpSessionId = "acp-after-tool";
+        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
+        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+        session.activeTurn = turn;
+
+        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Checking file." } });
+        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "tool_call", toolCallId: "tc_after_1", name: "read_file", rawInput: { path: "a.ts" } });
+        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "tool_call_update", toolCallId: "tc_after_1", status: "completed", rawOutput: "ok" });
+        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: warning429 } });
+
+        expect(turn.abortedOnApiError).toBe(true);
+        expect(fake.cancelCalls).toBe(1);
+        expect(captured.error).toBeDefined();
+        expect(captured.rawFinish).toBe("quota_cooldown");
+        expect((bridge as any).cooldownForModel("gemini-4-hydrogen-low")).toBeDefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("trips quota_cooldown when warning arrives after agent_thought_chunk", async () => {
+    await withTempDir("agy-stream-after-thought-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({ directory: root, storage, session: { get: async () => ({}) } } as any);
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_after_thought");
+        const fake = makeTestProc();
+        session.proc = fake.proc;
+        session.acpSessionId = "acp-after-thought";
+        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
+        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+        session.activeTurn = turn;
+
+        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking..." } });
+        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: warning429 } });
+
+        expect(turn.abortedOnApiError).toBe(true);
+        expect(fake.cancelCalls).toBe(1);
+        expect(captured.error).toBeDefined();
+        expect(captured.rawFinish).toBe("quota_cooldown");
+        expect((bridge as any).cooldownForModel("gemini-4-hydrogen-low")).toBeDefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});

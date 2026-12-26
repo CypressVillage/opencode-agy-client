@@ -17,6 +17,15 @@ export const ACP_STREAM_API_ERROR_NOTICE_PATTERN =
   /^\s*(?:⚠\uFE0F?\s*)?(?:API error \(attempt \d+\)|RESOURCE_EXHAUSTED\b|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|[^\n]*disabled in this account for violation of Terms of Service|Error:\s*(?:API error|.*(?:RESOURCE_EXHAUSTED|PERMISSION_DENIED|\(code (?:403|429)\)|Individual quota reached|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached|disabled in this account for violation of Terms of Service)))/i;
 export const ACP_STREAM_WARNING_RATE_LIMIT_PATTERN =
   /^\s*⚠\uFE0F?\s*(?:API error \(attempt \d+\):[^\n]*|RESOURCE_EXHAUSTED\s*\(code 429\)[^\n]*|(?:5-hour\s+(?:third-party\s+)?)?usage limit reached[^\n]*|[^\n]*disabled in this account for violation of Terms of Service[^\n]*)\s*$/i;
+export function isAcpStreamApiErrorNotice(
+  text: string,
+  opts: { readonly hasStreamedContent: boolean; readonly hasVisibleTextInOpenBlock: boolean },
+): boolean {
+  if (typeof text !== "string" || !text || /`\s*$/.test(text)) return false;
+  if (!opts.hasStreamedContent && ACP_STREAM_API_ERROR_NOTICE_PATTERN.test(text)) return true;
+  if (!opts.hasVisibleTextInOpenBlock && ACP_STREAM_WARNING_RATE_LIMIT_PATTERN.test(text)) return true;
+  return false;
+}
 export const ACP_STREAM_UNKNOWN_MODEL_KEY_PATTERN = /^\s*⚠\uFE0F?\s*failed to construct executor:\s*unknown model key\b/i;
 export const ACP_UNKNOWN_MODEL_KEY_HINT =
   "Antigravity could not find the model for this session. Run `/agy-refresh` and send your message again. OpenCode keeps your chat history. If this error repeats, switch models or update `agy`.";

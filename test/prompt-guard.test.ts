@@ -26,6 +26,7 @@ import {
   formatCooldownDuration,
   FULL_HANDOFF_MAX_CHARS,
   hasNonAcpAssistantHistory,
+  isAcpStreamApiErrorNotice,
   isAuthFailureText,
   isGlobalBreakerError,
   isQuotaFailureError,
@@ -5000,5 +5001,24 @@ describe("core performance and classification regressions", () => {
       syncSpy.mockRestore();
       clearAgyQuotaCache();
     }
+  });
+});
+
+describe("isAcpStreamApiErrorNotice", () => {
+  const rateLimitLine = "⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).";
+
+  test("matches genuine notices at turn start and outside open visible text blocks", () => {
+    expect(isAcpStreamApiErrorNotice(rateLimitLine, { hasStreamedContent: false, hasVisibleTextInOpenBlock: false })).toBe(true);
+    expect(isAcpStreamApiErrorNotice(rateLimitLine, { hasStreamedContent: true, hasVisibleTextInOpenBlock: false })).toBe(true);
+    expect(isAcpStreamApiErrorNotice("⚠ 5-hour usage limit reached", { hasStreamedContent: true, hasVisibleTextInOpenBlock: false })).toBe(true);
+    expect(isAcpStreamApiErrorNotice("⚠ Account disabled in this account for violation of Terms of Service", { hasStreamedContent: true, hasVisibleTextInOpenBlock: false })).toBe(true);
+  });
+
+  test("rejects inline code spans, fenced quotes, prose quotes, and trailing backticks", () => {
+    expect(isAcpStreamApiErrorNotice(`${rateLimitLine}\``, { hasStreamedContent: true, hasVisibleTextInOpenBlock: true })).toBe(false);
+    expect(isAcpStreamApiErrorNotice(rateLimitLine, { hasStreamedContent: true, hasVisibleTextInOpenBlock: true })).toBe(false);
+    expect(isAcpStreamApiErrorNotice(`${rateLimitLine}\``, { hasStreamedContent: true, hasVisibleTextInOpenBlock: false })).toBe(false);
+    expect(isAcpStreamApiErrorNotice(`${rateLimitLine}\`  \n`, { hasStreamedContent: false, hasVisibleTextInOpenBlock: false })).toBe(false);
+    expect(isAcpStreamApiErrorNotice("", { hasStreamedContent: false, hasVisibleTextInOpenBlock: false })).toBe(false);
   });
 });
