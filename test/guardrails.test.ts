@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { CREDENTIAL_ENV_KEYS, createGuardedFetch, isLoopbackUrl } from "./preload.ts";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -13612,5 +13613,54 @@ describe("core parity regressions", () => {
         await bridge.disposeAll({ allowHandover: false });
       }
     });
+  });
+});
+
+describe("test preload network and env guardrails", () => {
+  test("isLoopbackUrl permits only http/https loopback URLs", () => {
+    const cases: Array<[RequestInfo | URL, boolean]> = [
+      ["http://127.0.0.1:4096/quota", true],
+      ["http://localhost:8080/mcp", true],
+      ["http://[::1]:3000/", true],
+      ["https://127.0.0.1/path", true],
+      [new URL("http://127.0.0.1:9/"), true],
+      [new Request("https://example.com/api"), false],
+      ["http://127.0.0.1.evil.com/", false],
+      ["http://localhost.evil.com/", false],
+      ["https://generativelanguage.googleapis.com/", false],
+      ["not-a-url", false],
+    ];
+    for (const [input, expected] of cases) {
+      expect(isLoopbackUrl(input)).toBe(expected);
+    }
+  });
+
+  test("createGuardedFetch forwards loopback requests and blocks non-loopback requests", async () => {
+    const seen: string[] = [];
+    const violations: string[] = [];
+    const fakeResponse = new Response("ok");
+    const baseFetch = (async (input: RequestInfo | URL) => {
+      seen.push(input instanceof URL ? input.href : typeof input === "string" ? input : input.url);
+      return fakeResponse;
+    }) as typeof fetch;
+    const guarded = createGuardedFetch(baseFetch, (url) => violations.push(url));
+
+    const res = await guarded("http://127.0.0.1:4096/quota");
+    expect(res).toBe(fakeResponse);
+    expect(seen).toEqual(["http://127.0.0.1:4096/quota"]);
+    expect(violations).toEqual([]);
+
+    expect(() => guarded("https://example.com")).toThrow("Refused non-loopback fetch");
+    expect(violations).toEqual(["https://example.com"]);
+    expect(seen).toEqual(["http://127.0.0.1:4096/quota"]);
+  });
+
+  test("preload scrubs credential env vars and keeps globalThis.fetch replaceable", () => {
+    for (const key of CREDENTIAL_ENV_KEYS) {
+      expect(process.env[key]).toBeUndefined();
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, "fetch");
+    expect(descriptor?.writable).toBe(true);
+    expect(descriptor?.configurable).toBe(true);
   });
 });

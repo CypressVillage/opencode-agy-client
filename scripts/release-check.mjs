@@ -3,9 +3,10 @@
 // Usage: node scripts/release-check.mjs [--skip-git] [--skip-pack] [--skip-tests] [--skip-tear] [--online]
 // Prints PASS/WARN/FAIL lines and a summary; exits 1 if any check FAILs.
 
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { extractReleaseNotes, validateReleaseNotes } from "./extract-release-notes.mjs";
 import { walkSrc } from "./lib/walk-src.mjs";
@@ -522,6 +523,147 @@ if (skipPack) {
           warn(`npm pack contents have unexpected extra files: ${extra.join(", ")}`);
         }
       }
+    }
+
+    // Clean-temp tarball smoke test: verify packed archive extracts and resolves internal imports.
+    const tmpDir = mkdtempSync(join(tmpdir(), "opencode-agy-pack-"));
+    try {
+      const realPack = runNpm(["pack", "--json", "--pack-destination", tmpDir], { cwd: repoRoot });
+      if (realPack.error) {
+        fail(`npm pack tarball runs (${realPack.error.message})`);
+      } else if (realPack.status !== 0) {
+        fail(`npm pack tarball succeeds (exit ${realPack.status}: ${(realPack.stderr || "").trim().split("\n").slice(0, 3).join(" ")})`);
+      } else {
+        let packData = null;
+        try {
+          packData = JSON.parse((realPack.stdout || "").trim());
+        } catch (err) {
+          fail(`npm pack tarball JSON parses (${err.message})`);
+        }
+        const entry = Array.isArray(packData)
+          ? packData[0]
+          : packData && typeof packData === "object"
+            ? packData[pkg.name] || Object.values(packData)[0]
+            : null;
+        const filename = entry && typeof entry.filename === "string" ? entry.filename : null;
+        if (packData !== null && !filename) {
+          fail("npm pack tarball JSON includes filename");
+        } else if (filename) {
+          const tgzPath = join(tmpDir, filename);
+          if (!existsSync(tgzPath)) {
+            fail(`npm pack tarball exists (${tgzPath})`);
+          } else {
+            const unpackedDir = join(tmpDir, "unpacked");
+            mkdirSync(unpackedDir, { recursive: true });
+            const extract = spawnSync("tar", ["-xzf", tgzPath, "-C", unpackedDir], {
+              encoding: "utf8",
+              shell: false,
+              windowsHide: true,
+            });
+            if (extract.error) {
+              fail(`tar extracts packed tarball (${extract.error.message})`);
+            } else if (extract.status !== 0) {
+              fail(`tar extracts packed tarball (exit ${extract.status}: ${(extract.stderr || "").trim().split("\n").slice(0, 3).join(" ")})`);
+            } else {
+              const pkgDir = join(unpackedDir, "package");
+              let packedPkg = null;
+              try {
+                packedPkg = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
+              } catch (err) {
+                fail(`packed package.json parses (${err.message})`);
+              }
+              if (packedPkg !== null) {
+                if (packedPkg.version === pkg.version) {
+                  pass(`packed package.json version matches (${pkg.version})`);
+                } else {
+                  fail(`packed package.json version matches (expected ${pkg.version}, got ${JSON.stringify(packedPkg.version)})`);
+                }
+              }
+
+              const exportTargets = (pkg.exports && typeof pkg.exports === "object" && !Array.isArray(pkg.exports)
+                ? Object.values(pkg.exports)
+                : [])
+                .filter((value) => typeof value === "string")
+                .map((value) => value.replace(/^\.\//, ""));
+              const requiredFiles = [...new Set([...exportTargets, ...RUNE_MANIFEST_FILES])];
+              const missingInTar = requiredFiles.filter((rel) => !existsSync(join(pkgDir, rel)));
+              if (missingInTar.length === 0) {
+                pass(`packed tarball contains all exports and Rune manifest files (${requiredFiles.length} files)`);
+              } else {
+                fail(`packed tarball contains all exports and Rune manifest files (missing: ${missingInTar.join(", ")})`);
+              }
+
+              const syntaxTargets = [
+                "src/code-mode-mcp.mjs",
+                "src/security.mjs",
+                "src/rune/init.js",
+                "src/rune/helpers.js",
+              ];
+              const syntaxFailures = [];
+              for (const rel of syntaxTargets) {
+                const check = spawnSync(process.execPath, ["--check", join(pkgDir, rel)], {
+                  encoding: "utf8",
+                  shell: false,
+                  windowsHide: true,
+                });
+                if (check.error) {
+                  syntaxFailures.push(`${rel}: ${check.error.message}`);
+                } else if (check.status !== 0) {
+                  syntaxFailures.push(`${rel}: exit ${check.status} ${(check.stderr || "").trim().split("\n")[0] || ""}`.trim());
+                }
+              }
+              if (syntaxFailures.length === 0) {
+                pass(`packed JS/MJS files pass node --check (${syntaxTargets.length} files)`);
+              } else {
+                fail(`packed JS/MJS files pass node --check (${syntaxFailures.join("; ")})`);
+              }
+
+              try {
+                const securityMod = await import(pathToFileURL(join(pkgDir, "src/security.mjs")).href);
+                if (
+                  typeof securityMod.scrubSecrets === "function" &&
+                  typeof securityMod.isSensitiveRelativePath === "function" &&
+                  typeof securityMod.isSensitiveExternalPath === "function"
+                ) {
+                  pass("packed src/security.mjs exports scrubSecrets, isSensitiveRelativePath, and isSensitiveExternalPath");
+                } else {
+                  fail("packed src/security.mjs exports scrubSecrets, isSensitiveRelativePath, and isSensitiveExternalPath");
+                }
+              } catch (err) {
+                fail(`packed src/security.mjs imports cleanly (${err.message})`);
+              }
+
+              const bundleOut = join(tmpDir, "bundle-out");
+              const entrypoints = ["src/index.ts", "src/rpc.ts", "src/tui.tsx"];
+              const externals = ["@opencode/*", "@ai-sdk/*", "psychoscript", "@opentui/*", "solid-js"];
+              const bundleArgs = [
+                "build",
+                ...entrypoints,
+                "--target=bun",
+                "--outdir",
+                bundleOut,
+                ...externals.flatMap((ext) => ["--external", ext]),
+              ];
+              const bundle = spawnSync("bun", bundleArgs, {
+                cwd: pkgDir,
+                encoding: "utf8",
+                shell: false,
+                windowsHide: true,
+              });
+              if (bundle.error) {
+                fail(`packed entrypoints bundle with bun build (${bundle.error.message})`);
+              } else if (bundle.status !== 0) {
+                const details = `${bundle.stderr || ""}\n${bundle.stdout || ""}`.trim().split("\n").slice(0, 5).join(" ");
+                fail(`packed entrypoints bundle with bun build (exit ${bundle.status}: ${details})`);
+              } else {
+                pass(`packed entrypoints bundle cleanly with bun build (${entrypoints.length} entrypoints)`);
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   }
 }
