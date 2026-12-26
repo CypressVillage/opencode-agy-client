@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups, FULL_HANDOFF_MAX_CHARS } from "../src/prompt-guard.js";
-import { AcpProcess, buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
+import { AcpProcess, AcpRpcError, AcpTimeoutError, buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
+import { lintSourceText } from "../scripts/lint-changed.mjs";
 import { mapAcpStopReason, toUpstreamApiCallError } from "../src/session-errors.js";
 import { joinHeadTailWithCap, normalizeToolDisplayName, scrubUnknownValueBounded, TOOL_OUTPUT_MAX_CHARS, toOpenCodeTodos, type NormalizedStep } from "../src/session-tools.js";
 import { formatStatusMarkdown, formatStatusPlain } from "../src/session-status.js";
@@ -10374,5 +10375,166 @@ process.stdin.on("data", (chunk) => {
         await bridge2.disposeAll({ allowHandover: false });
       }
     });
+  });
+});
+
+describe("typed ACP error classes", () => {
+  test("AcpRpcError and AcpTimeoutError preserve class, fields, and non-AbortError name", () => {
+    const rpcErr = new AcpRpcError("bad request (ACP code -32602)", -32602, { field: "prompt" });
+    expect(rpcErr).toBeInstanceOf(Error);
+    expect(rpcErr).toBeInstanceOf(AcpRpcError);
+    expect(rpcErr.name).toBe("AcpRpcError");
+    expect(rpcErr.message).toBe("bad request (ACP code -32602)");
+    expect(rpcErr.acpCode).toBe(-32602);
+    expect(rpcErr.acpData).toEqual({ field: "prompt" });
+
+    const timeoutErr = new AcpTimeoutError("session/prompt", 2500);
+    expect(timeoutErr).toBeInstanceOf(Error);
+    expect(timeoutErr).toBeInstanceOf(AcpTimeoutError);
+    expect(timeoutErr.name).toBe("AcpTimeoutError");
+    expect(timeoutErr.name).not.toBe("AbortError");
+    expect(timeoutErr.acpTimeout).toBe(true);
+    expect(timeoutErr.method).toBe("session/prompt");
+    expect(timeoutErr.timeoutMs).toBe(2500);
+    expect(timeoutErr.message).toBe("ACP request session/prompt timed out after 2500ms");
+  });
+
+  test("AcpProcess emits scrubbed AcpRpcError, AcpTimeoutError, and retries plain mock -32000", async () => {
+    const secret = "bearer-secret-typed-987654";
+    const script = [
+      'let buf = "";',
+      'process.stdin.setEncoding("utf8");',
+      'process.stdin.on("data", (chunk) => {',
+      '  buf += chunk;',
+      '  let idx;',
+      '  while ((idx = buf.indexOf("\\n")) !== -1) {',
+      '    const line = buf.slice(0, idx); buf = buf.slice(idx + 1);',
+      '    const msg = JSON.parse(line);',
+      '    if (msg.method === "test/obj-err") {',
+      `      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "auth failed ${secret}", data: { detail: "${secret}", statusCode: 401 } } }) + "\\n");`,
+      '    } else if (msg.method === "test/str-err") {',
+      `      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "missing", data: "raw ${secret}" } }) + "\\n");`,
+      '    } else if (msg.method === "authenticate") {',
+      '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");',
+      '    }',
+      '  }',
+      '});',
+    ].join("\n");
+
+    const proc = new AcpProcess({
+      command: process.execPath,
+      args: ["-e", script],
+      mcpServers: [{
+        type: "http",
+        name: "mcp",
+        url: "https://example.test/mcp",
+        headers: [{ name: "Authorization", value: `Bearer ${secret}` }],
+      }],
+    });
+
+    try {
+      let objErr: unknown;
+      try { await proc.request("test/obj-err", {}, 5_000); } catch (err) { objErr = err; }
+      expect(objErr).toBeInstanceOf(AcpRpcError);
+      if (objErr instanceof AcpRpcError) {
+        expect(objErr.acpCode).toBe(-32000);
+        expect(objErr.message).toContain("(ACP code -32000)");
+        expect(objErr.message).not.toContain(secret);
+        expect(objErr.message).toContain("[REDACTED]");
+        expect(objErr.acpData).toEqual({ detail: "[REDACTED]", statusCode: 401 });
+      }
+
+      let strErr: unknown;
+      try { await proc.request("test/str-err", {}, 5_000); } catch (err) { strErr = err; }
+      expect(strErr).toBeInstanceOf(AcpRpcError);
+      if (strErr instanceof AcpRpcError) {
+        expect(strErr.acpCode).toBe(-32002);
+        expect(strErr.acpData).toBe("raw [REDACTED]");
+      }
+
+      let timeoutErr: unknown;
+      try { await proc.request("test/timeout", {}, 40); } catch (err) { timeoutErr = err; }
+      expect(timeoutErr).toBeInstanceOf(AcpTimeoutError);
+      if (timeoutErr instanceof AcpTimeoutError) {
+        expect(timeoutErr.name).toBe("AcpTimeoutError");
+        expect(timeoutErr.name).not.toBe("AbortError");
+        expect(timeoutErr.acpTimeout).toBe(true);
+        expect(timeoutErr.method).toBe("test/timeout");
+        expect(timeoutErr.timeoutMs).toBe(40);
+      }
+
+      let attempts = 0;
+      const value = await proc.withAuthRetry(async () => {
+        attempts++;
+        if (attempts === 1) throw Object.assign(new Error("unauth"), { acpCode: -32000 });
+        return "ok";
+      }, false);
+      expect(value).toBe("ok");
+      expect(attempts).toBe(2);
+    } finally {
+      await proc.dispose(0);
+    }
+  });
+
+  test("toUpstreamApiCallError classifies AcpRpcError and AcpTimeoutError cleanly", () => {
+    const authErr = toUpstreamApiCallError(new AcpRpcError("needs login", -32000));
+    expect(authErr.statusCode).toBe(401);
+    expect(authErr.isRetryable).toBe(false);
+    expect(authErr.responseBody).toContain("authentication_error");
+
+    const missingErr = toUpstreamApiCallError(new AcpRpcError("not found", -32002));
+    expect(missingErr.statusCode).toBe(404);
+    expect(missingErr.isRetryable).toBe(false);
+    expect(missingErr.responseBody).toContain("invalid_request_error");
+
+    const invalidErr = toUpstreamApiCallError(new AcpRpcError("bad params", -32602));
+    expect(invalidErr.statusCode).toBe(400);
+    expect(invalidErr.isRetryable).toBe(false);
+    expect(invalidErr.responseBody).toContain("invalid_request_error");
+
+    const timeoutErr = toUpstreamApiCallError(new AcpTimeoutError("session/prompt", 5000));
+    expect(timeoutErr.statusCode).toBe(500);
+    expect(timeoutErr.isRetryable).toBe(false);
+    expect(timeoutErr.responseBody).toContain("server_error");
+  });
+});
+
+describe("lint-changed AST rules", () => {
+  const cases: ReadonlyArray<{ readonly snippet: string; readonly file: string; readonly expected: readonly string[] }> = [
+    { snippet: "const x = y as any;", file: "src/a.ts", expected: ["no-unjustified-any"] },
+    { snippet: "// SAFETY: validated above\nconst x = y as any;", file: "src/a.ts", expected: [] },
+    { snippet: "const x = y as any; // SAFETY: validated", file: "src/a.ts", expected: [] },
+    { snippet: "const x = JSON.parse(s) as Foo;", file: "src/a.ts", expected: ["no-json-parse-cast"] },
+    { snippet: "const x = (JSON.parse(s)) as any;", file: "src/a.ts", expected: ["no-unjustified-any", "no-json-parse-cast"] },
+    { snippet: 'const v = Reflect.get(a, "b");', file: "src/a.ts", expected: ["no-reflect"] },
+    { snippet: 'import * as fs from "node:fs";', file: "src/a.ts", expected: ["no-star-import"] },
+    { snippet: 'import * as Plugin from "@opencode/plugin/promise/plugin";', file: "src/index.ts", expected: [] },
+    { snippet: 'import { foo as bar } from "./x.js";', file: "src/a.ts", expected: ["no-value-import-alias"] },
+    { snippet: 'import type { Foo as Bar } from "./x.js";', file: "src/a.ts", expected: [] },
+    { snippet: 'import { type Foo as Bar } from "./x.js";', file: "src/a.ts", expected: [] },
+    { snippet: 'mock.module("foo", () => ({}));', file: "test/a.test.ts", expected: ["no-module-mocking"] },
+    { snippet: 'mock.module("@opentui/core", () => ({}));', file: "test/helpers/tui-harness.ts", expected: [] },
+  ];
+
+  test("matches edge-case matrix for all 6 rules and exemptions", () => {
+    for (const c of cases) {
+      const rules = lintSourceText(c.file, c.snippet).map((d) => d.rule);
+      expect(rules, `${c.file}: ${c.snippet}`).toEqual([...c.expected]);
+    }
+  });
+
+  test("handles changedLines filtering, blank-line SAFETY comments, string non-exemptions, and foo.Reflect", () => {
+    const multi = [
+      "const a = x as any;",
+      "const b = y as any;",
+      'const c = Reflect["has"](obj, "k");',
+      'const d = foo.Reflect.get(obj, "k");',
+    ].join("\n");
+    expect(lintSourceText("src/m.ts", multi, { changedLines: new Set([2]) }).map((d) => `${d.line}:${d.rule}`)).toEqual(["2:no-unjustified-any"]);
+    expect(lintSourceText("src/m.ts", multi, { changedLines: new Set([3, 4]) }).map((d) => `${d.line}:${d.rule}`)).toEqual(["3:no-reflect"]);
+
+    expect(lintSourceText("src/b.ts", "// SAFETY: guarded\n\nconst x = y as any;")).toEqual([]);
+    expect(lintSourceText("src/b.ts", 'const s = "// SAFETY: fake";\nconst x = y as any;').map((d) => d.rule)).toEqual(["no-unjustified-any"]);
+    expect(lintSourceText("src/b.ts", "const x = <any>y;").map((d) => d.rule)).toEqual(["no-unjustified-any"]);
   });
 });

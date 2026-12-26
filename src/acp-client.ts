@@ -18,6 +18,37 @@ import {
   terminateProcessTree,
 } from "./binary.js";
 
+export class AcpRpcError extends Error {
+  readonly acpCode: unknown;
+  readonly acpData: unknown;
+
+  constructor(message: string, acpCode?: unknown, acpData?: unknown) {
+    super(message);
+    this.name = "AcpRpcError";
+    this.acpCode = acpCode;
+    this.acpData = acpData;
+  }
+}
+
+export class AcpTimeoutError extends Error {
+  readonly acpTimeout = true as const;
+  readonly method: string;
+  readonly timeoutMs: number;
+
+  constructor(method: string, timeoutMs: number) {
+    super(`ACP request ${method} timed out after ${timeoutMs}ms`);
+    this.name = "AcpTimeoutError";
+    this.method = method;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+function getAcpErrorCode(err: unknown): unknown {
+  if (err instanceof AcpRpcError) return err.acpCode;
+  if (typeof err === "object" && err !== null && "acpCode" in err) return err.acpCode;
+  return undefined;
+}
+
 interface AcpModelVariant { readonly id: string; readonly acpModelId: string; readonly thoughtLevel?: string; }
 export interface AcpDiscoveredModel {
   readonly id: string; readonly name: string; readonly family?: string;
@@ -359,17 +390,24 @@ export class AcpProcess {
 
   private failAllPending = (err: Error) => { for (const id of [...this.pending.keys()]) this.settlePending(id)?.reject(err); };
 
-  private parseRpcError(errObj: any): Error {
-    const msg = typeof errObj.message === "string" ? `${errObj.message}${errObj.code !== undefined ? ` (ACP code ${errObj.code})` : ""}` : JSON.stringify(errObj);
-    const err = new Error(scrubSecrets(msg, this.stderrSecrets));
-    (err as any).acpCode = errObj.code;
-    if (errObj.data === undefined || typeof errObj.data === "string") {
-      (err as any).acpData = typeof errObj.data === "string" ? scrubSecrets(errObj.data, this.stderrSecrets) : errObj.data;
+  private parseRpcError(errObj: unknown): AcpRpcError {
+    const rec = typeof errObj === "object" && errObj !== null
+      ? (errObj as { code?: unknown; message?: unknown; data?: unknown })
+      : undefined;
+    const code = rec?.code;
+    const rawMessage = rec?.message;
+    const rawData = rec?.data;
+    const msg = typeof rawMessage === "string"
+      ? `${rawMessage}${code !== undefined ? ` (ACP code ${String(code)})` : ""}`
+      : (JSON.stringify(errObj) ?? String(errObj));
+    let scrubbedData: unknown;
+    if (rawData === undefined || typeof rawData === "string") {
+      scrubbedData = typeof rawData === "string" ? scrubSecrets(rawData, this.stderrSecrets) : rawData;
     } else {
-      const scrubbed = scrubSecrets(JSON.stringify(errObj.data), this.stderrSecrets);
-      try { (err as any).acpData = JSON.parse(scrubbed); } catch { (err as any).acpData = scrubbed; }
+      const scrubbed = scrubSecrets(JSON.stringify(rawData), this.stderrSecrets);
+      try { scrubbedData = JSON.parse(scrubbed); } catch { scrubbedData = scrubbed; }
     }
-    return err;
+    return new AcpRpcError(scrubSecrets(msg, this.stderrSecrets), code, scrubbedData);
   }
 
   private handleLine(line: string): void {
@@ -438,7 +476,7 @@ export class AcpProcess {
     return new Promise<T>((resolve, reject) => {
       const onAbort = () => this.settlePending(id)?.reject((signal?.reason as Error | undefined) ?? new Error(`ACP request ${method} aborted`));
       const timer = timeoutMs && timeoutMs > 0
-        ? setTimeout(() => { const err = new Error(`ACP request ${method} timed out after ${timeoutMs}ms`); (err as any).acpTimeout = true; this.settlePending(id)?.reject(err); }, timeoutMs)
+        ? setTimeout(() => { this.settlePending(id)?.reject(new AcpTimeoutError(method, timeoutMs)); }, timeoutMs)
         : undefined;
       this.pending.set(id, { resolve, reject, timer, signal, onAbort });
       try { signal?.addEventListener("abort", onAbort, { once: true }); } catch {}
@@ -490,7 +528,7 @@ export class AcpProcess {
   async withAuthRetry<T>(fn: () => Promise<T>, alreadyAuthenticated: boolean): Promise<T> {
     try { return await fn(); }
     catch (err) {
-      if (!alreadyAuthenticated && (err as any)?.acpCode === -32000) { await this.authenticate(); return await fn(); }
+      if (!alreadyAuthenticated && getAcpErrorCode(err) === -32000) { await this.authenticate(); return await fn(); }
       throw err;
     }
   }

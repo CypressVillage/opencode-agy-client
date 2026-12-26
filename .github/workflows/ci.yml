@@ -29,6 +29,8 @@ jobs:
           - windows-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
@@ -45,6 +47,24 @@ jobs:
           npx tsc --noEmit -p src/rune/tsconfig.json
           node --check src/code-mode-mcp.mjs
           node --check src/security.mjs
+
+      - name: Lint changed files (AST rules)
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/lint-changed.mjs --committed --base "$PR_BASE_SHA"
+          else
+            BASE="$PUSH_BEFORE_SHA"
+            if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+              BASE="HEAD~1"
+            fi
+            node scripts/lint-changed.mjs --committed --base "$BASE"
+          fi
 
       - name: Run offline release check (typecheck, TUI, Rune JS, pack)
         run: node scripts/release-check.mjs --skip-git --skip-tests
