@@ -23,7 +23,9 @@ import {
   formatBlockTransitionNotice,
   formatAuthMethodLabel,
   formatCompactCooldown,
+  formatDurationMinutes,
   formatMcpListSummary,
+  formatMcpServerDetail,
   formatQuotaBadge,
   formatQuotaBridgePortStatus,
   formatQuotaBridgeTokenStatus,
@@ -2419,3 +2421,29 @@ propTest(
     }
   }).example(["short"]).example(["a".repeat(QUOTA_BRIDGE_TOKEN_MIN_LENGTH)]).example([" padded-token-value "]),
 );
+
+describe("consolidated UI formatting helpers", () => {
+  test("formatDurationMinutes preserves default output and omits zero units when requested", () => {
+    expect(formatDurationMinutes(0)).toBe("0m");
+    expect(formatDurationMinutes(45)).toBe("45m");
+    expect(formatDurationMinutes(120)).toBe("2h0m");
+    expect(formatDurationMinutes(120, "", true)).toBe("2h");
+    expect(formatDurationMinutes(135, " ")).toBe("2h 15m");
+    expect(formatDurationMinutes(135, " ", true)).toBe("2h 15m");
+    expect(formatDurationMinutes(1440)).toBe("1d0h");
+    expect(formatDurationMinutes(1440, "", true)).toBe("1d");
+    expect(formatDurationMinutes(1620, " ")).toBe("1d 3h");
+    expect(formatDurationMinutes(1620, " ", true)).toBe("1d 3h");
+  });
+
+  test("formatMcpServerDetail formats shared codeMode and mcpForward status strings", () => {
+    const local = { name: "docs", type: "local" as const, status: "connected" as const, codeModeEligible: true, forwardEligible: true };
+    const remote = { name: "api", type: "remote" as const, status: "connected" as const, codeModeEligible: false, forwardEligible: true };
+    const disabled = { name: "off", type: "local" as const, status: "disabled" as const, disabled: true, codemode: false, codeModeEligible: false, forwardEligible: false };
+    expect(formatMcpServerDetail(local, "codeMode", false, false, false)).toBe("local · connected");
+    expect(formatMcpServerDetail(local, "codeMode", true, false, false)).toBe("local · connected · not included in your custom server list");
+    expect(formatMcpServerDetail(remote, "codeMode", false, false, false)).toBe("remote · connected · cannot run in Code Mode");
+    expect(formatMcpServerDetail(disabled, "codeMode", false, false, false)).toBe("local · disabled · disabled in OpenCode config · turned off for Code Mode in OpenCode settings");
+    expect(formatMcpServerDetail(disabled, "mcpForward", false, false, false)).toBe("local · disabled · disabled in OpenCode config · cannot be forwarded");
+  });
+});

@@ -4299,4 +4299,37 @@ describe("Rune host runtime", () => {
     expect(hasKey("agy-mcp-codeMode-fs")).toBe(true);
     expect(quotaCalls).toBe(1);
   });
+
+  test("stableStringify uses deterministic code-unit key ordering for snapshot dedupe", async () => {
+    const initSource = readFileSync(path.join(runeDir, "init.js"), "utf8");
+    const match = initSource.match(/function stableStringify\(value\) \{[\s\S]*?\n    \}/);
+    expect(match).not.toBeNull();
+    expect(match![0]).not.toContain("localeCompare");
+    const stableStringify = new Function(`${match![0]}; return stableStringify;`)() as (value: unknown) => string;
+    expect(stableStringify({ a: 1, B: 2, _c: 3, Z: 4 })).toBe('{"B":2,"Z":4,"_c":3,"a":1}');
+    expect(stableStringify({ Z: 4, a: 1, _c: 3, B: 2 })).toBe(stableStringify({ a: 1, B: 2, _c: 3, Z: 4 }));
+    expect(stableStringify({ nested: [{ b: 1, A: 2 }, null, undefined] })).toBe('{"nested":[{"A":2,"b":1},null,null]}');
+
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    let quotaCalls = 0;
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => {
+      quotaCalls += 1;
+      return rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" });
+    });
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    const base = settingsPayload({ effective: { gui: { quotaPill: "auto", commands: true } } });
+    const reordered = settingsPayload({ effective: { gui: { commands: true, quotaPill: "auto" } }, updatedAt: NOW + 9_000 });
+    harness.emit("rpc.agy-client.settings_changed", base);
+    harness.emit("rpc.agy-client.settings_changed", reordered);
+    expect(quotaCalls).toBe(1);
+  });
+
+  test("plugin.toml documents Code Mode scripts with OpenCode tools", () => {
+    const toml = readFileSync(path.join(runeDir, "plugin.toml"), "utf8");
+    expect(toml).toContain('description = "Allow Antigravity to run Code Mode scripts with OpenCode tools"');
+  });
 });

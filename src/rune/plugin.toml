@@ -73,7 +73,7 @@ keywords = "antigravity agy update upgrade version check now"
 id = "agy-bridge-code-mode"
 page = "antigravity"
 title = "Code Mode"
-description = "Allow Antigravity to run read-only Code Mode scripts"
+description = "Allow Antigravity to run Code Mode scripts with OpenCode tools"
 keywords = "antigravity agy bridge codemode code mode mcp servers allow deny"
 
 [[settings_search]]

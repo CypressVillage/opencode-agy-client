@@ -18,10 +18,8 @@ export {
   formatSettingsError,
   formatUpdateAvailableMessage,
   isBlockActive,
-  isRecord,
   nextBlockAlertState,
   normalizeGuiQuotaPillSetting,
-  normalizeSingleLine,
   parseQuotaResponse,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
@@ -41,7 +39,8 @@ export {
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
 } from "./gui-helpers.js";
 import { computeComposerPillCapsule, type GuiComposerPillCapsuleInput, type GuiComposerPillInput } from "./gui-helpers.js";
-import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, describeQuotaPace, formatBadgeReset, formatCompactCooldown, isRecord, normalizeQuotaEntries, normalizeSingleLine, validateQuotaBridgeTokenInput, type QuotaBadgeLevel } from "./tui-helpers.js";
+import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, describeQuotaPace, formatBadgeReset, formatCompactCooldown, formatDurationMinutes, isRecord, normalizeQuotaEntries, normalizeSingleLine, validateQuotaBridgeTokenInput, type QuotaBadgeLevel } from "./tui-helpers.js";
+export { isRecord, normalizeSingleLine };
 
 export const validateQuotaBridgeToken = (raw: unknown) =>
   typeof raw === "string"
@@ -106,28 +105,7 @@ function formatCompactDuration(resetMs: number, nowMs: number): string | undefin
   const diffMs = resetMs - nowMs;
   if (diffMs <= 0) return "now";
   const totalMinutes = Math.floor(diffMs / 60000);
-  if (totalMinutes < 1) return "<1m";
-  if (totalMinutes < 60) return totalMinutes + "m";
-  if (totalMinutes < 1440) {
-    const hours = Math.floor(totalMinutes / 60);
-    const minutes = totalMinutes % 60;
-    return minutes === 0 ? hours + "h" : hours + "h" + minutes + "m";
-  }
-  const days = Math.floor(totalMinutes / 1440);
-  const hours = Math.floor((totalMinutes % 1440) / 60);
-  return hours === 0 ? days + "d" : days + "d" + hours + "h";
-}
-
-function formatBriefLocalDateTime(resetMs: number, nowMs: number, resetOffsetSeconds: number, nowOffsetSeconds: number): string | undefined {
-  if (!Number.isFinite(resetMs)) return undefined;
-  const target = toLocalParts(resetMs, resetOffsetSeconds);
-  const now = toLocalParts(nowMs, nowOffsetSeconds);
-  const time = pad2(target.hours) + ":" + pad2(target.minutes);
-  const targetDayIndex = Math.floor((resetMs + resetOffsetSeconds * 1000) / 86400000);
-  const nowDayIndex = Math.floor((nowMs + nowOffsetSeconds * 1000) / 86400000);
-  if (targetDayIndex === nowDayIndex) return time;
-  const datePart = pad2(target.day) + " " + SHORT_MONTHS[target.month];
-  return target.year !== now.year ? datePart + " " + target.year + " " + time : datePart + " " + time;
+  return totalMinutes < 1 ? "<1m" : formatDurationMinutes(totalMinutes, "", true);
 }
 
 function callFormatDate(formatDate: ((ms: number, style: string) => string | undefined) | undefined, ms: number, style: string): string | undefined {
@@ -150,14 +128,18 @@ function callFormatPercent(formatPercent: ((pct: number) => string | undefined) 
   }
 }
 
-function formatResetBriefWithFormatter(resetMs: number, nowMs: number, resetOffsetSeconds: number, nowOffsetSeconds: number, formatDate: ((ms: number, style: string) => string | undefined) | undefined): string | undefined {
-  if (!Number.isFinite(resetMs) || typeof formatDate !== "function") return undefined;
+function formatResetBrief(resetMs: number, nowMs: number, resetOffsetSeconds: number, nowOffsetSeconds: number, formatDate: ((ms: number, style: string) => string | undefined) | undefined): string | undefined {
+  if (!Number.isFinite(resetMs)) return undefined;
   const target = toLocalParts(resetMs, resetOffsetSeconds);
   const now = toLocalParts(nowMs, nowOffsetSeconds);
-  const targetDayIndex = Math.floor((resetMs + resetOffsetSeconds * 1000) / 86400000);
-  const nowDayIndex = Math.floor((nowMs + nowOffsetSeconds * 1000) / 86400000);
-  const style = targetDayIndex === nowDayIndex ? "time" : target.year !== now.year ? "monthDayYearTime" : "monthDayTime";
-  return callFormatDate(formatDate, resetMs, style);
+  const sameDay = Math.floor((resetMs + resetOffsetSeconds * 1000) / 86400000) === Math.floor((nowMs + nowOffsetSeconds * 1000) / 86400000);
+  const style = sameDay ? "time" : target.year !== now.year ? "monthDayYearTime" : "monthDayTime";
+  const formatted = callFormatDate(formatDate, resetMs, style);
+  if (formatted !== undefined) return formatted;
+  const time = pad2(target.hours) + ":" + pad2(target.minutes);
+  if (style === "time") return time;
+  const datePart = pad2(target.day) + " " + SHORT_MONTHS[target.month];
+  return style === "monthDayYearTime" ? `${datePart} ${target.year} ${time}` : `${datePart} ${time}`;
 }
 
 function resolveRuneCapsuleTone(tone: string | undefined, quotaBadge: { readonly isAlert?: boolean; readonly level: QuotaBadgeLevel } | undefined) {
@@ -210,12 +192,9 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
       const remaining = resetTimeIso !== undefined ? formatCompactDuration(resetMs, nowMs) : undefined;
       const hasValidReset = resetTimeIso !== undefined && Number.isFinite(resetMs);
       const resetOffset = hasValidReset ? getOffset(resetMs) : 0;
-      const manualResetBrief = hasValidReset
-        ? formatBriefLocalDateTime(resetMs, nowMs, resetOffset, nowOffset)
+      const resetBrief = hasValidReset
+        ? formatResetBrief(resetMs, nowMs, resetOffset, nowOffset, input.formatDate)
         : undefined;
-      const resetBrief = (hasValidReset
-        ? formatResetBriefWithFormatter(resetMs, nowMs, resetOffset, nowOffset, input.formatDate)
-        : undefined) ?? manualResetBrief;
       const percentText = percent !== undefined ? callFormatPercent(input.formatPercent, percent) : undefined;
       const baseDetail = `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}`;
       const detail = percentText !== undefined ? baseDetail.replace(/^\s*\d+(?:\.\d+)?%/, percentText) : baseDetail;

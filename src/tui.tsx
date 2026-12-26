@@ -391,7 +391,14 @@ export default Plugin.define({
     function scheduleQuotaTimer(delay: number): void {
       clearQuotaTimer();
       if (disposed) return;
-      quotaTimer = setTimeout(() => { quotaTimer = undefined; maybeRefreshQuota(); }, delay);
+      quotaTimer = setTimeout(() => {
+        quotaTimer = undefined;
+        const block = quotaState.block;
+        if (block?.kind === "cooldown" && typeof block.untilMs === "number" && block.untilMs <= Date.now()) {
+          setQuotaAlert({ kind: "none" }, undefined);
+        }
+        maybeRefreshQuota();
+      }, delay);
       (quotaTimer as unknown as { unref?: () => void }).unref?.();
     }
     function scheduleQuotaPoll(): void {

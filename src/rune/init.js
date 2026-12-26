@@ -177,13 +177,12 @@ module.exports = plugin.defineWindow((ctx) => {
     const isCommandsEnabled = () => { settingsChanged.Version(); return !state.snapshot || state.snapshot.effective.gui.commands !== false; };
     const getQuotaPillMode = () => helpers.normalizeGuiQuotaPillSetting(state.snapshot?.effective?.gui?.quotaPill);
     const isQuotaPillEnabled = () => { settingsChanged.Version(); return getQuotaPillMode() !== "off"; };
-    const quotaPillDisabled = () => getQuotaPillMode() === "off";
     function publishModelBadges() {
         if (disposed || isOriginServerInactive() || !Models || typeof Models.SetBadges !== "function" || typeof Models.List !== "function") return;
         if (typeof helpers.buildModelQuotaBadges !== "function") return;
         let badges = /** @type {any[]} */ ([]);
         let inputKey = "disabled";
-        if (!quotaPillDisabled()) {
+        if (getQuotaPillMode() !== "off") {
             const serverKeyNow = currentServerKey();
             const serverMatches = state.quotaServerKey === "" || serverKeyNow === "" || state.quotaServerKey === serverKeyNow;
             const block = serverMatches ? state.block : { kind: "none" };
@@ -386,7 +385,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return JSON.stringify(value);
         if (Array.isArray(value)) return `[${value.map((entry) => stableStringify(entry)).join(",")}]`;
         if (typeof value === "object") {
-            const entries = Object.entries(value).sort(([a], [b]) => a.localeCompare(b));
+            const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
             if (entries.length > 0) return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableStringify(entry)}`).join(",")}}`;
             return JSON.stringify(String(value));
         }

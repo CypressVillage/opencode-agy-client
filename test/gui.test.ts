@@ -12,6 +12,7 @@ import {
 } from "../src/gui-helpers.js";
 import {
   countSettingsOverrides,
+  formatMcpServerDetail,
   normalizeGuiQuotaPillSetting,
   parseQuotaResponse,
   parseStatusResponse,
@@ -985,3 +986,21 @@ propTest(
     },
   ]),
 );
+
+describe("GUI/TUI MCP detail parity", () => {
+  test("buildMcpServerRows delegates descriptions to formatMcpServerDetail", () => {
+    const servers = [
+      { name: "docs", type: "local" as const, status: "connected" as const, codeModeEligible: true, forwardEligible: true },
+      { name: "remote", type: "remote" as const, status: "connected" as const, codeModeEligible: false, forwardEligible: true },
+      { name: "off", type: "local" as const, status: "disabled" as const, disabled: true, codemode: false, codeModeEligible: false, forwardEligible: false },
+    ];
+    for (const scope of ["codeMode", "mcpForward"] as const) {
+      const allow = ["docs"];
+      const rows = buildMcpServerRows(servers, allow, [], scope);
+      for (const s of servers) {
+        const expected = formatMcpServerDetail(s, scope, allow.length > 0, allow.includes(s.name), false);
+        expect(rows.find((r) => r.name === s.name)?.description).toBe(expected);
+      }
+    }
+  });
+});

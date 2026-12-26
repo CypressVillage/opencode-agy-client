@@ -136,9 +136,16 @@ export function extractBlockStateFromRpcError(err: unknown): AgyBlockState {
   return severity === "other" ? { kind: "none", message } : { kind: severity, message };
 }
 
-function formatDurationMinutes(m: number, sep = ""): string {
-  if (m >= 1440) return `${Math.floor(m / 1440)}d${sep}${Math.floor((m % 1440) / 60)}h`;
-  return m >= 60 ? `${Math.floor(m / 60)}h${sep}${m % 60}m` : `${m}m`;
+export function formatDurationMinutes(m: number, sep = "", omitZeroUnit = false): string {
+  if (m >= 1440) {
+    const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60);
+    return omitZeroUnit && h === 0 ? `${d}d` : `${d}d${sep}${h}h`;
+  }
+  if (m >= 60) {
+    const h = Math.floor(m / 60), min = m % 60;
+    return omitZeroUnit && min === 0 ? `${h}h` : `${h}h${sep}${min}m`;
+  }
+  return `${m}m`;
 }
 
 export function formatCompactCooldown(untilMs: number | undefined, nowMs = Date.now()): string {
@@ -746,8 +753,7 @@ export function isMcpServerEnabled(allow: readonly string[], deny: readonly stri
 
 export function toggleMcpServerAccess(allow: readonly string[], deny: readonly string[], serverName: string, enabled: boolean, scope: "codeMode" | "mcpForward"): { readonly allow: string[]; readonly deny: string[] } {
   const target = serverName.trim();
-  const dedupe = (arr: readonly string[]) => [...new Set(arr.map((x) => x.trim()).filter(Boolean))].filter((x) => x !== target);
-  const nextAllow = dedupe(allow), nextDeny = dedupe(deny);
+  const { allow: nextAllow, deny: nextDeny } = removeMcpServerFromLists(allow, deny, target);
   const hadExplicitAllow = allow.some((x) => x.trim().length > 0);
   if (target) {
     if (scope === "codeMode") {
@@ -764,6 +770,19 @@ export function removeMcpServerFromLists(allow: readonly string[], deny: readonl
   const target = serverName.trim();
   const clean = (arr: readonly string[]) => [...new Set(arr.map((x) => x.trim()).filter(Boolean))].filter((x) => x !== target);
   return { allow: clean(allow), deny: clean(deny) };
+}
+
+export function formatMcpServerDetail(server: AgyAvailableMcpServer, scope: "codeMode" | "mcpForward", hasExplicitAllow: boolean, entryAllow: boolean, entryDeny: boolean): string {
+  const parts: string[] = [server.type, server.status];
+  if (server.disabled === true) parts.push("disabled in OpenCode config");
+  if (scope === "codeMode") {
+    if (server.codemode === false) parts.push("turned off for Code Mode in OpenCode settings");
+    else if (!server.codeModeEligible) parts.push("cannot run in Code Mode");
+    else if (hasExplicitAllow && !entryAllow && !entryDeny) parts.push("not included in your custom server list");
+  } else if (!server.forwardEligible) {
+    parts.push("cannot be forwarded");
+  }
+  return parts.join(" · ");
 }
 
 export function buildMcpServerRowEntries(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
@@ -784,14 +803,11 @@ export function buildMcpServerRowEntries(availableServers: readonly AgyAvailable
 }
 
 export function buildMcpServerPickerItems(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
+  const hasExplicitAllow = allow.length > 0;
   return buildMcpServerRowEntries(availableServers, allow, deny, scope).map((e) => {
     if (!e.available || !e.server) return { name: e.name, enabled: false, selected: false, stale: true, eligible: false, type: "unknown", status: "unknown", detail: "not in OpenCode MCP settings (select to remove)" };
     const enabled = e.eligible && isMcpServerEnabled(allow, deny, e.name, scope);
-    const extra = scope === "codeMode"
-      ? (e.server.codemode === false ? "turned off for Code Mode in OpenCode settings" : !e.eligible ? "cannot run in Code Mode" : allow.length > 0 && !e.allow && !e.deny ? "not included in your custom server list" : undefined)
-      : (!e.eligible ? "cannot be forwarded" : undefined);
-    const detail = [e.server.type, e.server.status, ...(e.server.disabled === true ? ["disabled in OpenCode config"] : []), ...(extra ? [extra] : [])].join(" · ");
-    return { name: e.name, enabled, selected: enabled, stale: false, eligible: e.eligible, type: e.server.type, status: e.server.status, detail };
+    return { name: e.name, enabled, selected: enabled, stale: false, eligible: e.eligible, type: e.server.type, status: e.server.status, detail: formatMcpServerDetail(e.server, scope, hasExplicitAllow, e.allow, e.deny) };
   });
 }
 
@@ -989,7 +1005,7 @@ export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = [
   sw("desktop-tui", "tui.sidebar", "agy-tui-sidebar", "TUI sidebar quota panel", "TUI sidebar quota panel", "Show Antigravity quota and alerts in the TUI sidebar.", "antigravity agy tui sidebar quota panel"),
   sw("desktop-tui", "tui.commands", "agy-tui-commands", "TUI command palette", "TUI command palette", "Show status, quota, refresh, and update commands in the TUI palette. Settings stays available.", "antigravity agy tui commands palette"),
   sw("updates", "updates.autoCheck", "agy-updates-auto-check", "Automatic update checks", "Automatic update checks", "Check npm for Antigravity plugin updates every 24 hours.", "antigravity agy updates auto check 24h npm"),
-  sw("code-mode", "codeMode.enabled", "agy-bridge-code-mode", "Code Mode", "Code Mode", "Allow Antigravity to run read-only workspace and web scripts with Code Mode.", "antigravity agy bridge codemode code mode mcp servers allow deny", { searchDesc: "Allow Antigravity to run read-only Code Mode scripts" }),
+  sw("code-mode", "codeMode.enabled", "agy-bridge-code-mode", "Code Mode", "Code Mode", "Allow Antigravity to run Code Mode scripts with OpenCode tools.", "antigravity agy bridge codemode code mode mcp servers allow deny", { searchDesc: "Allow Antigravity to run Code Mode scripts with OpenCode tools" }),
   sw("bridges", "skills", "agy-bridge-skills", "OpenCode skills", "OpenCode skills", "Allow Antigravity to list and load your OpenCode skills.", "antigravity agy bridge skills opencode-skill mcp"),
   sw("bridges", "worktrees", "agy-bridge-worktrees", "Git worktrees", "Git worktrees", "Allow Antigravity to list, create, remove, and switch Git worktrees.", "antigravity agy bridge worktrees git opencode-worktree mcp"),
   {

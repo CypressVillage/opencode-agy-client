@@ -1905,4 +1905,60 @@ describe("src/tui.tsx", () => {
       expect(quotaCalls).toBe(0);
     } finally { cleanup(); await flushMicrotasks(10); }
   });
+
+  test("expired cooldown banner and home alert clear on poll wakeup before next RPC completes", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    let quotaMemory: any;
+    h.context.storage.memory = (_key: string, { initial }: any) => {
+      quotaMemory = initial;
+      return [initial, (mutate: (d: any) => void) => { mutate(initial); }];
+    };
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow();
+    Date.now = () => fakeNow;
+    const cooldownBlock = { kind: "cooldown" as const, untilMs: fakeNow + 60_000, message: "Rate limited; retry later." };
+    h.rpc.status = async () => ({ ...baseStatus, block: cooldownBlock });
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
+    globalThis.setTimeout = ((fn: any, delay?: number) => {
+      const timer = { fn: () => fn(), delay: delay ?? 0, cleared: false };
+      const innerFn = timer.fn;
+      timer.fn = () => { timer.cleared = true; innerFn(); };
+      timers.push(timer);
+      return timer as any;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      expect(quotaMemory.block).toEqual(cooldownBlock);
+      const homeSlot = h.slots.find((s) => s.append === "home.footer.status")!;
+      const bannerSlot = h.slots.find((s) => s.append === "session.composer.top")!;
+      expect(homeSlot.render({}).props.when).toBeDefined();
+      expect(bannerSlot.render({}).props.when).toMatchObject({ kind: "blocked" });
+      const pending = deferred<any>();
+      let quotaCalls = 0;
+      h.rpc.quota = () => { quotaCalls += 1; return pending.promise; };
+      const wake = timers.filter((t) => !t.cleared && t.delay > 0 && t.delay <= 60_000).at(-1);
+      expect(wake).toBeDefined();
+      fakeNow = cooldownBlock.untilMs;
+      wake!.fn();
+      await flushMicrotasks(5);
+      expect(quotaCalls).toBe(1);
+      expect(quotaMemory.block).toBeUndefined();
+      expect(quotaMemory.alert).toBeUndefined();
+      expect(homeSlot.render({}).props.when).toBeUndefined();
+      expect(bannerSlot.render({}).props.when).toBeFalsy();
+      pending.resolve({ text: "", entries: [] });
+      await flushMicrotasks(10);
+    } finally {
+      cleanup();
+      Date.now = realDateNow;
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      await flushMicrotasks(10);
+    }
+  });
 });
