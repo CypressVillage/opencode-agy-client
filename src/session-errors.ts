@@ -102,8 +102,11 @@ function classifySpecificUpstreamError(msg: string, retryAfter?: number): ErrorM
   if (/\b401\b|\bunauthenticated\b|\bunauthorized\b|invalid\s+api\s+key|api_key_invalid|authentication\s+(?:failed|error|required)|invalid\s+credentials|not\s+logged\s+in|login\s+required/i.test(msg)) {
     return { statusCode: 401, errorCode: "authentication_error" };
   }
-  if (/\b429\b|RESOURCE_EXHAUSTED|too\s+many\s+requests|rate[_\s-]?limit|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i.test(msg)) {
-    return { statusCode: 429, errorCode: classifyQuotaError(msg).kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota", ...(retryAfter !== undefined ? { retryAfter } : {}) };
+  if (/\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|too\s+many\s+requests|rate[_\s-]?limit|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i.test(msg)) {
+    const errorCode = /NON_RETRYABLE_QUOTA_EXCEEDED/i.test(msg)
+      ? "insufficient_quota"
+      : classifyQuotaError(msg).kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota";
+    return { statusCode: 429, errorCode, ...(retryAfter !== undefined ? { retryAfter } : {}) };
   }
   if (/\b503\b|\b529\b|\bUNAVAILABLE\b|overloaded|at\s+capacity|service\s+unavailable|temporarily\s+unavailable/i.test(msg)) {
     return { statusCode: /\b529\b/.test(msg) ? 529 : 503, errorCode: "overloaded_error", ...(retryAfter !== undefined ? { retryAfter } : {}) };

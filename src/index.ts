@@ -139,6 +139,8 @@ export default Plugin.define({
     catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
 
     let rpcRegistration: RpcRegistration<typeof AgyRpc> | undefined;
+    const mapQuotaEntries = (buckets: Parameters<typeof toQuotaV1Payload>[0]) =>
+      toQuotaV1Payload(buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
     const emitQuotaUpdated = (entries: readonly { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }[], text: string, updatedAt = Date.now()) =>
       rpcRegistration?.events.emit("quota_updated", {
         count: entries.length, text, updatedAt,
@@ -169,7 +171,7 @@ export default Plugin.define({
           signal: input.signal,
         });
         const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets);
-        const entries = toQuotaV1Payload(snap.buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
+        const entries = mapQuotaEntries(snap.buckets);
         void emitQuotaUpdated(entries, text).catch(() => {});
         return snap;
       },
@@ -294,7 +296,7 @@ export default Plugin.define({
         });
         bridge.reconcileCooldownsFromQuota(snap.buckets, { fetchedAtMs: snap.fetchedAtMs ?? Date.now() });
         const text = snap.text ?? formatAgyQuotaBuckets(snap.buckets);
-        const entries = toQuotaV1Payload(snap.buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
+        const entries = mapQuotaEntries(snap.buckets);
         await emitQuotaUpdated(entries, text);
         return { ok: true as const, text, entries };
       } catch (err) {
@@ -363,6 +365,49 @@ export default Plugin.define({
     const setCachedForkSessionId = (sid: string, forkID: string | null) =>
       setBoundedMapEntry(forkSessionIdCache, sid, forkID, FORK_SESSION_ID_CACHE_MAX);
 
+    const eventChains = new Map<string, Promise<void>>();
+    const enqueueEvent = (key: string, task: () => Promise<void> | void): Promise<void> => {
+      const prev = eventChains.get(key) ?? Promise.resolve();
+      let next: Promise<void>;
+      next = prev.then(task).catch(() => {}).finally(() => { if (eventChains.get(key) === next) eventChains.delete(key); });
+      eventChains.set(key, next);
+      return next;
+    };
+    const enqueueEventPair = (keyA: string, keyB: string, task: () => Promise<void> | void): Promise<void> => {
+      if (keyA === keyB) return enqueueEvent(keyA, task);
+      const [first, second] = keyA < keyB ? [keyA, keyB] : [keyB, keyA];
+      const prevA = eventChains.get(first) ?? Promise.resolve();
+      const prevB = eventChains.get(second) ?? Promise.resolve();
+      let next: Promise<void>;
+      next = Promise.all([prevA, prevB]).then(task).catch(() => {}).finally(() => {
+        if (eventChains.get(first) === next) eventChains.delete(first);
+        if (eventChains.get(second) === next) eventChains.delete(second);
+      });
+      eventChains.set(first, next);
+      eventChains.set(second, next);
+      return next;
+    };
+    const coalescedEventDirty = new Set<string>();
+    const runCoalescedEvent = (key: string, task: () => Promise<void> | void): void => {
+      if (coalescedEventDirty.has(key)) return;
+      coalescedEventDirty.add(key);
+      void enqueueEvent(key, async () => { coalescedEventDirty.delete(key); await task(); });
+    };
+    const mcpServersDirty = new Set<string>();
+    let mcpAllServersDirty = false;
+    const scheduleMcpRefresh = (server?: string): void => {
+      if (server) mcpServersDirty.add(server); else mcpAllServersDirty = true;
+      runCoalescedEvent("mcp", async () => {
+        const servers = mcpAllServersDirty ? undefined : [...mcpServersDirty];
+        mcpAllServersDirty = false;
+        mcpServersDirty.clear();
+        if (!bridgeRef) return;
+        await bridgeRef.reconcileCodeModeMcpClients().catch(() => {});
+        if (servers) for (const s of servers) bridgeRef.invalidateCodeModeMcpTools(s);
+        else bridgeRef.invalidateCodeModeMcpTools();
+      });
+    };
+
     const [
       mcpReg, websearchReg, toolReg,
       ,
@@ -379,7 +424,7 @@ export default Plugin.define({
       }),
       ctx.tool.transform((ed) => {
         todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite");
-        if (bridgeReady && bridgeRef && !stopped) bridgeRef.invalidateCodeModeMcpTools();
+        if (bridgeReady && bridgeRef && !stopped) scheduleMcpRefresh();
       }),
       Promise.all([
         bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err))),
@@ -676,36 +721,6 @@ export default Plugin.define({
     };
 
     const reconnectDelays = [250, 1_000, 3_000, 5_000] as const;
-    const eventChains = new Map<string, Promise<void>>();
-    const enqueueEvent = (key: string, task: () => Promise<void> | void): Promise<void> => {
-      const prev = eventChains.get(key) ?? Promise.resolve();
-      let next: Promise<void>;
-      next = prev.then(task).catch(() => {}).finally(() => { if (eventChains.get(key) === next) eventChains.delete(key); });
-      eventChains.set(key, next);
-      return next;
-    };
-    const enqueueEventPair = (keyA: string, keyB: string, task: () => Promise<void> | void): Promise<void> => {
-      if (keyA === keyB) return enqueueEvent(keyA, task);
-      const [first, second] = keyA < keyB ? [keyA, keyB] : [keyB, keyA];
-      const prevA = eventChains.get(first) ?? Promise.resolve();
-      const prevB = eventChains.get(second) ?? Promise.resolve();
-      let next: Promise<void>;
-      next = Promise.all([prevA, prevB]).then(task).catch(() => {}).finally(() => {
-        if (eventChains.get(first) === next) eventChains.delete(first);
-        if (eventChains.get(second) === next) eventChains.delete(second);
-      });
-      eventChains.set(first, next);
-      eventChains.set(second, next);
-      return next;
-    };
-    const coalescedEventDirty = new Set<string>();
-    const runCoalescedEvent = (key: string, task: () => Promise<void> | void): void => {
-      if (coalescedEventDirty.has(key)) return;
-      coalescedEventDirty.add(key);
-      void enqueueEvent(key, async () => { coalescedEventDirty.delete(key); await task(); });
-    };
-    const mcpServersDirty = new Set<string>();
-    let mcpAllServersDirty = false;
     void (async () => {
       for (let attempt = 0; !stopped && !lifecycleAbort.signal.aborted;) {
         let received = false;
@@ -755,15 +770,7 @@ export default Plugin.define({
               });
             } else if (evt.type === "mcp.status.changed") {
               const mcpServer = (typeof evt?.data?.server === "string" && evt.data.server.trim()) || undefined;
-              if (mcpServer) mcpServersDirty.add(mcpServer); else mcpAllServersDirty = true;
-              runCoalescedEvent("mcp", async () => {
-                const servers = mcpAllServersDirty ? undefined : [...mcpServersDirty];
-                mcpAllServersDirty = false;
-                mcpServersDirty.clear();
-                await bridge.reconcileCodeModeMcpClients().catch(() => {});
-                if (servers) for (const server of servers) bridge.invalidateCodeModeMcpTools(server);
-                else bridge.invalidateCodeModeMcpTools();
-              });
+              scheduleMcpRefresh(mcpServer);
             } else if (evt.type === "form.replied" || evt.type === "form.cancelled") {
               try { bridge.handleFormEvent(evt); } catch {}
             } else if (evt.type === "credential.switched" || evt.type === "credential.updated") {

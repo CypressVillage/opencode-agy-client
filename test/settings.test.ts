@@ -1240,7 +1240,7 @@ describe("formatDuplicateConnectionsWarning", () => {
         },
       ]),
     ).toBe(
-      'Duplicate Google login (personal) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.',
+      'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.',
     );
   });
 
@@ -1257,7 +1257,7 @@ describe("formatDuplicateConnectionsWarning", () => {
         },
       ]),
     ).toBe(
-      'Duplicate Google login (personal) accounts found ("Antigravity Client (ACP)" active; unused: "Antigravity Client (ACP) 2", "Antigravity Client (ACP) 3"). Remove unused accounts in Provider settings or with /connect.',
+      'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)" active; unused: "Antigravity Client (ACP) 2", "Antigravity Client (ACP) 3"). Remove unused accounts in Provider settings or with /connect.',
     );
   });
 
@@ -1273,7 +1273,7 @@ describe("formatDuplicateConnectionsWarning", () => {
         },
       ]),
     ).toBe(
-      'Duplicate Google login (personal) accounts found ("Antigravity Client (ACP)", "Antigravity Client (ACP) 2"). Remove extra accounts in Provider settings or with /connect.',
+      'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)", "Antigravity Client (ACP) 2"). Remove extra accounts in Provider settings or with /connect.',
     );
   });
 
@@ -1296,7 +1296,7 @@ describe("formatDuplicateConnectionsWarning", () => {
         },
       ]),
     ).toBe(
-      'Duplicate accounts found: Google login (personal) ("Personal" active, "Personal 2" unused); Vertex AI / Agent Platform ("Vertex", "Vertex 2"). Remove extra accounts in Provider settings or with /connect.',
+      'Duplicate accounts found: Google login (personal, Work, or Enterprise) ("Personal" active, "Personal 2" unused); Vertex AI / Agent Platform ("Vertex", "Vertex 2"). Remove extra accounts in Provider settings or with /connect.',
     );
     expect(
       formatDuplicateConnectionsWarning([
@@ -1309,14 +1309,14 @@ describe("formatDuplicateConnectionsWarning", () => {
         },
       ]),
     ).toBe(
-      'Duplicate Google login (personal) accounts found ("Legacy" active, "Legacy 2" unused). Remove "Legacy 2" in Provider settings or with /connect.',
+      'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Legacy" active, "Legacy 2" unused). Remove "Legacy 2" in Provider settings or with /connect.',
     );
   });
 });
 
 describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshots", () => {
   const duplicateWarning =
-    'Duplicate Google login (personal) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.';
+    'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.';
 
   function createDuplicateBridge(params: {
     readonly connections: any[];
@@ -1488,8 +1488,8 @@ describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshot
           connections.splice(1, 1);
           expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
           expect(bridge.getStatusSnapshot().warnings).toEqual([]);
-          expect(bridge.getStatusMarkdown()).not.toContain("Duplicate Google login (personal)");
-          expect(bridge.getStatusSummary()).not.toContain("Duplicate Google login (personal)");
+          expect(bridge.getStatusMarkdown()).not.toContain("Duplicate Google login (personal, Work, or Enterprise)");
+          expect(bridge.getStatusSummary()).not.toContain("Duplicate Google login (personal, Work, or Enterprise)");
 
           connections.push({
             id: "conn-dup-2",
@@ -1510,7 +1510,7 @@ describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshot
 
 describe("duplicate external connections plugin wiring", () => {
   const duplicateWarning =
-    'Duplicate Google login (personal) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.';
+    'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.';
 
   test("getSettings and status surface duplicateConnectionsNotice only while duplicates exist", async () => {
     delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
@@ -1539,8 +1539,8 @@ describe("duplicate external connections plugin wiring", () => {
       expect("duplicateConnectionsNotice" in after).toBe(false);
 
       const afterStatus = await harness.callRpc("status", { verbose: true });
-      expect(afterStatus.markdown).not.toContain("Duplicate Google login (personal)");
-      expect(afterStatus.summary).not.toContain("Duplicate Google login (personal)");
+      expect(afterStatus.markdown).not.toContain("Duplicate Google login (personal, Work, or Enterprise)");
+      expect(afterStatus.summary).not.toContain("Duplicate Google login (personal, Work, or Enterprise)");
     } finally {
       await harness.cleanup();
     }

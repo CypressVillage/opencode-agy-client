@@ -44,12 +44,14 @@ import {
   clearDeferredShutdownTurns,
   clearReloadHandoverRegistry,
   extractOpenCodeInstructionsAsync,
+  formatDuplicateConnectionsWarning,
 } from "../src/session-bridge.js";
-import { createAcpApiCallError } from "../src/session-errors.js";
+import { createAcpApiCallError, toUpstreamApiCallError } from "../src/session-errors.js";
 import { formatStatusMarkdown, formatStatusPlain, type AgyStatusSnapshot } from "../src/session-status.js";
 import { isOpenCodeSkillToolName } from "../src/skill-bridge.js";
 import { SubagentBroker, hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName } from "../src/subagent-broker.js";
 import { isOpenCodeWorktreeToolName } from "../src/worktree-bridge.js";
+import * as binaryModule from "../src/binary.js";
 import {
   AgyNotFoundError,
   buildAgySpawnEnv,
@@ -12787,5 +12789,39 @@ describe("handleAcpUpdate stream error notice false-positive guard", () => {
         await bridge.disposeAll({ allowHandover: false });
       }
     });
+  });
+});
+
+describe("core parity regressions", () => {
+  test("maps bare NON_RETRYABLE_QUOTA_EXCEEDED error to 429 insufficient_quota", () => {
+    const err = toUpstreamApiCallError(new Error("NON_RETRYABLE_QUOTA_EXCEEDED"));
+    expect(err.statusCode).toBe(429);
+    expect(err.isRetryable).toBe(false);
+    expect(JSON.stringify(err.responseBody)).toContain("insufficient_quota");
+  });
+
+  test("getStatusSnapshot passes resolved binary path into getLastSeenAgyQuota", async () => {
+    await withTempDir("agy-status-bin-pass-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({ directory: root, storage, session: { get: async () => ({}) } } as any);
+      const resolveSpy = spyOn(binaryModule, "resolveAgyBinaryDiagnostic").mockReturnValue({ path: "/fake/bin/agy", error: null });
+      const quotaSpy = spyOn(binaryModule, "getLastSeenAgyQuota").mockReturnValue(undefined);
+      try {
+        bridge.getStatusSnapshot();
+        expect(quotaSpy).toHaveBeenCalledTimes(1);
+        expect(quotaSpy.mock.calls[0]?.[0]?.binary).toBe("/fake/bin/agy");
+      } finally {
+        quotaSpy.mockRestore();
+        resolveSpy.mockRestore();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("formatDuplicateConnectionsWarning uses unified oauth-personal label including oauth-business", () => {
+    const expected = 'Duplicate Google login (personal, Work, or Enterprise) accounts found ("A" active, "B" unused). Remove "B" in Provider settings or with /connect.';
+    for (const methodID of ["oauth-personal", "oauth-business"]) {
+      expect(formatDuplicateConnectionsWarning([{ methodID, entries: [{ label: "A", active: true }, { label: "B", active: false }] }])).toBe(expected);
+    }
   });
 });

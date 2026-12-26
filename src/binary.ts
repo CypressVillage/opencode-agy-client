@@ -157,8 +157,10 @@ function windowsAgyExtensions(env: NodeJS.ProcessEnv): string[] {
 
 /** Ordered PATH candidate tiers so native executables short-circuit before shims and PATHEXT fan-out. */
 function agyPathSearchPlan(env: NodeJS.ProcessEnv, isWin: boolean): { readonly nativeTiers: string[][]; readonly shimTier: string[] } {
-  const dirEntries = (env.PATH ?? env.Path ?? "").split(path.delimiter).map((entry) => entry.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
-  if (!isWin) return { nativeTiers: [dirEntries.map((dir) => path.join(dir, "agy"))], shimTier: [] };
+  if (!isWin) {
+    const dirEntries = (env.PATH ?? env.Path ?? "").split(path.delimiter).map((entry) => entry.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
+    return { nativeTiers: [dirEntries.map((dir) => path.join(dir, "agy"))], shimTier: [] };
+  }
   const exts = windowsAgyExtensions(env), isShimExt = (ext: string) => ext === ".cmd" || ext === ".bat" || ext === ".ps1";
   const otherExts = exts.filter((ext) => ext !== ".exe" && !isShimExt(ext)), shimExts = exts.filter(isShimExt), dirs = windowsPathDirs(env);
   const expand = (names: readonly string[]) => dirs.flatMap((dir) => names.map((name) => path.join(dir, name)));
@@ -188,6 +190,24 @@ const resolvedBinaryDiagnostic = (resolvedPath: string, cacheKey: string, canCac
   return { path: resolvedPath, error: null };
 };
 
+type AgyBinaryLookupPlan =
+  | { readonly kind: "override"; readonly value: string }
+  | { readonly kind: "tiers"; readonly tiers: readonly { readonly candidates: readonly string[]; readonly shim?: boolean }[] };
+
+function buildAgyBinaryLookupPlan(env: NodeJS.ProcessEnv, isWin: boolean): AgyBinaryLookupPlan {
+  const override = parseAgyBinOverride(env);
+  if (override !== undefined) return { kind: "override", value: override };
+  const plan = agyPathSearchPlan(env, isWin);
+  return {
+    kind: "tiers",
+    tiers: [
+      ...plan.nativeTiers.map((candidates) => ({ candidates })),
+      { candidates: fallbackAgyCandidates(env, isWin) },
+      { candidates: plan.shimTier, shim: true },
+    ],
+  };
+}
+
 /** Resolves the `agy` binary without throwing for AGY_BIN or Windows shim problems, for status display. */
 export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): AgyBinaryDiagnostic {
   try {
@@ -201,20 +221,14 @@ export function resolveAgyBinaryDiagnostic(env: NodeJS.ProcessEnv = process.env,
     }
     agyBinaryNegativeCache.delete(cacheKey);
 
-    const override = parseAgyBinOverride(env);
-    if (override !== undefined) {
-      return override && isExecutableFile(override, isWin) ? resolvedBinaryDiagnostic(override, cacheKey) : invalidOverrideDiagnostic(override);
+    const lookup = buildAgyBinaryLookupPlan(env, isWin);
+    if (lookup.kind === "override") {
+      return lookup.value && isExecutableFile(lookup.value, isWin) ? resolvedBinaryDiagnostic(lookup.value, cacheKey) : invalidOverrideDiagnostic(lookup.value);
     }
-
-    const plan = agyPathSearchPlan(env, isWin);
-    for (const tier of plan.nativeTiers) {
-      const hit = findFirstExecutableSync(tier, isWin);
-      if (hit) return resolvedBinaryDiagnostic(hit, cacheKey);
+    for (const tier of lookup.tiers) {
+      const hit = findFirstExecutableSync(tier.candidates, isWin);
+      if (hit) return tier.shim ? shimDiagnostic(hit) : resolvedBinaryDiagnostic(hit, cacheKey);
     }
-    const fallback = findFirstExecutableSync(fallbackAgyCandidates(env, isWin), isWin);
-    if (fallback) return resolvedBinaryDiagnostic(fallback, cacheKey);
-    const shim = findFirstExecutableSync(plan.shimTier, isWin);
-    if (shim) return shimDiagnostic(shim);
     cacheMissingAgyBinary(cacheKey);
     return { path: null, error: null };
   } catch (err) {
@@ -249,20 +263,14 @@ export function resolveAgyBinaryDiagnosticAsync(env: NodeJS.ProcessEnv = process
       }
       if (isCurrent()) agyBinaryNegativeCache.delete(cacheKey);
 
-      const override = parseAgyBinOverride(env);
-      if (override !== undefined) {
-        return override && (await isExecutableFileAsync(override, isWin)) ? resolvedBinaryDiagnostic(override, cacheKey, isCurrent) : invalidOverrideDiagnostic(override);
+      const lookup = buildAgyBinaryLookupPlan(env, isWin);
+      if (lookup.kind === "override") {
+        return lookup.value && (await isExecutableFileAsync(lookup.value, isWin)) ? resolvedBinaryDiagnostic(lookup.value, cacheKey, isCurrent) : invalidOverrideDiagnostic(lookup.value);
       }
-
-      const plan = agyPathSearchPlan(env, isWin);
-      for (const tier of plan.nativeTiers) {
-        const hit = await findFirstExecutableAsync(tier, isWin);
-        if (hit) return resolvedBinaryDiagnostic(hit, cacheKey, isCurrent);
+      for (const tier of lookup.tiers) {
+        const hit = await findFirstExecutableAsync(tier.candidates, isWin);
+        if (hit) return tier.shim ? shimDiagnostic(hit) : resolvedBinaryDiagnostic(hit, cacheKey, isCurrent);
       }
-      const fallback = await findFirstExecutableAsync(fallbackAgyCandidates(env, isWin), isWin);
-      if (fallback) return resolvedBinaryDiagnostic(fallback, cacheKey, isCurrent);
-      const shim = await findFirstExecutableAsync(plan.shimTier, isWin);
-      if (shim) return shimDiagnostic(shim);
       if (isCurrent()) cacheMissingAgyBinary(cacheKey);
       return { path: null, error: null };
     } catch (err) {

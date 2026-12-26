@@ -476,22 +476,24 @@ const FILE_BACKED_CORE_INSTRUCTIONS = new Set(["core/instructions", "core/cwd-in
 const INSTRUCTION_RULE_CACHE_TTL_MS = 30_000;
 const INSTRUCTION_RULE_CACHE_MAX = 64;
 const EXTRACTED_INSTRUCTIONS_CACHE_MAX = 64;
+const EXTRACTED_INSTRUCTIONS_MEMO_MAX = 8;
 interface NativeRuleCacheEntry {
   readonly paths: ReadonlySet<string>;
   sectionHashes?: ReadonlySet<string>;
   sectionHashesPromise?: Promise<ReadonlySet<string>>;
   readonly checkedAt: number;
 }
+interface ExtractedInstructionsMemoEntry {
+  readonly cwd: string | undefined; readonly homeDir: string; readonly includeMcpGuidance: boolean; readonly generation: number;
+  readonly priority: readonly string[]; readonly coreItems: readonly { readonly fileBacked: boolean; readonly text: string }[];
+  readonly value: string | undefined; readonly checkedAt: number;
+}
 let instructionRuleCacheGeneration = 0;
 const nativeRuleCache = new Map<string, NativeRuleCacheEntry>();
 const nativeRuleRefreshInFlight = new Map<string, number>();
 const nativeRuleScanInFlight = new Map<string, Promise<NativeRuleCacheEntry>>();
 const extractedInstructionsCache = new Map<string, { readonly value: string | undefined; readonly checkedAt: number }>();
-let lastExtractedInstructionsMemo: {
-  readonly cwd: string | undefined; readonly homeDir: string; readonly includeMcpGuidance: boolean; readonly generation: number;
-  readonly priority: readonly string[]; readonly coreItems: readonly { readonly fileBacked: boolean; readonly text: string }[];
-  readonly value: string | undefined; readonly checkedAt: number;
-} | undefined;
+const lastExtractedInstructionsMemo = new Map<string, ExtractedInstructionsMemoEntry>();
 
 const setBounded = <K, V>(map: Map<K, V>, key: K, value: V, max: number): void => {
   if (map.has(key)) map.delete(key);
@@ -509,7 +511,7 @@ export function clearInstructionRuleCache(): void {
   nativeRuleRefreshInFlight.clear();
   nativeRuleScanInFlight.clear();
   extractedInstructionsCache.clear();
-  lastExtractedInstructionsMemo = undefined;
+  lastExtractedInstructionsMemo.clear();
 }
 
 async function collectAlwaysOnRuleDirAsync(dirPath: string, out: Set<string>): Promise<void> {
@@ -645,26 +647,29 @@ const hashAgentSystemText = (text: string | undefined): string | undefined => {
   return trimmed ? hashNormalizedText(trimmed) : undefined;
 };
 
+interface MarkdownFenceState { char: string | undefined; len: number; }
+function updateMarkdownFenceState(line: string, state: MarkdownFenceState): void {
+  const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+  if (!fence) return;
+  const marker = fence[1]!;
+  if (!state.char) {
+    state.char = marker[0];
+    state.len = marker.length;
+  } else if (marker[0] === state.char && marker.length >= state.len) {
+    state.char = undefined;
+    state.len = 0;
+  }
+}
+
 function splitMarkdownSections(body: string): { readonly preamble: string; readonly sections: readonly string[] } {
   const lines = body.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
-  let fenceChar: string | undefined;
-  let fenceLen = 0;
+  const fenceState: MarkdownFenceState = { char: undefined, len: 0 };
   const preambleLines: string[] = [];
   const sections: string[] = [];
   let currentSection: string[] | undefined;
   for (const line of lines) {
-    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (fence) {
-      const marker = fence[1];
-      if (!fenceChar) {
-        fenceChar = marker[0];
-        fenceLen = marker.length;
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
-        fenceChar = undefined;
-        fenceLen = 0;
-      }
-    }
-    if (!fenceChar && /^#{1,6}[ \t]+\S/.test(line)) {
+    updateMarkdownFenceState(line, fenceState);
+    if (!fenceState.char && /^#{1,6}[ \t]+\S/.test(line)) {
       if (currentSection) {
         const joined = currentSection.join("\n").trim();
         if (joined) sections.push(joined);
@@ -930,17 +935,10 @@ function parseSystemUpdateFileInstructionEvents(rawBody: string): ParsedFileInst
       }
     }
 
-    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (fence) {
-      const marker = fence[1]!;
-      if (!fenceChar) {
-        fenceChar = marker[0];
-        fenceLen = marker.length;
-      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
-        fenceChar = undefined;
-        fenceLen = 0;
-      }
-    }
+    const fenceState: MarkdownFenceState = { char: fenceChar, len: fenceLen };
+    updateMarkdownFenceState(line, fenceState);
+    fenceChar = fenceState.char;
+    fenceLen = fenceState.len;
     if (open) open.lines.push(line);
     atBoundary = !fenceChar && trimmed === "";
   }
@@ -1097,8 +1095,12 @@ function parseOpenCodeInstructions(
   return { cwd, homeDir, includeMcpGuidance, priority, coreItems, hasFileBacked };
 }
 
-function matchesExtractedInstructionsMemo(parsed: ParsedOpenCodeInstructions, gen: number, now: number): boolean {
-  const memo = lastExtractedInstructionsMemo;
+function buildExtractedInstructionsMemoKey(parsed: ParsedOpenCodeInstructions, gen: number): string {
+  const lastCoreLen = parsed.coreItems.length > 0 ? parsed.coreItems[parsed.coreItems.length - 1]!.text.length : 0;
+  return `${parsed.cwd ?? ""}\0${parsed.homeDir}\0${parsed.includeMcpGuidance ? 1 : 0}\0${gen}\0${parsed.priority.length}\0${parsed.coreItems.length}\0${parsed.priority[0]?.length ?? 0}\0${parsed.coreItems[0]?.text.length ?? 0}\0${lastCoreLen}`;
+}
+
+function matchesExtractedInstructionsMemo(memo: ExtractedInstructionsMemoEntry | undefined, parsed: ParsedOpenCodeInstructions, gen: number, now: number): memo is ExtractedInstructionsMemoEntry {
   return Boolean(
     memo && now - memo.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS && memo.generation === gen
     && memo.cwd === parsed.cwd && memo.homeDir === parsed.homeDir && memo.includeMcpGuidance === parsed.includeMcpGuidance
@@ -1123,11 +1125,17 @@ export async function extractOpenCodeInstructionsAsync(
 
   const now = Date.now();
   const gen = instructionRuleCacheGeneration;
-  if (matchesExtractedInstructionsMemo(parsed, gen, now)) return lastExtractedInstructionsMemo!.value;
+  const memoKey = buildExtractedInstructionsMemoKey(parsed, gen);
+  const memo = lastExtractedInstructionsMemo.get(memoKey);
+  if (matchesExtractedInstructionsMemo(memo, parsed, gen, now)) {
+    lastExtractedInstructionsMemo.delete(memoKey);
+    lastExtractedInstructionsMemo.set(memoKey, memo);
+    return memo.value;
+  }
   const extKey = buildExtractedInstructionsKey(parsed, gen);
   const cached = extractedInstructionsCache.get(extKey);
   if (cached && now - cached.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS) {
-    lastExtractedInstructionsMemo = { cwd: parsed.cwd, homeDir: parsed.homeDir, includeMcpGuidance: parsed.includeMcpGuidance, generation: gen, priority: parsed.priority, coreItems: parsed.coreItems, value: cached.value, checkedAt: now };
+    setBounded(lastExtractedInstructionsMemo, memoKey, { cwd: parsed.cwd, homeDir: parsed.homeDir, includeMcpGuidance: parsed.includeMcpGuidance, generation: gen, priority: parsed.priority, coreItems: parsed.coreItems, value: cached.value, checkedAt: now }, EXTRACTED_INSTRUCTIONS_MEMO_MAX);
     return cached.value;
   }
 
@@ -1144,7 +1152,7 @@ export async function extractOpenCodeInstructionsAsync(
   if (instructionRuleCacheGeneration === gen) {
     const storedAt = Date.now();
     setBounded(extractedInstructionsCache, extKey, { value, checkedAt: storedAt }, EXTRACTED_INSTRUCTIONS_CACHE_MAX);
-    lastExtractedInstructionsMemo = { cwd: parsed.cwd, homeDir: parsed.homeDir, includeMcpGuidance: parsed.includeMcpGuidance, generation: gen, priority: parsed.priority, coreItems: parsed.coreItems, value, checkedAt: storedAt };
+    setBounded(lastExtractedInstructionsMemo, memoKey, { cwd: parsed.cwd, homeDir: parsed.homeDir, includeMcpGuidance: parsed.includeMcpGuidance, generation: gen, priority: parsed.priority, coreItems: parsed.coreItems, value, checkedAt: storedAt }, EXTRACTED_INSTRUCTIONS_MEMO_MAX);
   }
   return value;
 }
@@ -1756,11 +1764,25 @@ const connectionKey = (conn: unknown) => {
 const catalogConnStorageKey = (key: string) => `${KEY_PREFIX.catalogConn}${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
 
 const DUPLICATE_METHOD_LABELS = new Map<string, string>([
-  ["oauth-personal", "Google login (personal)"], ["agent-platform", "Vertex AI / Agent Platform"],
+  ["oauth-personal", "Google login (personal, Work, or Enterprise)"], ["agent-platform", "Vertex AI / Agent Platform"],
 ]);
 const PERMISSION_WT_ACTIONS = new Map<string, string>([["remove", "edit"], ["list", "read"], ["create", "antigravity.opencode_worktree"], ["session_move", "antigravity.opencode_session_move"]]);
 const PERMISSION_KIND_ACTIONS = new Map<string, string>([["read", "read"], ["search", "read"], ["edit", "edit"], ["delete", "edit"], ["move", "edit"], ["execute", "shell"], ["fetch", "webfetch"]]);
-const methodLabel = (id: string) => DUPLICATE_METHOD_LABELS.get(id === "oauth-business" ? "oauth-personal" : id) ?? id;
+const methodLabel = (id: string) => DUPLICATE_METHOD_LABELS.get(normalizeAcpAuthMethod(id)) ?? id;
+
+function raceAbortWithSignal<T>(promise: Promise<T>, signal?: AbortSignal, useSignalReason = false): Promise<T> {
+  if (!signal) return promise;
+  const abortReason = () => (useSignalReason && signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+  if (signal.aborted) return Promise.reject(abortReason());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortReason());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
 
 const SESSION_NOT_FOUND_RE = /\bnot\s*found\b|does\s+not\s+exist|no\s+such\s+session|unknown\s+session|\b404\b/i;
 
@@ -2568,9 +2590,10 @@ export class AgySessionBridge {
     if (!proc.isClosed && !this.disposed && !this.disposeAbort.signal.aborted) this.parkSlotProc("btwWarmProc", { proc, sessionID, cwd: normCwd, authKey, authed }, async () => ({ action: "cancel" }));
     else { this.intentionallyDisposed.add(proc); this.deleteActiveProc(proc); await proc.dispose(0).catch(() => {}); }
   }
-  private async claimWarmProc(auth: ResolvedBridgeAuth, cwd: string, binaryPath?: string): Promise<AcpProcess | undefined> {
+  private async claimWarmProc(auth: ResolvedBridgeAuth, cwd: string, binaryPath?: string): Promise<{ proc: AcpProcess; canonicalCwd: string } | undefined> {
     const normCwd = await canonicalPathForCompareAsync(cwd), key = this.warmProcAuthKey(auth, binaryPath);
-    return this.claimSlotProc("warmProc", (e) => e.cwd === normCwd && e.authKey === key)?.proc;
+    const entry = this.claimSlotProc("warmProc", (e) => e.cwd === normCwd && e.authKey === key);
+    return entry ? { proc: entry.proc, canonicalCwd: normCwd } : undefined;
   }
   private async claimBtwWarmProc(sessionID: string, cwd: string, authKey: string): Promise<{ proc: AcpProcess; authed: boolean } | undefined> {
     const normCwd = await canonicalPathForCompareAsync(cwd), entry = this.claimSlotProc("btwWarmProc", (e) => e.sessionID === sessionID && e.cwd === normCwd && e.authKey === authKey);
@@ -3115,7 +3138,7 @@ export class AgySessionBridge {
       try { const d = resolveAuthMethodDetailed(this.bridgeOptions.authMethod); authSummary = { ...(d.method ? { method: d.method } : {}), source: d.source, ...(d.warning ? { warning: d.warning } : {}) }; }
       catch { authSummary = { source: "cached-login" }; }
     }
-    const lastQuota = getLastSeenAgyQuota({ authMethod: authSummary.method ?? this.bridgeOptions.authMethod, apiKeyFingerprint: authSummary.apiKeyFingerprint, nowMs: now });
+    const lastQuota = getLastSeenAgyQuota({ ...(agyBinaryPath ? { binary: agyBinaryPath } : {}), authMethod: authSummary.method ?? this.bridgeOptions.authMethod, apiKeyFingerprint: authSummary.apiKeyFingerprint, nowMs: now });
     const cachedQuota = lastQuota && lastQuota.snapshot.buckets.length > 0 ? { buckets: lastQuota.snapshot.buckets, ageMs: lastQuota.ageMs } : undefined;
     const qInfo = this.quotaBridgeInfo, target = sessionID ? this.sessions.get(sessionID) : this.sessions.size === 1 ? [...this.sessions.values()][0] : undefined;
     let session: AgyStatusSnapshot["session"];
@@ -3519,8 +3542,9 @@ export class AgySessionBridge {
         if (s.proc && !warmProc) await this.disposeSessionProcess(s.sessionID).catch(() => {});
 
         let disposedByBridge = false, skillAttached = false, worktreeAttached = false, hasPluginMcp = false, nextMcpSig = "", proc: AcpProcess | undefined = warmProc, eagerServerNames: readonly string[] = [];
-        const claimedWarmProc = !warmProc && !s.proc ? await this.claimWarmProc(auth, s.cwd, (await this.resolveBinaryDiagnosticAsync()).path ?? undefined) : undefined;
-        const claimedWarmCwd = claimedWarmProc ? await canonicalPathForCompareAsync(s.cwd) : undefined;
+        const claimedWarm = !warmProc && !s.proc ? await this.claimWarmProc(auth, s.cwd, (await this.resolveBinaryDiagnosticAsync()).path ?? undefined) : undefined;
+        const claimedWarmProc = claimedWarm?.proc;
+        const claimedWarmCwd = claimedWarm?.canonicalCwd;
         if (claimedWarmProc) proc = claimedWarmProc;
         let includeSub = false, includeSk = false;
 
@@ -5995,14 +6019,7 @@ export class AgySessionBridge {
             if (abortSignal.aborted) onExternalAbort();
             else abortSignal.addEventListener("abort", onExternalAbort, { once: true });
           }
-          const raceAbort = <T>(p: Promise<T>): Promise<T> => {
-            if (combinedAbort.signal.aborted) return Promise.reject(combinedAbort.signal.reason instanceof Error ? combinedAbort.signal.reason : new Error("Aborted"));
-            return new Promise<T>((res, rej) => {
-              const onA = () => rej(combinedAbort.signal.reason instanceof Error ? combinedAbort.signal.reason : new Error("Aborted"));
-              combinedAbort.signal.addEventListener("abort", onA, { once: true });
-              p.then((v) => { combinedAbort.signal.removeEventListener("abort", onA); res(v); }, (e) => { combinedAbort.signal.removeEventListener("abort", onA); rej(e); });
-            });
-          };
+          const raceAbort = <T>(p: Promise<T>): Promise<T> => raceAbortWithSignal(p, combinedAbort.signal, true);
           try {
             await raceAbort(prev);
             if (Number.isFinite(btwTimeoutMs) && btwTimeoutMs > 0) {
@@ -6027,8 +6044,11 @@ export class AgySessionBridge {
             const target = resolveAcpModelTarget(this.catalog, modelID, variant);
             const parent = this.sessions.get(sessionID);
             const parentBusy = Boolean(parent?.activeTurn || parent?.preparingTurn || parent?.startLock);
-            const storedAcpId = await raceAbort(this.storeGet<string>(`${KEY_PREFIX.session}${sessionID}`).catch(() => undefined));
-            const parentAcpId = (parent?.acpSessionId || (typeof storedAcpId === "string" ? storedAcpId : "")).trim() || undefined;
+            let parentAcpId = parent?.acpSessionId?.trim() || undefined;
+            if (!parentAcpId) {
+              const storedAcpId = await raceAbort(this.storeGet<string>(`${KEY_PREFIX.session}${sessionID}`).catch(() => undefined));
+              parentAcpId = (typeof storedAcpId === "string" ? storedAcpId : "").trim() || undefined;
+            }
             let cwd = parent?.cwd;
             if (!cwd) {
               try {
@@ -6356,8 +6376,7 @@ export class AgySessionBridge {
           savedHistory = { checkpoints: [], interrupted: false }; historyDecision = { kind: "untracked" };
         }
 
-        const raceAbort = <T>(p: Promise<T>) => !abortSignal ? p : abortSignal.aborted ? Promise.reject(new Error("Aborted"))
-          : new Promise<T>((res, rej) => { const onA = () => rej(new Error("Aborted")); abortSignal.addEventListener("abort", onA, { once: true }); p.then((v) => { abortSignal.removeEventListener("abort", onA); res(v); }, (e) => { abortSignal.removeEventListener("abort", onA); rej(e); }); });
+        const raceAbort = <T>(p: Promise<T>) => raceAbortWithSignal(p, abortSignal);
 
         let ensured: {
           proc: AcpProcess;

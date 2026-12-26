@@ -10092,4 +10092,79 @@ process.stdin.on("data", (chunk) => {
     expect(mapAcpStopReason("__proto__")).toEqual({ unified: "stop", raw: "__proto__" });
     expect(mapAcpStopReason("max_tokens")).toEqual({ unified: "length", raw: "max_tokens" });
   });
+
+  test("warm /btw skips storeGet when parent.acpSessionId is already present", async () => {
+    await withTempDir("agy-btw-skip-store-", async (root) => {
+      const storage = createStorage();
+      const getSpy = spyOn(storage, "get");
+      let forkCalls = 0;
+      const fakeProc = makeFakeAcpProc({
+        forkSession: async () => {
+          forkCalls += 1;
+          return { sessionId: "acp-btw-fork" };
+        },
+        prompt: async () => ({ stopReason: "end_turn" }),
+      });
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory: root, project: { id: "proj_btw" } },
+          storage,
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async () => ({ location: { directory: root } }) },
+        } as any,
+        root,
+        {
+          disableHandover: true,
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+          createProc: () => fakeProc,
+        } as any,
+      );
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_btw_warm");
+        session.cwd = root;
+        session.acpSessionId = "acp-parent-live";
+        getSpy.mockClear();
+
+        const res = await (bridge as any).runEphemeralGenerate({
+          sessionID: "ses_btw_warm",
+          modelID: "gemini-4-hydrogen-low",
+          headers: {},
+          prompt: [{ role: "user", content: [{ type: "text", text: "quick check" }] }],
+        });
+        await drainStream(res.stream);
+        expect(forkCalls).toBe(1);
+        const sessionKeyReads = getSpy.mock.calls.filter(([k]) => typeof k === "string" && k.includes("ses_btw_warm"));
+        expect(sessionKeyReads).toHaveLength(0);
+      } finally {
+        getSpy.mockRestore();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("lastExtractedInstructionsMemo hits across alternating sessions without JSON.stringify thrashing", async () => {
+    await withTempDir("agy-memo-lru-", async (rootA) => {
+      await withTempDir("agy-memo-lru-b-", async (rootB) => {
+        clearInstructionRuleCache();
+        const sysA = [{ type: "text", text: "Instructions from: AGENTS.md\n\n# Alpha\nalpha rules" }];
+        const sysB = [{ type: "text", text: "Instructions from: AGENTS.md\n\n# Beta\nbeta rules" }];
+        await extractOpenCodeInstructionsAsync(sysA, { cwd: rootA });
+        await extractOpenCodeInstructionsAsync(sysB, { cwd: rootB });
+
+        const stringifySpy = spyOn(JSON, "stringify");
+        try {
+          await extractOpenCodeInstructionsAsync(sysA, { cwd: rootA });
+          await extractOpenCodeInstructionsAsync(sysB, { cwd: rootB });
+          await extractOpenCodeInstructionsAsync(sysA, { cwd: rootA });
+          expect(stringifySpy).toHaveBeenCalledTimes(0);
+        } finally {
+          stringifySpy.mockRestore();
+          clearInstructionRuleCache();
+        }
+      });
+    });
+  });
 });
