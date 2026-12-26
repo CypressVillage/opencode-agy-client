@@ -84,6 +84,7 @@ interface AgyBridgeOptions {
   readonly btwTimeoutMs?: number;
   readonly reloadDisposalWaitMs?: number;
   readonly resumeRetryDelayMs?: number;
+  readonly cancelSettleTimeoutMs?: number;
 }
 interface QuotaBridgeStatusInfo { readonly enabled: boolean; readonly active: boolean; readonly port?: number; readonly url?: string; readonly requestedPort?: number; readonly fallback?: boolean; }
 interface PermissionWaitLogEntry { readonly tool: string; readonly durationMs: number; readonly outcome: "allowed" | "denied" | "cancelled"; }
@@ -1957,6 +1958,7 @@ export class AgySessionBridge {
   private readonly isDefaultCwdTemp: boolean;
   private readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
   private readonly disposeAbort = new AbortController();
+  private readonly cancelSettleTimeoutMs: number;
   private disposePromise?: Promise<void>;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
   private readonly resolveBinaryDiagnosticFn: () => AgyBinaryDiagnostic;
@@ -1981,6 +1983,9 @@ export class AgySessionBridge {
     this.lateResumeCallback = () => { if (!this.disposed) void this.scheduleResumeInterruptedTurns(); };
     liveSet.add(this.lateResumeCallback);
     this.resolveSessionProviderID = options?.resolveSessionProviderID;
+    this.cancelSettleTimeoutMs = typeof options?.cancelSettleTimeoutMs === "number" && Number.isFinite(options.cancelSettleTimeoutMs) && options.cancelSettleTimeoutMs > 0
+      ? options.cancelSettleTimeoutMs
+      : 3_000;
     this.codeModeEnabled = normalizeCodeModeOptions(options?.codeMode).enabled;
     this.skillsEnabled = options?.skills !== false;
     this.worktreesEnabled = options?.worktrees !== false;
@@ -4298,9 +4303,7 @@ export class AgySessionBridge {
       this.cancelPendingPermissions(sessionID); await this.rejectPendingPermissions(sessionID, reason); await this.cancelPendingForms(sessionID);
       if (shouldClearPersisted) await this.clearPersistedInterruptedTurn(sessionID).catch(() => {});
       if (!promptPromise) { if (s.activeTurn === turn) finishCancelled(); return; }
-      let settled = false, timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([promptPromise.then(() => { settled = true; }, () => { settled = true; }), new Promise<void>((r) => { timer = setTimeout(r, 3_000); })]);
-      clearTimeout(timer);
+      const settled = await this.waitForPromptSettle(promptPromise);
       if (!settled && s.activeTurn === turn) { if (turn.promptInFlight && !turn.abortedOnApiError) await this.persistTurnHistoryCheckpoints(s, turn, true); finishCancelled(); }
       if (!settled && activeProc && s.proc === activeProc) await this.clearSessionProc(s, activeProc);
     })();
@@ -5451,6 +5454,36 @@ export class AgySessionBridge {
     }
   }
 
+  private async waitForPromptSettle(promptPromise: Promise<unknown>, timeoutMs = this.cancelSettleTimeoutMs): Promise<boolean> {
+    const signal = this.disposeAbort.signal;
+    if (signal.aborted) return false;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<void>((resolve) => {
+      onAbort = resolve;
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    if (signal.aborted) {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+      return false;
+    }
+    try {
+      await Promise.race([
+        promptPromise.then(() => { settled = true; }, () => { settled = true; }),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+        abortPromise,
+      ]);
+      return settled;
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
   private handleUpstreamApiError(s: BridgeSession, t: ActiveTurn, errorText: string, proc: AcpProcess | undefined, acpSid: string | undefined, fallbackModelID: string, fromStreamNotice: boolean): void {
     t.abortedOnApiError = true;
     if (isGlobalBreakerError(errorText)) {
@@ -5474,6 +5507,22 @@ export class AgySessionBridge {
     const cdSec = Math.max(1, Math.ceil((entry.until - Date.now()) / 1000));
     this.finishControllerWithError(t, createAcpApiCallError({ message: `${formatQuotaHaltedPrefix({ bucket, fromStreamNotice, classification: cls, cooldownSec: cdSec })}\n${errorText.trim()}`, statusCode: 429, retryAfterSeconds: cdSec, errorCode: cls.kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota" }), { rawFinish: "quota_cooldown", local: true, contextUsed: s.lastContextUsed });
     if (s.activeTurn === t) s.activeTurn = undefined;
+    const promptPromise = t.promptPromise;
+    if (fromStreamNotice && proc && !proc.isClosed && promptPromise) {
+      const prevLock = s.cancelWaitLock;
+      const waitPromise = (async () => {
+        try {
+          if (prevLock) await prevLock.catch(() => {});
+          const settled = await this.waitForPromptSettle(promptPromise);
+          if (!settled && !this.disposed && s.proc === proc && !proc.isClosed) {
+            await this.clearSessionProc(s, proc);
+          }
+        } finally {
+          if (s.cancelWaitLock === waitPromise) s.cancelWaitLock = undefined;
+        }
+      })();
+      s.cancelWaitLock = waitPromise;
+    }
   }
 
   private emitStepsUpdate(s: BridgeSession, turn: ActiveTurn, steps: readonly NormalizedStep[], explicitCallId?: string): boolean {

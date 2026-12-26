@@ -12610,3 +12610,205 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
     });
   });
 });
+
+describe("429 stream notice cancel-settle drain and recycle", () => {
+  const makeTestProc = (opts: {
+    readonly onCancel?: () => void;
+    readonly onDispose?: () => void;
+  }) => {
+    let disposeCalls = 0;
+    let cancelCalls = 0;
+    const proc: any = {
+      isClosed: false,
+      supportsCloseSession: () => false,
+      notifyCancel: () => {
+        cancelCalls += 1;
+        opts.onCancel?.();
+      },
+      dispose: async () => {
+        disposeCalls += 1;
+        proc.isClosed = true;
+        opts.onDispose?.();
+      },
+    };
+    return {
+      proc,
+      get disposeCalls() {
+        return disposeCalls;
+      },
+      get cancelCalls() {
+        return cancelCalls;
+      },
+    };
+  };
+
+  test("keeps s.proc attached when promptPromise settles before cancelSettleTimeoutMs", async () => {
+    await withTempDir("agy-429-settle-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({
+        directory: root,
+        storage,
+        cancelSettleTimeoutMs: 25,
+        session: { get: async () => ({}) },
+      } as any);
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_429_settle");
+        let settlePrompt!: () => void;
+        const promptPromise = new Promise<void>((resolve) => {
+          settlePrompt = resolve;
+        });
+        const fake = makeTestProc({ onCancel: () => settlePrompt() });
+        session.proc = fake.proc;
+        session.acpSessionId = "acp-settle-1";
+        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
+        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+        turn.promptPromise = promptPromise;
+        session.activeTurn = turn;
+
+        (bridge as any).handleUpstreamApiError(
+          session,
+          turn,
+          "RESOURCE_EXHAUSTED (code 429): Retry in 15s.",
+          fake.proc,
+          "acp-settle-1",
+          "gemini-4-hydrogen-low",
+          true,
+        );
+        expect(fake.cancelCalls).toBe(1);
+        const lock = session.cancelWaitLock;
+        expect(lock).toBeInstanceOf(Promise);
+        await lock;
+        expect(fake.disposeCalls).toBe(0);
+        expect(session.proc).toBe(fake.proc);
+        expect(session.acpSessionId).toBe("acp-settle-1");
+        expect(session.cancelWaitLock).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("holds cancelWaitLock and recycles s.proc when promptPromise hangs past cancelSettleTimeoutMs", async () => {
+    await withTempDir("agy-429-hang-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({
+        directory: root,
+        storage,
+        cancelSettleTimeoutMs: 25,
+        session: { get: async () => ({}) },
+      } as any);
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_429_hang");
+        const hangingPrompt = new Promise<void>(() => {});
+        const fake = makeTestProc({});
+        session.proc = fake.proc;
+        session.acpSessionId = "acp-hang-1";
+        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
+        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+        turn.promptPromise = hangingPrompt;
+        session.activeTurn = turn;
+
+        (bridge as any).handleUpstreamApiError(
+          session,
+          turn,
+          "RESOURCE_EXHAUSTED (code 429): Retry in 15s.",
+          fake.proc,
+          "acp-hang-1",
+          "gemini-4-hydrogen-low",
+          true,
+        );
+        expect(fake.cancelCalls).toBe(1);
+        const lock = session.cancelWaitLock;
+        expect(lock).toBeInstanceOf(Promise);
+        expect(session.proc).toBe(fake.proc);
+        await lock;
+        expect(fake.disposeCalls).toBe(1);
+        expect(session.proc).toBeUndefined();
+        expect(session.acpSessionId).toBeUndefined();
+        expect(session.cancelWaitLock).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("wakes immediately on disposeAll without waiting for cancelSettleTimeoutMs and clears cancelWaitLock", async () => {
+    await withTempDir("agy-429-dispose-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({
+        directory: root,
+        storage,
+        cancelSettleTimeoutMs: 5_000,
+        session: { get: async () => ({}) },
+      } as any);
+      const session = (bridge as any).getOrCreateSession("ses_429_dispose");
+      const hangingPrompt = new Promise<void>(() => {});
+      const fake = makeTestProc({});
+      session.proc = fake.proc;
+      session.acpSessionId = "acp-dispose-1";
+      const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
+      const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+      turn.promptPromise = hangingPrompt;
+      session.activeTurn = turn;
+
+      (bridge as any).handleUpstreamApiError(
+        session,
+        turn,
+        "RESOURCE_EXHAUSTED (code 429): Retry in 15s.",
+        fake.proc,
+        "acp-dispose-1",
+        "gemini-4-hydrogen-low",
+        true,
+      );
+      const lock = session.cancelWaitLock;
+      expect(lock).toBeInstanceOf(Promise);
+      const startedAt = Date.now();
+      await bridge.disposeAll({ allowHandover: false });
+      await lock;
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      expect(session.cancelWaitLock).toBeUndefined();
+      expect(fake.disposeCalls).toBe(1);
+    });
+  });
+
+  test("skips cancelWaitLock and keeps s.proc attached when fromStreamNotice is false", async () => {
+    await withTempDir("agy-429-non-notice-", async (root) => {
+      const storage = createReloadTestStorage();
+      const bridge = createReloadTestBridge({
+        directory: root,
+        storage,
+        cancelSettleTimeoutMs: 25,
+        session: { get: async () => ({}) },
+      } as any);
+      try {
+        const session = (bridge as any).getOrCreateSession("ses_429_non_notice");
+        const hangingPrompt = new Promise<void>(() => {});
+        const fake = makeTestProc({});
+        session.proc = fake.proc;
+        session.acpSessionId = "acp-non-notice-1";
+        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
+        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+        turn.promptPromise = hangingPrompt;
+        session.activeTurn = turn;
+
+        (bridge as any).handleUpstreamApiError(
+          session,
+          turn,
+          "RESOURCE_EXHAUSTED (code 429): Retry in 15s.",
+          fake.proc,
+          "acp-non-notice-1",
+          "gemini-4-hydrogen-low",
+          false,
+        );
+        expect(fake.cancelCalls).toBe(1);
+        expect(session.cancelWaitLock).toBeUndefined();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        expect(fake.disposeCalls).toBe(0);
+        expect(session.proc).toBe(fake.proc);
+        expect(session.acpSessionId).toBe("acp-non-notice-1");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});

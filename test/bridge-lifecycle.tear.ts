@@ -68,6 +68,9 @@ interface LifecycleApp {
   restartHoldDrained: boolean;
   restartHoldIssue: string | null;
   warmSlotLeakedOnDispose: boolean;
+  quota429SettleOk: boolean;
+  quota429HangRecycled: boolean;
+  quota429Issue: string | null;
 }
 
 interface LifecycleSnapshot {
@@ -95,6 +98,9 @@ interface LifecycleSnapshot {
   readonly warmSlotLeakedOnDispose: boolean;
   readonly disposed: boolean;
   readonly staleCancelWaitLock: boolean;
+  readonly quota429SettleOk: boolean;
+  readonly quota429HangRecycled: boolean;
+  readonly quota429Issue: string | null;
 }
 
 type Action =
@@ -114,6 +120,7 @@ type Action =
   | { readonly op: "probeWarmAndClaim"; readonly mode: "claim" | "idleEvict" }
   | { readonly op: "btwWarmReuseAndMismatch" }
   | { readonly op: "restartHoldAndDrain" }
+  | { readonly op: "quota429StreamNotice"; readonly mode: "settle" | "hang" | "replaced" }
   | { readonly op: "dispose" };
 
 type Reply =
@@ -133,6 +140,7 @@ type Reply =
   | { readonly op: "probeWarmAndClaim"; readonly mode: "claim" | "idleEvict"; readonly ok: boolean }
   | { readonly op: "btwWarmReuseAndMismatch"; readonly ok: boolean }
   | { readonly op: "restartHoldAndDrain"; readonly ok: boolean }
+  | { readonly op: "quota429StreamNotice"; readonly mode: "settle" | "hang" | "replaced"; readonly ok: boolean }
   | { readonly op: "dispose" };
 
 function yieldTick(): Promise<void> {
@@ -404,6 +412,9 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       restartHoldDrained: false,
       restartHoldIssue: null,
       warmSlotLeakedOnDispose: false,
+      quota429SettleOk: false,
+      quota429HangRecycled: false,
+      quota429Issue: null,
     };
     const bridge = new AgySessionBridge(makeBridgeContext(store, app), process.cwd(), {
       codeMode: { enabled: false },
@@ -751,6 +762,103 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       }
     }
 
+    if (action.op === "quota429StreamNotice") {
+      const sid = `iso-q429-${++app.nextIsolatedId}`;
+      const isolated = new AgySessionBridge(makeBridgeContext(new Map(), app), process.cwd(), {
+        codeMode: { enabled: false },
+        disableHandover: true,
+        cancelSettleTimeoutMs: 25,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        createProc: fakeCreateProc(app),
+      });
+      try {
+        const s = (isolated as any).getOrCreateSession(sid);
+        let settlePrompt!: () => void;
+        let cancelCalls = 0;
+        let disposeCalls = 0;
+        const promptPromise = new Promise<void>((resolve) => {
+          settlePrompt = resolve;
+        });
+        const proc: any = {
+          isClosed: false,
+          supportsCloseSession: () => false,
+          notifyCancel: () => {
+            cancelCalls += 1;
+            if (action.mode === "settle") settlePrompt();
+          },
+          dispose: async () => {
+            disposeCalls += 1;
+            proc.isClosed = true;
+          },
+        };
+        const replacementProc: any = {
+          isClosed: false,
+          supportsCloseSession: () => false,
+          notifyCancel: () => {},
+          dispose: async () => {
+            replacementProc.isClosed = true;
+          },
+        };
+        s.proc = proc;
+        s.acpSessionId = `acp-${sid}`;
+        const turn: any = {
+          modelID: "gemini-4-neon",
+          partSeq: 0,
+          promptPromise,
+          activeNativeTools: new Map(),
+          emittedStepCallIds: new Set(),
+          pendingStepCallIds: new Set(),
+          resolvedQuestionsByCallId: new Map(),
+          resolvedQuestionQueue: [],
+          hasStreamedContent: false,
+          controller: { enqueue() {}, close() {} },
+        };
+        s.activeTurn = turn;
+        (isolated as any).handleUpstreamApiError(
+          s,
+          turn,
+          "RESOURCE_EXHAUSTED (code 429): Retry in 15s.",
+          proc,
+          `acp-${sid}`,
+          "gemini-4-neon",
+          true,
+        );
+        const lock = s.cancelWaitLock;
+        if (!lock || cancelCalls !== 1) {
+          app.quota429Issue ??= `mode=${action.mode} missing lock=${Boolean(lock)} cancelCalls=${cancelCalls}`;
+          return { op: "quota429StreamNotice", mode: action.mode, ok: false };
+        }
+        if (action.mode === "replaced") {
+          s.proc = replacementProc;
+          s.acpSessionId = `acp-${sid}-next`;
+        }
+        await lock;
+        if (s.cancelWaitLock !== undefined) {
+          app.quota429Issue ??= `mode=${action.mode} cancelWaitLock did not clear`;
+          return { op: "quota429StreamNotice", mode: action.mode, ok: false };
+        }
+        if (action.mode === "settle") {
+          if (disposeCalls !== 0 || s.proc !== proc) {
+            app.quota429Issue ??= `settle recycled proc disposeCalls=${disposeCalls} sameProc=${s.proc === proc}`;
+            return { op: "quota429StreamNotice", mode: action.mode, ok: false };
+          }
+          app.quota429SettleOk = true;
+        } else if (action.mode === "hang") {
+          if (disposeCalls !== 1 || s.proc !== undefined || s.acpSessionId !== undefined) {
+            app.quota429Issue ??= `hang did not recycle proc disposeCalls=${disposeCalls} hasProc=${Boolean(s.proc)} hasSid=${Boolean(s.acpSessionId)}`;
+            return { op: "quota429StreamNotice", mode: action.mode, ok: false };
+          }
+          app.quota429HangRecycled = true;
+        } else if (disposeCalls !== 0 || s.proc !== replacementProc || replacementProc.isClosed) {
+          app.quota429Issue ??= `replaced touched proc disposeCalls=${disposeCalls} sameReplacement=${s.proc === replacementProc} closed=${replacementProc.isClosed}`;
+          return { op: "quota429StreamNotice", mode: action.mode, ok: false };
+        }
+        return { op: "quota429StreamNotice", mode: action.mode, ok: true };
+      } finally {
+        await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    }
+
     app.disposed = true;
     await app.bridge.disposeAll({ allowHandover: false });
     if ((app.bridge as any).warmProc !== undefined || (app.bridge as any).btwWarmProc !== undefined) {
@@ -810,6 +918,9 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       warmSlotLeakedOnDispose: app.warmSlotLeakedOnDispose,
       disposed: app.disposed,
       staleCancelWaitLock,
+      quota429SettleOk: app.quota429SettleOk,
+      quota429HangRecycled: app.quota429HangRecycled,
+      quota429Issue: app.quota429Issue,
     };
   },
   async close(app) {
@@ -867,6 +978,9 @@ export default test<Action>({
     options.push(choice({ op: "probeWarmAndClaim", mode: "idleEvict" }, 2));
     options.push(choice({ op: "btwWarmReuseAndMismatch" }, 2));
     options.push(choice({ op: "restartHoldAndDrain" }, 2));
+    options.push(choice({ op: "quota429StreamNotice", mode: "settle" }, 2));
+    options.push(choice({ op: "quota429StreamNotice", mode: "hang" }, 2));
+    options.push(choice({ op: "quota429StreamNotice", mode: "replaced" }, 1));
     if (!snap.disposed) options.push(choice({ op: "dispose" }, 1));
     return options;
   },
@@ -885,6 +999,8 @@ export default test<Action>({
     if (snap.probeWarmIdleEvicted) w.collect("probe-warm-idle-evicted");
     if (snap.btwWarmReused) w.collect("btw-warm-reused");
     if (snap.restartHoldDrained) w.collect("restart-hold-drained");
+    if (snap.quota429SettleOk) w.collect("quota-429-settle");
+    if (snap.quota429HangRecycled) w.collect("quota-429-hang-recycled");
     assert(
       snap.maxConcurrentProcsPerSession <= 1,
       "at-most-one-proc-per-session",
@@ -964,6 +1080,11 @@ export default test<Action>({
       !snap.warmSlotLeakedOnDispose,
       "warm-slots-cleared-on-dispose",
       "warmProc or btwWarmProc remained populated after disposeAll",
+    );
+    assert(
+      snap.quota429Issue === null,
+      "quota-429-stream-notice-cancel-settle-contract",
+      `429 stream-notice cancel-settle check failed: ${snap.quota429Issue ?? ""}`,
     );
   },
 });
