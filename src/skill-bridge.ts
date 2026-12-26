@@ -132,9 +132,11 @@ async function tryRealpathKeyAsync(p: string): Promise<string | undefined> {
 
 type FileReadErrorCode = "stat" | "not_file" | "too_large" | "read" | "binary";
 
-async function readValidatedUtf8File(filePath: string, maxBytes = MAX_SKILL_CONTENT_BYTES): Promise<{ readonly content: string } | { readonly errorCode: FileReadErrorCode }> {
-  let stat: fs.Stats;
-  try { stat = await fs.promises.stat(filePath); } catch { return { errorCode: "stat" }; }
+async function readValidatedUtf8File(filePath: string, maxBytes = MAX_SKILL_CONTENT_BYTES, knownStat?: fs.Stats): Promise<{ readonly content: string } | { readonly errorCode: FileReadErrorCode }> {
+  let stat = knownStat;
+  if (!stat) {
+    try { stat = await fs.promises.stat(filePath); } catch { return { errorCode: "stat" }; }
+  }
   if (!stat.isFile()) return { errorCode: "not_file" };
   if (stat.size > maxBytes) return { errorCode: "too_large" };
   let buf: Buffer;
@@ -627,12 +629,14 @@ function capUtf8Output(text: string, maxBytes = MAX_SKILL_CONTENT_BYTES): string
   return maxBytes <= markerBytes ? sliceUtf8(maxBytes) : `${sliceUtf8(maxBytes - markerBytes)}${marker}`;
 }
 
-async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill, options?: { readonly allowCachedStat?: boolean }): Promise<string | undefined> {
+async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill, options?: { readonly allowCachedStat?: boolean; readonly knownStat?: fs.Stats }): Promise<string | undefined> {
   if (!skill.path) return undefined;
   const cached = skillDirCache.get(skill.path);
   if (options?.allowCachedStat && cached && Date.now() - cached.checkedAt < SKILL_DIR_STAT_TTL_MS) return cached.dir;
-  let stat: fs.Stats;
-  try { stat = await fs.promises.stat(skill.path); } catch { return undefined; }
+  let stat = options?.knownStat;
+  if (!stat) {
+    try { stat = await fs.promises.stat(skill.path); } catch { return undefined; }
+  }
   const checkedAt = Date.now();
   if (cached && cached.mtimeMs === stat.mtimeMs) {
     skillDirCache.set(skill.path, { mtimeMs: cached.mtimeMs, dir: cached.dir, checkedAt });
@@ -730,15 +734,18 @@ async function readCompanionFile(
 
 async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly content: string; readonly baseDir?: string } | { readonly error: string }> {
   if (isVirtualSkillPath(skill.path) && !skill.content?.trim()) return { error: `Skill "${skill.id}" comes from an MCP server (skill://) and cannot be loaded through opencode-skill.` };
-  const baseDir = await resolveSkillDirectory(skill);
+  let fileStat: fs.Stats | undefined;
+  if (skill.path) {
+    try { fileStat = await fs.promises.stat(skill.path); } catch {}
+  }
+  const baseDir = fileStat ? await resolveSkillDirectory(skill, { knownStat: fileStat }) : undefined;
   const fromInlineContent = skill.content !== undefined;
   let rawContent = skill.content;
   let bodyCacheKey: string | undefined;
   let bodyCacheStat: fs.Stats | undefined;
   if (rawContent === undefined && skill.path) {
-    let fileStat: fs.Stats | undefined;
-    try { fileStat = await fs.promises.stat(skill.path); } catch {}
-    if (fileStat?.isFile() && fileStat.size <= MAX_SKILL_CONTENT_BYTES) {
+    if (!fileStat) return formatFileReadError("stat", "skill", skill.id);
+    if (fileStat.isFile() && fileStat.size <= MAX_SKILL_CONTENT_BYTES) {
       let realpathKey: string | undefined;
       try { realpathKey = normalizePathKey(await fs.promises.realpath(skill.path)); } catch {}
       if (realpathKey !== undefined) {
@@ -752,7 +759,7 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
         bodyCacheStat = fileStat;
       }
     }
-    const read = await readValidatedUtf8File(skill.path);
+    const read = await readValidatedUtf8File(skill.path, MAX_SKILL_CONTENT_BYTES, fileStat);
     if ("errorCode" in read) return formatFileReadError(read.errorCode, "skill", skill.id);
     rawContent = read.content;
   }

@@ -2286,4 +2286,36 @@ describe("skill bridge perf caches and async companion walk", () => {
       }
     });
   });
+
+  test("readSkillBody performs one fs.promises.stat call on cache miss and after edit", async () => {
+    await withTempDir("agy-skill-single-stat-", async (root) => {
+      clearNativeSkillCaches();
+      const skillDir = path.join(root, ".opencode", "skills", "single-stat");
+      fs.mkdirSync(skillDir, { recursive: true });
+      const skillMd = path.join(skillDir, "SKILL.md");
+      fs.writeFileSync(skillMd, "# Single Stat V1\n", "utf8");
+      const host = new SkillBridgeHost(() => [{ id: "single-stat", description: "Single stat skill", path: skillMd }]);
+      const statSpy = spyOn(fs.promises, "stat");
+      const skillMdStats = () => statSpy.mock.calls.filter(([p]) => path.resolve(String(p)) === path.resolve(skillMd)).length;
+      try {
+        const server = await host.buildMcpServer("ses_single_stat", root);
+        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
+        const load = async () => {
+          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "single-stat" } });
+          expect(res.status).toBe(200);
+          return res.body.result.content[0].text as string;
+        };
+        expect(await load()).toContain("# Single Stat V1");
+        expect(skillMdStats()).toBe(1);
+
+        fs.writeFileSync(skillMd, "# Single Stat V2 edited\n", "utf8");
+        expect(await load()).toContain("# Single Stat V2 edited");
+        expect(skillMdStats()).toBe(2);
+      } finally {
+        statSpy.mockRestore();
+        clearNativeSkillCaches();
+        await host.dispose();
+      }
+    });
+  });
 });

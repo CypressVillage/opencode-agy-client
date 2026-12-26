@@ -19,7 +19,7 @@ import {
   type McpSessionCapability,
   type McpTextToolResult,
 } from "./mcp-http.js";
-import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubSecrets } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubDeepValue, scrubSecrets } from "./security.mjs";
 
 export const WORKTREE_TOOL_LIST = "worktree_list";
 export const WORKTREE_TOOL_CREATE = "worktree_create";
@@ -119,9 +119,28 @@ function describeWorktreeRemoveFailure(message: string): string {
 }
 
 const fail = (error: string): McpTextToolResult => mcpTextResult(scrubSecrets(error), true);
-const scrubVal = (v: unknown): unknown =>
-  typeof v === "string" ? scrubSecrets(v) : Array.isArray(v) ? v.map(scrubVal) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, e]) => [k, scrubVal(e)])) : v;
-const ok = (value: unknown): McpTextToolResult => mcpTextResult(JSON.stringify(scrubVal(value), null, 2));
+const ok = (value: unknown): McpTextToolResult => mcpTextResult(JSON.stringify(scrubDeepValue(value), null, 2));
+const createCanonicalizeCache = () => {
+  const cache = new Map<string, Promise<string>>();
+  return (value: string): Promise<string> => {
+    const key = normalizePathKey(value);
+    let pending = cache.get(key);
+    if (!pending) {
+      pending = canonicalizePathAsync(value);
+      cache.set(key, pending);
+    }
+    return pending;
+  };
+};
+async function findLexicalFirst<T extends RecordedWorktree>(
+  entries: readonly T[],
+  isLexical: (entry: T) => boolean,
+  isCanonical: (entry: T) => Promise<boolean>,
+): Promise<T | undefined> {
+  const findIn = async (list: readonly T[]): Promise<T | undefined> =>
+    (await Promise.all(list.map(async (e) => ((await isCanonical(e)) ? e : undefined)))).find((e) => e !== undefined);
+  return (await findIn(entries.filter(isLexical))) ?? findIn(entries.filter((e) => !isLexical(e)));
+}
 const expandDir = (raw: string, cwd: string) =>
   raw === "~" ? os.homedir() : raw.startsWith("~/") || raw.startsWith("~\\") ? path.join(os.homedir(), raw.slice(2)) : path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
 
@@ -260,6 +279,18 @@ export class WorktreeBridgeHost {
     return { resolved, canonical };
   }
 
+  private refreshWorktrees(projectID: string): Promise<void> {
+    let pending = this.refreshInFlight.get(projectID);
+    if (!pending) {
+      const p: Promise<void> = Promise.resolve(this.openCodeCtx.worktree!.refresh!.call(this.openCodeCtx.worktree, { projectID }))
+        .then(() => undefined)
+        .finally(() => { if (this.refreshInFlight.get(projectID) === p) this.refreshInFlight.delete(projectID); });
+      pending = p;
+      this.refreshInFlight.set(projectID, p);
+    }
+    return pending;
+  }
+
   private async callList(cap: WorktreeSessionCapability, args: Record<string, unknown>): Promise<McpTextToolResult> {
     const parsed = validateMcpArgumentKeys(args, ["refresh"]);
     if ("error" in parsed) return fail(parsed.error);
@@ -269,15 +300,7 @@ export class WorktreeBridgeHost {
     if (typeof list !== "function" || !projectID) return fail("worktree_list is unavailable in this OpenCode host.");
     if (refresh.value === true && typeof this.openCodeCtx.worktree?.refresh === "function") {
       try {
-        let pending = this.refreshInFlight.get(projectID);
-        if (!pending) {
-          const p: Promise<void> = Promise.resolve(this.openCodeCtx.worktree.refresh.call(this.openCodeCtx.worktree, { projectID }))
-            .then(() => undefined)
-            .finally(() => { if (this.refreshInFlight.get(projectID) === p) this.refreshInFlight.delete(projectID); });
-          pending = p;
-          this.refreshInFlight.set(projectID, p);
-        }
-        await pending;
+        await this.refreshWorktrees(projectID);
       } catch (error) {
         return fail(`Failed to refresh OpenCode worktrees: ${extractWorktreeError(error)?.message ?? (error instanceof Error ? error.message : String(error))}`);
       }
@@ -341,32 +364,20 @@ export class WorktreeBridgeHost {
       return fail("worktree_remove is unavailable in this OpenCode host.");
     }
 
-    const canonicalCache = new Map<string, Promise<string>>();
-    const canonicalizeCached = (value: string): Promise<string> => {
-      const key = normalizePathKey(value);
-      let pending = canonicalCache.get(key);
-      if (!pending) {
-        pending = canonicalizePathAsync(value);
-        canonicalCache.set(key, pending);
-      }
-      return pending;
-    };
+    const canonicalizeCached = createCanonicalizeCache();
     const target = await canonicalizeCached(expandDir(dirArg.value, cap.cwd));
     if (isSensitiveResource(target)) return fail(`Refused sensitive path "directory": "${scrubSecrets(target)}".`);
     const targetKey = normalizePathKey(target);
-    const findMatch = async (raw: unknown): Promise<RecordedWorktree | undefined> => {
-      const entries = normalizeRecordedWorktrees(raw);
-      const lexicalMatches = entries.filter((e) => normalizePathKey(e.directory) === targetKey);
-      const canonicalHit = async (list: readonly RecordedWorktree[]): Promise<RecordedWorktree | undefined> =>
-        (await Promise.all(list.map(async (e) => (normalizePathKey(await canonicalizeCached(e.directory)) === targetKey ? e : undefined)))).find((e) => e !== undefined);
-      const lexicalHit = await canonicalHit(lexicalMatches);
-      if (lexicalHit) return lexicalHit;
-      return canonicalHit(entries.filter((e) => normalizePathKey(e.directory) !== targetKey));
-    };
+    const findMatch = (raw: unknown): Promise<RecordedWorktree | undefined> =>
+      findLexicalFirst(
+        normalizeRecordedWorktrees(raw),
+        (e) => normalizePathKey(e.directory) === targetKey,
+        async (e) => normalizePathKey(await canonicalizeCached(e.directory)) === targetKey,
+      );
     let match = await findMatch(await wt.list.call(wt, { projectID }));
     if (!match && typeof wt.refresh === "function") {
       try {
-        await wt.refresh.call(wt, { projectID });
+        await this.refreshWorktrees(projectID);
         match = await findMatch(await wt.list.call(wt, { projectID }));
       } catch {}
     }
@@ -424,28 +435,26 @@ export class WorktreeBridgeHost {
     let stat: fs.Stats;
     try { stat = await fs.promises.stat(resolved); } catch { return fail(`Directory "${scrubSecrets(resolved)}" does not exist.`); }
     if (!stat.isDirectory()) return fail(`Path "${scrubSecrets(resolved)}" is not a directory.`);
-    const canonical = await canonicalizePathAsync(resolved);
+    const canonicalizeCached = createCanonicalizeCache();
+    const canonical = await canonicalizeCached(resolved);
     if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) return fail(`Refused sensitive destination "${scrubSecrets(resolved)}".`);
     const session = await this.openCodeCtx.session?.get?.({ sessionID: cap.sessionID }).catch(() => undefined);
     this.assertCapabilityActive(cap);
     if (session?.location?.workspaceID !== undefined) return fail("Cannot move a workspace-managed session to another directory.");
     const resolvedDir = canonical;
-    const canonicalCwd = await canonicalizePathAsync(cap.cwd);
+    const canonicalCwd = await canonicalizeCached(cap.cwd);
     if (!isPathInsideRoot(canonicalCwd, resolvedDir)) {
       let insideRecordedWorktree = false;
       const wt = this.openCodeCtx.worktree, projectID = this.projectID();
       if (typeof wt?.list === "function" && projectID) {
         const recorded = await wt.list.call(wt, { projectID }).catch(() => undefined);
         this.assertCapabilityActive(cap);
-        const entries = normalizeRecordedWorktrees(recorded);
         const resolvedKey = normalizePathKey(resolvedDir);
-        const canonicalInside = async (list: readonly RecordedWorktree[]): Promise<boolean> =>
-          (await Promise.all(list.map(async (entry) => isPathInsideRoot(await canonicalizePathAsync(entry.directory), resolvedDir)))).some(Boolean);
-        const lexicalInside = entries.filter((entry) => isPathInsideRoot(normalizePathKey(entry.directory), resolvedKey));
-        insideRecordedWorktree = await canonicalInside(lexicalInside);
-        if (!insideRecordedWorktree) {
-          insideRecordedWorktree = await canonicalInside(entries.filter((entry) => !isPathInsideRoot(normalizePathKey(entry.directory), resolvedKey)));
-        }
+        insideRecordedWorktree = Boolean(await findLexicalFirst(
+          normalizeRecordedWorktrees(recorded),
+          (e) => isPathInsideRoot(normalizePathKey(e.directory), resolvedKey),
+          async (e) => isPathInsideRoot(await canonicalizeCached(e.directory), resolvedDir),
+        ));
       }
       if (!insideRecordedWorktree && typeof this.openCodeCtx.permission?.assert === "function") {
         try {

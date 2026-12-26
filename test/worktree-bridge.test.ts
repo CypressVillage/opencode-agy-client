@@ -1985,7 +1985,7 @@ describe("worktree bridge parallel canonicalization", () => {
         } as OpenCodeWorktreeHostContext,
         () => "build",
       );
-      const realpathSpy = spyOn(fs.promises, "realpath");
+      const realpathSpy = spyOn(fs.realpath, "native");
       try {
         const server = await host.buildMcpServer("ses_canonical_once", cwd);
         const res = await callTool(server!, "worktree_remove", { directory: path.relative(cwd, recorded) });
@@ -2001,6 +2001,123 @@ describe("worktree bridge parallel canonicalization", () => {
       } finally {
         realpathSpy.mockRestore();
         await host.dispose();
+      }
+    });
+  });
+
+  test("worktree_remove coalesces concurrent refresh calls through refreshInFlight", async () => {
+    await withTempDir("agy-wt-remove-coalesce-", async (root) => {
+      const cwd = path.join(root, "cwd");
+      const first = path.join(root, "wt-a");
+      const second = path.join(root, "wt-b");
+      fs.mkdirSync(cwd, { recursive: true });
+      fs.mkdirSync(first, { recursive: true });
+      fs.mkdirSync(second, { recursive: true });
+      let refreshCalls = 0;
+      let refreshed = false;
+      let releaseRefresh!: () => void;
+      const refreshGate = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
+      const removed: string[] = [];
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_coalesce",
+          worktree: {
+            list: async () => (refreshed ? [{ directory: first }, { directory: second }] : []),
+            refresh: async () => {
+              refreshCalls += 1;
+              await refreshGate;
+              refreshed = true;
+            },
+            remove: async (input: { directory: string }) => {
+              removed.push(input.directory);
+            },
+          },
+          permission: { assert: async () => {} },
+        } as OpenCodeWorktreeHostContext,
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_coalesce", cwd);
+        const r1 = callTool(server!, "worktree_remove", { directory: first });
+        const r2 = callTool(server!, "worktree_remove", { directory: second });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(refreshCalls).toBe(1);
+        releaseRefresh();
+        const [res1, res2] = await Promise.all([r1, r2]);
+        expect(res1.isError).toBeUndefined();
+        expect(res2.isError).toBeUndefined();
+        expect(refreshCalls).toBe(1);
+        expect(removed.sort()).toEqual([first, second].sort());
+      } finally {
+        releaseRefresh();
+        await host.dispose();
+      }
+    });
+  });
+
+  test("worktree responses redact secrets in object keys and guard __proto__ via scrubDeepValue", async () => {
+    await withTempDir("agy-wt-scrub-keys-", async (root) => {
+      const secretToken = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_scrub_keys",
+          worktree: {
+            list: async () => [{ name: `wt-${secretToken}`, directory: path.join(root, `dir-${secretToken}`) }],
+            create: async () => ({ directory: path.join(root, `dir-${secretToken}`) }),
+          },
+        } as OpenCodeWorktreeHostContext,
+        () => "build",
+      );
+      try {
+        const server = await host.buildMcpServer("ses_scrub_keys", root);
+        const listRes = await callTool(server!, "worktree_list", {});
+        expect(listRes.isError).toBeUndefined();
+        expect(listRes.content[0].text).not.toContain(secretToken);
+        expect(listRes.content[0].text).toContain("[REDACTED]");
+
+        const createRes = await callTool(server!, "worktree_create", {});
+        expect(createRes.isError).toBeUndefined();
+        expect(createRes.content[0].text).not.toContain(secretToken);
+        expect(createRes.content[0].text).toContain("[REDACTED]");
+
+        const protoBefore = ({} as Record<string, unknown>).polluted;
+        const payload = JSON.parse(`{"${secretToken}":"ok","__proto__":{"polluted":"${secretToken}"}}`);
+        const scrubbedObj = JSON.stringify((await import("../src/security.mjs")).scrubDeepValue(payload));
+        expect(scrubbedObj).not.toContain(secretToken);
+        expect(scrubbedObj).toContain("[REDACTED]");
+        expect(({} as Record<string, unknown>).polluted).toBe(protoBefore);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("canonicalizePathAsync uses fs.realpath.native when present and falls back to fs.promises.realpath", async () => {
+    await withTempDir("agy-mcp-http-native-", async (root) => {
+      const target = path.join(root, "real-dir");
+      fs.mkdirSync(target, { recursive: true });
+      const missing = path.join(target, "missing", "file.txt");
+      const nativeSpy = spyOn(fs.realpath, "native");
+      try {
+        const resolved = await canonicalizePathAsync(missing);
+        expect(resolved).toBe(canonicalizePath(missing));
+        expect(nativeSpy.mock.calls.some(([p]) => normalizePathKey(String(p)) === normalizePathKey(target))).toBe(true);
+      } finally {
+        nativeSpy.mockRestore();
+      }
+
+      const originalNative = fs.realpath.native;
+      const promisesSpy = spyOn(fs.promises, "realpath");
+      try {
+        Object.defineProperty(fs.realpath, "native", { value: undefined, configurable: true, writable: true });
+        const fallback = await canonicalizePathAsync(missing);
+        expect(fallback).toBe(canonicalizePath(missing));
+        expect(promisesSpy.mock.calls.some(([p]) => normalizePathKey(String(p)) === normalizePathKey(target))).toBe(true);
+      } finally {
+        Object.defineProperty(fs.realpath, "native", { value: originalNative, configurable: true, writable: true });
+        promisesSpy.mockRestore();
       }
     });
   });

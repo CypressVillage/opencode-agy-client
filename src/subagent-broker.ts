@@ -722,22 +722,22 @@ function extractModelVariants(raw: unknown): string[] {
   return [];
 }
 
-function resolveResourcePathUncached(cwd: string, resource: string, homeDir = os.homedir()): string | undefined {
-  let value = resource.trim();
-  if (!value || /^(?:https?|data|media):/i.test(value)) return undefined;
-  if (/^file:\/\//i.test(value)) { try { value = decodeURIComponent(new URL(value).pathname); } catch { return undefined; } }
-  if (process.platform === "win32" && /^\/[A-Za-z]:\//.test(value)) value = value.slice(1);
-  if (value === "*" || value === ".") return cwd;
-  return canonicalizePath(value.startsWith("~") ? path.join(homeDir, value.slice(1).replace(/^[\\/]+/, "")) : path.isAbsolute(value) ? value : path.join(cwd, value));
+function setBoundedEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  while (map.size >= maxSize && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, value);
 }
 
-async function resolveResourcePathUncachedAsync(cwd: string, resource: string, homeDir = os.homedir()): Promise<string | undefined> {
+function normalizeResourceTarget(cwd: string, resource: string, homeDir: string): { readonly direct: string } | { readonly candidate: string } | undefined {
   let value = resource.trim();
   if (!value || /^(?:https?|data|media):/i.test(value)) return undefined;
   if (/^file:\/\//i.test(value)) { try { value = decodeURIComponent(new URL(value).pathname); } catch { return undefined; } }
   if (process.platform === "win32" && /^\/[A-Za-z]:\//.test(value)) value = value.slice(1);
-  if (value === "*" || value === ".") return cwd;
-  return canonicalizePathAsync(value.startsWith("~") ? path.join(homeDir, value.slice(1).replace(/^[\\/]+/, "")) : path.isAbsolute(value) ? value : path.join(cwd, value));
+  if (value === "*" || value === ".") return { direct: cwd };
+  return { candidate: value.startsWith("~") ? path.join(homeDir, value.slice(1).replace(/^[\\/]+/, "")) : path.isAbsolute(value) ? value : path.join(cwd, value) };
 }
 
 const MAX_RESOURCE_PATH_CACHE = 256;
@@ -752,36 +752,35 @@ export function resolveResourcePathCacheSize(): number {
   return resourcePathCache.size;
 }
 
-export function resolveResourcePath(cwd: string, resource: string, homeDir = os.homedir()): string | undefined {
-  const key = `${normalizePathKey(cwd)}\0${resource}\0${normalizePathKey(homeDir)}`;
-  const now = Date.now();
+const resourcePathCacheKey = (cwd: string, resource: string, homeDir: string): string =>
+  `${normalizePathKey(cwd)}\0${resource}\0${normalizePathKey(homeDir)}`;
+
+function getCachedResourcePath(key: string): { readonly hit: true; readonly value: string | undefined } | { readonly hit: false } {
   const cached = resourcePathCache.get(key);
-  if (cached && cached.expiresAt > now) return cached.value;
-  if (cached) resourcePathCache.delete(key);
-  const value = resolveResourcePathUncached(cwd, resource, homeDir);
-  while (resourcePathCache.size >= MAX_RESOURCE_PATH_CACHE) {
-    const oldest = resourcePathCache.keys().next().value;
-    if (oldest === undefined) break;
-    resourcePathCache.delete(oldest);
-  }
-  resourcePathCache.set(key, { expiresAt: now + RESOURCE_PATH_CACHE_TTL_MS, value });
+  if (!cached) return { hit: false };
+  if (cached.expiresAt > Date.now()) return { hit: true, value: cached.value };
+  resourcePathCache.delete(key);
+  return { hit: false };
+}
+
+export function resolveResourcePath(cwd: string, resource: string, homeDir = os.homedir()): string | undefined {
+  const key = resourcePathCacheKey(cwd, resource, homeDir);
+  const cached = getCachedResourcePath(key);
+  if (cached.hit) return cached.value;
+  const target = normalizeResourceTarget(cwd, resource, homeDir);
+  const value = !target ? undefined : "direct" in target ? target.direct : canonicalizePath(target.candidate);
+  setBoundedEntry(resourcePathCache, key, { expiresAt: Date.now() + RESOURCE_PATH_CACHE_TTL_MS, value }, MAX_RESOURCE_PATH_CACHE);
   return value;
 }
 
 export async function resolveResourcePathAsync(cwd: string, resource: string, homeDir = os.homedir()): Promise<string | undefined> {
-  const key = `${normalizePathKey(cwd)}\0${resource}\0${normalizePathKey(homeDir)}`;
-  const now = Date.now();
-  const cached = resourcePathCache.get(key);
-  if (cached && cached.expiresAt > now) return cached.value;
-  if (cached) resourcePathCache.delete(key);
-  const value = await resolveResourcePathUncachedAsync(cwd, resource, homeDir);
+  const key = resourcePathCacheKey(cwd, resource, homeDir);
+  const cached = getCachedResourcePath(key);
+  if (cached.hit) return cached.value;
+  const target = normalizeResourceTarget(cwd, resource, homeDir);
+  const value = !target ? undefined : "direct" in target ? target.direct : await canonicalizePathAsync(target.candidate);
   if (!resourcePathCache.has(key)) {
-    while (resourcePathCache.size >= MAX_RESOURCE_PATH_CACHE) {
-      const oldest = resourcePathCache.keys().next().value;
-      if (oldest === undefined) break;
-      resourcePathCache.delete(oldest);
-    }
-    resourcePathCache.set(key, { expiresAt: now + RESOURCE_PATH_CACHE_TTL_MS, value });
+    setBoundedEntry(resourcePathCache, key, { expiresAt: Date.now() + RESOURCE_PATH_CACHE_TTL_MS, value }, MAX_RESOURCE_PATH_CACHE);
   }
   return value;
 }
@@ -797,11 +796,7 @@ function getChildStepRoots(acpSessionId: string, homeDir: string): readonly [str
     canonicalizePath(path.join(homeDir, ".gemini", "antigravity-cli", "brain", acpSessionId, ".system_generated", "steps")),
     canonicalizePath(path.join(homeDir, ".gemini", "antigravity", "brain", acpSessionId, ".system_generated", "steps")),
   ];
-  if (childStepRootsCache.size >= MAX_STEP_ROOT_CACHE) {
-    const oldest = childStepRootsCache.keys().next().value;
-    if (oldest !== undefined) childStepRootsCache.delete(oldest);
-  }
-  childStepRootsCache.set(key, roots);
+  setBoundedEntry(childStepRootsCache, key, roots, MAX_STEP_ROOT_CACHE);
   return roots;
 }
 
@@ -837,18 +832,19 @@ function isResolvedChildStepOutputPath(resolved: string, acpSessionId: string, h
   return false;
 }
 
+const canCheckChildStepOutput = (cwd: string, resource: string, acpSessionId: string | undefined, homeDir: string): acpSessionId is string =>
+  Boolean(acpSessionId && ACP_BRAIN_ID_PATTERN.test(acpSessionId) && hasChildStepOutputPattern(cwd, resource, acpSessionId, homeDir));
+
 export function isChildStepOutputPath(cwd: string, resource: string, acpSessionId: string | undefined, homeDir = os.homedir()): boolean {
-  if (!acpSessionId || !ACP_BRAIN_ID_PATTERN.test(acpSessionId) || !hasChildStepOutputPattern(cwd, resource, acpSessionId, homeDir)) return false;
+  if (!canCheckChildStepOutput(cwd, resource, acpSessionId, homeDir)) return false;
   const resolved = resolveResourcePath(cwd, resource, homeDir);
-  if (!resolved) return false;
-  return isResolvedChildStepOutputPath(resolved, acpSessionId, homeDir);
+  return resolved ? isResolvedChildStepOutputPath(resolved, acpSessionId, homeDir) : false;
 }
 
 async function isChildStepOutputPathAsync(cwd: string, resource: string, acpSessionId: string | undefined, homeDir = os.homedir()): Promise<boolean> {
-  if (!acpSessionId || !ACP_BRAIN_ID_PATTERN.test(acpSessionId) || !hasChildStepOutputPattern(cwd, resource, acpSessionId, homeDir)) return false;
+  if (!canCheckChildStepOutput(cwd, resource, acpSessionId, homeDir)) return false;
   const resolved = await resolveResourcePathAsync(cwd, resource, homeDir);
-  if (!resolved) return false;
-  return isResolvedChildStepOutputPath(resolved, acpSessionId, homeDir);
+  return resolved ? isResolvedChildStepOutputPath(resolved, acpSessionId, homeDir) : false;
 }
 
 const MAX_PERMISSION_PATTERN_CACHE = 256;
@@ -858,11 +854,7 @@ function compilePermissionPattern(pat: string): RegExp {
   const cached = permissionPatternCache.get(pat);
   if (cached) return cached;
   const compiled = new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
-  if (permissionPatternCache.size >= MAX_PERMISSION_PATTERN_CACHE) {
-    const oldest = permissionPatternCache.keys().next().value;
-    if (oldest !== undefined) permissionPatternCache.delete(oldest);
-  }
-  permissionPatternCache.set(pat, compiled);
+  setBoundedEntry(permissionPatternCache, pat, compiled, MAX_PERMISSION_PATTERN_CACHE);
   return compiled;
 }
 
@@ -1247,6 +1239,19 @@ export class SubagentBroker {
     return out;
   }
 
+  private async canonicalizeDirectories(sessions: readonly any[]): Promise<Map<string, string>> {
+    const unique = new Map<string, string>();
+    for (const child of sessions) {
+      const dir = child?.location?.directory;
+      if (typeof dir === "string") unique.set(normalizePathKey(dir), dir);
+    }
+    const resolved = new Map<string, string>();
+    await Promise.all([...unique.entries()].map(async ([key, dir]) => {
+      resolved.set(key, await canonicalizePathAsync(dir));
+    }));
+    return resolved;
+  }
+
   private async reconcileActiveRunsWithListed(parentSessionID: string): Promise<{ readonly listed: any[]; readonly listAttempted: boolean }> {
     if (this.disposed || !parentSessionID) return { listed: [], listAttempted: false };
     const sessionApi = this.ctx.session as any;
@@ -1258,14 +1263,17 @@ export class SubagentBroker {
       await this.hydrationPromise?.catch(() => {});
       const listed = await this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined);
       const sessions = Array.isArray(listed) ? listed : Array.isArray((listed as any)?.data) ? (listed as any).data : [];
-      let parentInfoPromise: Promise<unknown> | undefined;
-      for (const child of sessions) {
-        if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived) continue;
-        if (!isChildSessionBusy(child)) continue;
-        if (this.childRuns.has(child.id)) continue;
+      const candidates = sessions.flatMap((child: any) => {
+        if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived) return [];
+        if (!isChildSessionBusy(child) || this.childRuns.has(child.id)) return [];
         const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
-        if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) continue;
-        if (typeof (child as any).location?.directory === "string" && !isPathInsideRoot(this.workspaceRoot, await canonicalizePathAsync((child as any).location.directory))) continue;
+        if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) return [];
+        return [{ child, subMeta }];
+      });
+      const canonicalDirs = await this.canonicalizeDirectories(candidates.map((c: { child: any }) => c.child));
+      let parentInfoPromise: Promise<unknown> | undefined;
+      for (const { child, subMeta } of candidates) {
+        if (typeof child.location?.directory === "string" && !isPathInsideRoot(this.workspaceRoot, canonicalDirs.get(normalizePathKey(child.location.directory))!)) continue;
         const agent = nonEmpty(subMeta?.agent) || nonEmpty(child.agent);
         const model = (typeof subMeta?.model === "string" ? parseSubagentModel(subMeta.model) : undefined) ?? parseModelObject(child.model);
         const description = nonEmpty(subMeta?.description) || nonEmpty(child.title) || "Resumed subagent task";
@@ -1369,11 +1377,15 @@ export class SubagentBroker {
     const sinceMs = typeof options?.sinceMs === "number" && Number.isFinite(options.sinceMs) ? options.sinceMs : undefined;
     const cutoffMs = lastAssistantTs !== undefined && sinceMs !== undefined ? Math.min(lastAssistantTs, sinceMs) : (lastAssistantTs ?? sinceMs);
     const now = Date.now();
-    for (const child of sessions) {
-      if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived || seen.has(child.id)) continue;
+    const candidates = sessions.flatMap((child: any) => {
+      if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived || seen.has(child.id)) return [];
       const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
-      if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) continue;
-      if (typeof child.location?.directory === "string" && !isPathInsideRoot(this.workspaceRoot, await canonicalizePathAsync(child.location.directory))) continue;
+      if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) return [];
+      return [{ child, subMeta }];
+    });
+    const canonicalDirs = await this.canonicalizeDirectories(candidates.map((c: { child: any }) => c.child));
+    for (const { child, subMeta } of candidates) {
+      if (typeof child.location?.directory === "string" && !isPathInsideRoot(this.workspaceRoot, canonicalDirs.get(normalizePathKey(child.location.directory))!)) continue;
       if (isChildSessionBusy(child)) {
         const busyAgent = nonEmpty(subMeta.agent) || nonEmpty(child.agent) || "subagent";
         const busyDescription = nonEmpty(subMeta.description) || nonEmpty(child.title) || "Background task";
@@ -1458,6 +1470,7 @@ export class SubagentBroker {
   private discoverAgentCatalog(cwd: string) {
     const key = normalizePathKey(path.resolve(cwd)), cached = this.agentCatalogCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.data);
+    if (cached) this.agentCatalogCache.delete(key);
     const inflight = this.agentCatalogInFlight.get(key);
     if (inflight) return inflight;
     const promise = (async () => {
@@ -1482,7 +1495,7 @@ export class SubagentBroker {
           subagents.set(id, { id, ...(model ? { model } : {}), readOnly: id === "explore" || evaluateExplicitPermission(permissions, "edit", "*") === "deny", description: sanitizeText(String(entry?.description ?? "").replace(/\s+/g, " "), [], 160) });
         }
         const data = { subagents, primaryAgents, chatModels };
-        this.agentCatalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data });
+        setBoundedEntry(this.agentCatalogCache, key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data }, MAX_TRACKED_RECORDS);
         return data;
       } catch {
         return { subagents: new Map<string, SubagentTarget>(), primaryAgents: new Map<string, PrimaryAgentPolicy>(), chatModels: undefined };
@@ -2401,6 +2414,7 @@ export class SubagentBroker {
   }
 
   private async isChildStepOutputPathForRun(run: SubagentRun, candidate: string): Promise<boolean> {
+    if (!candidate.toLowerCase().includes(".system_generated")) return false;
     for (const id of this.childStepOutputIds(run)) if (await isChildStepOutputPathAsync(run.parentCwd, candidate, id, this.homeDir)) return true;
     return false;
   }
@@ -2438,15 +2452,15 @@ export class SubagentBroker {
         : Array.isArray(event.metadata?.include)
           ? event.metadata.include.filter((v: unknown): v is string => typeof v === "string" && Boolean(v.trim()))
           : [];
-      const checked = [...resources, ...(typeof event.metadata?.path === "string" ? [event.metadata.path] : [])];
+      const checked = [...new Set([...resources, ...(typeof event.metadata?.path === "string" ? [event.metadata.path] : [])].filter((r): r is string => typeof r === "string"))];
       const isAllowedStepOutput = this.childStepOutputMatcher(run);
       if (action === "shell" || action === "bash") {
-        if (checked.some((r) => typeof r === "string" && isAgyCommand(r))) {
+        if (checked.some((r) => isAgyCommand(r))) {
           event.effect = "deny";
           event.message = "OpenCode subagent sessions cannot invoke agy.";
           return;
         }
-        if (checked.some((r) => typeof r === "string" && hasSensitiveShellToken(r, isAllowedStepOutput))) {
+        if (checked.some((r) => hasSensitiveShellToken(r, isAllowedStepOutput))) {
           event.effect = "deny";
           event.message = "OpenCode subagent sessions cannot access credential or secret paths.";
           return;
@@ -2454,9 +2468,11 @@ export class SubagentBroker {
         return;
       }
       const isReadOnlyAction = READ_SEARCH_ACTIONS.has(action);
-      const pathTargets = action === "grep" || action === "websearch" || resourceIsTitle
-        ? (metaPath ? [metaPath] : [])
-        : [...resources, ...(metaPath ? [metaPath] : [])];
+      const pathTargets = [...new Set(
+        action === "grep" || action === "websearch" || resourceIsTitle
+          ? (metaPath ? [metaPath] : [])
+          : [...resources, ...(metaPath ? [metaPath] : [])],
+      )];
       if (action === "grep" && metaIncludes.some((inc) => isSensitiveResource(inc) || isSensitiveGlobToken(inc))) {
         event.effect = "deny";
         event.message = "OpenCode subagent sessions cannot access credential or secret paths.";

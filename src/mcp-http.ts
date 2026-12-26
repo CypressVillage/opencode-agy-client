@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { promisify } from "node:util";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 
 export const MCP_SERVER_VERSION = "0.12.3";
@@ -69,51 +70,55 @@ export function normalizePathKey(value: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+const isEnoent = (err: unknown): boolean =>
+  Boolean(err && typeof err === "object" && (err as NodeJS.ErrnoException).code === "ENOENT");
+
+function stepParent(cur: string, missing: string[]): string | undefined {
+  const parent = path.dirname(cur);
+  if (parent === cur) return undefined;
+  missing.unshift(path.basename(cur));
+  return parent;
+}
+
+let cachedRealpathNative: typeof fs.realpath.native | undefined;
+let cachedRealpathNativeAsync: ((value: string) => Promise<string>) | undefined;
+function realpathAsync(value: string): Promise<string> {
+  const native = fs.realpath.native;
+  if (typeof native !== "function") return fs.promises.realpath(value);
+  if (native !== cachedRealpathNative || !cachedRealpathNativeAsync) {
+    cachedRealpathNative = native;
+    cachedRealpathNativeAsync = promisify(native) as (p: string) => Promise<string>;
+  }
+  return cachedRealpathNativeAsync(value);
+}
+
 /** Resolves symlinks while preserving missing trailing path segments under the nearest existing ancestor. */
 export function canonicalizePath(value: string): string {
   const resolved = path.resolve(value);
-  const isEnoent = (err: unknown) => Boolean(err && typeof err === "object" && (err as NodeJS.ErrnoException).code === "ENOENT");
-  try {
-    return fs.realpathSync.native(resolved);
-  } catch (err) {
-    if (!isEnoent(err)) return resolved;
-  }
   const missing: string[] = [];
-  let cur = resolved;
-  for (;;) {
-    const parent = path.dirname(cur);
-    if (parent === cur) return resolved;
-    missing.unshift(path.basename(cur));
-    cur = parent;
+  for (let cur: string | undefined = resolved; cur !== undefined; cur = stepParent(cur, missing)) {
     try {
-      return path.join(fs.realpathSync.native(cur), ...missing);
+      const real = fs.realpathSync.native(cur);
+      return missing.length === 0 ? real : path.join(real, ...missing);
     } catch (err) {
       if (!isEnoent(err)) return resolved;
     }
   }
+  return resolved;
 }
 
 export async function canonicalizePathAsync(value: string): Promise<string> {
   const resolved = path.resolve(value);
-  const isEnoent = (err: unknown) => Boolean(err && typeof err === "object" && (err as NodeJS.ErrnoException).code === "ENOENT");
-  try {
-    return await fs.promises.realpath(resolved);
-  } catch (err) {
-    if (!isEnoent(err)) return resolved;
-  }
   const missing: string[] = [];
-  let cur = resolved;
-  for (;;) {
-    const parent = path.dirname(cur);
-    if (parent === cur) return resolved;
-    missing.unshift(path.basename(cur));
-    cur = parent;
+  for (let cur: string | undefined = resolved; cur !== undefined; cur = stepParent(cur, missing)) {
     try {
-      return path.join(await fs.promises.realpath(cur), ...missing);
+      const real = await realpathAsync(cur);
+      return missing.length === 0 ? real : path.join(real, ...missing);
     } catch (err) {
       if (!isEnoent(err)) return resolved;
     }
   }
+  return resolved;
 }
 
 export function readToolArguments(raw: unknown): Record<string, unknown> | undefined {

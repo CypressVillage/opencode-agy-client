@@ -5785,4 +5785,110 @@ describe("SubagentBroker parent drain notifications", () => {
       expect(harness.activeHooks).toBe(0);
     }
   });
+
+  test("agentCatalogCache evicts oldest entry when exceeding MAX_TRACKED_RECORDS", async () => {
+    await withTempDir("agy-catalog-cap-", async (root) => {
+      const harness = createHarness(root);
+      const agentApi = (harness.broker as any).ctx.agent;
+      let listCalls = 0;
+      const origList = agentApi.list;
+      agentApi.list = async (args: any) => {
+        listCalls += 1;
+        return origList(args);
+      };
+      try {
+        const cwds = Array.from({ length: 101 }, (_, i) => path.join(root, `ws-${i}`));
+        for (const dir of cwds) await (harness.broker as any).discoverAgentCatalog(dir);
+        expect((harness.broker as any).agentCatalogCache.size).toBe(100);
+        const beforeEvictedFetch = listCalls;
+        await (harness.broker as any).discoverAgentCatalog(cwds[0]);
+        expect(listCalls).toBe(beforeEvictedFetch + 1);
+      } finally {
+        agentApi.list = origList;
+        await harness.broker.dispose();
+      }
+    });
+  });
+
+  test("evaluatePermission deduplicates shell resources and skips step-output async checks without .system_generated", async () => {
+    await withTempDir("agy-eval-dedup-", async (root) => {
+      const fakeHome = path.join(root, "home");
+      const acpId = "acp-dedup-12345678";
+      const stepFile = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", acpId, ".system_generated", "steps", "1", "output.txt");
+      fs.mkdirSync(path.dirname(stepFile), { recursive: true });
+      fs.writeFileSync(stepFile, "ok\n", "utf8");
+      let idLookupCount = 0;
+      const harness = createHarness({
+        root,
+        homeDir: fakeHome,
+        getChildAcpSessionID: () => {
+          idLookupCount += 1;
+          return acpId;
+        },
+      });
+      const fakeRun = {
+        runID: "run_dedup",
+        parentSessionID: "parent_dedup",
+        parentAgent: "build",
+        parentCwd: root,
+        description: "dedup test",
+        agent: "explore",
+        model: { providerID: "agy-client", id: "gemini-helium" },
+        readOnly: true,
+        autoAllowedByParentAgent: true,
+        controller: new AbortController(),
+        backgroundJobs: new Map(),
+        activeJobs: new Map(),
+        persistentShellIds: new Set(),
+        awaitingBackground: false,
+        detached: false,
+        succeeded: false,
+        childSettled: false,
+        childSessionID: "child_dedup",
+      };
+      (harness.broker as any).childRuns.set("child_dedup", fakeRun);
+      try {
+        const fastPathResult = await (harness.broker as any).isChildStepOutputPathForRun(fakeRun, path.join(root, ".env"));
+        expect(fastPathResult).toBe(false);
+        expect(idLookupCount).toBe(0);
+
+        let matcherCalls = 0;
+        const origMatcher = (harness.broker as any).childStepOutputMatcher.bind(harness.broker);
+        const matcherSpy = spyOn(harness.broker as any, "childStepOutputMatcher").mockImplementation((run: any) => {
+          const inner = origMatcher(run);
+          return inner
+            ? (candidate: string) => {
+                matcherCalls += 1;
+                return inner(candidate);
+              }
+            : undefined;
+        });
+        try {
+          const cmd = `cat "${stepFile}"`;
+          const runEval = async (resources: string[], metaPath?: string) => {
+            matcherCalls = 0;
+            const event = {
+              sessionID: "child_dedup",
+              action: "shell",
+              resources,
+              metadata: metaPath === undefined ? {} : { path: metaPath },
+              effect: undefined as string | undefined,
+              message: undefined as string | undefined,
+            };
+            await (harness.broker as any).evaluatePermission(event);
+            expect(event.effect).toBeUndefined();
+            return matcherCalls;
+          };
+          const singleCalls = await runEval([cmd]);
+          const dupCalls = await runEval([cmd, cmd], cmd);
+          expect(singleCalls).toBeGreaterThan(0);
+          expect(dupCalls).toBe(singleCalls);
+        } finally {
+          matcherSpy.mockRestore();
+        }
+      } finally {
+        await harness.broker.dispose();
+      }
+    });
+  });
 });
