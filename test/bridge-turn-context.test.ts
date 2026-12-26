@@ -109,17 +109,17 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
     let cancelCallback: (() => void) | undefined;
     const currentModelId = "gemini-4-neon";
     return makeFakeAcpProc({
-newSession: async () => {
+      newSession: async () => {
         await options.beforeNewSession?.();
         newSessionCalls.push(nextSessionNum + 1);
         return { sessionId: `acp-${++nextSessionNum}`, models: { currentModelId } };
       },
-resumeSession: async (sessionId: string) => {
+      resumeSession: async (sessionId: string) => {
         resumeSessionCalls.push(sessionId);
         return { sessionId, models: { currentModelId } };
       },
-forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId } }),
-prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
+      forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId } }),
+      prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
         promptCalls.push({ sessionId, blocks });
         if (promptControl.nextError) {
           const err = promptControl.nextError;
@@ -144,15 +144,15 @@ prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
         });
         return { stopReason: "end_turn", ...(options.promptUsage ? { usage: options.promptUsage } : {}) };
       },
-notifyCancel: () => {
+      notifyCancel: () => {
         order.push("notifyCancel");
         cancelCallback?.();
       },
-rebindHandlers: (next: any) => Object.assign(handlers, next),
-dispose: async () => {
+      rebindHandlers: (next: any) => Object.assign(handlers, next),
+      dispose: async () => {
         cancelCallback = undefined;
       }
-});
+    });
   };
 
   const bridge = new AgySessionBridge(
@@ -625,44 +625,44 @@ describe("native /btw generate support", () => {
         onExit: procOptions?.onExit,
       };
       const proc: any = makeFakeAcpProc({
-options: procOptions,
-handlers,
-disposed: false,
-initializeCalls: 0,
-authenticateCalls: 0,
-notifyCancelCalls: [] as string[],
-closeSessionCalls: [] as string[],
-initialize: async () => { proc.initializeCalls += 1; return { agentInfo: { version: "1.6.0" } }; },
-authenticateIfConfigured: async () => { proc.authenticateCalls += 1; return false; },
-newSession: async (...args: any[]) => {
+        options: procOptions,
+        handlers,
+        disposed: false,
+        initializeCalls: 0,
+        authenticateCalls: 0,
+        notifyCancelCalls: [] as string[],
+        closeSessionCalls: [] as string[],
+        initialize: async () => { proc.initializeCalls += 1; return { agentInfo: { version: "1.6.0" } }; },
+        authenticateIfConfigured: async () => { proc.authenticateCalls += 1; return false; },
+        newSession: async (...args: any[]) => {
           newSessionCalls.push(args);
           return { sessionId: `acp-new-${++seq}`, models: { currentModelId: "gemini-default" } };
         },
-resumeSession: async (sessionId: string) => ({ sessionId, models: { currentModelId: "gemini-default" } }),
-forkSession: async (...args: any[]) => {
+        resumeSession: async (sessionId: string) => ({ sessionId, models: { currentModelId: "gemini-default" } }),
+        forkSession: async (...args: any[]) => {
           forkCalls.push(args);
           if (options.forkError) throw options.forkError;
           return { sessionId: `acp-fork-${++seq}`, models: { currentModelId: "gemini-default" } };
         },
-setConfigOption: async (sessionId: string, configId: string, value: string) => {
+        setConfigOption: async (sessionId: string, configId: string, value: string) => {
           setConfigCalls.push({ sessionId, configId, value });
           return { configOptions: [] };
         },
-setModel: async (sessionId: string, modelId: string) => {
+        setModel: async (sessionId: string, modelId: string) => {
           setModelCalls.push({ sessionId, modelId });
           return {};
         },
-prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
+        prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
           promptCalls.push({ sessionId, blocks });
           if (options.promptImpl) return await options.promptImpl(proc, sessionId, blocks);
           handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "side answer" } });
           return { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20 } };
         },
-notifyCancel: (sessionId: string) => { proc.notifyCancelCalls.push(sessionId); },
-closeSession: async (sessionId: string) => { proc.closeSessionCalls.push(sessionId); },
-rebindHandlers: (next: any) => Object.assign(handlers, next),
-dispose: async () => { proc.disposed = true; proc.isClosed = true; }
-});
+        notifyCancel: (sessionId: string) => { proc.notifyCancelCalls.push(sessionId); },
+        closeSession: async (sessionId: string) => { proc.closeSessionCalls.push(sessionId); },
+        rebindHandlers: (next: any) => Object.assign(handlers, next),
+        dispose: async () => { proc.disposed = true; proc.isClosed = true; }
+      });
       procs.push(proc);
       return proc;
     };
@@ -1500,41 +1500,41 @@ function createLifecycleHarness(directory: string) {
     };
     let exitEmitted = false;
     const proc: LifecycleProc & Record<string, any> = makeFakeAcpProc({
-id,
-sessionID,
-disposed: false,
-agentVersion: undefined,
-initialize: async () => {
+      id,
+      sessionID,
+      disposed: false,
+      agentVersion: undefined,
+      initialize: async () => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { agentInfo: { version: "1.6.0" } };
       },
-newSession: async () => {
+      newSession: async () => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
-resumeSession: async (_sessionId: string) => {
+      resumeSession: async (_sessionId: string) => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
-forkSession: async (_sessionId: string) => {
+      forkSession: async (_sessionId: string) => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { sessionId: `acp-fork-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
-setConfigOption: async () => {
+      setConfigOption: async () => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { configOptions: [] };
       },
-setModel: async () => {
+      setModel: async () => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return {};
       },
-prompt: async (_sessionId: string, blocks?: ReadonlyArray<any>) => {
+      prompt: async (_sessionId: string, blocks?: ReadonlyArray<any>) => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         const hook = promptHooks.get(sessionID);
@@ -1555,12 +1555,12 @@ prompt: async (_sessionId: string, blocks?: ReadonlyArray<any>) => {
         });
         return { stopReason: "end_turn" };
       },
-closeSession: async () => ({}),
-setMcpServers: (servers: readonly unknown[]) => {
+      closeSession: async () => ({}),
+      setMcpServers: (servers: readonly unknown[]) => {
         proc.mcpServers = servers;
       },
-rebindHandlers: (next: any) => Object.assign(handlers, next),
-dispose: async () => {
+      rebindHandlers: (next: any) => Object.assign(handlers, next),
+      dispose: async () => {
         proc.disposed = true;
         proc.isClosed = true;
         liveProcs.delete(id);
@@ -1569,7 +1569,7 @@ dispose: async () => {
           handlers.onExit?.(0, null, "");
         }
       }
-});
+    });
     liveProcs.set(id, proc);
     return proc;
   };
@@ -1696,11 +1696,11 @@ function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}
     mcpServerSnapshots.push(procOptions?.mcpServers ?? []);
     const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
     const proc: any = makeFakeAcpProc({
-agentVersion: "1.5.31",
-supportsAudio: () => true,
-supportsSystemPromptAppend: () => options.supportsSystemPromptAppend === true,
-initialize: async () => ({ agentInfo: { version: "1.5.31" } }),
-newSession: async (...args: any[]) => {
+      agentVersion: "1.5.31",
+      supportsAudio: () => true,
+      supportsSystemPromptAppend: () => options.supportsSystemPromptAppend === true,
+      initialize: async () => ({ agentInfo: { version: "1.5.31" } }),
+      newSession: async (...args: any[]) => {
         newSessionCalls.push(args);
         return {
           sessionId: `acp-${++nextSessionNum}`,
@@ -1709,31 +1709,31 @@ newSession: async (...args: any[]) => {
           ...(options.newSessionExtra ?? {}),
         };
       },
-resumeSession: async (...args: any[]) => {
+      resumeSession: async (...args: any[]) => {
         resumeSessionCalls.push(args);
         return { sessionId: args[0], models: { currentModelId: "gemini-4-neon" } };
       },
-forkSession: async (...args: any[]) => {
+      forkSession: async (...args: any[]) => {
         forkSessionCalls.push(args);
         return { sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId: "gemini-4-neon" } };
       },
-setConfigOption: async (sessionId: string, configId: string, value: string) => {
+      setConfigOption: async (sessionId: string, configId: string, value: string) => {
         setConfigOptionCalls.push({ sessionId, configId, value });
         return { configOptions: [] };
       },
-prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
+      prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
         promptCalls.push({ sessionId, blocks });
         handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Completed" } });
         return { stopReason: "end_turn" };
       },
-rebindHandlers: (next: any) => Object.assign(handlers, next),
-setMcpServers: (servers: ReadonlyArray<any>) => { mcpServerSnapshots[snapshotIndex] = servers; },
-dispose: async () => {
+      rebindHandlers: (next: any) => Object.assign(handlers, next),
+      setMcpServers: (servers: ReadonlyArray<any>) => { mcpServerSnapshots[snapshotIndex] = servers; },
+      dispose: async () => {
         if (proc.isClosed) return;
         proc.isClosed = true;
         handlers.onExit?.(0, null, "");
       }
-});
+    });
     return proc;
   };
 
@@ -5341,14 +5341,14 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
       const createProc = () => {
         let onUpdate: ((sid: string, u: any) => void) | undefined;
         return makeFakeAcpProc({
-newSession: async () => ({ sessionId: `acp-${currentSessionId}`, models: { currentModelId: "gemini-4-neon" } }),
-resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
-prompt: async (sid: string) => {
+          newSession: async () => ({ sessionId: `acp-${currentSessionId}`, models: { currentModelId: "gemini-4-neon" } }),
+          resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+          prompt: async (sid: string) => {
             onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
             return { stopReason: "end_turn" };
           },
-rebindHandlers: () => {}
-});
+          rebindHandlers: () => {}
+        });
       };
 
       const sessionsById = new Map<string, any>([
@@ -5588,14 +5588,14 @@ rebindHandlers: () => {}
               let currentServers: ReadonlyArray<any> = opts?.mcpServers ?? [];
               const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
               const proc: any = makeFakeAcpProc({
-agentVersion: "1.5.31",
-supportsAudio: () => true,
-setMcpServers: (servers: ReadonlyArray<any>) => {
+                agentVersion: "1.5.31",
+                supportsAudio: () => true,
+                setMcpServers: (servers: ReadonlyArray<any>) => {
                   currentServers = servers;
                   setMcpCalls.push(servers);
                   events.push("setMcpServers");
                 },
-initialize: async () => {
+                initialize: async () => {
                   events.push("init:start");
                   initInFlight = true;
                   initStarted();
@@ -5604,25 +5604,25 @@ initialize: async () => {
                   events.push("init:end");
                   return { agentInfo: { version: "1.5.31" } };
                 },
-newSession: async () => {
+                newSession: async () => {
                   newSessionMcpSnapshot = currentServers;
                   events.push("newSession");
                   return { sessionId: "acp-overlap-1", models: { currentModelId: "gemini-4-neon" } };
                 },
-resumeSession: async () => ({ sessionId: "acp-overlap-1" }),
-forkSession: async () => ({ sessionId: "acp-overlap-1" }),
-prompt: async (sid: string) => {
+                resumeSession: async () => ({ sessionId: "acp-overlap-1" }),
+                forkSession: async () => ({ sessionId: "acp-overlap-1" }),
+                prompt: async (sid: string) => {
                   handlers.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                   return { stopReason: "end_turn" };
                 },
-rebindHandlers: (next: any) => Object.assign(handlers, next),
-dispose: async () => {
+                rebindHandlers: (next: any) => Object.assign(handlers, next),
+                dispose: async () => {
                   if (proc.isClosed) return;
                   proc.isClosed = true;
                   disposedCount += 1;
                   handlers.onExit?.(0, null, "");
                 }
-});
+              });
               return proc;
             }) as any,
           },
@@ -5864,15 +5864,15 @@ dispose: async () => {
             worktrees: false,
             disableHandover: true,
             createProc: (opts: any) => (makeFakeAcpProc({
-supportsSystemPromptAppend: () => true,
-resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
-newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
-prompt: async (sid: string) => {
+              supportsSystemPromptAppend: () => true,
+              resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+              newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
+              prompt: async (sid: string) => {
                 opts.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                 return { stopReason: "end_turn" };
               },
-rebindHandlers: () => {}
-})) as any,
+              rebindHandlers: () => {}
+            })) as any,
           },
         );
         const origCompute = (bridge as any).computeSessionInstructions.bind(bridge);
@@ -7318,15 +7318,15 @@ describe("history checkpoint interrupted state", () => {
       const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
       let cancelCallback: (() => void) | undefined;
       const proc: any = makeFakeAcpProc({
-id,
-newSession: async () => {
+        id,
+        newSession: async () => {
           const sid = `acp-${++nextSessionNum}`;
           newSessionIds.push(sid);
           return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
         },
-resumeSession: async (sid: string) => ({ sessionId: sid, models: { currentModelId: "gemini-4-neon" } }),
-forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId: "gemini-4-neon" } }),
-prompt: async (sessionId: string, blocks: readonly any[]) => {
+        resumeSession: async (sid: string) => ({ sessionId: sid, models: { currentModelId: "gemini-4-neon" } }),
+        forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId: "gemini-4-neon" } }),
+        prompt: async (sessionId: string, blocks: readonly any[]) => {
           const callIndex = ++promptCallCount;
           promptCalls.push({ sessionId, blocks });
           cancelCallback = undefined;
@@ -7340,16 +7340,16 @@ prompt: async (sessionId: string, blocks: readonly any[]) => {
             },
           });
         },
-notifyCancel: () => {
+        notifyCancel: () => {
           cancelCallback?.();
         },
-rebindHandlers: (next: any) => Object.assign(handlers, next),
-dispose: async () => {
+        rebindHandlers: (next: any) => Object.assign(handlers, next),
+        dispose: async () => {
           if (proc.isClosed) return;
           proc.isClosed = true;
           handlers.onExit?.(0, null, "");
         }
-});
+      });
       return proc;
     };
 
@@ -8487,21 +8487,21 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       const createProc = (procOptions: any): any => {
         const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
         const proc: any = makeFakeAcpProc({
-agentVersion: "1.5.31",
-supportsSystemPromptAppend: () => true,
-initialize: async () => ({ agentInfo: { version: "1.5.31" } }),
-withAuthRetry: async (fn: () => Promise<any>) => await fn(),
-newSession: async (...args: any[]) => { newSessionCalls.push(args); return { sessionId: `acp-${++seq}`, models: { currentModelId: "gemini-4-neon" } }; },
-resumeSession: async (...args: any[]) => { resumeSessionCalls.push(args); return { sessionId: args[0], models: { currentModelId: "gemini-4-neon" } }; },
-forkSession: async () => ({ sessionId: `acp-fork-${++seq}`, models: { currentModelId: "gemini-4-neon" } }),
-prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
+          agentVersion: "1.5.31",
+          supportsSystemPromptAppend: () => true,
+          initialize: async () => ({ agentInfo: { version: "1.5.31" } }),
+          withAuthRetry: async (fn: () => Promise<any>) => await fn(),
+          newSession: async (...args: any[]) => { newSessionCalls.push(args); return { sessionId: `acp-${++seq}`, models: { currentModelId: "gemini-4-neon" } }; },
+          resumeSession: async (...args: any[]) => { resumeSessionCalls.push(args); return { sessionId: args[0], models: { currentModelId: "gemini-4-neon" } }; },
+          forkSession: async () => ({ sessionId: `acp-fork-${++seq}`, models: { currentModelId: "gemini-4-neon" } }),
+          prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
             promptCalls.push({ sessionId, blocks });
             handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Completed" } });
             return { stopReason: "end_turn" };
           },
-rebindHandlers: (next: any) => Object.assign(handlers, next),
-dispose: async () => { if (proc.isClosed) return; proc.isClosed = true; handlers.onExit?.(0, null, ""); }
-});
+          rebindHandlers: (next: any) => Object.assign(handlers, next),
+          dispose: async () => { if (proc.isClosed) return; proc.isClosed = true; handlers.onExit?.(0, null, ""); }
+        });
         return proc;
       };
       const makeBridge = () => new AgySessionBridge(
@@ -9057,12 +9057,12 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
             skills: false,
             worktrees: false,
             createProc: () => (makeFakeAcpProc({
-supportsResumeSession: () => false,
-supportsForkSession: () => false,
-newSession: async () => ({ sessionId: `acp-new-${nextId++}`, models: { currentModelId: "gemini-4-neon" } }),
-prompt: async () => ({ stopReason: "end_turn" }),
-rebindHandlers: () => {}
-})),
+              supportsResumeSession: () => false,
+              supportsForkSession: () => false,
+              newSession: async () => ({ sessionId: `acp-new-${nextId++}`, models: { currentModelId: "gemini-4-neon" } }),
+              prompt: async () => ({ stopReason: "end_turn" }),
+              rebindHandlers: () => {}
+            })),
           } as any,
         );
 
@@ -9184,25 +9184,25 @@ rebindHandlers: () => {}
             const idx = ++procIndex;
             const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
             return makeFakeAcpProc({
-newSession: async () => ({ sessionId: `acp-${idx}`, models: { currentModelId: "gemini-4-neon" } }),
-resumeSession: async (sessionId: string) => {
+              newSession: async () => ({ sessionId: `acp-${idx}`, models: { currentModelId: "gemini-4-neon" } }),
+              resumeSession: async (sessionId: string) => {
                 order.push(`resume-start-${idx}`);
                 return { sessionId, models: { currentModelId: "gemini-4-neon" } };
               },
-forkSession: async () => ({ sessionId: `acp-fork-${idx}`, models: { currentModelId: "gemini-4-neon" } }),
-prompt: async (sessionId: string) => {
+              forkSession: async () => ({ sessionId: `acp-fork-${idx}`, models: { currentModelId: "gemini-4-neon" } }),
+              prompt: async (sessionId: string) => {
                 handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                 return { stopReason: "end_turn" };
               },
-rebindHandlers: (next: any) => Object.assign(handlers, next),
-dispose: async () => {
+              rebindHandlers: (next: any) => Object.assign(handlers, next),
+              dispose: async () => {
                 if (idx === 1) {
                   order.push("old-dispose-start");
                   await disposeGate;
                   order.push("old-dispose-done");
                 }
               }
-});
+            });
           },
         } as any,
       );
@@ -9265,18 +9265,18 @@ dispose: async () => {
           createProc: (opts: any): any => {
             const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
             return makeFakeAcpProc({
-newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
-resumeSession: async (sessionId: string) => {
+              newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
+              resumeSession: async (sessionId: string) => {
                 order.push("new-resume-start");
                 return { sessionId, models: { currentModelId: "gemini-4-neon" } };
               },
-forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
-prompt: async (sessionId: string) => {
+              forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
+              prompt: async (sessionId: string) => {
                 handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                 return { stopReason: "end_turn" };
               },
-rebindHandlers: (next: any) => Object.assign(handlers, next)
-});
+              rebindHandlers: (next: any) => Object.assign(handlers, next)
+            });
           },
         } as any,
       );
@@ -9332,21 +9332,21 @@ rebindHandlers: (next: any) => Object.assign(handlers, next)
             createProc: (opts: any): any => {
               const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
               return makeFakeAcpProc({
-newSession: async () => {
+                newSession: async () => {
                   newSessionCalls += 1;
                   return { sessionId: `acp-fresh-${newSessionCalls}`, models: { currentModelId: "gemini-4-neon" } };
                 },
-resumeSession: async (sessionId: string) => {
+                resumeSession: async (sessionId: string) => {
                   resumeCalls += 1;
                   return await onResume(resumeCalls, sessionId);
                 },
-forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
-prompt: async (sessionId: string) => {
+                forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
+                prompt: async (sessionId: string) => {
                   handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                   return { stopReason: "end_turn" };
                 },
-rebindHandlers: (next: any) => Object.assign(handlers, next)
-});
+                rebindHandlers: (next: any) => Object.assign(handlers, next)
+              });
             },
           } as any,
         );
@@ -9447,19 +9447,19 @@ rebindHandlers: (next: any) => Object.assign(handlers, next)
           createProc: (opts: any): any => {
             const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
             return makeFakeAcpProc({
-newSession: async () => ({ sessionId: "acp-fresh", models: { currentModelId: "gemini-4-neon" } }),
-resumeSession: async (sessionId: string) => {
+              newSession: async () => ({ sessionId: "acp-fresh", models: { currentModelId: "gemini-4-neon" } }),
+              resumeSession: async (sessionId: string) => {
                 if (resumeError) throw resumeError;
                 return { sessionId, models: { currentModelId: "gemini-4-neon" } };
               },
-forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
-prompt: async (sessionId: string) => {
+              forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
+              prompt: async (sessionId: string) => {
                 if (nextUsed > 0) handlers.onUpdate?.(sessionId, { sessionUpdate: "usage_update", used: nextUsed, size: 1_048_576 });
                 handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                 return { stopReason: "end_turn" };
               },
-rebindHandlers: (next: any) => Object.assign(handlers, next)
-});
+              rebindHandlers: (next: any) => Object.assign(handlers, next)
+            });
           },
         } as any,
       );
@@ -9894,20 +9894,20 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
           const handlers: any = { onUpdate: procOptions.onUpdate };
           let closedOnce = false;
           const proc: any = makeFakeAcpProc({
-supportsForkSession: () => false,
-withAuthRetry: async <T,>(fn: () => Promise<T>) => fn(),
-newSession: async () => ({ sessionId: `acp-btw-${procs.indexOf(proc) + 1}-${++sessionSeq}`, models: { currentModelId: "gemini-4-neon" } }),
-prompt: async (sessionId: string) => {
+            supportsForkSession: () => false,
+            withAuthRetry: async <T,>(fn: () => Promise<T>) => fn(),
+            newSession: async () => ({ sessionId: `acp-btw-${procs.indexOf(proc) + 1}-${++sessionSeq}`, models: { currentModelId: "gemini-4-neon" } }),
+            prompt: async (sessionId: string) => {
               const idx = ++callSeq;
               const emit = (text: string) => handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
               return options.onPrompt(idx, emit);
             },
-closeSession: async () => {
+            closeSession: async () => {
               if (!closedOnce && options.onCloseSession) { closedOnce = true; await options.onCloseSession(); }
             },
-rebindHandlers: (next: any) => Object.assign(handlers, next),
-dispose: async () => { proc.isClosed = true; }
-});
+            rebindHandlers: (next: any) => Object.assign(handlers, next),
+            dispose: async () => { proc.isClosed = true; }
+          });
           procs.push(proc);
           return proc;
         },
@@ -10165,6 +10165,214 @@ process.stdin.on("data", (chunk) => {
           clearInstructionRuleCache();
         }
       });
+    });
+  });
+
+  test("pending local command replies stream and consume during global cooldown, bucket cooldown, and ToS latch", async () => {
+    await withTempDir("agy-local-cmd-gate-", async (directory) => {
+      const modes = ["global", "bucket", "tos"] as const;
+      const commands = ["agy-status", "agy-quota", "agy-refresh"] as const;
+
+      for (const mode of modes) {
+        const storage = createStorage();
+        if (mode === "global") {
+          await storage.set("opencode-agy-client:cooldowns:v1", {
+            global: { until: Date.now() + 120_000, reason: "global limit", kind: "unavailable" },
+          });
+        } else if (mode === "bucket") {
+          await storage.set("opencode-agy-client:cooldowns:v1", {
+            gemini: { until: Date.now() + 120_000, reason: "5h limit", kind: "allowance" },
+          });
+        }
+
+        const bridge = new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_local_cmd_gate" } },
+            storage,
+            permission: { assert: async () => {}, list: async () => [], reply: async () => {} },
+            provider: { reload: async () => {} },
+            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+          } as any,
+          directory,
+          { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, resolveBinaryDiagnostic: () => ({ path: null, error: null }) } as any,
+        );
+        const spies = [
+          spyOn(bridge as any, "ensureLazyForkFromParent"),
+          spyOn(bridge as any, "loadSuppressedBackgroundCounts"),
+          spyOn(bridge as any, "loadHistoryCheckpoints"),
+          spyOn(bridge as any, "ensureAcpSession"),
+        ];
+        try {
+          if (mode === "tos") (bridge as any).latchTosDisabled("default", "upstream terms of service block");
+          const model = bridge.createLanguageModel("gemini-4-neon");
+
+          for (const cmd of commands) {
+            const sid = `ses_cmd_${mode}_${cmd}`;
+            const reply = `reply:${mode}:${cmd}`;
+            bridge.setPendingCommandReply(sid, cmd, reply);
+            const res = await model.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: `/${cmd}` }] }],
+              headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid, "x-opencode-fork-session-id": `ses_parent_${sid}` },
+            } as any);
+            const summary = await drainStreamSummary(res.stream);
+            expect(summary.rawFinish).toBe("local_command");
+            expect(summary.unifiedFinish).toBe("stop");
+            expect(summary.text).toBe(reply);
+            expect((bridge as any).pendingCommandReplies.has(sid)).toBe(false);
+          }
+
+          if (mode !== "tos") {
+            const sid = `ses_nonmatch_${mode}`;
+            bridge.setPendingCommandReply(sid, "agy-status", "unused reply");
+            const res = await model.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "regular prompt" }] }],
+              headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid, "x-opencode-fork-session-id": `ses_parent_${sid}` },
+            } as any);
+            const summary = await drainStreamSummary(res.stream);
+            expect(summary.rawFinish).toBe("circuit_open");
+            expect(summary.unifiedFinish).toBe("error");
+            const err = summary.error as { statusCode?: number; isRetryable?: boolean } | undefined;
+            expect(err?.statusCode).toBe(mode === "global" ? 403 : 429);
+            expect(err?.isRetryable).toBe(false);
+            expect((bridge as any).pendingCommandReplies.has(sid)).toBe(true);
+          }
+
+          for (const s of spies) expect(s).not.toHaveBeenCalled();
+        } finally {
+          for (const s of spies) s.mockRestore();
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      }
+    });
+  });
+
+  test("resumeInterruptedTurns persists after each session during jitter sleep disposeAll", async () => {
+    await withTempDir("agy-resume-persist-jitter-", async (directory) => {
+      const storage = createStorage();
+      const syntheticCalls1: string[] = [];
+      const syntheticCalls2: string[] = [];
+      const makeCtx = (calls: string[]) => ({
+        location: { directory, project: { id: "proj_resume_jitter" } },
+        storage,
+        session: {
+          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }),
+          synthetic: async ({ sessionID }: any) => { calls.push(sessionID); },
+          wait: async () => {},
+          context: async () => [],
+        },
+      });
+      const bridge1 = new AgySessionBridge(
+        makeCtx(syntheticCalls1) as any,
+        directory,
+        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+      );
+      const key = (bridge1 as any).interruptedTurnsStorageKey();
+      await storage.set(key, { savedAt: Date.now(), reason: "reload", sessions: ["ses_r1", "ses_r2"] });
+
+      const origWaitAbortable = (bridge1 as any).waitAbortable.bind(bridge1);
+      let triggeredDispose = false;
+      const waitSpy = spyOn(bridge1 as any, "waitAbortable").mockImplementation((ms: number, runPromise?: () => Promise<unknown>) => {
+        if (!runPromise && syntheticCalls1.length === 1 && !triggeredDispose) {
+          triggeredDispose = true;
+          void bridge1.disposeAll({ allowHandover: false });
+        }
+        return origWaitAbortable(ms, runPromise);
+      });
+      const randomSpy = spyOn(Math, "random").mockReturnValue(0.5);
+      try {
+        await bridge1.resumeInterruptedTurns({ settleTimeoutMs: 20, retryDelaysMs: [], jitterMaxMs: 200 });
+        expect(triggeredDispose).toBe(true);
+        expect(syntheticCalls1).toEqual(["ses_r1"]);
+        expect((await storage.get(key) as { sessions?: string[] } | undefined)?.sessions).toEqual(["ses_r2"]);
+      } finally {
+        randomSpy.mockRestore();
+        waitSpy.mockRestore();
+        await bridge1.disposeAll({ allowHandover: false });
+      }
+
+      const bridge2 = new AgySessionBridge(
+        makeCtx(syntheticCalls2) as any,
+        directory,
+        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+      );
+      try {
+        await bridge2.resumeInterruptedTurns({ settleTimeoutMs: 20, retryDelaysMs: [], jitterMaxMs: 0 });
+        expect(syntheticCalls2).toEqual(["ses_r2"]);
+        expect(storage.data.has(key)).toBe(false);
+      } finally {
+        await bridge2.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("resumeInterruptedTurns deletes earlier resumed session before subsequent session hangs or aborts", async () => {
+    await withTempDir("agy-resume-persist-hang-", async (directory) => {
+      const storage = createStorage();
+      const syntheticCalls1: string[] = [];
+      const syntheticCalls2: string[] = [];
+      let markSecondStarted!: () => void;
+      const secondStarted = new Promise<void>((resolve) => { markSecondStarted = resolve; });
+
+      const bridge1 = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_resume_hang" } },
+          storage,
+          session: {
+            get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }),
+            synthetic: async ({ sessionID }: any, opts?: { signal?: AbortSignal }) => {
+              syntheticCalls1.push(sessionID);
+              if (sessionID === "ses_h2") {
+                markSecondStarted();
+                await new Promise<void>((_resolve, reject) => {
+                  const onAbort = () => reject(new Error("aborted"));
+                  if (opts?.signal?.aborted) { onAbort(); return; }
+                  opts?.signal?.addEventListener("abort", onAbort, { once: true });
+                });
+              }
+            },
+            wait: async () => {},
+            context: async () => [],
+          },
+        } as any,
+        directory,
+        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+      );
+      const key = (bridge1 as any).interruptedTurnsStorageKey();
+      await storage.set(key, { savedAt: Date.now(), reason: "reload", sessions: ["ses_h1", "ses_h2", "ses_h3"] });
+
+      try {
+        const resumeP = bridge1.resumeInterruptedTurns({ settleTimeoutMs: 20, retryDelaysMs: [], jitterMaxMs: 0 });
+        await secondStarted;
+        expect((await storage.get(key) as { sessions?: string[] } | undefined)?.sessions).toEqual(["ses_h2", "ses_h3"]);
+        await bridge1.disposeAll({ allowHandover: false });
+        await resumeP;
+        expect(syntheticCalls1).toEqual(["ses_h1", "ses_h2"]);
+        expect((await storage.get(key) as { sessions?: string[] } | undefined)?.sessions).toEqual(["ses_h2", "ses_h3"]);
+      } finally {
+        await bridge1.disposeAll({ allowHandover: false });
+      }
+
+      const bridge2 = new AgySessionBridge(
+        {
+          location: { directory, project: { id: "proj_resume_hang" } },
+          storage,
+          session: {
+            get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }),
+            synthetic: async ({ sessionID }: any) => { syntheticCalls2.push(sessionID); },
+            wait: async () => {},
+            context: async () => [],
+          },
+        } as any,
+        directory,
+        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+      );
+      try {
+        await bridge2.resumeInterruptedTurns({ settleTimeoutMs: 20, retryDelaysMs: [], jitterMaxMs: 0 });
+        expect(syntheticCalls2).toEqual(["ses_h2", "ses_h3"]);
+        expect(storage.data.has(key)).toBe(false);
+      } finally {
+        await bridge2.disposeAll({ allowHandover: false });
+      }
     });
   });
 });

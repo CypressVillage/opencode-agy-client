@@ -1560,24 +1560,24 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
         const rec = { id, disposed: false, resumedIds: [] as string[] };
         procs.push(rec);
         const proc: any = makeFakeAcpProc({
-id,
-newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
-resumeSession: async (sid: string) => {
+          id,
+          newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
+          resumeSession: async (sid: string) => {
             rec.resumedIds.push(sid);
             return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
           },
-prompt: async () => {
+          prompt: async () => {
             handlers.onUpdate?.("acp-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
             return { stopReason: "end_turn" };
           },
-rebindHandlers: (next: any) => Object.assign(handlers, next),
-dispose: async () => {
+          rebindHandlers: (next: any) => Object.assign(handlers, next),
+          dispose: async () => {
             if (rec.disposed) return;
             rec.disposed = true;
             proc.isClosed = true;
             handlers.onExit?.(0, null, "");
           }
-});
+        });
         return proc;
       };
 
@@ -1660,24 +1660,24 @@ dispose: async () => {
         const rec = { id, disposed: false, resumedIds: [] as string[] };
         procs.push(rec);
         const proc: any = makeFakeAcpProc({
-id,
-newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
-resumeSession: async (sid: string) => {
+          id,
+          newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
+          resumeSession: async (sid: string) => {
             rec.resumedIds.push(sid);
             return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
           },
-prompt: async () => {
+          prompt: async () => {
             handlers.onUpdate?.("acp-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
             return { stopReason: "end_turn" };
           },
-rebindHandlers: (next: any) => Object.assign(handlers, next),
-dispose: async () => {
+          rebindHandlers: (next: any) => Object.assign(handlers, next),
+          dispose: async () => {
             if (rec.disposed) return;
             rec.disposed = true;
             proc.isClosed = true;
             handlers.onExit?.(0, null, "");
           }
-});
+        });
         return proc;
       };
 
@@ -4425,13 +4425,13 @@ describe("quota error classification and bucket cooldown policy", () => {
           procSpawns.push(options?.env?.OPENCODE_SESSION_ID ?? "unknown");
           const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
           return makeFakeAcpProc({
-newSession: async () => ({ sessionId: "acp-sib-1", models: { currentModelId: "claude-sonnet-4-6" } }),
-prompt: async () => {
+            newSession: async () => ({ sessionId: "acp-sib-1", models: { currentModelId: "claude-sonnet-4-6" } }),
+            prompt: async () => {
               handlers.onUpdate?.("acp-sib-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "sibling ok" } });
               return { stopReason: "end_turn" };
             },
-rebindHandlers: (next: any) => Object.assign(handlers, next)
-});
+            rebindHandlers: (next: any) => Object.assign(handlers, next)
+          });
         },
       });
 
@@ -5845,12 +5845,12 @@ describe("typed APICallError emission for hard upstream failures", () => {
         createProc: (options: any): any => {
           const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
           return makeFakeAcpProc({
-newSession: async () => ({ sessionId: "acp-err-1", models: { currentModelId: "gemini-4-neon" } }),
-prompt: async () => {
+            newSession: async () => ({ sessionId: "acp-err-1", models: { currentModelId: "gemini-4-neon" } }),
+            prompt: async () => {
               throw new Error("prompt is too long: input token count 2000000 exceeds the maximum context window");
             },
-rebindHandlers: (next: any) => Object.assign(handlers, next)
-});
+            rebindHandlers: (next: any) => Object.assign(handlers, next)
+          });
         },
       });
       try {
@@ -11755,21 +11755,21 @@ describe("bridge interaction gaps: read-only child enforcement, retire hardening
       const rec = { servers: [] as string[], disposed: false };
       procRecords.push(rec);
       const proc: any = makeFakeAcpProc({
-supportsEmbeddedContext: () => false,
-supportsImage: () => false,
-supportsResumeSession: () => false,
-supportsForkSession: () => false,
-supportsCloseSession: () => false,
-authenticateIfConfigured: async () => true,
-withAuthRetry: async (fn: () => Promise<any>) => await fn(),
-newSession: async () => ({ sessionId: `acp_${procRecords.length}` }),
-resumeSession: async (sid: string) => ({ sessionId: sid }),
-forkSession: async () => ({ sessionId: "acp_fork" }),
-prompt: async () => ({ stopReason: "end_turn" }),
-rebindHandlers: () => {},
-setMcpServers: (servers: any[]) => { rec.servers = servers.map((srv) => srv.name); },
-dispose: async () => { rec.disposed = true; proc.isClosed = true; }
-});
+        supportsEmbeddedContext: () => false,
+        supportsImage: () => false,
+        supportsResumeSession: () => false,
+        supportsForkSession: () => false,
+        supportsCloseSession: () => false,
+        authenticateIfConfigured: async () => true,
+        withAuthRetry: async (fn: () => Promise<any>) => await fn(),
+        newSession: async () => ({ sessionId: `acp_${procRecords.length}` }),
+        resumeSession: async (sid: string) => ({ sessionId: sid }),
+        forkSession: async () => ({ sessionId: "acp_fork" }),
+        prompt: async () => ({ stopReason: "end_turn" }),
+        rebindHandlers: () => {},
+        setMcpServers: (servers: any[]) => { rec.servers = servers.map((srv) => srv.name); },
+        dispose: async () => { rec.disposed = true; proc.isClosed = true; }
+      });
       return proc;
     };
     const infos: Record<string, any> = {
@@ -12139,13 +12139,13 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
   };
 
   const makeBasicProc = (handlersRef: { current?: any }) => (makeFakeAcpProc({
-newSession: async () => ({ sessionId: "acp-issue3-1", models: { currentModelId: "gemini-4-hydrogen-low" } }),
-prompt: async () => {
+    newSession: async () => ({ sessionId: "acp-issue3-1", models: { currentModelId: "gemini-4-hydrogen-low" } }),
+    prompt: async () => {
       handlersRef.current?.onUpdate?.("acp-issue3-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered ok" } });
       return { stopReason: "end_turn" };
     },
-rebindHandlers: (next: any) => { handlersRef.current = { ...handlersRef.current, ...next }; }
-}));
+    rebindHandlers: (next: any) => { handlersRef.current = { ...handlersRef.current, ...next }; }
+  }));
 
   test("reconcileCooldownsFromQuota enforces 60s floor, fresh fetchedAtMs, all-windows > 0, and matching group", async () => {
     await withTempDir("agy-issue3-reconcile-", async (root) => {

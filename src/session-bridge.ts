@@ -5179,25 +5179,42 @@ export class AgySessionBridge {
     for (const id of dropIds) remaining.delete(id);
     if (dropIds.size > 0) await persist();
 
-    let sincePersist = 0;
     for (const [i, sessionID] of ids.filter((id) => readySet.has(id)).entries()) {
-      if (this.disposed || ttlExpired()) { await persist(); return; }
-      if (i > 0 && opts.jitterMaxMs > 0) { const j = Math.floor(Math.random() * opts.jitterMaxMs); if (j > 0 && !(await this.waitAbortable(j))) return; }
-      let lastError = "", resumed = false;
-      for (let a = 0; a < attempts && !this.disposed && !ttlExpired(); a++) {
-        try {
-          const payload = reason === "shutdown" ? { text: "The server restarted while you were working. Continue from where you left off without repeating completed work.", description: "Continuing after restart" } : { text: "[OpenCode plugin reloaded; continue from where you left off.]", description: "opencode-agy-client reload resume" };
-          await this.ctx.session.synthetic({ sessionID, ...payload, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal });
-          resumed = true; break;
-        } catch (err) {
-          lastError = scrubSecrets(err instanceof Error ? err.message : String(err));
-          if (a < attempts - 1 && opts.retryDelaysMs[a] > 0 && !(await this.waitAbortable(opts.retryDelaysMs[a]))) break;
+      if (this.disposed || ttlExpired()) {
+        await persist();
+        return;
+      }
+      if (i > 0 && opts.jitterMaxMs > 0) {
+        const j = Math.floor(Math.random() * opts.jitterMaxMs);
+        if (j > 0 && !(await this.waitAbortable(j))) {
+          return;
         }
       }
-      if (this.disposed || (ttlExpired() && !resumed)) { if (sincePersist > 0) await persist(); return; }
-      remaining.delete(sessionID); sincePersist++;
-      if (sincePersist >= RESUME_PRECHECK_CONCURRENCY) { sincePersist = 0; await persist(); }
-      if (!resumed) this.addStartupWarning("reload resume", `Failed to resume interrupted session ${sessionID}: ${lastError || "unknown error"}`);
+      let lastError = "";
+      let resumed = false;
+      for (let a = 0; a < attempts && !this.disposed && !ttlExpired(); a++) {
+        try {
+          const payload = reason === "shutdown"
+            ? { text: "The server restarted while you were working. Continue from where you left off without repeating completed work.", description: "Continuing after restart" }
+            : { text: "[OpenCode plugin reloaded; continue from where you left off.]", description: "opencode-agy-client reload resume" };
+          await this.ctx.session.synthetic({ sessionID, ...payload, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal });
+          resumed = true;
+          break;
+        } catch (err) {
+          lastError = scrubSecrets(err instanceof Error ? err.message : String(err));
+          if (a < attempts - 1 && opts.retryDelaysMs[a] > 0 && !(await this.waitAbortable(opts.retryDelaysMs[a]))) {
+            break;
+          }
+        }
+      }
+      if (this.disposed || (ttlExpired() && !resumed)) {
+        return;
+      }
+      remaining.delete(sessionID);
+      await persist();
+      if (!resumed) {
+        this.addStartupWarning("reload resume", `Failed to resume interrupted session ${sessionID}: ${lastError || "unknown error"}`);
+      }
     }
     await persist();
   }
@@ -6164,6 +6181,9 @@ export class AgySessionBridge {
         if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind || "unspecified"}): Antigravity runs user messages only.`) };
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
 
+        const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
+        if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply) };
+
         await bridge.loadPersistedCooldown();
         if (abortSignal?.aborted) return { stream: bridge.immediateErrorStream(new Error("Aborted"), "error") };
         const tosDisabled = bridge.getTosDisabledState(bridge.sessions.get(sessionID)?.authIdentity ?? bridge.getLastAuthIdentity());
@@ -6178,8 +6198,6 @@ export class AgySessionBridge {
         const turnContext = readAcpTurnContext(options?.providerOptions);
         const forkParentID = String(hdrs["x-opencode-fork-session-id"] ?? "").trim();
         if (forkParentID && !bridge.sessions.get(sessionID)?.acpSessionId) await bridge.ensureLazyForkFromParent(sessionID, forkParentID).catch(() => {});
-        const pendingReply = bridge.consumePendingCommandReply(sessionID, options?.prompt);
-        if (pendingReply !== undefined) return { stream: bridge.immediateStream("local_command", pendingReply) };
 
         const broker = bridge.bridgeOptions.subagentBroker, s = bridge.getOrCreateSession(sessionID), storedCtx = bridge.sessionStoredTurnContext(s);
         let reconciledSubagentsThisTurn = false;
