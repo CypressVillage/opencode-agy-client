@@ -9,7 +9,7 @@ import {
   type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, isOrchestratorModel, parseBackgroundResultTags } from "./prompt-guard.js";
-import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubSecrets } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, scrubSecrets } from "./security.mjs";
 
 const SUBAGENT_SERVER_NAME = "opencode-subagent";
 const SUBAGENT_TOOL_NAME = "run";
@@ -50,7 +50,8 @@ interface SubagentRun {
   readonly backgroundJobs: Map<string, BackgroundJobEntry>;
   readonly activeJobs: Map<string, BackgroundJobEntry>;
   readonly persistentShellIds: Set<string>;
-  awaitingBackground: boolean; askedUserForApproval?: boolean; idleHasBackground?: boolean; wakeBackgroundWait?: () => void; wokenByJobEnd?: boolean;
+  awaitingBackground: boolean; restoredAwaitingBackground?: boolean; askedUserForApproval?: boolean; idleHasBackground?: boolean; wakeBackgroundWait?: () => void; wokenByJobEnd?: boolean;
+  readonly persistedSavedAt?: number;
   lastAssistantCount?: number; childSessionID?: string; promptDispatched?: boolean; detached: boolean; succeeded: boolean; childSettled: boolean;
   abortCode?: string; abortMessage?: string; settlePromise?: Promise<void>; completionPromise?: Promise<void>;
 }
@@ -67,6 +68,7 @@ const CHILD_INTERRUPT_MS = 2_000, CHILD_SETTLE_MS = 5_000, SETTLED_NOTICE_TTL_MS
 const INTERRUPTED_SUBAGENT_RUNS_STORAGE_KEY = "opencode-agy-client:interrupted-subagents";
 const RELOAD_CANCELLED_CHILDREN_STORAGE_KEY = "opencodeAgyClientReloadCancelledSubagents";
 const RELOAD_RESUME_TTL_MS = 60_000, SHUTDOWN_RESUME_TTL_MS = 10 * 60_000, MAX_TRACKED_RECORDS = 100, CATALOG_CACHE_TTL_MS = 30_000;
+const BACKGROUND_RECONCILE_INTERVAL_MS = 5_000;
 const RECENT_UNDELIVERED_RESULT_WINDOW_MS = 60_000;
 const AGENT_ID_PATTERN = /^[A-Za-z0-9._-]+$/, SESSION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const ACP_BRAIN_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
@@ -1724,6 +1726,7 @@ export class SubagentBroker {
       mergedByChild.set(r.childSessionID!, {
         runID: r.runID, parentSessionID: r.parentSessionID, childSessionID: r.childSessionID!,
         parentCwd: r.parentCwd, description: r.description, agent: r.agent, model: r.model, readOnly: r.readOnly,
+        ...(r.persistedSavedAt !== undefined ? { savedAt: r.persistedSavedAt } : {}),
         ...(r.promptHash ? { promptHash: r.promptHash } : {}),
         ...(r.awaitingBackground
           ? {
@@ -1748,7 +1751,12 @@ export class SubagentBroker {
       return;
     }
     if (payload === this.persistedInterruptedRunsPayload && mergedReason === this.persistedInterruptedRunsReason) return;
-    const savedAt = existing ? Math.min(existing.savedAt, now) : now;
+    const allRestored = activeRuns.length > 0 && activeRuns.every((r) => r.persistedSavedAt !== undefined);
+    const savedAt = existing
+      ? Math.min(existing.savedAt, now)
+      : allRestored
+        ? Math.min(...activeRuns.map((r) => r.persistedSavedAt!))
+        : now;
     const updatedAt = existing && existing.savedAt < now ? now : undefined;
     this.persistedInterruptedRunsPayload = payload;
     this.persistedInterruptedRunsReason = mergedReason;
@@ -1822,10 +1830,14 @@ export class SubagentBroker {
 
       try {
         await this.start();
+        const ttlMs = rec.reason === "shutdown" ? SHUTDOWN_RESUME_TTL_MS : RELOAD_RESUME_TTL_MS;
+        const isShutdown = rec.reason === "shutdown";
         const seen = new Set<string>();
         for (const item of candidates) {
           if (this.disposed) return;
           if (!isRecord(item)) { dropItem(item); continue; }
+          const itemSavedAt = typeof item.savedAt === "number" && Number.isFinite(item.savedAt) ? Math.min(item.savedAt, rec.savedAt) : rec.savedAt;
+          if (Date.now() - itemSavedAt > ttlMs) { dropItem(item); continue; }
           const parentSessionID = nonEmpty(item.parentSessionID), childSessionID = nonEmpty(item.childSessionID), parentCwd = nonEmpty(item.parentCwd), agent = nonEmpty(item.agent), model = parseModelObject(item.model);
           if (!parentSessionID || !childSessionID || !parentCwd || !agent || !model || !isAllowedSubagentModel(model) || seen.has(childSessionID) || this.childRuns.has(childSessionID)) { dropItem(item); continue; }
           seen.add(childSessionID);
@@ -1849,9 +1861,9 @@ export class SubagentBroker {
           const existingMessages = (await this.ctx.session.context({ sessionID: childSessionID }).catch(() => [])) as any[];
           const assistantMessages = Array.isArray(existingMessages) ? existingMessages.filter((m) => m?.type === "assistant") : [];
           const priorCount = assistantMessages.length;
-          const run = this.beginRun({ parentSessionID, parentAgent: nonEmpty(parent.agent) || "build", cwd: parentCwd }, nonEmpty(item.description) || "Resumed subagent task", { id: agent, model, readOnly: Boolean(item.readOnly), description: "" }, { runID: nonEmpty(item.runID) || undefined, continueSessionID: childSessionID, childSessionID, detached: true, awaitingBackground, promptHash: nonEmpty(item.promptHash) || undefined });
+          const run = this.beginRun({ parentSessionID, parentAgent: nonEmpty(parent.agent) || "build", cwd: parentCwd }, nonEmpty(item.description) || "Resumed subagent task", { id: agent, model, readOnly: Boolean(item.readOnly), description: "" }, { runID: nonEmpty(item.runID) || undefined, continueSessionID: childSessionID, childSessionID, detached: true, awaitingBackground: awaitingBackground && !isShutdown, promptHash: nonEmpty(item.promptHash) || undefined, persistedSavedAt: itemSavedAt });
           run.promptDispatched = true;
-          if (awaitingBackground) {
+          if (awaitingBackground && !isShutdown) {
             const restoredJobs: Array<readonly [string, BackgroundJobEntry]> = [];
             if (Array.isArray(item.backgroundJobs)) {
               for (const pair of item.backgroundJobs) {
@@ -1871,10 +1883,14 @@ export class SubagentBroker {
               .join("\n")
               .trim();
             const priorLastText = priorText || "Resumed subagent completed.";
-            if (restoredJobs.length > 0 && (savedPriorCount === undefined || priorCount <= savedPriorCount)) {
+            const latestChild = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => child);
+            const childBusy = isChildSessionBusy(latestChild);
+            const childIdledAfterSave = typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > rec.savedAt;
+            if (restoredJobs.length > 0 && !childBusy && !childIdledAfterSave && (savedPriorCount === undefined || priorCount <= savedPriorCount)) {
               for (const [k, entry] of restoredJobs) run.backgroundJobs.set(k, entry);
               run.idleHasBackground = true;
               run.awaitingBackground = true;
+              run.restoredAwaitingBackground = true;
               run.lastAssistantCount = priorCount;
             } else {
               run.awaitingBackground = false;
@@ -1883,6 +1899,7 @@ export class SubagentBroker {
             run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, priorLastText);
             continue;
           }
+          if (awaitingBackground && isShutdown) run.awaitingBackground = false;
           const latestChild = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => child);
           if (isChildSessionBusy(latestChild)) {
             dropItem(item);
@@ -1900,7 +1917,9 @@ export class SubagentBroker {
             : undefined;
           this.reloadCancelledChildren.set(childSessionID, Date.now());
           await this.persistReloadCancelledChildren();
-          const resumeText = "[OpenCode plugin reloaded; continue your subagent task from where you left off.]";
+          const resumeText = awaitingBackground && isShutdown
+            ? "[OpenCode server restarted; previous background jobs were terminated. Check current state, re-run any unfinished background work, and complete your subagent task.]"
+            : "[OpenCode plugin reloaded; continue your subagent task from where you left off.]";
           try {
             if (typeof this.ctx.session.synthetic === "function") await this.ctx.session.synthetic({ sessionID: childSessionID, text: resumeText, description: "opencode-agy-client subagent reload resume", delivery: "queue", resume: true });
             else await this.ctx.session.prompt({ sessionID: childSessionID, text: resumeText, delivery: "steer" });
@@ -1996,7 +2015,7 @@ export class SubagentBroker {
     return { action: "run", description, prompt, agent, model: raw.model === undefined || isBlankOptional(raw.model) ? undefined : parseSubagentModel(reqStr("model")), sessionID };
   }
 
-  private beginRun(cap: Pick<Capability, "parentSessionID" | "parentAgent" | "cwd">, description: string, target: ResolvedSubagentTarget, options?: { readonly runID?: string; readonly continueSessionID?: string; readonly childSessionID?: string; readonly autoAllowedByParentAgent?: boolean; readonly detached?: boolean; readonly awaitingBackground?: boolean; readonly promptHash?: string }): SubagentRun {
+  private beginRun(cap: Pick<Capability, "parentSessionID" | "parentAgent" | "cwd">, description: string, target: ResolvedSubagentTarget, options?: { readonly runID?: string; readonly continueSessionID?: string; readonly childSessionID?: string; readonly autoAllowedByParentAgent?: boolean; readonly detached?: boolean; readonly awaitingBackground?: boolean; readonly promptHash?: string; readonly persistedSavedAt?: number }): SubagentRun {
     if (this.disposed) throw new SubagentFailure("DISPOSED", "Subagent broker has been shut down");
     if (!options?.continueSessionID && !options?.childSessionID) {
       const dup = this.findDuplicateActiveRun(cap.parentSessionID, target.id, description, options?.promptHash);
@@ -2011,6 +2030,7 @@ export class SubagentBroker {
     const run: SubagentRun = {
       runID: options?.runID || crypto.randomUUID(), parentSessionID: cap.parentSessionID, parentAgent: cap.parentAgent, parentCwd: cap.cwd,
       description, agent: target.id, model: target.model, readOnly: target.readOnly, ...(options?.promptHash ? { promptHash: options.promptHash } : {}),
+      ...(options?.persistedSavedAt !== undefined ? { persistedSavedAt: options.persistedSavedAt } : {}),
       autoAllowedByParentAgent: options?.autoAllowedByParentAgent ?? false,
       continueSessionID: options?.continueSessionID, controller: new AbortController(), ...(options?.childSessionID ? { childSessionID: options.childSessionID } : {}),
       backgroundJobs: new Map(), activeJobs: new Map(), persistentShellIds: new Set(),
@@ -2262,13 +2282,57 @@ export class SubagentBroker {
     for (;;) {
       this.throwIfAborted(run);
       if (run.awaitingBackground && this.hasRunningBackgroundWork(run)) {
-        await this.waitWithAbort(
-          new Promise<void>((resolve) => {
-            if (!this.hasRunningBackgroundWork(run)) { resolve(); return; }
-            run.wakeBackgroundWait = resolve;
-          }),
-          run,
-        );
+        const reconcileRestored = run.restoredAwaitingBackground === true;
+        let reconcileTimer: ReturnType<typeof setInterval> | undefined;
+        let settled = false;
+        let checking = false;
+        try {
+          await this.waitWithAbort(
+            new Promise<void>((resolve) => {
+              if (!this.hasRunningBackgroundWork(run)) { resolve(); return; }
+              run.wakeBackgroundWait = resolve;
+              if (reconcileRestored) {
+                reconcileTimer = setInterval(() => {
+                  if (checking || settled || run.controller.signal.aborted) return;
+                  checking = true;
+                  void (async () => {
+                    try {
+                      const info = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
+                      if (settled || run.controller.signal.aborted) return;
+                      const idleAfterSave =
+                        typeof info?.time?.idle === "number" &&
+                        Number.isFinite(info.time.idle) &&
+                        run.persistedSavedAt !== undefined &&
+                        info.time.idle > run.persistedSavedAt;
+                      let shouldWake = !info || Boolean(info.time?.archived) || isChildSessionBusy(info) || idleAfterSave;
+                      if (!shouldWake) {
+                        const messages = await this.ctx.session.context({ sessionID: childSessionID }).catch(() => undefined);
+                        if (settled || run.controller.signal.aborted) return;
+                        const assistantCount = Array.isArray(messages) ? messages.filter((m: any) => m?.type === "assistant").length : 0;
+                        if (assistantCount > (run.lastAssistantCount ?? turnPriorCount)) shouldWake = true;
+                      }
+                      if (shouldWake) {
+                        run.backgroundJobs.clear();
+                        run.idleHasBackground = false;
+                        run.wakeBackgroundWait = undefined;
+                        settled = true;
+                        resolve();
+                      }
+                    } finally {
+                      checking = false;
+                    }
+                  })();
+                }, BACKGROUND_RECONCILE_INTERVAL_MS);
+                reconcileTimer.unref?.();
+              }
+            }),
+            run,
+          );
+        } finally {
+          settled = true;
+          if (reconcileTimer) clearInterval(reconcileTimer);
+          run.restoredAwaitingBackground = false;
+        }
         run.wakeBackgroundWait = undefined;
         run.awaitingBackground = false;
         this.throwIfAborted(run);
@@ -2511,9 +2575,13 @@ export class SubagentBroker {
         event.message = "OpenCode subagent sessions cannot access credential or secret paths.";
         return;
       }
+      const resolvedTargets = new Map<string, string | undefined>();
       for (const r of pathTargets) {
-        const sensitive = isSensitiveResource(r) || (action === "glob" && typeof r === "string" && isSensitiveGlobToken(r));
-        if (sensitive && !(isReadOnlyAction && typeof r === "string" && await this.isChildStepOutputPathForRun(run, r))) {
+        const rawSensitive = isSensitiveResource(r) || (action === "glob" && typeof r === "string" && isSensitiveGlobToken(r));
+        const resolved = typeof r === "string" ? await resolveResourcePathAsync(run.parentCwd, r, this.homeDir) : undefined;
+        if (typeof r === "string") resolvedTargets.set(r, resolved);
+        const resolvedSensitive = Boolean(resolved && isSensitiveExternalPath(resolved));
+        if ((rawSensitive || resolvedSensitive) && !(isReadOnlyAction && typeof r === "string" && await this.isChildStepOutputPathForRun(run, r))) {
           event.effect = "deny";
           event.message = "OpenCode subagent sessions cannot access credential or secret paths.";
           return;
@@ -2523,7 +2591,7 @@ export class SubagentBroker {
         let inside = true;
         for (const r of pathTargets.length > 0 ? pathTargets : ["."]) {
           if (typeof r === "string" && await this.isChildStepOutputPathForRun(run, r)) continue;
-          const p = await resolveResourcePathAsync(run.parentCwd, r, this.homeDir);
+          const p = typeof r === "string" && resolvedTargets.has(r) ? resolvedTargets.get(r) : await resolveResourcePathAsync(run.parentCwd, r, this.homeDir);
           if (p && !isPathInsideRoot(run.parentCwd, p)) { inside = false; break; }
         }
         if (inside) event.effect = "allow";
@@ -2566,7 +2634,7 @@ export class SubagentBroker {
       if (isSensitiveResource(val)) throw new Error("Accessing credential or secret paths is blocked inside OpenCode subagent runs");
       if (k !== "url") {
         const res = await resolveResourcePathAsync(run.parentCwd, val, this.homeDir);
-        if (res && isSensitiveRelativePath(path.relative(run.parentCwd, res), { blockGitDir: true })) throw new Error("Accessing credential or secret files is blocked inside OpenCode subagent runs");
+        if (res && (isSensitiveExternalPath(res) || isSensitiveRelativePath(path.relative(run.parentCwd, res), { blockGitDir: true }))) throw new Error("Accessing credential or secret files is blocked inside OpenCode subagent runs");
       }
     }
   }

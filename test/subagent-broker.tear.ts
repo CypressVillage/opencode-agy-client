@@ -61,6 +61,8 @@ interface BrokerApp {
   disposeReasonIssue: string | null;
   restoreBusyChildOk: boolean;
   restoreBusyChildIssue: string | null;
+  restoreShutdownAwaitingBgOk: boolean;
+  restoreShutdownAwaitingBgIssue: string | null;
   activeInterruptedWrites: number;
   maxConcurrentInterruptedWrites: number;
   discoveryFaultIssue: string | null;
@@ -93,6 +95,8 @@ interface BrokerSnapshot {
   readonly disposeReasonIssue: string | null;
   readonly restoreBusyChildOk: boolean;
   readonly restoreBusyChildIssue: string | null;
+  readonly restoreShutdownAwaitingBgOk: boolean;
+  readonly restoreShutdownAwaitingBgIssue: string | null;
   readonly maxConcurrentInterruptedWrites: number;
   readonly discoveryFaultIssue: string | null;
 }
@@ -109,6 +113,7 @@ type Action =
   | { readonly op: "reconcileBusyChild" }
   | { readonly op: "disposeReloadVsShutdown"; readonly reason: "reload" | "shutdown" }
   | { readonly op: "restoreBusyChildNoDuplicateResume" }
+  | { readonly op: "restoreShutdownAwaitingBg" }
   | { readonly op: "continueChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "cancelChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "issueChildCap"; readonly childSlot: 0 | 1 }
@@ -148,6 +153,7 @@ type Reply =
   | { readonly op: "reconcileBusyChild"; readonly ok: boolean }
   | { readonly op: "disposeReloadVsShutdown"; readonly reason: "reload" | "shutdown"; readonly ok: boolean }
   | { readonly op: "restoreBusyChildNoDuplicateResume"; readonly ok: boolean }
+  | { readonly op: "restoreShutdownAwaitingBg"; readonly ok: boolean }
   | {
       readonly op: "continueChild";
       readonly childSlot: 0 | 1;
@@ -485,6 +491,8 @@ function createBrokerApp(): BrokerApp {
     disposeReasonIssue: null,
     restoreBusyChildOk: false,
     restoreBusyChildIssue: null,
+    restoreShutdownAwaitingBgOk: false,
+    restoreShutdownAwaitingBgIssue: null,
     activeInterruptedWrites: 0,
     maxConcurrentInterruptedWrites: 0,
     discoveryFaultIssue: null,
@@ -801,6 +809,73 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       }
     }
 
+    if (action.op === "restoreShutdownAwaitingBg") {
+      const local = createBrokerApp();
+      const childID = "shutdown-bg-c1";
+      const savedAt = Date.now() - 5 * 60_000;
+      let capturedText = "";
+      const localCtx = (local.broker as any).ctx;
+      const originalSynthetic = localCtx.session.synthetic.bind(localCtx.session);
+      localCtx.session.synthetic = async (input: any) => {
+        capturedText = String(input?.text ?? "");
+        return originalSynthetic(input);
+      };
+      const child: ChildState = {
+        id: childID,
+        parentID: "p1",
+        agent: "explore",
+        title: "shutdown bg task",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: process.cwd() },
+        metadata: {
+          opencodeAgyClientSubagent: {
+            parentSessionID: "p1",
+            agent: "explore",
+            runID: "restore-shutdown-bg-run",
+            model: "openai/gpt-5.4",
+            description: "shutdown bg task",
+          },
+        },
+        permissions: [],
+        time: { idle: savedAt - 10 },
+        inFlightPrompts: 0,
+        messages: [],
+        waiters: [],
+      };
+      try {
+        local.sessions.set(childID, child);
+        const storageKey = (local.broker as any).interruptedRunsStorageKey() as string;
+        local.store.set(storageKey, {
+          savedAt,
+          reason: "shutdown",
+          runs: [
+            {
+              ...makeSubagentRunRecord({ runID: "restore-shutdown-bg-run", childSessionID: childID, description: "shutdown bg task" }),
+              awaitingBackground: true,
+              backgroundJobs: [["shell:sh_tear_shutdown", { kind: "shell", label: "sleep", shellID: "sh_tear_shutdown" }]],
+            },
+          ],
+        });
+        await local.broker.restoreInterruptedRuns();
+        const deadline = Date.now() + 1_000;
+        while ((local.broker as any).runs.size > 0 && Date.now() < deadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        }
+        const promptCount = local.childPromptCounts.get(childID) ?? 0;
+        const remainingRuns = (local.broker as any).runs.size as number;
+        if (promptCount !== 1 || !capturedText.includes("background jobs were terminated") || remainingRuns !== 0) {
+          app.restoreShutdownAwaitingBgIssue ??= `promptCount=${promptCount} remainingRuns=${remainingRuns} text=${capturedText}`;
+          return { op: "restoreShutdownAwaitingBg", ok: false };
+        }
+        app.restoreShutdownAwaitingBgOk = true;
+        return { op: "restoreShutdownAwaitingBg", ok: true };
+      } finally {
+        child.inFlightPrompts = 0;
+        flushWaiters(child);
+        await local.broker.dispose();
+      }
+    }
+
     if (action.op === "restoreInterrupted") {
       try {
         await app.broker.restoreInterruptedRuns();
@@ -1043,6 +1118,8 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       disposeReasonIssue: app.disposeReasonIssue,
       restoreBusyChildOk: app.restoreBusyChildOk,
       restoreBusyChildIssue: app.restoreBusyChildIssue,
+      restoreShutdownAwaitingBgOk: app.restoreShutdownAwaitingBgOk,
+      restoreShutdownAwaitingBgIssue: app.restoreShutdownAwaitingBgIssue,
       maxConcurrentInterruptedWrites: app.maxConcurrentInterruptedWrites,
       discoveryFaultIssue: app.discoveryFaultIssue,
     };
@@ -1086,6 +1163,7 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     options.push(choice({ op: "disposeReloadVsShutdown", reason: "reload" }, 2));
     options.push(choice({ op: "disposeReloadVsShutdown", reason: "shutdown" }, 2));
     options.push(choice({ op: "restoreBusyChildNoDuplicateResume" }, 2));
+    options.push(choice({ op: "restoreShutdownAwaitingBg" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "build" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "plan" }, 2));
     options.push(choice({ op: "parentInterrupt" }, 2));
@@ -1231,6 +1309,7 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     if (snap.reloadDetachOk) w.collect("reload-detach-non-agy");
     if (snap.shutdownInterruptOk) w.collect("shutdown-interrupt-non-agy");
     if (snap.restoreBusyChildOk) w.collect("restore-busy-child-no-dup");
+    if (snap.restoreShutdownAwaitingBgOk) w.collect("restore-shutdown-awaiting-bg");
     assert(
       snap.unexpectedRunError === null,
       "run-new-resolves-configured-subagent",
@@ -1320,6 +1399,11 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
       snap.restoreBusyChildIssue === null,
       "restore-busy-child-attaches-without-duplicate-resume",
       `restoreBusyChildNoDuplicateResume failed: ${snap.restoreBusyChildIssue ?? ""}`,
+    );
+    assert(
+      snap.restoreShutdownAwaitingBgIssue === null,
+      "restore-shutdown-awaiting-bg-resumes-and-settles",
+      `restoreShutdownAwaitingBg failed: ${snap.restoreShutdownAwaitingBgIssue ?? ""}`,
     );
   },
 });

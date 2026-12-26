@@ -2372,9 +2372,13 @@ describe("SubagentBroker node tests", () => {
   test("dispose with reason=shutdown persists awaitingBackground runs and restores them within the 10-minute shutdown TTL", async () => {
     const harness = createHarness();
     let resumedSyntheticCount = 0;
+    let resumedSyntheticText = "";
     const ctx: any = (harness.broker as any).ctx;
-    ctx.session.synthetic = async () => {
+    ctx.session.synthetic = async (input: any) => {
       resumedSyntheticCount += 1;
+      resumedSyntheticText = String(input?.text ?? "");
+      const child = harness.sessions.get(input?.sessionID) as ChildState | undefined;
+      if (child) child.inFlightPrompts = 1;
     };
     try {
       await harness.broker.start();
@@ -2406,8 +2410,19 @@ describe("SubagentBroker node tests", () => {
       try {
         await reloaded.restoreInterruptedRuns();
         await delay(25);
-        expect(resumedSyntheticCount).toBe(0);
+        expect(resumedSyntheticCount).toBe(1);
+        expect(resumedSyntheticText).toContain("background jobs were terminated");
         expect(reloaded.hasActiveRuns("p1")).toBe(true);
+
+        const child = harness.sessions.get(childID) as ChildState;
+        child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "restarted after shutdown" }] });
+        child.inFlightPrompts = 0;
+        flushWaiters(child);
+
+        const deadline = Date.now() + 2_000;
+        while (reloaded.hasActiveRuns("p1") && Date.now() < deadline) await yieldTick();
+        expect(reloaded.hasActiveRuns("p1")).toBe(false);
+        expect((reloaded as any).completedRuns.get(childID)?.status).toBe("completed");
       } finally {
         await reloaded.dispose();
       }
@@ -5979,5 +5994,223 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
     expect(hasSensitiveShellToken("cat allowed.txt", (p) => p === "allowed.txt")).toBe(false);
     expect(isAgyCommand("echo hello")).toBe(false);
     expect(isAgyCommand("agy acp")).toBe(true);
+  });
+
+  test("evaluatePermission denies workspace junctions resolving to .git, .env, or secret dirs while preserving normal and step-output reads", async () => {
+    await withTempDir("agy-eval-symlink-", async (base) => {
+      const root = path.join(base, "ws");
+      const fakeHome = path.join(base, "home");
+      const acpId = "acp-eval-link-1234";
+      const gitDir = path.join(root, ".git");
+      const envDir = path.join(base, "envdir");
+      const secretDir = path.join(base, "secrets");
+      const normalFile = path.join(root, "src", "app.ts");
+      const stepFile = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", acpId, ".system_generated", "steps", "1", "output.txt");
+      fs.mkdirSync(gitDir, { recursive: true });
+      fs.mkdirSync(envDir, { recursive: true });
+      fs.mkdirSync(secretDir, { recursive: true });
+      fs.mkdirSync(path.dirname(normalFile), { recursive: true });
+      fs.mkdirSync(path.dirname(stepFile), { recursive: true });
+      fs.writeFileSync(path.join(gitDir, "config"), "[core]\n", "utf8");
+      fs.writeFileSync(path.join(envDir, ".env"), "SECRET=1\n", "utf8");
+      fs.writeFileSync(path.join(secretDir, "api.txt"), "token\n", "utf8");
+      fs.writeFileSync(normalFile, "export const ok = true;\n", "utf8");
+      fs.writeFileSync(stepFile, "step output\n", "utf8");
+      fs.symlinkSync(gitDir, path.join(root, "gitlink"), "junction");
+      fs.symlinkSync(envDir, path.join(root, "envlink"), "junction");
+      fs.symlinkSync(secretDir, path.join(root, "secretlink"), "junction");
+
+      const harness = createHarness({
+        root,
+        homeDir: fakeHome,
+        models: [{ providerID: "agy-client", id: "gemini-helium", type: "chat" }],
+        defaultModel: { providerID: "agy-client", id: "gemini-helium" },
+        getChildAcpSessionID: () => acpId,
+      });
+      let releaseGate = () => {};
+      let activeRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", root, "build");
+        harness.childPromptGate = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        activeRun = callSubagentTool(harness, "run", { description: "eval junction task", prompt: "do work", agent: "general" });
+        const childID = await activeChildID(harness);
+        const evaluate = harness.hookRefs.evaluate!;
+        expect(typeof evaluate).toBe("function");
+
+        for (const target of ["gitlink/config", "envlink/.env", "secretlink/api.txt"]) {
+          for (const action of ["read", "edit"]) {
+            const event: any = { sessionID: childID, action, resources: [target] };
+            await evaluate(event);
+            expect(event.effect).toBe("deny");
+            expect(event.message).toMatch(/credential or secret paths/);
+          }
+        }
+
+        const normalEvent: any = { sessionID: childID, action: "read", resources: ["src/app.ts"] };
+        await evaluate(normalEvent);
+        expect(normalEvent.effect).toBe("allow");
+
+        const stepEvent: any = { sessionID: childID, action: "read", resources: [stepFile] };
+        await evaluate(stepEvent);
+        expect(stepEvent.effect).toBe("allow");
+
+        releaseGate();
+        harness.childPromptGate = undefined;
+        const outcome = await activeRun;
+        expect(outcome.ok).toBe(true);
+      } finally {
+        releaseGate();
+        harness.childPromptGate = undefined;
+        await (activeRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    });
+  });
+
+  test("beforeTool rejects workspace junctions resolving into OS credential directories", async () => {
+    await withTempDir("agy-beforetool-creds-", async (base) => {
+      const root = path.join(base, "ws");
+      const credDir = path.join(base, "outside", "AppData", "Local", "Microsoft", "Credentials");
+      fs.mkdirSync(root, { recursive: true });
+      fs.mkdirSync(credDir, { recursive: true });
+      fs.writeFileSync(path.join(credDir, "secret.dat"), "opaque\n", "utf8");
+      fs.symlinkSync(credDir, path.join(root, "credlink"), "junction");
+
+      const harness = createHarness(root);
+      let releaseGate = () => {};
+      let activeRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", root, "build");
+        harness.childPromptGate = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        activeRun = callSubagentTool(harness, "run", { description: "cred junction task", prompt: "do work", agent: "explore" });
+        const childID = await activeChildID(harness);
+        const beforeTool = harness.hookRefs.beforeTool!;
+        expect(typeof beforeTool).toBe("function");
+
+        await expect(beforeTool({ sessionID: childID, tool: "read", args: { path: "credlink/secret.dat" } })).rejects.toThrow(
+          /credential or secret files/,
+        );
+
+        releaseGate();
+        harness.childPromptGate = undefined;
+        const outcome = await activeRun;
+        expect(outcome.ok).toBe(true);
+      } finally {
+        releaseGate();
+        harness.childPromptGate = undefined;
+        await (activeRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    });
+  });
+
+  test("reload restoreInterruptedRuns clears awaitingBackground and settles when child idled after save during reload gap", async () => {
+    const harness = createHarness();
+    let resumedSyntheticCount = 0;
+    const ctx: any = (harness.broker as any).ctx;
+    ctx.session.synthetic = async () => {
+      resumedSyntheticCount += 1;
+    };
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const started = await callSubagentTool(harness, "run", {
+        description: "reload gap completed",
+        prompt: "work",
+        agent: "explore",
+      });
+      const childID = started.childSessionID!;
+      harness.hookRefs["experimental.idle"]?.({
+        sessionID: childID,
+        background: [{ kind: "shell", sessionID: childID, shellID: "sh_gap", command: "sleep" }],
+      });
+      await delay(25);
+
+      await harness.broker.dispose({ reason: "reload" });
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      const stored = harness.store.get(storageKey) as any;
+      expect(stored?.reason).toBe("reload");
+      expect(stored?.runs[0]?.awaitingBackground).toBe(true);
+
+      const child = harness.sessions.get(childID) as ChildState;
+      child.time = { created: stored.savedAt - 10_000, updated: stored.savedAt + 50, idle: stored.savedAt + 50 };
+
+      const reloaded = new SubagentBroker(ctx, process.cwd());
+      try {
+        await reloaded.restoreInterruptedRuns();
+        const deadline = Date.now() + 2_000;
+        while (reloaded.hasActiveRuns("p1") && Date.now() < deadline) await yieldTick();
+        expect(resumedSyntheticCount).toBe(0);
+        expect(reloaded.hasActiveRuns("p1")).toBe(false);
+        expect((reloaded as any).completedRuns.get(childID)?.status).toBe("completed");
+      } finally {
+        await reloaded.dispose();
+      }
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("re-persisting a restored awaitingBackground run preserves original savedAt and expires once past reload TTL", async () => {
+    const harness = createHarness();
+    const ctx: any = (harness.broker as any).ctx;
+    const realDateNow = Date.now;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const started = await callSubagentTool(harness, "run", {
+        description: "ttl preserved bg shell",
+        prompt: "work",
+        agent: "explore",
+      });
+      const childID = started.childSessionID!;
+      harness.hookRefs["experimental.idle"]?.({
+        sessionID: childID,
+        background: [{ kind: "shell", sessionID: childID, shellID: "sh_ttl", command: "sleep" }],
+      });
+      await delay(25);
+
+      await harness.broker.dispose({ reason: "reload" });
+      const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
+      const stored1 = harness.store.get(storageKey) as any;
+      const originalSavedAt = realDateNow() - 50_000;
+      harness.store.set(storageKey, { ...stored1, savedAt: originalSavedAt });
+
+      const reloaded1 = new SubagentBroker(ctx, process.cwd());
+      await reloaded1.restoreInterruptedRuns();
+      await delay(25);
+      expect(reloaded1.hasActiveRuns("p1")).toBe(true);
+      await reloaded1.dispose({ reason: "reload" });
+
+      const stored2 = harness.store.get(storageKey) as any;
+      expect(stored2?.savedAt).toBe(originalSavedAt);
+      expect(stored2?.updatedAt).toBeUndefined();
+      expect(stored2?.runs[0]?.savedAt).toBe(originalSavedAt);
+
+      const reloaded2 = new SubagentBroker(ctx, process.cwd());
+      try {
+        Date.now = () => realDateNow() + 15_000;
+        await reloaded2.restoreInterruptedRuns();
+        Date.now = realDateNow;
+        expect(reloaded2.hasActiveRuns("p1")).toBe(false);
+        expect(harness.store.has(storageKey)).toBe(false);
+      } finally {
+        Date.now = realDateNow;
+        await reloaded2.dispose();
+      }
+    } finally {
+      Date.now = realDateNow;
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
   });
 });
