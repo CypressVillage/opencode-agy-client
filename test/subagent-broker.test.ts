@@ -6213,4 +6213,160 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
       expect(harness.activeHooks).toBe(0);
     }
   });
+
+  test("hasSensitiveShellToken blocks PowerShell path flags, empty pattern tokens, and attached -f files", () => {
+    const dotEnv = ".env";
+    const sshKey = "~/.ssh/id_rsa";
+    const gitCfg = ".git/config";
+    const credFile = "credentials.json";
+    for (const command of [
+      `grep "" ${dotEnv}`,
+      `rg "" ${sshKey}`,
+      `rg "" ${gitCfg}`,
+      `Select-String -Path ${dotEnv} foo`,
+      `Select-String -LiteralPath ${sshKey} foo`,
+      `rg -f${dotEnv} src/`,
+      `grep -f${dotEnv} src/`,
+      `rg -f${credFile} src/`,
+    ]) {
+      expect(hasSensitiveShellToken(command)).toBe(true);
+    }
+    for (const command of [
+      'rg "OAUTH_TOKEN" src/index.ts',
+      'Select-String -Pattern "OAUTH_TOKEN" src/index.ts',
+      "rg --foo src/index.ts",
+      "rg -follow src/index.ts",
+      'rg -fixed-strings "OAUTH_TOKEN" src/index.ts',
+    ]) {
+      expect(hasSensitiveShellToken(command)).toBe(false);
+    }
+  });
+
+  test("isAgyCommand detects env split-string, attached cmd switches, and escaped executable names", () => {
+    for (const command of [
+      'env -S "agy acp"',
+      'env --split-string "agy acp"',
+      'env --split-string="agy acp"',
+      'cmd /c"agy acp"',
+      'cmd /k"agy acp"',
+      "a\\gy acp",
+      "\\agy acp",
+      "/usr/bin/a\\gy acp",
+      "a^gy acp",
+      "a`gy acp",
+    ]) {
+      expect(isAgyCommand(command)).toBe(true);
+    }
+    expect(isAgyCommand("C:\\a\\gy")).toBe(false);
+  });
+
+  test("handleEvent revokes capability and cancels active child runs when parent switches to Orchestrator", async () => {
+    const harness = createHarness();
+    let releasePrompt = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    const interruptSpy = spyOn((harness.broker as any).ctx.session, "interrupt");
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releasePrompt = resolve;
+      });
+      activeRun = callSubagentTool(harness, "run", {
+        description: "orch parent switch",
+        prompt: "work",
+        agent: "explore",
+      });
+      const childID = await activeChildID(harness);
+      expect((harness.broker as any).mcpServer.capabilities.has("p1")).toBe(true);
+      expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+
+      const eventP = harness.broker.handleEvent({
+        type: "session.model.selected",
+        data: { sessionID: "p1", model: { providerID: "agy-client", id: "orchestrator-neon" } },
+      });
+      releasePrompt();
+      harness.childPromptGate = undefined;
+      const [outcome] = await Promise.all([activeRun, eventP]);
+
+      expect(outcome.errorCode).toBe("REVOKED");
+      expect((harness.broker as any).mcpServer.capabilities.has("p1")).toBe(false);
+      expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+      expect(interruptSpy.mock.calls.some((call) => (call[0] as any)?.sessionID === childID)).toBe(true);
+    } finally {
+      releasePrompt();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      interruptSpy.mockRestore();
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("handleEvent cancels restored runs on parent interrupt or delete without an active capability", async () => {
+    for (const eventType of ["session.execution.interrupted", "session.deleted"] as const) {
+      const harness = createHarness();
+      const ctx: any = (harness.broker as any).ctx;
+      const childID = `restored-parent-${eventType === "session.deleted" ? "del" : "int"}`;
+      const runID = `restored-parent-run-${eventType === "session.deleted" ? "del" : "int"}`;
+      const busyTs = Date.now();
+      const child = makeSubagentChildState({
+        id: childID,
+        parentID: "p1",
+        agent: "explore",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        location: { directory: process.cwd() },
+        title: "restored lifecycle task",
+        metadata: {
+          opencodeAgyClientSubagent: {
+            parentSessionID: "p1",
+            agent: "explore",
+            runID,
+            model: "openai/gpt-5.4",
+            description: "restored lifecycle task",
+          },
+        },
+        time: { busy: busyTs, idle: busyTs - 10 },
+        inFlightPrompts: 1,
+      });
+      const interruptSpy = spyOn(ctx.session, "interrupt").mockImplementation(async ({ sessionID }: { readonly sessionID: string }) => {
+        const current = harness.sessions.get(sessionID) as ChildState | undefined;
+        if (current) {
+          current.outcome = "interrupted";
+          current.inFlightPrompts = 0;
+          flushWaiters(current);
+        }
+        await yieldTick();
+      });
+      const reloaded = new SubagentBroker(ctx, process.cwd());
+      try {
+        harness.sessions.set(childID, child);
+        const storageKey = (reloaded as any).interruptedRunsStorageKey() as string;
+        harness.store.set(storageKey, {
+          savedAt: busyTs - 5,
+          reason: "reload",
+          runs: [
+            makeSubagentRunRecord({ runID, childSessionID: childID, description: "restored lifecycle task" }),
+          ],
+        });
+        await Promise.all([
+          reloaded.hydrateReloadCancelledChildren(),
+          reloaded.restoreInterruptedRuns(),
+        ]);
+        expect((reloaded as any).mcpServer.capabilities.has("p1")).toBe(false);
+        expect(reloaded.hasActiveRuns("p1")).toBe(true);
+
+        await reloaded.handleEvent({ type: eventType, data: { sessionID: "p1" } });
+
+        expect(reloaded.hasActiveRuns("p1")).toBe(false);
+        expect((reloaded as any).childRuns.has(childID)).toBe(false);
+        expect(interruptSpy.mock.calls.some((call) => (call[0] as any)?.sessionID === childID)).toBe(true);
+      } finally {
+        child.inFlightPrompts = 0;
+        flushWaiters(child);
+        interruptSpy.mockRestore();
+        await reloaded.dispose();
+        await harness.broker.dispose();
+      }
+    }
+  });
 });

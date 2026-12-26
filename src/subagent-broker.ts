@@ -120,7 +120,7 @@ const POWERSHELL_VALUE_OPTIONS = new Set(["-executionpolicy", "-ep", "-workingdi
 const SEARCH_EXECUTABLES = new Set(["rg", "grep", "egrep", "fgrep", "findstr", "select-string"]);
 const PATTERN_OPTION_NAMES = new Set(["--match", "--regexp", "--pattern", "-pattern"]);
 const SEARCH_SHORT_VALUE_FLAGS = new Set(["-g", "-t", "-T", "-A", "-B", "-C", "-m", "-f", "-d"]);
-const SEARCH_LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--type-not", "--max-count", "--include", "--exclude", "--exclude-dir", "--directories", "--file"]);
+const SEARCH_LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--type-not", "--max-count", "--include", "--exclude", "--exclude-dir", "--directories", "--file", "-path", "-literalpath"]);
 const MAX_SHELL_RECURSION_DEPTH = 4;
 const SENSITIVE_GLOB_BASENAME_RE = /^(?:\.env|\.envrc|\.netrc|\.npmrc|\.pgpass|\.pypirc|\.htpasswd|\.my\.cnf|\.git-credentials|\.vault-token|id_(?:rsa|dsa|ecdsa|ed25519)|credentials?|secrets?|auth|token|oauth_creds|service[-_]?account|application_default_credentials)(?:[.\-_].*)?$/i;
 
@@ -357,29 +357,51 @@ function executableBasename(value: string): string {
 }
 
 function isAgyExecutableToken(value: string): boolean {
-  return AGY_EXECUTABLE_BASENAME_RE.test(executableBasename(value));
+  const trimmed = value.trim();
+  if (AGY_EXECUTABLE_BASENAME_RE.test(executableBasename(trimmed))) return true;
+  if (AGY_EXECUTABLE_BASENAME_RE.test(executableBasename(trimmed.replace(/[\^`]/g, "")))) return true;
+  if (!/^[A-Za-z]:\\/.test(trimmed)) {
+    const slashParts = trimmed.split("/");
+    const slashLast = slashParts[slashParts.length - 1] ?? "";
+    if (AGY_EXECUTABLE_BASENAME_RE.test(slashLast.replace(/\\(.)/g, "$1").toLowerCase())) return true;
+  }
+  return false;
 }
 
 interface ShellWrapperScan {
   readonly index: number;
   readonly startProcessAgy: boolean;
+  readonly nestedCommands: readonly string[];
 }
 
 function scanShellWrappers(words: readonly ShellWord[]): ShellWrapperScan {
   let i = 0;
   let startProcessAgy = false;
+  const nestedCommands: string[] = [];
   while (i < words.length) {
     const word = words[i]!;
     if (!word.quoted && word.value === "&") { i += 1; continue; }
     if (!word.quoted && SHELL_ENV_ASSIGNMENT_TOKEN_RE.test(word.value)) { i += 1; continue; }
     const wrapper = word.value.toLowerCase();
-    if (!SHELL_WRAPPER_KEYWORDS.has(wrapper)) return { index: i, startProcessAgy };
+    if (!SHELL_WRAPPER_KEYWORDS.has(wrapper)) return { index: i, startProcessAgy, nestedCommands };
     i += 1;
     while (i < words.length) {
       const option = words[i]!;
       const value = option.value;
       if (SHELL_WRAPPER_OPTION_TOKEN_RE.test(value)) {
         const lower = value.toLowerCase();
+        if (wrapper === "env" && (value === "-S" || lower === "--split-string" || lower.startsWith("--split-string="))) {
+          if (lower.startsWith("--split-string=")) {
+            const cmd = value.slice("--split-string=".length);
+            if (cmd) nestedCommands.push(cmd);
+            i += 1;
+          } else {
+            const next = words[i + 1];
+            if (next?.value) nestedCommands.push(next.value);
+            i += next ? 2 : 1;
+          }
+          continue;
+        }
         if (wrapper === "start-process") {
           const filePath = /^-filepath[:=](.+)$/i.exec(value);
           if (filePath && isAgyExecutableToken(filePath[1]!.replace(/^["']|["']$/g, ""))) startProcessAgy = true;
@@ -395,7 +417,7 @@ function scanShellWrappers(words: readonly ShellWord[]): ShellWrapperScan {
       break;
     }
   }
-  return { index: i, startProcessAgy };
+  return { index: i, startProcessAgy, nestedCommands };
 }
 
 function nestedShellCommandStrings(words: readonly ShellWord[], execIndex: number): string[] {
@@ -409,10 +431,15 @@ function nestedShellCommandStrings(words: readonly ShellWord[], execIndex: numbe
   if (base === "cmd" || base === "cmd.exe") {
     const optionIndex = after.findIndex((word) => {
       const value = word.value.toLowerCase();
-      return value === "/c" || value === "/k";
+      return value === "/c" || value === "/k" || ((value.startsWith("/c") || value.startsWith("/k")) && word.value.length > 2);
     });
     if (optionIndex < 0) return [];
-    const command = joinRemaining(after.slice(optionIndex + 1));
+    const optionWord = after[optionIndex]!;
+    const optionLower = optionWord.value.toLowerCase();
+    const attached = (optionLower.startsWith("/c") || optionLower.startsWith("/k")) && optionWord.value.length > 2;
+    const command = attached
+      ? [optionWord.value.slice(2), ...after.slice(optionIndex + 1).map((token) => token.raw)].join(" ").trim()
+      : joinRemaining(after.slice(optionIndex + 1));
     return command ? [command] : [];
   }
   if (base === "pwsh" || base === "pwsh.exe" || base === "powershell" || base === "powershell.exe") {
@@ -495,6 +522,14 @@ function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string
     }
     const checkedCand = isAllowedPath ? redactAllowedStepOutputPaths(cand, isAllowedPath) : cand;
     if (isSensitiveResource(checkedCand) || isSensitiveGlobToken(checkedCand)) return true;
+    const attachedPatternFile = /^-[A-Za-z]*f(.+)$/.exec(cand);
+    if (attachedPatternFile) {
+      const fileVal = attachedPatternFile[1]!.replace(/^["'`]+|["'`]+$/g, "");
+      if (fileVal && !isAllowedPath?.(fileVal)) {
+        const checkedFileVal = isAllowedPath ? redactAllowedStepOutputPaths(fileVal, isAllowedPath) : fileVal;
+        if (checkedFileVal && (isSensitiveResource(checkedFileVal) || isSensitiveGlobToken(checkedFileVal))) return true;
+      }
+    }
   }
   return false;
 }
@@ -547,7 +582,11 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
   let i = scanStart;
   while (i < words.length) {
     const value = words[i]!.value;
-    if (!value) { i += 1; continue; }
+    if (!value) {
+      if (isSearch && !explicitPatternOptionSeen && !firstPositionalConsumed) firstPositionalConsumed = true;
+      i += 1;
+      continue;
+    }
     if (!optionsEnded && value === "--") {
       optionsEnded = true;
       i += 1;
@@ -562,6 +601,11 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
         } else if (isSearch && (SEARCH_LONG_VALUE_FLAGS.has(eqOption.lowerName) || SEARCH_SHORT_VALUE_FLAGS.has(eqOption.name))) {
           if (eqOption.lowerName === "--file" || eqOption.name === "-f") explicitPatternOptionSeen = true;
         }
+        i += 1;
+        continue;
+      }
+      if (isSearch && /^-[A-Za-z]*f.+/.test(value)) {
+        explicitPatternOptionSeen = true;
         i += 1;
         continue;
       }
@@ -631,10 +675,16 @@ function scanShellSegments(
         }
       }
     }
-    if (depth < MAX_SHELL_RECURSION_DEPTH && execIndex < words.length) {
-      for (const nested of nestedShellCommandStrings(words, execIndex)) {
+    if (depth < MAX_SHELL_RECURSION_DEPTH) {
+      for (const nested of wrapperScan.nestedCommands) {
         const hit = scanShellSegments(nested, target, isAllowedPath, depth + 1);
         if (hit) return hit;
+      }
+      if (execIndex < words.length) {
+        for (const nested of nestedShellCommandStrings(words, execIndex)) {
+          const hit = scanShellSegments(nested, target, isAllowedPath, depth + 1);
+          if (hit) return hit;
+        }
       }
     }
   }
@@ -1634,13 +1684,18 @@ export class SubagentBroker {
       return;
     }
 
-    if (!this.mcpServer.capabilities.has(sessionID)) return;
+    if (!this.mcpServer.capabilities.has(sessionID) && !this.parentRuns.has(sessionID)) return;
     if (type === "session.execution.interrupted" || type === "session.execution.failed") {
       if (type === "session.execution.interrupted" && data.reason === "shutdown") return;
       const inter = type === "session.execution.interrupted";
       await Promise.allSettled(this.activeParentRuns(sessionID).map((r) => this.cancelRun(r, inter ? "PARENT_INTERRUPTED" : "PARENT_FAILED", inter ? "Parent session was interrupted" : "Parent session failed")));
-    } else if (type === "session.deleted" || type === "session.archived" || type === "session.moved" || (type === "session.model.selected" && (!isRecord(data.model) || data.model.providerID !== ACP_PROVIDER_ID))) {
-      await this.revokeSession(sessionID);
+    } else {
+      const selectedModelId = isRecord(data.model)
+        ? (typeof data.model.id === "string" ? data.model.id : typeof data.model.modelID === "string" ? data.model.modelID : undefined)
+        : undefined;
+      if (type === "session.deleted" || type === "session.archived" || type === "session.moved" || (type === "session.model.selected" && (!isRecord(data.model) || data.model.providerID !== ACP_PROVIDER_ID || isOrchestratorModel(selectedModelId)))) {
+        await this.revokeSession(sessionID);
+      }
     }
   }
 

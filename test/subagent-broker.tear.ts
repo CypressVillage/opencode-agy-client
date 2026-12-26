@@ -63,6 +63,10 @@ interface BrokerApp {
   restoreBusyChildIssue: string | null;
   restoreShutdownAwaitingBgOk: boolean;
   restoreShutdownAwaitingBgIssue: string | null;
+  parentSwitchOrchestratorOk: boolean;
+  parentSwitchOrchestratorIssue: string | null;
+  restoredParentLifecycleOk: boolean;
+  restoredParentLifecycleIssue: string | null;
   activeInterruptedWrites: number;
   maxConcurrentInterruptedWrites: number;
   discoveryFaultIssue: string | null;
@@ -97,6 +101,10 @@ interface BrokerSnapshot {
   readonly restoreBusyChildIssue: string | null;
   readonly restoreShutdownAwaitingBgOk: boolean;
   readonly restoreShutdownAwaitingBgIssue: string | null;
+  readonly parentSwitchOrchestratorOk: boolean;
+  readonly parentSwitchOrchestratorIssue: string | null;
+  readonly restoredParentLifecycleOk: boolean;
+  readonly restoredParentLifecycleIssue: string | null;
   readonly maxConcurrentInterruptedWrites: number;
   readonly discoveryFaultIssue: string | null;
 }
@@ -114,6 +122,8 @@ type Action =
   | { readonly op: "disposeReloadVsShutdown"; readonly reason: "reload" | "shutdown" }
   | { readonly op: "restoreBusyChildNoDuplicateResume" }
   | { readonly op: "restoreShutdownAwaitingBg" }
+  | { readonly op: "parentSwitchOrchestrator" }
+  | { readonly op: "restoredParentLifecycleWithoutCap" }
   | { readonly op: "continueChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "cancelChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "issueChildCap"; readonly childSlot: 0 | 1 }
@@ -154,6 +164,8 @@ type Reply =
   | { readonly op: "disposeReloadVsShutdown"; readonly reason: "reload" | "shutdown"; readonly ok: boolean }
   | { readonly op: "restoreBusyChildNoDuplicateResume"; readonly ok: boolean }
   | { readonly op: "restoreShutdownAwaitingBg"; readonly ok: boolean }
+  | { readonly op: "parentSwitchOrchestrator"; readonly ok: boolean }
+  | { readonly op: "restoredParentLifecycleWithoutCap"; readonly ok: boolean }
   | {
       readonly op: "continueChild";
       readonly childSlot: 0 | 1;
@@ -493,6 +505,10 @@ function createBrokerApp(): BrokerApp {
     restoreBusyChildIssue: null,
     restoreShutdownAwaitingBgOk: false,
     restoreShutdownAwaitingBgIssue: null,
+    parentSwitchOrchestratorOk: false,
+    parentSwitchOrchestratorIssue: null,
+    restoredParentLifecycleOk: false,
+    restoredParentLifecycleIssue: null,
     activeInterruptedWrites: 0,
     maxConcurrentInterruptedWrites: 0,
     discoveryFaultIssue: null,
@@ -809,6 +825,102 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       }
     }
 
+    if (action.op === "parentSwitchOrchestrator") {
+      const local = createBrokerApp();
+      local.holdChildPrompts = true;
+      try {
+        await local.broker.start();
+        local.cap = await local.broker.issueCapability("p1", process.cwd(), "build");
+        const started = await callSubagentTool(local, "run", {
+          description: "orch revoke task",
+          prompt: "work",
+          agent: "explore",
+        });
+        const childID = started.childSessionID;
+        const hadCap = (local.broker as any).mcpServer.capabilities.has("p1") as boolean;
+        const activeBefore = local.broker.hasActiveRuns("p1");
+        await local.broker.handleEvent({
+          type: "session.model.selected",
+          data: { sessionID: "p1", model: { providerID: "agy-client", id: "orchestrator-neon" } },
+        });
+        const hasCapAfter = (local.broker as any).mcpServer.capabilities.has("p1") as boolean;
+        const activeAfter = local.broker.hasActiveRuns("p1");
+        const interrupted = childID ? local.interruptedChildIDs.has(childID) : false;
+        if (!started.ok || !childID || !hadCap || !activeBefore || hasCapAfter || activeAfter || !interrupted) {
+          app.parentSwitchOrchestratorIssue ??= `ok=${started.ok} code=${started.errorCode} hadCap=${hadCap} activeBefore=${activeBefore} hasCapAfter=${hasCapAfter} activeAfter=${activeAfter} interrupted=${interrupted}`;
+          return { op: "parentSwitchOrchestrator", ok: false };
+        }
+        app.parentSwitchOrchestratorOk = true;
+        return { op: "parentSwitchOrchestrator", ok: true };
+      } finally {
+        local.holdChildPrompts = false;
+        await local.broker.dispose();
+      }
+    }
+
+    if (action.op === "restoredParentLifecycleWithoutCap") {
+      for (const eventType of ["session.execution.interrupted", "session.deleted"] as const) {
+        const local = createBrokerApp();
+        local.holdChildPrompts = true;
+        const childID = `restored-lc-${eventType === "session.deleted" ? "del" : "int"}`;
+        const runID = `restored-lc-run-${eventType === "session.deleted" ? "del" : "int"}`;
+        const busyTs = Date.now();
+        const child: ChildState = {
+          id: childID,
+          parentID: "p1",
+          agent: "explore",
+          title: "restored lifecycle task",
+          model: { providerID: "openai", id: "gpt-5.4" },
+          location: { directory: process.cwd() },
+          metadata: {
+            opencodeAgyClientSubagent: {
+              parentSessionID: "p1",
+              agent: "explore",
+              runID,
+              model: "openai/gpt-5.4",
+              description: "restored lifecycle task",
+            },
+          },
+          permissions: [],
+          time: { busy: busyTs, idle: busyTs - 10 },
+          inFlightPrompts: 1,
+          messages: [],
+          waiters: [],
+        };
+        try {
+          local.sessions.set(childID, child);
+          const storageKey = (local.broker as any).interruptedRunsStorageKey() as string;
+          local.store.set(storageKey, {
+            savedAt: busyTs - 5,
+            reason: "reload",
+            runs: [
+              makeSubagentRunRecord({ runID, childSessionID: childID, description: "restored lifecycle task" }),
+            ],
+          });
+          await Promise.all([
+            local.broker.hydrateReloadCancelledChildren(),
+            local.broker.restoreInterruptedRuns(),
+          ]);
+          const hasCap = (local.broker as any).mcpServer.capabilities.has("p1") as boolean;
+          const activeBefore = local.broker.hasActiveRuns("p1");
+          await local.broker.handleEvent({ type: eventType, data: { sessionID: "p1" } });
+          const activeAfter = local.broker.hasActiveRuns("p1");
+          const childAttachedAfter = (local.broker as any).childRuns.has(childID) as boolean;
+          const interrupted = local.interruptedChildIDs.has(childID);
+          if (hasCap || !activeBefore || activeAfter || childAttachedAfter || !interrupted) {
+            app.restoredParentLifecycleIssue ??= `event=${eventType} hasCap=${hasCap} activeBefore=${activeBefore} activeAfter=${activeAfter} childAttachedAfter=${childAttachedAfter} interrupted=${interrupted}`;
+            return { op: "restoredParentLifecycleWithoutCap", ok: false };
+          }
+        } finally {
+          child.inFlightPrompts = 0;
+          flushWaiters(child);
+          await local.broker.dispose();
+        }
+      }
+      app.restoredParentLifecycleOk = true;
+      return { op: "restoredParentLifecycleWithoutCap", ok: true };
+    }
+
     if (action.op === "restoreShutdownAwaitingBg") {
       const local = createBrokerApp();
       const childID = "shutdown-bg-c1";
@@ -1120,6 +1232,10 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       restoreBusyChildIssue: app.restoreBusyChildIssue,
       restoreShutdownAwaitingBgOk: app.restoreShutdownAwaitingBgOk,
       restoreShutdownAwaitingBgIssue: app.restoreShutdownAwaitingBgIssue,
+      parentSwitchOrchestratorOk: app.parentSwitchOrchestratorOk,
+      parentSwitchOrchestratorIssue: app.parentSwitchOrchestratorIssue,
+      restoredParentLifecycleOk: app.restoredParentLifecycleOk,
+      restoredParentLifecycleIssue: app.restoredParentLifecycleIssue,
       maxConcurrentInterruptedWrites: app.maxConcurrentInterruptedWrites,
       discoveryFaultIssue: app.discoveryFaultIssue,
     };
@@ -1164,6 +1280,8 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     options.push(choice({ op: "disposeReloadVsShutdown", reason: "shutdown" }, 2));
     options.push(choice({ op: "restoreBusyChildNoDuplicateResume" }, 2));
     options.push(choice({ op: "restoreShutdownAwaitingBg" }, 2));
+    options.push(choice({ op: "parentSwitchOrchestrator" }, 2));
+    options.push(choice({ op: "restoredParentLifecycleWithoutCap" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "build" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "plan" }, 2));
     options.push(choice({ op: "parentInterrupt" }, 2));
@@ -1310,6 +1428,8 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     if (snap.shutdownInterruptOk) w.collect("shutdown-interrupt-non-agy");
     if (snap.restoreBusyChildOk) w.collect("restore-busy-child-no-dup");
     if (snap.restoreShutdownAwaitingBgOk) w.collect("restore-shutdown-awaiting-bg");
+    if (snap.parentSwitchOrchestratorOk) w.collect("parent-switch-orchestrator");
+    if (snap.restoredParentLifecycleOk) w.collect("restored-parent-lifecycle-without-cap");
     assert(
       snap.unexpectedRunError === null,
       "run-new-resolves-configured-subagent",
@@ -1404,6 +1524,16 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
       snap.restoreShutdownAwaitingBgIssue === null,
       "restore-shutdown-awaiting-bg-resumes-and-settles",
       `restoreShutdownAwaitingBg failed: ${snap.restoreShutdownAwaitingBgIssue ?? ""}`,
+    );
+    assert(
+      snap.parentSwitchOrchestratorIssue === null,
+      "parent-switch-orchestrator-revokes-cap-and-runs",
+      `parentSwitchOrchestrator failed: ${snap.parentSwitchOrchestratorIssue ?? ""}`,
+    );
+    assert(
+      snap.restoredParentLifecycleIssue === null,
+      "restored-parent-lifecycle-cancels-without-cap",
+      `restoredParentLifecycleWithoutCap failed: ${snap.restoredParentLifecycleIssue ?? ""}`,
     );
   },
 });
