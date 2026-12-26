@@ -483,11 +483,7 @@ interface NativeRuleCacheEntry {
   sectionHashesPromise?: Promise<ReadonlySet<string>>;
   readonly checkedAt: number;
 }
-interface ExtractedInstructionsMemoEntry {
-  readonly cwd: string | undefined; readonly homeDir: string; readonly includeMcpGuidance: boolean; readonly generation: number;
-  readonly priority: readonly string[]; readonly coreItems: readonly { readonly fileBacked: boolean; readonly text: string }[];
-  readonly value: string | undefined; readonly checkedAt: number;
-}
+type ExtractedInstructionsMemoEntry = { readonly cwd: string | undefined; readonly homeDir: string; readonly includeMcpGuidance: boolean; readonly generation: number; readonly priority: readonly string[]; readonly coreItems: readonly { readonly fileBacked: boolean; readonly text: string }[]; readonly value: string | undefined; readonly checkedAt: number };
 let instructionRuleCacheGeneration = 0;
 const nativeRuleCache = new Map<string, NativeRuleCacheEntry>();
 const nativeRuleRefreshInFlight = new Map<string, number>();
@@ -649,16 +645,10 @@ const hashAgentSystemText = (text: string | undefined): string | undefined => {
 
 interface MarkdownFenceState { char: string | undefined; len: number; }
 function updateMarkdownFenceState(line: string, state: MarkdownFenceState): void {
-  const fence = /^\s*(`{3,}|~{3,})/.exec(line);
-  if (!fence) return;
-  const marker = fence[1]!;
-  if (!state.char) {
-    state.char = marker[0];
-    state.len = marker.length;
-  } else if (marker[0] === state.char && marker.length >= state.len) {
-    state.char = undefined;
-    state.len = 0;
-  }
+  const m = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+  if (!m) return;
+  if (!state.char) { state.char = m[0]; state.len = m.length; }
+  else if (m[0] === state.char && m.length >= state.len) { state.char = undefined; state.len = 0; }
 }
 
 function splitMarkdownSections(body: string): { readonly preamble: string; readonly sections: readonly string[] } {
@@ -936,9 +926,7 @@ function parseSystemUpdateFileInstructionEvents(rawBody: string): ParsedFileInst
     }
 
     const fenceState: MarkdownFenceState = { char: fenceChar, len: fenceLen };
-    updateMarkdownFenceState(line, fenceState);
-    fenceChar = fenceState.char;
-    fenceLen = fenceState.len;
+    updateMarkdownFenceState(line, fenceState); fenceChar = fenceState.char; fenceLen = fenceState.len;
     if (open) open.lines.push(line);
     atBoundary = !fenceChar && trimmed === "";
   }
@@ -1095,10 +1083,7 @@ function parseOpenCodeInstructions(
   return { cwd, homeDir, includeMcpGuidance, priority, coreItems, hasFileBacked };
 }
 
-function buildExtractedInstructionsMemoKey(parsed: ParsedOpenCodeInstructions, gen: number): string {
-  const lastCoreLen = parsed.coreItems.length > 0 ? parsed.coreItems[parsed.coreItems.length - 1]!.text.length : 0;
-  return `${parsed.cwd ?? ""}\0${parsed.homeDir}\0${parsed.includeMcpGuidance ? 1 : 0}\0${gen}\0${parsed.priority.length}\0${parsed.coreItems.length}\0${parsed.priority[0]?.length ?? 0}\0${parsed.coreItems[0]?.text.length ?? 0}\0${lastCoreLen}`;
-}
+const buildExtractedInstructionsMemoKey = (p: ParsedOpenCodeInstructions, gen: number) => `${p.cwd ?? ""}\0${p.homeDir}\0${p.includeMcpGuidance ? 1 : 0}\0${gen}\0${p.priority.length}\0${p.coreItems.length}\0${p.priority[0]?.length ?? 0}\0${p.coreItems[0]?.text.length ?? 0}\0${p.coreItems[p.coreItems.length - 1]?.text.length ?? 0}`;
 
 function matchesExtractedInstructionsMemo(memo: ExtractedInstructionsMemoEntry | undefined, parsed: ParsedOpenCodeInstructions, gen: number, now: number): memo is ExtractedInstructionsMemoEntry {
   return Boolean(
@@ -1125,13 +1110,8 @@ export async function extractOpenCodeInstructionsAsync(
 
   const now = Date.now();
   const gen = instructionRuleCacheGeneration;
-  const memoKey = buildExtractedInstructionsMemoKey(parsed, gen);
-  const memo = lastExtractedInstructionsMemo.get(memoKey);
-  if (matchesExtractedInstructionsMemo(memo, parsed, gen, now)) {
-    lastExtractedInstructionsMemo.delete(memoKey);
-    lastExtractedInstructionsMemo.set(memoKey, memo);
-    return memo.value;
-  }
+  const memoKey = buildExtractedInstructionsMemoKey(parsed, gen), memo = lastExtractedInstructionsMemo.get(memoKey);
+  if (matchesExtractedInstructionsMemo(memo, parsed, gen, now)) { lastExtractedInstructionsMemo.delete(memoKey); lastExtractedInstructionsMemo.set(memoKey, memo); return memo.value; }
   const extKey = buildExtractedInstructionsKey(parsed, gen);
   const cached = extractedInstructionsCache.get(extKey);
   if (cached && now - cached.checkedAt < INSTRUCTION_RULE_CACHE_TTL_MS) {
@@ -1772,16 +1752,9 @@ const methodLabel = (id: string) => DUPLICATE_METHOD_LABELS.get(normalizeAcpAuth
 
 function raceAbortWithSignal<T>(promise: Promise<T>, signal?: AbortSignal, useSignalReason = false): Promise<T> {
   if (!signal) return promise;
-  const abortReason = () => (useSignalReason && signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
-  if (signal.aborted) return Promise.reject(abortReason());
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortReason());
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
-      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
-    );
-  });
+  const reason = () => (useSignalReason && signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+  if (signal.aborted) return Promise.reject(reason());
+  return new Promise<T>((res, rej) => { const onA = () => rej(reason()); signal.addEventListener("abort", onA, { once: true }); promise.then((v) => { signal.removeEventListener("abort", onA); res(v); }, (e) => { signal.removeEventListener("abort", onA); rej(e); }); });
 }
 
 const SESSION_NOT_FOUND_RE = /\bnot\s*found\b|does\s+not\s+exist|no\s+such\s+session|unknown\s+session|\b404\b/i;
@@ -2582,12 +2555,12 @@ export class AgySessionBridge {
   private disposeBtwWarmProc(graceMs = 0): Promise<void> { return this.disposeSlotProc("btwWarmProc", graceMs); }
   private async parkWarmProc(proc: AcpProcess, cwd: string, authKey: string): Promise<void> {
     const normCwd = await canonicalPathForCompareAsync(cwd);
-    if (!proc.isClosed && !this.disposed) this.parkSlotProc("warmProc", { proc, cwd: normCwd, authKey }, undefined);
+    if (!proc.isClosed && !this.disposed && this.getGlobalBlockState().kind === "none") this.parkSlotProc("warmProc", { proc, cwd: normCwd, authKey }, undefined);
     else { this.intentionallyDisposed.add(proc); this.deleteActiveProc(proc); await proc.dispose(0).catch(() => {}); }
   }
   private async parkBtwWarmProc(proc: AcpProcess, sessionID: string, cwd: string, authKey: string, authed: boolean): Promise<void> {
     const normCwd = await canonicalPathForCompareAsync(cwd);
-    if (!proc.isClosed && !this.disposed && !this.disposeAbort.signal.aborted) this.parkSlotProc("btwWarmProc", { proc, sessionID, cwd: normCwd, authKey, authed }, async () => ({ action: "cancel" }));
+    if (!proc.isClosed && !this.disposed && !this.disposeAbort.signal.aborted && this.getGlobalBlockState().kind === "none") this.parkSlotProc("btwWarmProc", { proc, sessionID, cwd: normCwd, authKey, authed }, async () => ({ action: "cancel" }));
     else { this.intentionallyDisposed.add(proc); this.deleteActiveProc(proc); await proc.dispose(0).catch(() => {}); }
   }
   private async claimWarmProc(auth: ResolvedBridgeAuth, cwd: string, binaryPath?: string): Promise<{ proc: AcpProcess; canonicalCwd: string } | undefined> {
@@ -3543,8 +3516,7 @@ export class AgySessionBridge {
 
         let disposedByBridge = false, skillAttached = false, worktreeAttached = false, hasPluginMcp = false, nextMcpSig = "", proc: AcpProcess | undefined = warmProc, eagerServerNames: readonly string[] = [];
         const claimedWarm = !warmProc && !s.proc ? await this.claimWarmProc(auth, s.cwd, (await this.resolveBinaryDiagnosticAsync()).path ?? undefined) : undefined;
-        const claimedWarmProc = claimedWarm?.proc;
-        const claimedWarmCwd = claimedWarm?.canonicalCwd;
+        const claimedWarmProc = claimedWarm?.proc, claimedWarmCwd = claimedWarm?.canonicalCwd;
         if (claimedWarmProc) proc = claimedWarmProc;
         let includeSub = false, includeSk = false;
 
@@ -6045,10 +6017,7 @@ export class AgySessionBridge {
             const parent = this.sessions.get(sessionID);
             const parentBusy = Boolean(parent?.activeTurn || parent?.preparingTurn || parent?.startLock);
             let parentAcpId = parent?.acpSessionId?.trim() || undefined;
-            if (!parentAcpId) {
-              const storedAcpId = await raceAbort(this.storeGet<string>(`${KEY_PREFIX.session}${sessionID}`).catch(() => undefined));
-              parentAcpId = (typeof storedAcpId === "string" ? storedAcpId : "").trim() || undefined;
-            }
+            if (!parentAcpId) { const raw = await raceAbort(this.storeGet<string>(`${KEY_PREFIX.session}${sessionID}`).catch(() => undefined)); parentAcpId = (typeof raw === "string" ? raw : "").trim() || undefined; }
             let cwd = parent?.cwd;
             if (!cwd) {
               try {

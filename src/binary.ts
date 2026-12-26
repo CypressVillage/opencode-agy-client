@@ -157,10 +157,7 @@ function windowsAgyExtensions(env: NodeJS.ProcessEnv): string[] {
 
 /** Ordered PATH candidate tiers so native executables short-circuit before shims and PATHEXT fan-out. */
 function agyPathSearchPlan(env: NodeJS.ProcessEnv, isWin: boolean): { readonly nativeTiers: string[][]; readonly shimTier: string[] } {
-  if (!isWin) {
-    const dirEntries = (env.PATH ?? env.Path ?? "").split(path.delimiter).map((entry) => entry.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
-    return { nativeTiers: [dirEntries.map((dir) => path.join(dir, "agy"))], shimTier: [] };
-  }
+  if (!isWin) return { nativeTiers: [(env.PATH ?? env.Path ?? "").split(path.delimiter).map((e) => e.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean).map((d) => path.join(d, "agy"))], shimTier: [] };
   const exts = windowsAgyExtensions(env), isShimExt = (ext: string) => ext === ".cmd" || ext === ".bat" || ext === ".ps1";
   const otherExts = exts.filter((ext) => ext !== ".exe" && !isShimExt(ext)), shimExts = exts.filter(isShimExt), dirs = windowsPathDirs(env);
   const expand = (names: readonly string[]) => dirs.flatMap((dir) => names.map((name) => path.join(dir, name)));
@@ -190,22 +187,12 @@ const resolvedBinaryDiagnostic = (resolvedPath: string, cacheKey: string, canCac
   return { path: resolvedPath, error: null };
 };
 
-type AgyBinaryLookupPlan =
-  | { readonly kind: "override"; readonly value: string }
-  | { readonly kind: "tiers"; readonly tiers: readonly { readonly candidates: readonly string[]; readonly shim?: boolean }[] };
-
+type AgyBinaryLookupPlan = { readonly kind: "override"; readonly value: string } | { readonly kind: "tiers"; readonly tiers: readonly { readonly candidates: readonly string[]; readonly shim?: boolean }[] };
 function buildAgyBinaryLookupPlan(env: NodeJS.ProcessEnv, isWin: boolean): AgyBinaryLookupPlan {
   const override = parseAgyBinOverride(env);
   if (override !== undefined) return { kind: "override", value: override };
   const plan = agyPathSearchPlan(env, isWin);
-  return {
-    kind: "tiers",
-    tiers: [
-      ...plan.nativeTiers.map((candidates) => ({ candidates })),
-      { candidates: fallbackAgyCandidates(env, isWin) },
-      { candidates: plan.shimTier, shim: true },
-    ],
-  };
+  return { kind: "tiers", tiers: [...plan.nativeTiers.map((candidates) => ({ candidates })), { candidates: fallbackAgyCandidates(env, isWin) }, { candidates: plan.shimTier, shim: true }] };
 }
 
 /** Resolves the `agy` binary without throwing for AGY_BIN or Windows shim problems, for status display. */

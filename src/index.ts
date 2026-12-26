@@ -139,8 +139,7 @@ export default Plugin.define({
     catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
 
     let rpcRegistration: RpcRegistration<typeof AgyRpc> | undefined;
-    const mapQuotaEntries = (buckets: Parameters<typeof toQuotaV1Payload>[0]) =>
-      toQuotaV1Payload(buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
+    const mapQuotaEntries = (buckets: Parameters<typeof toQuotaV1Payload>[0]) => toQuotaV1Payload(buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
     const emitQuotaUpdated = (entries: readonly { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }[], text: string, updatedAt = Date.now()) =>
       rpcRegistration?.events.emit("quota_updated", {
         count: entries.length, text, updatedAt,
@@ -365,46 +364,29 @@ export default Plugin.define({
     const setCachedForkSessionId = (sid: string, forkID: string | null) =>
       setBoundedMapEntry(forkSessionIdCache, sid, forkID, FORK_SESSION_ID_CACHE_MAX);
 
-    const eventChains = new Map<string, Promise<void>>();
+    const eventChains = new Map<string, Promise<void>>(), coalescedEventDirty = new Set<string>(), mcpServersDirty = new Set<string>();
     const enqueueEvent = (key: string, task: () => Promise<void> | void): Promise<void> => {
-      const prev = eventChains.get(key) ?? Promise.resolve();
-      let next: Promise<void>;
-      next = prev.then(task).catch(() => {}).finally(() => { if (eventChains.get(key) === next) eventChains.delete(key); });
-      eventChains.set(key, next);
-      return next;
+      let next: Promise<void>; next = (eventChains.get(key) ?? Promise.resolve()).then(task).catch(() => {}).finally(() => { if (eventChains.get(key) === next) eventChains.delete(key); });
+      eventChains.set(key, next); return next;
     };
     const enqueueEventPair = (keyA: string, keyB: string, task: () => Promise<void> | void): Promise<void> => {
       if (keyA === keyB) return enqueueEvent(keyA, task);
       const [first, second] = keyA < keyB ? [keyA, keyB] : [keyB, keyA];
-      const prevA = eventChains.get(first) ?? Promise.resolve();
-      const prevB = eventChains.get(second) ?? Promise.resolve();
-      let next: Promise<void>;
-      next = Promise.all([prevA, prevB]).then(task).catch(() => {}).finally(() => {
-        if (eventChains.get(first) === next) eventChains.delete(first);
-        if (eventChains.get(second) === next) eventChains.delete(second);
-      });
-      eventChains.set(first, next);
-      eventChains.set(second, next);
-      return next;
+      let next: Promise<void>; next = Promise.all([eventChains.get(first) ?? Promise.resolve(), eventChains.get(second) ?? Promise.resolve()]).then(task).catch(() => {}).finally(() => { if (eventChains.get(first) === next) eventChains.delete(first); if (eventChains.get(second) === next) eventChains.delete(second); });
+      eventChains.set(first, next); eventChains.set(second, next); return next;
     };
-    const coalescedEventDirty = new Set<string>();
     const runCoalescedEvent = (key: string, task: () => Promise<void> | void): void => {
       if (coalescedEventDirty.has(key)) return;
-      coalescedEventDirty.add(key);
-      void enqueueEvent(key, async () => { coalescedEventDirty.delete(key); await task(); });
+      coalescedEventDirty.add(key); void enqueueEvent(key, async () => { coalescedEventDirty.delete(key); await task(); });
     };
-    const mcpServersDirty = new Set<string>();
     let mcpAllServersDirty = false;
     const scheduleMcpRefresh = (server?: string): void => {
       if (server) mcpServersDirty.add(server); else mcpAllServersDirty = true;
       runCoalescedEvent("mcp", async () => {
-        const servers = mcpAllServersDirty ? undefined : [...mcpServersDirty];
-        mcpAllServersDirty = false;
-        mcpServersDirty.clear();
+        const servers = mcpAllServersDirty ? undefined : [...mcpServersDirty]; mcpAllServersDirty = false; mcpServersDirty.clear();
         if (!bridgeRef) return;
         await bridgeRef.reconcileCodeModeMcpClients().catch(() => {});
-        if (servers) for (const s of servers) bridgeRef.invalidateCodeModeMcpTools(s);
-        else bridgeRef.invalidateCodeModeMcpTools();
+        if (servers) for (const s of servers) bridgeRef.invalidateCodeModeMcpTools(s); else bridgeRef.invalidateCodeModeMcpTools();
       });
     };
 
