@@ -153,15 +153,16 @@ describe("Rune helper units", () => {
     expect(helpers.toggleMcpServerAccess([], [], "b", true, "mcpForward")).toEqual({ allow: ["b"], deny: [] });
     expect(helpers.toggleMcpServerAccess(["b"], [], "b", false, "mcpForward")).toEqual({ allow: [], deny: [] });
     expect(helpers.removeMcpServerFromLists(["a", "b"], ["b", "c"], "b")).toEqual({ allow: ["a"], deny: ["c"] });
-    expect(helpers.describeAgyControlValue(helpers.AGY_SETTINGS_CONTROL_ROWS.find((row: any) => row.rowId === "gui.quotaPill"), snapshot.effective)).toBe(
+    expect(helpers.describeAgyControlValue(helpers.RUNE_SETTINGS_CONTROL_ROWS.find((row: any) => row.id === "agy-gui-quota-pill"), snapshot.effective)).toBe(
       "Hide the quota pill.",
     );
     const token = "k".repeat(32);
     expect(helpers.validateQuotaBridgeToken(token)).toEqual({ ok: true, token });
     expect(helpers.validateQuotaBridgeToken("short")).toEqual({ ok: false, message: "Quota bridge token must be at least 32 characters." });
     expect(helpers.validateQuotaBridgeToken(" " + token).message).toBe("Remove spaces at the start or end of the token.");
-    expect(helpers.validateQuotaBridgePortInput("")).toEqual({ ok: true, port: null });
-    expect(helpers.validateQuotaBridgePortInput("70000")).toEqual({ ok: false, message: "Enter a whole number from 1 to 65535, or leave empty for automatic." });
+    expect(helpers.validateQuotaBridgeTokenInput(token)).toEqual({ ok: true, token });
+    expect(helpers.validateQuotaBridgeTokenInput("short")).toEqual({ ok: false, message: "Quota bridge token must be at least 32 characters." });
+    expect(helpers.validateQuotaBridgeTokenInput(null)).toEqual({ ok: false, message: "Quota bridge token must be at least 32 characters." });
     expect(helpers.describeQuotaBridgeToken({ configured: false, source: "none", readOnly: false })).toBe(
       "Using a temporary session token. Enter 32+ characters to set a fixed token.",
     );
@@ -230,8 +231,6 @@ describe("Rune helper units", () => {
       {
         id: "bucket-0",
         label: "Gemini 2.5 Pro",
-        icon: "status",
-        detail: "82%",
         color: "markdown-quote",
         percent: 82,
         kind: "info",
@@ -285,8 +284,6 @@ describe("Rune helper units", () => {
       {
         id: "bucket-0",
         label: "Gemini 2.5 Pro",
-        icon: "status",
-        detail: "5%",
         color: "markdown-heading",
         percent: 5,
         kind: "info",
@@ -558,7 +555,10 @@ describe("Rune helper units", () => {
     });
     const formattedBucket = formatted.rows.find((row: any) => row.id === "bucket-0");
     expect(formattedBucket.percentText).toBe("pct-82");
-    expect(formattedBucket.detail).toBe("pct-82 · 2d0h");
+    expect(formattedBucket.percent).toBe(82);
+    expect("detail" in formattedBucket).toBe(false);
+    expect("icon" in formattedBucket).toBe(false);
+    expect(formattedBucket.remaining).toBe("2d");
     expect(formattedBucket.resetBrief).toBe(`DATE:monthDayTime:${resetMs}`);
     expect(formatted.rows.find((row: any) => row.id === "quota").detail).toBe(`Updated DATE:time:${NOW}`);
     expect(dateCalls).toContainEqual([NOW, "time"]);
@@ -567,7 +567,8 @@ describe("Rune helper units", () => {
     const fallback = helpers.buildComposerPillView(base);
     const fallbackBucket = fallback.rows.find((row: any) => row.id === "bucket-0");
     expect("percentText" in fallbackBucket).toBe(false);
-    expect(fallbackBucket.detail).toBe("82% · 2d0h");
+    expect(fallbackBucket.percent).toBe(82);
+    expect("detail" in fallbackBucket).toBe(false);
     expect(fallbackBucket.resetBrief).toBe("16 Nov 22:13");
     expect(fallback.rows.find((row: any) => row.id === "quota").detail).toBe("Updated 22:13");
 
@@ -2379,6 +2380,7 @@ describe("Rune host runtime", () => {
     await flushMicrotasks();
 
     expect(harness.commands.map((command) => command.id)).toEqual([
+      "settings",
       "status",
       "status.verbose",
       "quota",
@@ -2388,9 +2390,20 @@ describe("Rune host runtime", () => {
     ]);
     expect(harness.commands.every((command) => command.enabled() === true)).toBe(true);
     expect(harness.commands.every((command) => command.hidden() === false)).toBe(true);
+    const expectedSlash: Record<string, { name: string; arguments: boolean } | undefined> = {
+      settings: { name: "agy-settings", arguments: false },
+      status: undefined,
+      "status.verbose": { name: "agy-status-verbose", arguments: false },
+      quota: undefined,
+      refresh: undefined,
+      "update.check": { name: "agy-update-check", arguments: false },
+      "update.auto": { name: "agy-update-auto", arguments: false },
+    };
     for (const command of harness.commands) {
       if (command.id === "refresh") expect(command.requiresSession).toBe(true);
       else expect(command.requiresSession).toBeUndefined();
+      if (expectedSlash[command.id]) expect(command.slash).toEqual(expectedSlash[command.id]);
+      else expect(command).not.toHaveProperty("slash");
     }
 
     harness.commands.find((command) => command.id === "status").run();
@@ -2668,7 +2681,9 @@ describe("Rune host runtime", () => {
     harness.setServerKeyWithoutChanged("server-b");
     await flushMicrotasks();
 
-    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY paused · 45s");
+    // serverMatches gates block display immediately while state is not cleared until RoutedChanged runs.
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY");
+    expect(harness.storeMemory("agy-quota-state-v1").block.kind).toBe("cooldown");
     expect(harness.rpcCalls.filter((call) => call.method === "getSettings").length).toBe(getSettingsCallsBefore);
     expect(pendingQuota).toHaveLength(0);
 
@@ -4302,10 +4317,9 @@ describe("Rune host runtime", () => {
 
   test("stableStringify uses deterministic code-unit key ordering for snapshot dedupe", async () => {
     const initSource = readFileSync(path.join(runeDir, "init.js"), "utf8");
-    const match = initSource.match(/function stableStringify\(value\) \{[\s\S]*?\n    \}/);
-    expect(match).not.toBeNull();
-    expect(match![0]).not.toContain("localeCompare");
-    const stableStringify = new Function(`${match![0]}; return stableStringify;`)() as (value: unknown) => string;
+    expect(initSource).not.toMatch(/function stableStringify\(/);
+    const stableStringify = helpers.stableStringify as (value: unknown) => string;
+    expect(String(stableStringify)).not.toContain("localeCompare");
     expect(stableStringify({ a: 1, B: 2, _c: 3, Z: 4 })).toBe('{"B":2,"Z":4,"_c":3,"a":1}');
     expect(stableStringify({ Z: 4, a: 1, _c: 3, B: 2 })).toBe(stableStringify({ a: 1, B: 2, _c: 3, Z: 4 }));
     expect(stableStringify({ nested: [{ b: 1, A: 2 }, null, undefined] })).toBe('{"nested":[{"A":2,"b":1},null,null]}');
@@ -4331,5 +4345,367 @@ describe("Rune host runtime", () => {
   test("plugin.toml documents Code Mode scripts with OpenCode tools", () => {
     const toml = readFileSync(path.join(runeDir, "plugin.toml"), "utf8");
     expect(toml).toContain('description = "Allow Antigravity to run Code Mode scripts with OpenCode tools"');
+  });
+
+  test("session_reset clears an active cooldown and refreshes with background guards, while ToS latch skips refresh", async () => {
+    let percent = 80;
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: percent }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    const pill = harness.composerPills[0];
+    const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
+    expect(quotaCalls()).toBe(1);
+
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 45_000, message: "Antigravity cooldown active." });
+    expect(pill.show({ sessionId: "s2" }).label).toContain("paused");
+    percent = 41;
+    harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(2);
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 41%");
+    expect(harness.toasts.filter((t) => t.level === "error")).toHaveLength(0);
+
+    harness.emit("rpc.agy-client.state_changed", {
+      kind: "tos_disabled",
+      message: "Antigravity access is disabled on this account for a Terms of Service violation.",
+    });
+    harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
+    await flushMicrotasks();
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY disabled");
+    expect(quotaCalls()).toBe(2);
+  });
+
+  test("automatic unblock and reset refreshes use refreshQuota(false) guards (pill off, server not live) with zero error toasts", async () => {
+    const offHarness = createRuneHarness();
+    offHarness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "off" } } })));
+    offHarness.rpcHandlers.set("quota", async () => {
+      throw { type: "rpc.quota", message: "Network down" };
+    });
+    offHarness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    offHarness.sessions.byId.set("s2", offHarness.sessions.routed);
+    offHarness.boot();
+    await flushMicrotasks();
+
+    const notLiveHarness = createRuneHarness({ isLive: false });
+    notLiveHarness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    notLiveHarness.rpcHandlers.set("quota", async () => {
+      throw { type: "rpc.quota", message: "Network down" };
+    });
+    notLiveHarness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    notLiveHarness.sessions.byId.set("s2", notLiveHarness.sessions.routed);
+    notLiveHarness.boot();
+    await flushMicrotasks();
+
+    for (const harness of [offHarness, notLiveHarness]) {
+      const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
+      expect(quotaCalls()).toBe(0);
+      harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 45_000, message: "Antigravity cooldown active." });
+      harness.emit("rpc.agy-client.state_changed", { kind: "none" });
+      harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
+      await flushMicrotasks();
+      expect(quotaCalls()).toBe(0);
+      expect(harness.toasts.filter((t) => t.level === "error")).toHaveLength(0);
+      harness.dispose();
+    }
+  });
+
+  test("off -> auto and off -> always toggle refreshes stale quota and skips fresh quota", async () => {
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "off" } } })));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 70 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
+    expect(quotaCalls()).toBe(0);
+    const pill = harness.composerPills[0];
+
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "auto" } } }));
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(1);
+    expect(pill.show({ sessionId: "s1" })?.label).toBe("AGY 70%");
+
+    // Switching off and back on within 60s reuses fresh quota without another RPC.
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "off" } } }));
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "always" } } }));
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(1);
+
+    // Once stale, off -> auto refreshes again.
+    harness.setNow(NOW + 61_000);
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "off" } } }));
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "auto" } } }));
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(2);
+  });
+
+  test("cross-session pill binding rebinds fresh quota on Agy-to-Agy RoutedChanged and quota_updated prefers active Agy session", async () => {
+    const harness = createRuneHarness({ serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 77 }], text: "" }),
+    );
+    const s1 = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    const s2 = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    const s3 = { id: "s3", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.routed = s1;
+    for (const s of [s1, s2, s3]) harness.sessions.byId.set(s.id, s);
+    harness.boot();
+    await flushMicrotasks();
+    const pill = harness.composerPills[0];
+    const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
+    expect(pill.show({ sessionId: "s1" })?.label).toBe("AGY 77%");
+    expect(pill.show({ sessionId: "s2" })?.label).toBe("AGY");
+
+    harness.sessions.routed = s2;
+    harness.setNow(NOW + 10_000);
+    harness.emitRoutedChanged();
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(1);
+    expect(pill.show({ sessionId: "s2" })?.label).toBe("AGY 77%");
+    expect(harness.storeMemory("agy-quota-state-v1").quotaSessionId).toBe("s2");
+
+    // Route moved to s3 without RoutedChanged yet: pushed quota binds to the active Agy session, not stale state.quotaSessionId (s2).
+    harness.sessions.routed = s3;
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 64 }],
+      updatedAt: NOW + 20_000,
+    });
+    expect(pill.show({ sessionId: "s3" })?.label).toBe("AGY 64%");
+    expect(harness.storeMemory("agy-quota-state-v1").quotaSessionId).toBe("s3");
+  });
+
+  test("serverMatches gates block, alert, and hasError in pill capsule and popover menu", async () => {
+    let quotaShouldFail = false;
+    const harness = createRuneHarness({ serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => {
+      if (quotaShouldFail) throw { type: "rpc.quota", message: "Quota request failed." };
+      return rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80 }], text: "" });
+    });
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    const pill = harness.composerPills[0];
+    const hasAlertRow = () => collectNodes(pill.renderMenu(harness.view, { sessionId: "s1" })).some((n) => n.props?.key === "agy-pill-row-alert");
+
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 45_000, message: "Antigravity cooldown active." });
+    expect(pill.show({ sessionId: "s1" })?.label).toContain("paused");
+    expect(hasAlertRow()).toBe(true);
+    harness.setServerKeyWithoutChanged("server-b");
+    expect(pill.show({ sessionId: "s1" })?.label).toBe("AGY");
+    expect(hasAlertRow()).toBe(false);
+
+    // Non-block alert (hasError/alert) from a failed manual quota fetch is also gated by serverMatches.
+    harness.switchServer("server-a");
+    await flushMicrotasks();
+    quotaShouldFail = true;
+    findByKey(pill.renderMenu(harness.view, { sessionId: "s1" }), "agy-pill-action-quota").props.onPress();
+    await flushMicrotasks();
+    expect(hasAlertRow()).toBe(true);
+    harness.setServerKeyWithoutChanged("server-b");
+    expect(hasAlertRow()).toBe(false);
+  });
+
+  test("Sessions.Changed provider switch refreshes quota only when quota is missing or stale (60s guard)", async () => {
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+    );
+    const nonAgy = { id: "s1", providerId: "opencode", modelId: "gpt-5", directory: "C:\\ws" };
+    const agy = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.routed = nonAgy;
+    harness.sessions.byId.set("s1", nonAgy);
+    harness.boot();
+    await flushMicrotasks();
+    const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
+    expect(quotaCalls()).toBe(0);
+
+    harness.sessions.routed = agy;
+    harness.sessions.byId.set("s1", agy);
+    harness.emitSessionChanged(agy);
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(1);
+
+    harness.sessions.routed = nonAgy;
+    harness.sessions.byId.set("s1", nonAgy);
+    harness.emitSessionChanged(nonAgy);
+    harness.setNow(NOW + 30_000);
+    harness.sessions.routed = agy;
+    harness.sessions.byId.set("s1", agy);
+    harness.emitSessionChanged(agy);
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(1);
+
+    harness.sessions.routed = nonAgy;
+    harness.sessions.byId.set("s1", nonAgy);
+    harness.emitSessionChanged(nonAgy);
+    harness.setNow(NOW + 60_000);
+    harness.sessions.routed = agy;
+    harness.sessions.byId.set("s1", agy);
+    harness.emitSessionChanged(agy);
+    await flushMicrotasks();
+    expect(quotaCalls()).toBe(2);
+  });
+
+  test("quota_updated keeps flight dedup until RPC settles and identical pushes skip redundant quota signals and memory writes", async () => {
+    const pending: Array<(value: any) => void> = [];
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", () => new Promise((resolve) => pending.push(resolve)));
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+    const pill = harness.composerPills[0];
+
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 50 }],
+      updatedAt: NOW + 1_000,
+    });
+    expect(pill.show({ sessionId: "s1" })?.label).toBe("AGY 50%");
+
+    // In-flight RPC is still tracked for dedup even after quota_updated: manual refresh coalesces instead of starting RPC #2.
+    findByKey(pill.renderMenu(harness.view, { sessionId: "s1" }), "agy-pill-action-quota").props.onPress();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+    expect(harness.rpcCalls.filter((c) => c.method === "quota")).toHaveLength(1);
+
+    pending[0]!(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 50 }], text: "" }));
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+
+    // Once settled, flight reference is cleared and a new refresh can start a new RPC.
+    harness.setNow(NOW + 65_000);
+    await harness.advancePoll();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(2);
+    pending[1]!(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 50 }], text: "" }));
+    await flushMicrotasks();
+  });
+
+  test("identical quota_updated pushes skip redundant quota signals, memory writes, and badge publishes", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 50 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    const firesBefore = harness.signalFires();
+    const memSetsBefore = harness.storeMemorySets("agy-quota-state-v1");
+    const badgeCallsBefore = harness.modelBadgesCalls.length;
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 50 }],
+      updatedAt: NOW + 2_000,
+    });
+    expect(harness.signalFires()).toBe(firesBefore);
+    expect(harness.storeMemorySets("agy-quota-state-v1")).toBe(memSetsBefore);
+    expect(harness.modelBadgesCalls.length).toBe(badgeCallsBefore);
+  });
+
+  test("runQuota skips opening its dialog when state_changed superseded quotaSeq while the RPC was in flight", async () => {
+    const pending: Array<(value: any) => void> = [];
+    let quotaCalls = 0;
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", () => {
+      quotaCalls += 1;
+      if (quotaCalls === 1) {
+        return Promise.resolve(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80 }], text: "" }));
+      }
+      return new Promise((resolve) => pending.push(resolve));
+    });
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    expect(harness.composerPills[0].show({ sessionId: "s1" }).label).toBe("AGY 80%");
+
+    harness.commands.find((command) => command.id === "quota").run();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+
+    harness.emit("rpc.agy-client.state_changed", { kind: "none" });
+    pending[0]!(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 33 }], text: "stale dialog text" }));
+    await flushMicrotasks();
+    expect(harness.dialogOpens.filter((d) => d.id === "quota")).toHaveLength(0);
+    expect(harness.composerPills[0].show({ sessionId: "s1" }).label).toBe("AGY 80%");
+  });
+
+  test("settings Memo keys are scoped to consumed slices and bridge fields memoize per editor", async () => {
+    const harness = await bootWithSettings();
+    const page = harness.settingsPages[0];
+    const keys = [
+      "agy-settings-notice",
+      "agy-settings-desktop-tui-section",
+      "agy-settings-updates-section",
+      "agy-settings-bridges-section",
+      "agy-settings-code-mode-section",
+      "agy-settings-forward-section",
+      "agy-settings-quota-bridge-section",
+      "agy-quota-bridge-port-row",
+      "agy-quota-bridge-token-row",
+    ];
+    const versions = () => {
+      page.render(harness.view);
+      return Object.fromEntries(keys.map((k) => [k, harness.memoCalls.filter((c) => c.key === k).at(-1)?.version]));
+    };
+    const before = versions();
+
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "always" } } }));
+    const afterToggle = versions();
+    expect(afterToggle["agy-settings-desktop-tui-section"]).not.toBe(before["agy-settings-desktop-tui-section"]);
+    for (const key of keys.filter((k) => k !== "agy-settings-desktop-tui-section")) {
+      expect(afterToggle[key]).toBe(before[key]);
+    }
+
+    findByKey(page.render(harness.view), "agy-quota-bridge-port-field").props.editor.SetText("70000");
+    const afterPortEdit = versions();
+    expect(afterPortEdit["agy-quota-bridge-port-row"]).not.toBe(before["agy-quota-bridge-port-row"]);
+    expect(afterPortEdit["agy-quota-bridge-token-row"]).toBe(before["agy-quota-bridge-token-row"]);
+
+    findByKey(page.render(harness.view), "agy-quota-bridge-token-field").props.editor.SetText("short");
+    const afterTokenEdit = versions();
+    expect(afterTokenEdit["agy-quota-bridge-token-row"]).not.toBe(afterPortEdit["agy-quota-bridge-token-row"]);
+    expect(afterTokenEdit["agy-quota-bridge-port-row"]).toBe(afterPortEdit["agy-quota-bridge-port-row"]);
+
+    // Manual settings reload with an existing snapshot skips the loading=true settings fire and dedupes identical content.
+    const firesBeforeReload = harness.signalFires();
+    findByKey(page.renderActions(harness.view), "agy-settings-refresh").props.onPress();
+    await flushMicrotasks();
+    expect(harness.signalFires() - firesBeforeReload).toBe(1);
+  });
+
+  test("client slash commands register only non-colliding agy-* names with arguments: false", async () => {
+    const harness = await bootWithSettings();
+    const byId = new Map(harness.commands.map((c) => [c.id, c]));
+    expect(byId.get("settings")?.slash).toEqual({ name: "agy-settings", arguments: false });
+    expect(byId.get("status.verbose")?.slash).toEqual({ name: "agy-status-verbose", arguments: false });
+    expect(byId.get("update.check")?.slash).toEqual({ name: "agy-update-check", arguments: false });
+    expect(byId.get("update.auto")?.slash).toEqual({ name: "agy-update-auto", arguments: false });
+    for (const id of ["status", "quota", "refresh"]) {
+      expect(byId.get(id)).toBeDefined();
+      expect(byId.get(id)).not.toHaveProperty("slash");
+    }
+    const slashNames = harness.commands.filter((c) => c.slash).map((c) => c.slash.name);
+    expect(slashNames.toSorted()).toEqual(["agy-settings", "agy-status-verbose", "agy-update-auto", "agy-update-check"]);
+    expect(slashNames.some((name: string) => ["agy-status", "agy-quota", "agy-refresh"].includes(name))).toBe(false);
+    expect(() => byId.get("settings")?.run()).not.toThrow();
   });
 });

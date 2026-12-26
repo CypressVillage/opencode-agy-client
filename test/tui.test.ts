@@ -71,13 +71,29 @@ describe("src/tui.tsx", () => {
         ["agy-client.update.auto", "Turn daily Antigravity plugin update checks on or off"],
       ];
       expect(globalLayer.commands.map((c: any) => c.id).toSorted()).toEqual(expectedCommands.map(([id]) => id).toSorted());
+      const expectedSlash: Record<string, string | undefined> = {
+        "agy-client.settings": "agy-settings",
+        "agy-client.status": undefined,
+        "agy-client.status.verbose": "agy-status-verbose",
+        "agy-client.quota": undefined,
+        "agy-client.refresh": undefined,
+        "agy-client.update.check": "agy-update-check",
+        "agy-client.update.auto": "agy-update-auto",
+      };
+      const slashNames: string[] = [];
       for (const [id, description] of expectedCommands) {
         const command = globalLayer.commands.find((c: any) => c.id === id);
         expect(command).toBeDefined();
         expect(typeof command.run).toBe("function");
-        expect(command).not.toHaveProperty("slash");
+        if (expectedSlash[id]) {
+          expect(command.slash).toEqual({ name: expectedSlash[id] });
+          slashNames.push(command.slash.name);
+        } else {
+          expect(command).not.toHaveProperty("slash");
+        }
         expect(command.description).toBe(description);
       }
+      expect(slashNames.toSorted()).toEqual(["agy-settings", "agy-status-verbose", "agy-update-auto", "agy-update-check"]);
       expect(coreState.calls).toHaveLength(0);
       await globalLayer.commands.find((c: any) => c.id === "agy-client.status").run();
       await flushMicrotasks(25);
@@ -298,8 +314,8 @@ describe("src/tui.tsx", () => {
   test("MCP picker re-reads the latest settings snapshot after settings_changed", async () => {
     const h = createHarness();
     const available = [
-      { name: "alpha", type: "local", status: "connected", codeModeEligible: true },
-      { name: "docs", type: "local", status: "connected", codeModeEligible: true },
+      { name: "alpha", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
+      { name: "docs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
     ];
     const initialSettings = {
       ...baseSettings,
@@ -639,7 +655,7 @@ describe("src/tui.tsx", () => {
     }
   });
 
-  test("runQuota opens dialog when quota_updated arrives while rpc.quota is in flight", async () => {
+  test("manual quota dialog requires both dialog and quota sequence guards", async () => {
     const h = createHarness();
     let quotaMemory: any;
     h.context.storage.memory = (_key: string, { initial }: any) => {
@@ -648,25 +664,36 @@ describe("src/tui.tsx", () => {
     };
     const cleanup = await plugin.setup(h.context);
     try {
-      const pending = deferred<any>();
-      h.rpc.quota = () => pending.promise;
-      const run = globalCommand(h, "agy-client.quota").run();
+      const pending: Array<ReturnType<typeof deferred<any>>> = [];
+      h.rpc.quota = () => { const d = deferred<any>(); pending.push(d); return d.promise; };
+      const firstRun = globalCommand(h, "agy-client.quota").run();
+      expect(pending).toHaveLength(1);
       h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
         data: {
           entries: [{ name: "claude", label: "Claude", percentRemaining: 40 }],
-          updatedAt: 123,
+          updatedAt: Date.now(),
         },
       });
-      pending.resolve({
-        text: "manual quota",
+      pending[0]!.resolve({
+        text: "stale manual quota",
         entries: [{ name: "gemini", label: "Gemini", percentRemaining: 70 }],
       });
-      await run;
+      await firstRun;
+      expect(quotaMemory.entries.map((entry: any) => entry.name)).toEqual(["claude"]);
+      expect(h.dialogShows).toHaveLength(0);
+
+      const secondRun = globalCommand(h, "agy-client.quota").run();
+      expect(pending).toHaveLength(2);
+      pending[1]!.resolve({
+        text: "latest manual quota",
+        entries: [{ name: "gemini", label: "Gemini", percentRemaining: 70 }],
+      });
+      await secondRun;
       expect(h.dialogShows).toHaveLength(1);
       expect(h.dialogSets.at(-1)).toMatchObject({ size: "large", centered: true });
       const texts = findAll(h.dialogShows[0]!(), "text").map((node) => node.props.children);
       expect(texts).toContain("Antigravity Quota");
-      expect(quotaMemory.entries.map((entry: any) => entry.name)).toEqual(["claude"]);
+      expect(quotaMemory.entries.map((entry: any) => entry.name)).toEqual(["gemini"]);
       expect(h.toasts).toHaveLength(0);
     } finally { cleanup(); await Promise.resolve(); }
   });
@@ -1585,7 +1612,7 @@ describe("src/tui.tsx", () => {
     }
   });
 
-  test("duplicate settings_changed content skips reapplying requiresRefresh while changed content reapplies", async () => {
+  test("settings_changed tracks requiresRefresh independently of content signature dedupe", async () => {
     const h = createHarness({ type: "session", sessionID: "sess-1" });
     const cleanup = await plugin.setup(h.context);
     try {
@@ -1598,10 +1625,12 @@ describe("src/tui.tsx", () => {
       await globalCommand(h, "agy-client.refresh").run();
       await flushMicrotasks(10);
       expect(banner()).toBeNull();
-      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({ data: { ...eventPayload, updatedAt: 999 } });
+      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({
+        data: { ...eventPayload, updatedAt: 999, requiresRefresh: false, changedKeys: [] },
+      });
       expect(banner()).toBeNull();
       h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({
-        data: { effective: baseSettings.effective, overrides: {}, requiresRefresh: true, changedKeys: ["tui.commands"] },
+        data: { ...eventPayload, updatedAt: 1000, changedKeys: ["tui.commands"] },
       });
       expect(banner()).toMatchObject({ kind: "refresh" });
     } finally { cleanup(); await flushMicrotasks(10); }
@@ -1880,30 +1909,32 @@ describe("src/tui.tsx", () => {
     } finally { cleanup(); await flushMicrotasks(10); }
   });
 
-  test("hydrateInitialState skips an immediate quota RPC when quota_updated arrived during hydration", async () => {
-    const h = createHarness({ type: "session", sessionID: "sess-1" });
-    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
-    h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true } });
-    const settingsPending = deferred<any>();
-    h.rpc.getSettings = () => settingsPending.promise;
-    let quotaCalls = 0;
-    h.rpc.quota = async () => { quotaCalls += 1; return { text: "", entries: [] }; };
-    const cleanup = await plugin.setup(h.context);
-    try {
-      await flushMicrotasks(5);
-      h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
-        data: {
-          entries: [{ name: "gemini", label: "Gemini", percentRemaining: 80 }],
-          updatedAt: Date.now() - 600_000,
-        },
-      });
-      settingsPending.resolve({
-        ...baseSettings,
-        effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true } },
-      });
-      await flushMicrotasks(25);
-      expect(quotaCalls).toBe(0);
-    } finally { cleanup(); await flushMicrotasks(10); }
+  test("hydrateInitialState refetches stale quota_updated from hydration and skips fresh quota_updated", async () => {
+    for (const stale of [true, false]) {
+      const h = createHarness({ type: "session", sessionID: "sess-1" });
+      h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+      h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true } });
+      const settingsPending = deferred<any>();
+      h.rpc.getSettings = () => settingsPending.promise;
+      let quotaCalls = 0;
+      h.rpc.quota = async () => { quotaCalls += 1; return { text: "", entries: [] }; };
+      const cleanup = await plugin.setup(h.context);
+      try {
+        await flushMicrotasks(5);
+        h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
+          data: {
+            entries: [{ name: "gemini", label: "Gemini", percentRemaining: 80 }],
+            updatedAt: stale ? Date.now() - 600_000 : Date.now(),
+          },
+        });
+        settingsPending.resolve({
+          ...baseSettings,
+          effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true } },
+        });
+        await flushMicrotasks(25);
+        expect(quotaCalls).toBe(stale ? 1 : 0);
+      } finally { cleanup(); await flushMicrotasks(10); }
+    }
   });
 
   test("expired cooldown banner and home alert clear on poll wakeup before next RPC completes", async () => {
@@ -1960,5 +1991,86 @@ describe("src/tui.tsx", () => {
       globalThis.clearTimeout = realClearTimeout;
       await flushMicrotasks(10);
     }
+  });
+
+  test("cooldown wake-up refreshes immediately after a pre-cooldown success and a mid-cooldown fetch error", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    const realDateNow = Date.now;
+    const startNow = realDateNow();
+    let fakeNow = startNow;
+    Date.now = () => fakeNow;
+    const cooldownBlock = { kind: "cooldown" as const, untilMs: startNow + 60_000, message: "Rate limited; retry later." };
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
+    globalThis.setTimeout = ((fn: any, delay?: number) => {
+      const timer = { fn: () => fn(), delay: delay ?? 0, cleared: false };
+      const innerFn = timer.fn;
+      timer.fn = () => { timer.cleared = true; innerFn(); };
+      timers.push(timer);
+      return timer as any;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
+    let quotaCalls = 0;
+    h.rpc.quota = async () => {
+      quotaCalls += 1;
+      if (quotaCalls === 2) throw new Error("socket hangup");
+      return { text: "", entries: [{ name: "gemini", label: "Gemini", percentRemaining: 55 }] };
+    };
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      expect(quotaCalls).toBe(1);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "cooldown", ...cooldownBlock } });
+      await flushMicrotasks(10);
+      fakeNow = startNow + 55_000;
+      await globalCommand(h, "agy-client.quota").run();
+      await flushMicrotasks(10);
+      expect(quotaCalls).toBe(2);
+      const callsBeforeWake = quotaCalls;
+      const wake = timers.filter((t) => !t.cleared && t.delay > 0 && t.delay <= 60_000).at(-1);
+      expect(wake).toBeDefined();
+      fakeNow = cooldownBlock.untilMs;
+      wake!.fn();
+      await flushMicrotasks(15);
+      expect(quotaCalls).toBe(callsBeforeWake + 1);
+    } finally {
+      cleanup();
+      Date.now = realDateNow;
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      await flushMicrotasks(10);
+    }
+  });
+
+  test("requiresRefresh clears only on requiresRefresh false with non-empty or missing changedKeys", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      const banner = () => h.slots.find((slot: any) => slot.append === "session.composer.top")!.render().props.when as any;
+      const refreshCommand = globalCommand(h, "agy-client.refresh");
+      const emit = (requiresRefresh: boolean, changedKeys?: string[]) => h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({
+        data: { effective: baseSettings.effective, overrides: {}, requiresRefresh, ...(changedKeys !== undefined ? { changedKeys } : {}) },
+      });
+      emit(true, ["tui.sidebar"]);
+      expect(banner()).toMatchObject({ kind: "refresh" });
+      expect(refreshCommand.suggested).toBe(true);
+
+      emit(false, []);
+      expect(banner()).toMatchObject({ kind: "refresh" });
+
+      emit(false, ["tui.sidebar"]);
+      expect(banner()).toBeNull();
+      expect(refreshCommand.suggested).toBe(false);
+
+      emit(true, ["tui.sidebar"]);
+      expect(banner()).toMatchObject({ kind: "refresh" });
+      h.rpc.updateSettings = async () => ({ ...baseSettings, requiresRefresh: false, changedKeys: ["updates.autoCheck"] });
+      await globalCommand(h, "agy-client.update.auto").run();
+      expect(banner()).toBeNull();
+      expect(refreshCommand.suggested).toBe(false);
+    } finally { cleanup(); await flushMicrotasks(10); }
   });
 });

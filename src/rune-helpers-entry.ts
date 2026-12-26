@@ -4,7 +4,7 @@
 
 export {
   AGY_COMMAND_DESCRIPTORS,
-  AGY_SETTINGS_CONTROL_ROWS,
+  RUNE_SETTINGS_CONTROL_ROWS,
   AUTO_UPDATE_DELAY_MS,
   QUOTA_REFRESH_INTERVAL_MS,
   UPDATE_CHECK_INTERVAL_MS,
@@ -12,6 +12,7 @@ export {
   createQuotaSequenceGuard,
   describeAgyControlValue,
   extractBlockStateFromRpcError as extractRpcError,
+  extractHttpPluginErrorMessage,
   formatLocalInstallMessage,
   formatQuotaDialogMessage,
   formatRpcError,
@@ -24,13 +25,18 @@ export {
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
   parseStatusResponse,
+  quotaEntriesEqual,
   removeMcpServerFromLists,
   runAgyUpdateFlow,
+  runPluginInstall,
   scheduleAutoUpdateCheck,
+  settingsContentSignature,
   shouldRunAutoUpdateCheck,
+  stableStringify,
   subscribeAgyRpcEvents,
   toggleMcpServerAccess,
   validateQuotaBridgePortInput,
+  validateQuotaBridgeTokenInput,
 } from "./tui-helpers.js";
 export {
   buildMcpServerRows,
@@ -39,13 +45,10 @@ export {
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
 } from "./gui-helpers.js";
 import { computeComposerPillCapsule, type GuiComposerPillCapsuleInput, type GuiComposerPillInput } from "./gui-helpers.js";
-import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH, describeQuotaPace, formatBadgeReset, formatCompactCooldown, formatDurationMinutes, isRecord, normalizeQuotaEntries, normalizeSingleLine, validateQuotaBridgeTokenInput, type QuotaBadgeLevel } from "./tui-helpers.js";
+import { describeQuotaPace, extractHttpPluginErrorMessage, formatCompactCooldown, formatDurationMinutes, isRecord, normalizeQuotaEntries, normalizeSingleLine, validateQuotaBridgeTokenInput, type QuotaBadgeLevel } from "./tui-helpers.js";
 export { isRecord, normalizeSingleLine };
 
-export const validateQuotaBridgeToken = (raw: unknown) =>
-  typeof raw === "string"
-    ? validateQuotaBridgeTokenInput(raw)
-    : { ok: false as const, message: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.` };
+export const validateQuotaBridgeToken = (raw: unknown) => validateQuotaBridgeTokenInput(raw);
 
 export function unwrapRpcPayload(method: string, response: unknown): unknown {
   const fallbackType = `rpc.${method}`;
@@ -56,12 +59,7 @@ export function unwrapRpcPayload(method: string, response: unknown): unknown {
     if (isRecord(body.data) && typeof body.type !== "string") return body.data;
   }
   const data = body && isRecord(body.data) ? body.data : undefined;
-  const msg =
-    (body && typeof body.message === "string" && body.message) ||
-    (data && typeof data.message === "string" && data.message) ||
-    (typeof response.text === "string" && normalizeSingleLine(response.text)) ||
-    (typeof response.error === "string" && response.error) ||
-    "Antigravity request failed.";
+  const msg = extractHttpPluginErrorMessage(response);
   const err: Record<string, unknown> = { type: body && typeof body.type === "string" ? body.type : fallbackType, message: msg };
   if (data !== undefined) err.data = data;
   if (typeof response.status === "number") err.status = response.status;
@@ -196,9 +194,7 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
         ? formatResetBrief(resetMs, nowMs, resetOffset, nowOffset, input.formatDate)
         : undefined;
       const percentText = percent !== undefined ? callFormatPercent(input.formatPercent, percent) : undefined;
-      const baseDetail = `${item.pct}%${formatBadgeReset(item.entry, item.pct, nowMs)}`;
-      const detail = percentText !== undefined ? baseDetail.replace(/^\s*\d+(?:\.\d+)?%/, percentText) : baseDetail;
-      return { id: `bucket-${item.index}`, label: item.label, icon: "status", detail, ...(percent !== undefined ? { percent } : {}), ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
+      return { id: `bucket-${item.index}`, label: item.label, ...(percent !== undefined ? { percent } : {}), ...(percentText !== undefined ? { percentText } : {}), color: quotaLevelToRuneColor(pace?.level ?? "ok"), kind: "info" as const, ...(pace ? { tooltip: pace.tooltip } : {}), ...(paceText && pace ? { paceText, paceLevel: pace.level } : {}), ...(remaining ? { remaining } : {}), ...(resetBrief ? { resetBrief } : {}) };
     }),
   ];
   const actionRows = input.actions

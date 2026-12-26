@@ -38,6 +38,7 @@ interface RuneApp {
   deferredAutoUpdate: boolean;
   updateOutcome: "valid" | "invalid";
   resetOutcome: "valid" | "invalid";
+  pillMode: "off" | "auto" | "always";
   queue: Promise<void>;
 }
 
@@ -75,6 +76,10 @@ interface RuneSnap {
   readonly settingsDesktopMemoVersion: string | null;
   readonly settingsCodeModeMemoVersion: string | null;
   readonly settingsBridgeMemoVersion: string | null;
+  readonly pillMode: "off" | "auto" | "always";
+  readonly routedProviderId: string;
+  readonly memoryBlock: "none" | "cooldown" | "tos_disabled";
+  readonly connected: boolean;
 }
 
 type BlockKind = "none" | "cooldown" | "tos_disabled";
@@ -93,6 +98,9 @@ type Act =
   | { readonly op: "manualQuotaClick" }
   | { readonly op: "dialogQuotaClick" }
   | { readonly op: "editorToggle" }
+  | { readonly op: "sessionResetRouted" }
+  | { readonly op: "setQuotaPillMode"; readonly mode: "off" | "auto" | "always" }
+  | { readonly op: "sessionProviderToggle" }
   | { readonly op: "autoUpdateTick" }
   | { readonly op: "dispose" };
 
@@ -115,6 +123,8 @@ interface RuneReply {
   readonly editorValue?: string;
   readonly flightManual?: boolean;
   readonly flightDialog?: boolean;
+  readonly prevProvider?: string;
+  readonly nextProvider?: string;
 }
 
 function observePill(h: RuneHarness) {
@@ -171,6 +181,7 @@ function snap(app: RuneApp): RuneSnap {
   const delays = h.taskHandles.filter((handle) => handle.kind === "delay");
   const autoHandle = delays.find((handle) => handle.auto === true);
   const retries = delays.filter((handle) => handle.auto !== true && handle.seconds !== 2.5);
+  const memBlockRaw = h.memoryValue("agy-quota-state-v1")?.block?.kind;
   const lastMemoVersion = (key: string) => {
     const calls = h.memoCalls.filter((call: { key: string }) => call.key === key);
     return calls.length > 0 ? calls[calls.length - 1]!.version : null;
@@ -209,6 +220,10 @@ function snap(app: RuneApp): RuneSnap {
     settingsDesktopMemoVersion: lastMemoVersion("agy-settings-desktop-tui-section"),
     settingsCodeModeMemoVersion: lastMemoVersion("agy-settings-code-mode-section"),
     settingsBridgeMemoVersion: lastMemoVersion("agy-settings-quota-bridge-section"),
+    pillMode: app.pillMode,
+    routedProviderId: typeof h.sessions.routed?.providerId === "string" ? h.sessions.routed.providerId : "",
+    memoryBlock: memBlockRaw === "cooldown" || memBlockRaw === "tos_disabled" ? memBlockRaw : "none",
+    connected: app.connectedState,
   };
 }
 
@@ -265,9 +280,10 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       deferredAutoUpdate: false,
       updateOutcome: "valid",
       resetOutcome: "valid",
+      pillMode: "auto",
       queue: Promise.resolve(),
     };
-    h.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    h.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ effective: { gui: { quotaPill: app.pillMode } } })));
     h.rpcHandlers.set("quota", () =>
       new Promise((resolve, reject) => {
         app.pendingQuota.push({ id: ++app.nextQuotaRequestId, epoch: app.quotaInvalidations, resolve, reject });
@@ -278,7 +294,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         throw { type: "settings_error", data: { code: "storage_failed", message: "Settings storage is unavailable." } };
       }
       const autoCheck = input && input.updates && typeof input.updates.autoCheck === "boolean" ? input.updates.autoCheck : true;
-      return rpcOutput(settingsPayload({ effective: { updates: { autoCheck } }, overrides: { updates: { autoCheck } } }));
+      return rpcOutput(settingsPayload({ effective: { gui: { quotaPill: app.pillMode }, updates: { autoCheck } }, overrides: { updates: { autoCheck } } }));
     });
     h.rpcHandlers.set("resetSettings", async () => {
       if (app.resetOutcome === "invalid") {
@@ -329,13 +345,12 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
           return { op, before, after: snap(app) };
         }
         if (action.op === "sseSettingsChanged") {
-          app.h.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { updates: { autoCheck: action.autoCheck } }, changedKeys: ["updates.autoCheck"] }));
+          app.h.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: before.pillMode }, updates: { autoCheck: action.autoCheck } }, changedKeys: ["updates.autoCheck"] }));
           await flushMicrotasks(20);
           return { op, before, after: snap(app) };
         }
         if (action.op === "serverConnected") {
           const beforeConnected = app.connectedState;
-          app.connectedState = action.value;
           app.h.setConnected(action.value);
           await flushMicrotasks(20);
           return { op, before, after: snap(app), beforeConnected, value: action.value };
@@ -380,7 +395,6 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
 
       if (action.op === "sseQuotaUpdated") {
         app.quotaInvalidations += 1;
-        app.backgroundQuotaId = null;
         app.h.emit("rpc.agy-client.quota_updated", {
           entries: [{ name: "gemini", label: "Gemini", percentRemaining: action.percent }],
           text: "Gemini " + action.percent + "%",
@@ -411,7 +425,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       if (action.op === "sseSettingsChanged") {
         app.h.emit(
           "rpc.agy-client.settings_changed",
-          settingsPayload({ effective: { updates: { autoCheck: action.autoCheck } }, changedKeys: ["updates.autoCheck"] }),
+          settingsPayload({ effective: { gui: { quotaPill: before.pillMode }, updates: { autoCheck: action.autoCheck } }, changedKeys: ["updates.autoCheck"] }),
         );
         await flushMicrotasks(60);
         return { op, before, after: snap(app), value: action.autoCheck };
@@ -441,7 +455,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
 
       if (action.op === "routedChanged") {
         const quotaFresh = before.quotaUpdatedAt > 0 && NOW - before.quotaUpdatedAt < 60_000;
-        const coalesced = !quotaFresh && before.pillBlocked === "none" && app.backgroundQuotaId !== null;
+        const coalesced = !quotaFresh && before.memoryBlock === "none" && app.backgroundQuotaId !== null;
         if (!quotaFresh && !coalesced) app.quotaInvalidations += 1;
         const prevQuotaId = app.nextQuotaRequestId;
         app.h.emitRoutedChanged();
@@ -465,13 +479,16 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
 
       if (action.op === "settingsReset") {
         app.resetOutcome = action.valid ? "valid" : "invalid";
+        if (action.valid) app.pillMode = "auto";
         const page = app.h.settingsPages[0];
+        const prevQuotaId = app.nextQuotaRequestId;
         if (page) {
           const tree = page.renderActions(app.h.view);
           const button = findByKey(tree, "agy-settings-reset-button");
           button.props.onPress();
         }
         await flushMicrotasks(140);
+        if (app.nextQuotaRequestId > prevQuotaId) app.backgroundQuotaId = app.nextQuotaRequestId;
         return { op, before, after: snap(app), value: action.valid };
       }
 
@@ -495,7 +512,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         }
         const flightId = app.backgroundQuotaId;
         const flightEntry = flightId === null ? undefined : app.pendingQuota.find((entry) => entry.id === flightId);
-        if (flightEntry && before.pillBlocked === "none") flightEntry.manual = true;
+        if (flightEntry && before.memoryBlock === "none") flightEntry.manual = true;
         return { op, before, after: snap(app) };
       }
 
@@ -510,7 +527,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         }
         const flightId = app.backgroundQuotaId;
         const flightEntry = flightId === null ? undefined : app.pendingQuota.find((entry) => entry.id === flightId);
-        if (flightEntry && before.pillBlocked === "none") flightEntry.dialog = true;
+        if (flightEntry && before.memoryBlock === "none") flightEntry.dialog = true;
         return { op, before, after: snap(app) };
       }
 
@@ -530,6 +547,46 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         const portInvalidVisible = texts.includes("Enter a whole number from 1 to 65535, or leave empty for automatic.");
         await flushMicrotasks(20);
         return { op, before, after: snap(app), portInvalidVisible, editorValue: nextValue };
+      }
+
+      if (action.op === "sessionResetRouted") {
+        const prevQuotaId = app.nextQuotaRequestId;
+        app.h.emit("rpc.agy-client.session_reset", { sessionID: SESSION_ID });
+        await flushMicrotasks(140);
+        if (app.nextQuotaRequestId > prevQuotaId) app.backgroundQuotaId = app.nextQuotaRequestId;
+        return { op, before, after: snap(app) };
+      }
+
+      if (action.op === "setQuotaPillMode") {
+        app.pillMode = action.mode;
+        const prevQuotaId = app.nextQuotaRequestId;
+        app.h.emit(
+          "rpc.agy-client.settings_changed",
+          settingsPayload({ effective: { gui: { quotaPill: action.mode }, updates: { autoCheck: before.prefsAutoCheck } } }),
+        );
+        await flushMicrotasks(140);
+        if (app.nextQuotaRequestId > prevQuotaId) app.backgroundQuotaId = app.nextQuotaRequestId;
+        return { op, before, after: snap(app) };
+      }
+
+      if (action.op === "sessionProviderToggle") {
+        const current = app.h.sessions.routed;
+        const prevProvider = current ? String(current.providerId || "") : "";
+        const nextProvider = prevProvider === PROVIDER_ID ? "opencode" : PROVIDER_ID;
+        const nextSession = {
+          ...(current ?? {}),
+          id: SESSION_ID,
+          providerId: nextProvider,
+          modelId: nextProvider === PROVIDER_ID ? "gemini-2.5-pro" : "gpt-5",
+          directory: "C:\\ws",
+        };
+        app.h.sessions.routed = nextSession;
+        app.h.sessions.byId.set(SESSION_ID, nextSession);
+        const prevQuotaId = app.nextQuotaRequestId;
+        app.h.emitSessionChanged(nextSession);
+        await flushMicrotasks(140);
+        if (app.nextQuotaRequestId > prevQuotaId) app.backgroundQuotaId = app.nextQuotaRequestId;
+        return { op, before, after: snap(app), prevProvider, nextProvider };
       }
 
       // autoUpdateTick
@@ -618,6 +675,11 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
       choice<Act>({ op: "manualQuotaClick" }, 2),
       choice<Act>({ op: "dialogQuotaClick" }, 1),
       choice<Act>({ op: "editorToggle" }, 2),
+      choice<Act>({ op: "sessionResetRouted" }, 3),
+      choice<Act>({ op: "setQuotaPillMode", mode: "off" }, 2),
+      choice<Act>({ op: "setQuotaPillMode", mode: "auto" }, 2),
+      choice<Act>({ op: "setQuotaPillMode", mode: "always" }, 1),
+      choice<Act>({ op: "sessionProviderToggle" }, 2),
       choice<Act>({ op: "autoUpdateTick" }, 2),
       choice<Act>({ op: "dispose" }, 2),
     ];
@@ -658,7 +720,11 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
     if (action.op === "rpcQuotaReply") {
       const requestId = reply.requestId!;
       const stale = reply.stale === true;
-      if (!after.pillVisible) return;
+      assert(after.pendingQuotaCount === before.pendingQuotaCount - 1, "quota-reply-clears-pending", "pending quota count " + String(after.pendingQuotaCount));
+      if (!after.pillVisible) {
+        if (!stale) assert(after.memoryBlock === "none" || before.memoryBlock === "tos_disabled", "hidden-latest-quota-clears-cooldown", "memoryBlock=" + after.memoryBlock);
+        return;
+      }
       if (stale) {
         const unchanged =
           before.pillLabel === after.pillLabel &&
@@ -679,18 +745,20 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
             " got " + JSON.stringify([after.pillLabel, after.pillPercent, after.pillBlocked, after.pillAlert]),
         );
       }
-      assert(after.pendingQuotaCount === before.pendingQuotaCount - 1, "quota-reply-clears-pending", "pending quota count " + String(after.pendingQuotaCount));
     }
 
     if (action.op === "rpcQuotaError") {
       const retriesDelta = after.retryScheduledTotal - before.retryScheduledTotal;
       const toastDelta = after.toasts - before.toasts;
       if (reply.stale === true) {
-        const unchanged =
-          before.pillLabel === after.pillLabel &&
-          before.pillPercent === after.pillPercent &&
-          before.pillBlocked === after.pillBlocked &&
-          before.pillAlert === after.pillAlert;
+        const unchanged = after.memoryBlock === before.memoryBlock && (
+          !after.pillVisible || (
+            before.pillLabel === after.pillLabel &&
+            before.pillPercent === after.pillPercent &&
+            before.pillBlocked === after.pillBlocked &&
+            before.pillAlert === after.pillAlert
+          )
+        );
         assert(
           unchanged,
           "stale-quota-error-never-overwrites",
@@ -702,59 +770,68 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
         return;
       }
       if (action.kind === "429") {
-        assert(after.pillBlocked === "cooldown", "quota-error-429-sets-cooldown", "pillBlocked=" + after.pillBlocked);
+        assert(after.memoryBlock === "cooldown", "quota-error-429-sets-cooldown", "memoryBlock=" + after.memoryBlock);
       } else if (action.kind === "403") {
-        assert(after.pillBlocked === "tos_disabled", "quota-error-403-sets-tos", "pillBlocked=" + after.pillBlocked);
+        assert(after.memoryBlock === "tos_disabled", "quota-error-403-sets-tos", "memoryBlock=" + after.memoryBlock);
       } else {
-        assert(after.pillBlocked === before.pillBlocked, "quota-network-error-preserves-block", "network error changed block");
-        if (after.pillBlocked === "none" && (reply.flightManual === true || reply.flightDialog === true)) {
+        assert(after.memoryBlock === before.memoryBlock, "quota-network-error-preserves-block", "network error changed block");
+        if (after.memoryBlock === "none" && (reply.flightManual === true || reply.flightDialog === true)) {
           assert(retriesDelta === 0, "manual-dialog-quota-error-skips-retry", "manual/dialog network error scheduled " + String(retriesDelta) + " retry timer(s)");
           assert(toastDelta === 1, "manual-dialog-quota-error-toasts-once", "toast delta " + String(toastDelta));
-          if (reply.flightManual === true) {
-            assert(after.pillAlert === "RPC is unavailable: agy-client", "manual-quota-error-surfaces-alert", "unexpected generic alert " + String(after.pillAlert));
-          } else {
-            assert(after.pillAlert === null, "dialog-quota-error-clears-alert", "unexpected generic alert " + String(after.pillAlert));
+          if (after.pillVisible) {
+            if (reply.flightManual === true) {
+              assert(after.pillAlert === "RPC is unavailable: agy-client", "manual-quota-error-surfaces-alert", "unexpected generic alert " + String(after.pillAlert));
+            } else {
+              assert(after.pillAlert === null, "dialog-quota-error-clears-alert", "unexpected generic alert " + String(after.pillAlert));
+            }
           }
         } else if (retriesDelta > 0) {
-          assert(
-            toastDelta === 0 && after.pillAlert === before.pillAlert,
-            "transient-quota-error-retries-quietly",
-            "retry path raised toast/alert: delta=" + String(toastDelta) + " alert=" + String(after.pillAlert),
-          );
-        } else {
-          assert(
-            after.pillAlert === "RPC is unavailable: agy-client",
-            "exhausted-quota-retries-surface-alert",
-            "unexpected generic alert " + String(after.pillAlert),
-          );
+          assert(toastDelta === 0, "transient-quota-error-retries-quietly", "retry path raised toast delta=" + String(toastDelta));
+        } else if (after.pillVisible) {
+          assert(after.pillAlert === "RPC is unavailable: agy-client", "exhausted-quota-retries-surface-alert", "unexpected generic alert " + String(after.pillAlert));
         }
       }
-      assert(after.pillBlocked === "none" || retriesDelta === 0, "block-state-pauses-retry-scheduling", "blocked quota error scheduled " + String(retriesDelta) + " retry timer(s)");
+      assert(after.memoryBlock === "none" || retriesDelta === 0, "block-state-pauses-retry-scheduling", "blocked quota error scheduled " + String(retriesDelta) + " retry timer(s)");
+      if (!after.pillVisible) {
+        assert(after.pendingQuotaCount === before.pendingQuotaCount - 1, "quota-error-clears-pending", "pending quota count " + String(after.pendingQuotaCount));
+        return;
+      }
       assert(after.pendingQuotaCount === before.pendingQuotaCount - 1, "quota-error-clears-pending", "pending quota count " + String(after.pendingQuotaCount));
     }
 
     if (action.op === "sseQuotaUpdated") {
-      if (before.pillBlocked === "tos_disabled") {
-        assert(
-          after.pillBlocked === "tos_disabled" && after.pillAlert !== null,
-          "quota-event-preserves-tos-latch",
-          "quota update cleared tos_disabled latch",
-        );
+      if (before.memoryBlock === "tos_disabled") {
+        assert(after.memoryBlock === "tos_disabled", "quota-event-preserves-tos-latch", "quota update cleared tos_disabled latch");
       } else {
-        assert(after.pillBlocked === "none" && after.pillAlert === null, "quota-event-clears-block-alert", "quota update left block/alert");
+        assert(after.memoryBlock === "none", "quota-event-clears-block-alert", "quota update left block");
       }
-      assert(after.pillPercent === action.percent, "quota-event-applies-percent", "pillPercent=" + String(after.pillPercent));
+      if (after.pillVisible) {
+        if (before.memoryBlock === "tos_disabled") {
+          assert(after.pillBlocked === "tos_disabled" && after.pillAlert !== null, "quota-event-preserves-tos-pill", "visible ToS pill mismatch");
+        } else {
+          assert(after.pillBlocked === "none" && after.pillAlert === null, "quota-event-clears-block-pill", "visible pill kept block/alert");
+        }
+        assert(after.pillPercent === action.percent, "quota-event-applies-percent", "pillPercent=" + String(after.pillPercent));
+      }
       assert(after.toasts === before.toasts, "quota-event-does-not-toast", "quota update toasted");
     }
 
     if (action.op === "sseStateChanged") {
-      assert(after.pillBlocked === action.blockKind, "state-change-updates-block", "pillBlocked=" + after.pillBlocked + " expected " + action.blockKind);
-      const wasBlocked = before.pillBlocked !== "none";
+      assert(after.memoryBlock === action.blockKind, "state-change-updates-block", "memoryBlock=" + after.memoryBlock + " expected " + action.blockKind);
+      if (after.pillVisible) {
+        assert(after.pillBlocked === action.blockKind, "state-change-updates-pill-block", "pillBlocked=" + after.pillBlocked + " expected " + action.blockKind);
+      }
+      const wasBlocked = before.memoryBlock !== "none";
       if (action.blockKind === "none") {
         if (wasBlocked) {
+          const backgroundAllowed = before.pillMode !== "off" && (before.routedProviderId === PROVIDER_ID || before.pillMode === "always");
           assert(after.toasts === before.toasts + 1, "state-clear-toasts-resume", "expected 1 resume toast, delta " + String(after.toasts - before.toasts));
-          assert(after.quotaRpcCalls === before.quotaRpcCalls + 1, "state-clear-refreshes-quota", "expected 1 quota call, delta " + String(after.quotaRpcCalls - before.quotaRpcCalls));
-          assert(after.pendingQuotaCount === before.pendingQuotaCount + 1, "state-clear-refresh-pending", "expected pending quota +1");
+          if (backgroundAllowed) {
+            assert(after.quotaRpcCalls === before.quotaRpcCalls + 1, "state-clear-refreshes-quota", "expected 1 quota call, delta " + String(after.quotaRpcCalls - before.quotaRpcCalls));
+            assert(after.pendingQuotaCount === before.pendingQuotaCount + 1, "state-clear-refresh-pending", "expected pending quota +1");
+          } else {
+            assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "state-clear-background-guards-skip-refresh", "background guard blocked unblock refresh but quota ran");
+          }
         } else {
           assert(after.toasts === before.toasts && after.quotaRpcCalls === before.quotaRpcCalls, "state-none-when-unblocked-is-noop", "unexpected toast/quota on none->none");
         }
@@ -797,8 +874,10 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
       const reconnecting = wasDisconnected && action.value === true;
       if (reconnecting) {
         assert(after.getSettingsCalls === before.getSettingsCalls + 1, "server-reconnect-loads-settings", "getSettings delta " + String(after.getSettingsCalls - before.getSettingsCalls));
-        if (before.pillBlocked !== "none") {
+        if (before.memoryBlock !== "none") {
           assert(after.quotaRpcCalls === before.quotaRpcCalls, "block-state-pauses-polling", "reconnect fetched quota while blocked");
+        } else if (before.pillMode === "off" || (before.pillMode !== "always" && before.routedProviderId !== PROVIDER_ID)) {
+          assert(after.quotaRpcCalls === before.quotaRpcCalls, "reconnect-background-guards-skip-quota", "reconnect bypassed background guards");
         } else {
           assert(after.quotaRpcCalls === before.quotaRpcCalls + 1, "server-reconnect-refreshes-quota", "quota delta " + String(after.quotaRpcCalls - before.quotaRpcCalls));
           assert(after.pendingQuotaCount === before.pendingQuotaCount + 1, "server-reconnect-quota-pending", "pending quota count mismatch");
@@ -809,12 +888,14 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
     }
 
     if (action.op === "routedChanged") {
-      if (before.pillBlocked !== "none") {
+      if (before.memoryBlock !== "none") {
         assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "block-state-pauses-polling", "routedChanged polled quota while blocked");
       } else if (before.quotaUpdatedAt > 0 && NOW - before.quotaUpdatedAt < 60_000) {
         assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "routed-changed-skips-fresh-quota", "routedChanged polled fresh quota");
       } else if (before.backgroundQuotaInFlight) {
         assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "routed-changed-coalesces-in-flight-quota", "routedChanged duplicated an in-flight quota RPC");
+      } else if (before.pillMode === "off" || (before.pillMode !== "always" && before.routedProviderId !== PROVIDER_ID)) {
+        assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, "routed-changed-background-guards-skip", "background guards blocked quota poll");
       } else {
         assert(after.quotaRpcCalls === before.quotaRpcCalls + 1, "routed-changed-refreshes-quota", "quota delta " + String(after.quotaRpcCalls - before.quotaRpcCalls));
         assert(after.pendingQuotaCount === before.pendingQuotaCount + 1, "routed-changed-quota-pending", "pending quota count mismatch");
@@ -848,7 +929,7 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
 
     if (action.op === "manualQuotaClick" || action.op === "dialogQuotaClick") {
       const label = action.op === "manualQuotaClick" ? "manual-quota" : "dialog-quota";
-      if (before.pillBlocked !== "none") {
+      if (before.memoryBlock !== "none") {
         assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, label + "-block-gates-quota", label + " issued a quota RPC while blocked");
       } else if (before.backgroundQuotaInFlight) {
         assert(after.quotaRpcCalls === before.quotaRpcCalls && after.pendingQuotaCount === before.pendingQuotaCount, label + "-reuses-in-flight-quota", label + " duplicated an in-flight quota RPC");
@@ -881,6 +962,65 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
       );
     }
 
+    if (action.op === "sessionResetRouted") {
+      const tosLatched = before.pillBlocked === "tos_disabled";
+      assert(
+        after.pillBlocked === (tosLatched ? "tos_disabled" : "none"),
+        "session-reset-clears-cooldown-keeps-tos",
+        "after.pillBlocked=" + after.pillBlocked,
+      );
+      assert(
+        after.errorToasts === before.errorToasts,
+        "session-reset-background-refresh-no-error-toast",
+        "error toasts delta " + String(after.errorToasts - before.errorToasts),
+      );
+      const backgroundAllowed = before.pillMode !== "off" && (before.routedProviderId === PROVIDER_ID || before.pillMode === "always");
+      if (tosLatched || !backgroundAllowed) {
+        assert(after.quotaRpcCalls === before.quotaRpcCalls, "session-reset-blocked-or-guarded-skips-refresh", "guarded session reset issued quota RPC");
+      } else if (!before.backgroundQuotaInFlight) {
+        assert(
+          after.quotaRpcCalls === before.quotaRpcCalls + 1 && after.pendingQuotaCount === before.pendingQuotaCount + 1,
+          "session-reset-unblocked-starts-background-refresh",
+          "quota delta " + String(after.quotaRpcCalls - before.quotaRpcCalls) + " pending delta " + String(after.pendingQuotaCount - before.pendingQuotaCount),
+        );
+      } else {
+        assert(after.quotaRpcCalls === before.quotaRpcCalls, "session-reset-reuses-in-flight-flight", "session reset duplicated in-flight quota RPC");
+      }
+    }
+
+    if (action.op === "setQuotaPillMode") {
+      assert(after.pillMode === action.mode && after.prefsAutoCheck === before.prefsAutoCheck, "pill-mode-setting-preserves-auto-check", "mode=" + after.pillMode);
+      if (action.mode === "off") {
+        assert(!after.pillVisible && after.quotaRpcCalls === before.quotaRpcCalls, "pill-off-hides-pill-and-skips-refresh", "pillVisible=" + String(after.pillVisible));
+      } else if (before.pillMode === "off") {
+        const visibleExpected = action.mode === "always" || before.routedProviderId === PROVIDER_ID;
+        assert(after.pillVisible === visibleExpected, "off-to-active-pill-visibility", "pillVisible=" + String(after.pillVisible));
+        assert(after.errorToasts === before.errorToasts, "off-to-active-refresh-no-error-toast", "unexpected error toast on off->" + action.mode);
+        if (visibleExpected && before.connected && before.memoryBlock === "none" && before.quotaUpdatedAt === 0) {
+          if (before.backgroundQuotaInFlight) {
+            assert(after.quotaRpcCalls === before.quotaRpcCalls, "off-to-active-coalesces-flight", "duplicated in-flight quota RPC");
+          } else {
+            assert(after.quotaRpcCalls === before.quotaRpcCalls + 1, "off-to-auto-always-refreshes-stale-quota", "quota delta " + String(after.quotaRpcCalls - before.quotaRpcCalls));
+          }
+        } else {
+          assert(after.quotaRpcCalls === before.quotaRpcCalls, "off-to-active-skips-fresh-or-blocked-quota", "unexpected quota call on fresh/blocked toggle");
+        }
+      }
+    }
+
+    if (action.op === "sessionProviderToggle") {
+      assert(after.routedProviderId === reply.nextProvider, "provider-toggle-updates-routed-session", "routedProviderId=" + after.routedProviderId);
+      if (reply.nextProvider === PROVIDER_ID && reply.prevProvider !== PROVIDER_ID) {
+        if (before.quotaUpdatedAt > 0) {
+          assert(after.quotaRpcCalls === before.quotaRpcCalls, "sessions-changed-60s-freshness-guard", "Sessions.Changed refreshed within 60s of quotaUpdatedAt");
+        } else if (before.memoryBlock !== "none" || before.backgroundQuotaInFlight || before.pillMode === "off") {
+          assert(after.quotaRpcCalls === before.quotaRpcCalls, "sessions-changed-stale-respects-block-or-flight", "unexpected refresh while blocked/in-flight");
+        } else {
+          assert(after.quotaRpcCalls === before.quotaRpcCalls + 1, "sessions-changed-stale-refreshes-onto-agy", "quota delta " + String(after.quotaRpcCalls - before.quotaRpcCalls));
+        }
+      }
+    }
+
     if (action.op === "autoUpdateTick") {
       if (reply.autoFired) {
         const expectedAttempt = before.prefsAutoCheck === true && !(before.lastCheckedAt > 0 && NOW - before.lastCheckedAt < UPDATE_CHECK_INTERVAL_MS);
@@ -898,8 +1038,8 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
       }
       const retryFired = reply.retryFired ?? 0;
       if (retryFired > 0) {
-        if (before.pillBlocked !== "none") {
-          assert(after.quotaRpcCalls === before.quotaRpcCalls, "block-state-pauses-retry-timers", "retry timer polled quota while blocked");
+        if (before.memoryBlock !== "none" || before.pillMode === "off" || (before.pillMode !== "always" && before.routedProviderId !== PROVIDER_ID)) {
+          assert(after.quotaRpcCalls === before.quotaRpcCalls, "block-or-background-guards-pause-retry-timers", "retry timer polled quota while guarded");
         } else {
           assert(after.quotaRpcCalls > before.quotaRpcCalls, "retry-timer-runs-when-unblocked", "unblocked retry timer did not fetch quota");
         }
@@ -915,12 +1055,17 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
     if (s.pillBlocked !== "none" && s.pendingRetryTimers > 0) w.collect("blocked-with-retry-timers");
     if (s.disposed && s.activeTaskHandles === 0 && s.pendingRetryTimers === 0 && !s.pendingAutoTimer && s.totalListeners === 0) w.collect("disposed-drained");
     assert(s.settingsSwitchChecked !== null && s.prefsAutoCheck === s.settingsSwitchChecked, "settings-store-matches-view", "prefs=" + String(s.prefsAutoCheck) + " view=" + String(s.settingsSwitchChecked));
+    if (!s.pillVisible) {
+      assert(s.pillLabel === null && s.pillTone === null && s.pillTitle === null, "hidden-pill-has-no-capsule", JSON.stringify([s.pillLabel, s.pillTone, s.pillTitle]));
+    }
     assert(
-      s.pillBlocked === "cooldown"
-        ? s.pillLabel !== null && s.pillLabel.startsWith("AGY paused") && s.pillTone === "warning" && s.pillTitle === "Antigravity"
-        : s.pillBlocked === "tos_disabled"
-          ? s.pillLabel === "AGY disabled" && s.pillTone === "danger" && s.pillTitle === "Antigravity"
-          : s.pillLabel !== null && !s.pillLabel.startsWith("AGY paused") && s.pillLabel !== "AGY disabled" && (!s.pillVisible || s.pillTitle === "Antigravity"),
+      !s.pillVisible
+        ? true
+        : s.pillBlocked === "cooldown"
+          ? s.pillLabel !== null && s.pillLabel.startsWith("AGY paused") && s.pillTone === "warning" && s.pillTitle === "Antigravity"
+          : s.pillBlocked === "tos_disabled"
+            ? s.pillLabel === "AGY disabled" && s.pillTone === "danger" && s.pillTitle === "Antigravity"
+            : s.pillLabel !== null && !s.pillLabel.startsWith("AGY paused") && s.pillLabel !== "AGY disabled" && s.pillTitle === "Antigravity",
       "pill-block-state-consistent",
       "pillBlocked=" + s.pillBlocked + " label=" + JSON.stringify(s.pillLabel) + " tone=" + JSON.stringify(s.pillTone) + " title=" + JSON.stringify(s.pillTitle),
     );

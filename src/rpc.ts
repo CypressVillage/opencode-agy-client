@@ -1,19 +1,16 @@
 import { Rpc } from "@opencode/plugin/rpc";
-import { AGY_RPC_ID } from "./rpc-events.js";
+import { AGY_RPC_ID, AUTH_METHODS, BLOCK_KINDS, MCP_STATUSES, MCP_TYPES, SETTINGS_ERROR_CODES, SETTINGS_SECTIONS } from "./rpc-events.js";
 
-export { AGY_RPC_EVENT_TYPES, AGY_RPC_ID, QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
+export {
+  AGY_RPC_EVENT_TYPES, AGY_RPC_ID, AUTH_METHODS, BLOCK_KINDS, MCP_STATUSES, MCP_TYPES,
+  QUOTA_BRIDGE_TOKEN_MIN_LENGTH, SETTINGS_ERROR_CODES, SETTINGS_SECTIONS,
+} from "./rpc-events.js";
 
-const BLOCK_KINDS = ["cooldown", "tos_disabled", "none"] as const;
 const COOLDOWN_BUCKETS = ["global", "claude-gpt", "gemini", "other"] as const;
 const COOLDOWN_KINDS = ["allowance", "burst", "unavailable"] as const;
-export const AUTH_METHODS = ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"] as const;
 const GUI_QUOTA_PILL_MODES = ["auto", "always", "off"] as const;
 const TOKEN_SOURCES = ["env", "storage", "none"] as const;
 const PORT_SOURCES = ["env", "storage", "default"] as const;
-const SETTINGS_SECTIONS = ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"] as const;
-const MCP_TYPES = ["local", "remote", "unknown"] as const;
-const MCP_STATUSES = ["connected", "pending", "disabled", "failed", "needs_auth", "unknown"] as const;
-const SETTINGS_ERROR_CODES = ["token_env_locked", "invalid_token", "port_env_locked", "invalid_port", "invalid_auth_method", "invalid_input", "storage_failed"] as const;
 
 export type AgyBlockKind = (typeof BLOCK_KINDS)[number];
 export type AgyAuthMethodSetting = (typeof AUTH_METHODS)[number];

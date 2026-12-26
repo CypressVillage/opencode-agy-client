@@ -7,9 +7,9 @@ import {
   applySettingsToTuiOptions, areUtilityCommandsEnabled, buildComposerTopBanner, buildMcpServerPickerItems, buildSettingsMenuRows, compactQuotaBadgeForWidth, createQuotaSequenceGuard,
   extractBlockStateFromRpcError, filterSelectOptions, formatDialogCloseTitle, formatQuotaBadge, formatQuotaDialogMessage, formatQuotaSidebar, formatSidebarAlert,
   formatRpcError, formatSettingsError, formatUpdateAvailableMessage, getAgyControlByRowId, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
-  isBlockActive, isRecord, isSettingsCommandReachable, nextBlockAlertState, parseQuotaResponse, parseSettingsChangedEvent,
-  parseSettingsSnapshot, parseStatusResponse, resolveTuiOptions, runAgyUpdateFlow, scheduleAutoUpdateCheck,
-  removeMcpServerFromLists, shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, subscribeAgyRpcEvents, subscribePluginUpdated, subscribeServerReconnect, toggleMcpServerAccess,
+  isBlockActive, isRecord, nextBlockAlertState, parseQuotaResponse, parseSettingsChangedEvent,
+  parseSettingsSnapshot, parseStatusResponse, quotaEntriesEqual, resolveTuiOptions, runAgyUpdateFlow, scheduleAutoUpdateCheck,
+  removeMcpServerFromLists, settingsContentSignature, shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, subscribeAgyRpcEvents, subscribePluginUpdated, subscribeServerReconnect, toggleMcpServerAccess,
   validateQuotaBridgePortInput, validateQuotaBridgeTokenInput,
   type AgyCommandId, type AgyMcpListKind, type AgyTuiOptions, type ComposerTopBannerView, type PluginUpdateStatus, type QuotaBadgeLevel, type QuotaBadgeView,
   type QuotaEntryLike, type QuotaSidebarAlert, type QuotaSidebarRow, type QuotaSidebarView, type SettingsRowId,
@@ -62,46 +62,6 @@ function stableThemeTokenValue(value: unknown): string {
     return JSON.stringify(String(value));
   }
   return JSON.stringify(String(value));
-}
-
-function settingsContentSignature(snapshot: AgySettingsSnapshot): string {
-  const content: Record<string, unknown> = { ...(snapshot as unknown as Record<string, unknown>) };
-  delete content.updatedAt;
-  return stableThemeTokenValue(content);
-}
-
-function quotaEntryFieldEqual(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  if (typeof left === "object" && left !== null && typeof right === "object" && right !== null) {
-    return stableThemeTokenValue(left) === stableThemeTokenValue(right);
-  }
-  return false;
-}
-
-function quotaEntryEqual(left: QuotaEntryLike, right: QuotaEntryLike): boolean {
-  if (left === right) return true;
-  const leftRecord = left as unknown as Record<string, unknown>;
-  const rightRecord = right as unknown as Record<string, unknown>;
-  const leftKeys = Object.keys(leftRecord);
-  const rightKeys = Object.keys(rightRecord);
-  if (leftKeys.length !== rightKeys.length) return false;
-  for (const key of leftKeys) {
-    if (!Object.prototype.hasOwnProperty.call(rightRecord, key)) return false;
-    if (!quotaEntryFieldEqual(leftRecord[key], rightRecord[key])) return false;
-  }
-  return true;
-}
-
-function quotaEntriesEqual(left: readonly QuotaEntryLike[] | undefined, right: readonly QuotaEntryLike[] | undefined): boolean {
-  const leftEntries = Array.isArray(left) ? left : [];
-  const rightEntries = Array.isArray(right) ? right : [];
-  if (leftEntries.length !== rightEntries.length) return false;
-  for (let index = 0; index < leftEntries.length; index += 1) {
-    const leftEntry = leftEntries[index];
-    const rightEntry = rightEntries[index];
-    if (leftEntry === undefined || rightEntry === undefined || !quotaEntryEqual(leftEntry, rightEntry)) return false;
-  }
-  return true;
 }
 
 function quotaBlockEqual(left: AgyBlockState | undefined, right: AgyBlockState | undefined): boolean {
@@ -277,7 +237,6 @@ export default Plugin.define({
     let reconnectSyncInFlight = false;
     let refreshingCount = 0;
     let lastRefreshedAt = 0;
-    let quotaUpdatedDuringHydration = false;
     let updateStatus: PluginUpdateStatus = "idle";
 
     const [updatePrefs, setUpdatePrefs] = context.storage.store("agy-update-prefs", { initial: { lastCheckedAt: 0, updateAvailable: false } });
@@ -317,7 +276,9 @@ export default Plugin.define({
     let settingsVersion = 0;
     let lastSettingsSignature = "";
 
-    function applySettingsSnapshot(snapshot: AgySettingsSnapshot, opts?: { readonly requiresRefresh?: boolean }): void {
+    function applySettingsSnapshot(snapshot: AgySettingsSnapshot, opts?: { readonly requiresRefresh?: boolean; readonly changedKeys?: readonly string[] }): void {
+      if (opts?.requiresRefresh) setRequiresRefresh(true);
+      else if (opts?.requiresRefresh === false && (!Array.isArray(opts.changedKeys) || opts.changedKeys.length > 0)) setRequiresRefresh(false);
       const signature = settingsContentSignature(snapshot);
       if (signature !== "" && signature === lastSettingsSignature) return;
       lastSettingsSignature = signature;
@@ -326,7 +287,6 @@ export default Plugin.define({
       const nextTui = applySettingsToTuiOptions(tuiOpts(), snapshot.effective.tui);
       setTuiOpts(nextTui);
       if (nextTui.quotaIndicator !== false) void ensureQuotaPluginChecked();
-      if (opts?.requiresRefresh) setRequiresRefresh(true);
     }
 
     function setQuotaAlert(block: AgyBlockState | undefined, alert: string | undefined, entries?: readonly QuotaEntryLike[]): void {
@@ -364,22 +324,34 @@ export default Plugin.define({
     };
     const currentRpcOptions = (sessionID?: string) => { const dir = currentLocation(sessionID)?.directory; return dir ? { location: { directory: dir } } : undefined; };
 
-    async function refreshQuota(options?: { readonly force?: boolean }): Promise<void> {
-      if (!options?.force && (refreshingCount > 0 || isQuotaPollingPaused())) return;
+    async function fetchQuota(options?: { readonly force?: boolean; readonly sessionID?: string; readonly dialog?: boolean }): Promise<void> {
+      const dialog = options?.dialog === true;
+      if (!dialog && !options?.force && (refreshingCount > 0 || isQuotaPollingPaused())) return;
       const seq = quotaSeq.next();
+      const dialogSeq = dialog ? quotaDialogSeq.next() : 0;
       refreshingCount += 1;
+      let failed = false;
       try {
-        const res = parseQuotaResponse(await rpc.quota({}, currentRpcOptions(currentSessionID())));
-        if (!quotaSeq.isLatest(seq)) return;
-        lastRefreshedAt = Date.now();
-        applyBlockTransition({ kind: "quota_updated" }, res.entries);
+        const res = parseQuotaResponse(await rpc.quota({}, currentRpcOptions(options?.sessionID ?? currentSessionID())));
+        if (disposed) return;
+        if (quotaSeq.isLatest(seq)) {
+          lastRefreshedAt = Date.now();
+          applyBlockTransition({ kind: "quota_updated" }, res.entries);
+        }
+        if (dialog && quotaDialogSeq.isLatest(dialogSeq) && quotaSeq.isLatest(seq)) {
+          showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text), "large", { markdown: false });
+        }
       } catch (err) {
-        if (!quotaSeq.isLatest(seq)) return;
-        lastRefreshedAt = Date.now();
-        applyQuotaRpcError(err);
+        if (disposed) return;
+        if (quotaSeq.isLatest(seq)) {
+          failed = true;
+          applyQuotaRpcError(err);
+        }
+        if (dialog && quotaDialogSeq.isLatest(dialogSeq)) toast("Antigravity Quota", formatRpcError(err), "error");
       } finally {
         refreshingCount = Math.max(0, refreshingCount - 1);
-        scheduleQuotaPoll();
+        if (failed && !disposed && !isQuotaPollingPaused() && quotaPollingActive()) scheduleQuotaTimer(QUOTA_REFRESH_INTERVAL_MS);
+        else scheduleQuotaPoll();
       }
     }
 
@@ -396,6 +368,7 @@ export default Plugin.define({
         const block = quotaState.block;
         if (block?.kind === "cooldown" && typeof block.untilMs === "number" && block.untilMs <= Date.now()) {
           setQuotaAlert({ kind: "none" }, undefined);
+          lastRefreshedAt = 0;
         }
         maybeRefreshQuota();
       }, delay);
@@ -420,7 +393,7 @@ export default Plugin.define({
       if (disposed) return;
       if (!quotaPollingActive()) { scheduleQuotaPoll(); return; }
       if (lastRefreshedAt !== 0 && Date.now() - lastRefreshedAt < QUOTA_REFRESH_INTERVAL_MS) { scheduleQuotaPoll(); return; }
-      void refreshQuota();
+      void fetchQuota();
     }
 
     async function syncAfterReconnect(): Promise<void> {
@@ -441,7 +414,7 @@ export default Plugin.define({
           applyBlockTransition({ kind: "state_changed", block });
           if (isBlockActive(block, Date.now())) { scheduleQuotaPoll(); return; }
         }
-        if (isQuotaSurfaceActive() && isAgyModelActive()) void refreshQuota({ force: true });
+        if (isQuotaSurfaceActive() && isAgyModelActive()) void fetchQuota({ force: true });
       } finally {
         reconnectSyncInFlight = false;
       }
@@ -581,31 +554,6 @@ export default Plugin.define({
       }
     }
 
-    async function runQuota(sessionID?: string): Promise<void> {
-      const seq = quotaSeq.next();
-      const dialogSeq = quotaDialogSeq.next();
-      refreshingCount += 1;
-      try {
-        const res = parseQuotaResponse(await rpc.quota({}, currentRpcOptions(sessionID ?? currentSessionID())));
-        if (disposed) return;
-        if (quotaSeq.isLatest(seq)) {
-          lastRefreshedAt = Date.now();
-          applyBlockTransition({ kind: "quota_updated" }, res.entries);
-        }
-        if (quotaDialogSeq.isLatest(dialogSeq)) showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text), "large", { markdown: false });
-      } catch (err) {
-        if (disposed) return;
-        if (quotaSeq.isLatest(seq)) {
-          lastRefreshedAt = Date.now();
-          applyQuotaRpcError(err);
-        }
-        if (quotaDialogSeq.isLatest(dialogSeq)) toast("Antigravity Quota", formatRpcError(err), "error");
-      } finally {
-        refreshingCount = Math.max(0, refreshingCount - 1);
-        scheduleQuotaPoll();
-      }
-    }
-
     async function runRefresh(): Promise<void> {
       const sessionID = currentSessionID();
       if (!sessionID) { toast(undefined, "Open a session first before you refresh it.", "warning"); return; }
@@ -652,7 +600,7 @@ export default Plugin.define({
       try {
         const res = parseSettingsChangedEvent(await rpc.updateSettings(patch, currentRpcOptions()));
         if (disposed || !res) return false;
-        applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
+        applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh, changedKeys: res.changedKeys });
         const msg = note ?? (res.requiresRefresh ? "Saved. Refresh active sessions to apply changes now." : undefined);
         if (msg) toast("Antigravity Settings", msg, "info");
         return true;
@@ -710,7 +658,7 @@ export default Plugin.define({
       try {
         const res = parseSettingsChangedEvent(await rpc.resetSettings({}, currentRpcOptions()));
         if (disposed || !res) return;
-        applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh });
+        applySettingsSnapshot(res, { requiresRefresh: res.requiresRefresh, changedKeys: res.changedKeys });
         toast("Antigravity Settings", "Settings reset to defaults.", "success");
       } catch (err) {
         if (!disposed) toast("Antigravity Settings", formatSettingsError(err), "error");
@@ -805,8 +753,12 @@ export default Plugin.define({
       }
     }
 
+    const CLIENT_SLASH_NAMES: Partial<Record<AgyCommandId, string>> = {
+      "status.verbose": "agy-status-verbose", "update.check": "agy-update-check", "update.auto": "agy-update-auto",
+    };
+
     const COMMAND_RUNNERS: Record<AgyCommandId, () => Promise<void>> = {
-      status: () => runStatus(false), "status.verbose": () => runStatus(true), quota: () => runQuota(),
+      status: () => runStatus(false), "status.verbose": () => runStatus(true), quota: () => fetchQuota({ force: true, dialog: true }),
       refresh: () => runRefresh(), "update.check": () => runCheckForUpdates({ manual: true }),
       "update.auto": async () => {
         const next = !autoUpdateCheckEnabled();
@@ -817,7 +769,7 @@ export default Plugin.define({
     context.keymap.layer(() => ({
       mode: "global",
       commands: [
-        { id: "agy-client.settings", title: "Antigravity: Settings", description: "Configure Antigravity settings, quota display, and updates", group: "Antigravity", palette: true as const, enabled: () => isSettingsCommandReachable(tuiOpts()), run: () => openSettingsDialog() },
+        { id: "agy-client.settings", title: "Antigravity: Settings", description: "Configure Antigravity settings, quota display, and updates", group: "Antigravity", palette: true as const, enabled: () => tuiOpts().enabled, slash: { name: "agy-settings" }, run: () => openSettingsDialog() },
         ...AGY_COMMAND_DESCRIPTORS.map((d) => {
           const command: Record<string, unknown> = {
             id: `agy-client.${d.id}`,
@@ -825,16 +777,16 @@ export default Plugin.define({
             description: d.description,
             group: d.group, palette: true as const, enabled: () => areUtilityCommandsEnabled(tuiOpts()), run: COMMAND_RUNNERS[d.id],
           };
+          const slashName = CLIENT_SLASH_NAMES[d.id];
+          if (slashName) command.slash = { name: slashName };
           if (d.id === "update.auto") {
             Object.defineProperty(command, "title", { enumerable: true, get: () => (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) });
           }
           if (d.id === "update.check") {
-            void updateAvailable();
             Object.defineProperty(command, "title", { enumerable: true, get: () => (updateAvailable() ? "Antigravity: Check for updates (update available)" : d.title) });
             Object.defineProperty(command, "suggested", { enumerable: true, get: () => updateAvailable() });
           }
           if (d.id === "refresh") {
-            void requiresRefresh();
             Object.defineProperty(command, "suggested", { enumerable: true, get: () => requiresRefresh() });
           }
           return command as any;
@@ -889,7 +841,7 @@ export default Plugin.define({
           <Show when={visibleBadge(input)}>
             {(badge: () => QuotaBadgeView) => (
               <box flexDirection="row" alignItems="center" flexShrink={quotaPluginActive() ? 0 : undefined} paddingLeft={quotaPluginActive() ? 2 : 0} flexGrow={quotaPluginActive() ? 0 : 1} justifyContent={quotaPluginActive() ? undefined : "flex-end"}>
-                <box flexDirection="row" flexShrink={0} onMouseUp={() => void runQuota()}>
+                <box flexDirection="row" flexShrink={0} onMouseUp={() => void fetchQuota({ force: true, dialog: true })}>
                   <text fg={mutedColor()}>{badge().prefix}</text>
                   <text fg={badgeColor(badge())}>{badge().filled}</text>
                   <text fg={mutedColor()}>{badge().empty}</text>
@@ -906,7 +858,7 @@ export default Plugin.define({
         render: (input) => (
           <Show when={currentSidebar()}>
             {(view: () => QuotaSidebarView) => (
-              <box flexDirection="column" onMouseUp={() => void runQuota(input?.sessionID)}>
+              <box flexDirection="column" onMouseUp={() => void fetchQuota({ force: true, dialog: true, sessionID: input?.sessionID })}>
                 <text wrapMode="none" truncate fg={baseText()}>{view().title}</text>
                 <Show when={view().rows.length > 0}>
                   <box flexDirection="column">
@@ -973,7 +925,6 @@ export default Plugin.define({
         onQuotaUpdated: (p) => {
           quotaSeq.next();
           lastRefreshedAt = p.updatedAt;
-          if (!hydrated()) quotaUpdatedDuringHydration = true;
           applyBlockTransition({ kind: "quota_updated" }, p.entries);
           scheduleQuotaPoll();
         },
@@ -984,7 +935,7 @@ export default Plugin.define({
             toast(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "warning" : "success", undefined, currentSessionID());
             notifyAttention(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "error" : "done");
           }
-          if (tr.resumed) { lastRefreshedAt = 0; if (isQuotaSurfaceActive() && isAgyModelActive()) void refreshQuota({ force: true }); }
+          if (tr.resumed) { lastRefreshedAt = 0; if (isQuotaSurfaceActive() && isAgyModelActive()) void fetchQuota({ force: true }); }
           scheduleQuotaPoll();
         },
         onSessionReset: (payload) => {
@@ -996,7 +947,7 @@ export default Plugin.define({
           scheduleQuotaPoll();
           toast("Antigravity", SESSION_RESET_TOAST_MESSAGE, "info", undefined, payload.sessionID ?? active);
         },
-        onSettingsChanged: (event) => applySettingsSnapshot(event, { requiresRefresh: event.requiresRefresh }),
+        onSettingsChanged: (event) => applySettingsSnapshot(event, { requiresRefresh: event.requiresRefresh, changedKeys: event.changedKeys }),
       }));
     cleanups.push(subscribeServerReconnect(context.data, () => scheduleReconnectSync()));
     if (typeof (context.data as { readonly on?: unknown } | undefined)?.on === "function") {
@@ -1037,9 +988,6 @@ export default Plugin.define({
         if (settings && !settingsAdvanced) applySettingsSnapshot(settings);
       } finally {
         if (!disposed && seq === hydrationSeq) {
-          const quotaArrivedDuringHydration = quotaUpdatedDuringHydration && lastRefreshedAt > 0;
-          quotaUpdatedDuringHydration = false;
-          if (quotaArrivedDuringHydration && Date.now() - lastRefreshedAt >= QUOTA_REFRESH_INTERVAL_MS) lastRefreshedAt = Date.now();
           setHydrated(true);
           if (!reconnectSyncInFlight) scheduleQuotaPoll();
         }

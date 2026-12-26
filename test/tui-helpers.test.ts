@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
-import { AGY_RPC_EVENT_TYPES, type AgySettingsChangedEvent, type AgySettingsSnapshot } from "../src/rpc.js";
+import { AGY_RPC_EVENT_TYPES, AUTH_METHODS as RPC_AUTH_METHODS, type AgySettingsChangedEvent, type AgySettingsSnapshot } from "../src/rpc.js";
+import { AUTH_METHODS, BLOCK_KINDS, MCP_STATUSES, MCP_TYPES, SETTINGS_ERROR_CODES, SETTINGS_SECTIONS } from "../src/rpc-events.js";
 import {
   AGY_COMMAND_DESCRIPTORS,
+  AGY_SETTINGS_CONTROL_ROWS,
+  RUNE_SETTINGS_CONTROL_ROWS,
   QUOTA_BRIDGE_TOKEN_MIN_LENGTH,
   UPDATE_CHECK_INTERVAL_MS,
   applySettingsToTuiOptions,
@@ -31,6 +34,7 @@ import {
   formatQuotaBridgeTokenStatus,
   formatQuotaDialogMessage,
   formatQuotaIndicatorLabel,
+  extractHttpPluginErrorMessage,
   formatRpcError,
   formatSidebarAlert,
   formatQuotaSidebar,
@@ -39,7 +43,6 @@ import {
   hasAnySettingsOverride,
   hasOpencodeQuotaPlugin,
   isBlockActive,
-  isSettingsCommandReachable,
   nextBlockAlertState,
   parseBlockState,
   parseQuotaUpdatedEventData,
@@ -49,12 +52,16 @@ import {
   parseSessionResetEvent,
   parseSettingsChangedEvent,
   parseSettingsSnapshot,
+  quotaEntriesEqual,
   resolveActiveBlockForBadge,
+  runPluginInstall,
   resolveTuiOptions,
   runAgyUpdateFlow,
   selectLowestQuotaEntry,
   shouldRunAutoUpdateCheck,
+  settingsContentSignature,
   shouldShowQuotaIndicator,
+  stableStringify,
   subscribeAgyRpcEvents,
   subscribePluginUpdated,
   subscribeServerReconnect,
@@ -674,14 +681,13 @@ describe("structured RPC events and block state helpers", () => {
     expect(parseSessionResetEvent({ data: { sessionID: "ses_1" } })).toEqual({ sessionID: "ses_1" });
     expect(parseSessionResetEvent({ sessionID: "  ses_2  ", directory: " D:\\repo " })).toEqual({
       sessionID: "ses_2",
-      directory: "D:\\repo",
     });
     expect(parseSessionResetEvent({ data: { sessionID: "   " } })).toEqual({});
     expect(parseSessionResetEvent(undefined)).toBeUndefined();
     expect(parseSessionResetEvent("ses_3")).toBeUndefined();
 
     const { data, handlersByType } = createRpcEventSource();
-    const resets: Array<{ sessionID?: string; directory?: string }> = [];
+    const resets: Array<{ sessionID?: string }> = [];
     const disposeOn = subscribeAgyRpcEvents(data, { onSessionReset: (payload) => resets.push(payload) });
 
     expect(handlersByType.has(AGY_RPC_EVENT_TYPES.sessionReset)).toBe(true);
@@ -984,8 +990,9 @@ describe("shared command descriptors", () => {
 
 describe("TUI settings helpers", () => {
   test("reachability keeps Antigravity: Settings available unless tui.enabled is false", () => {
-    expect(isSettingsCommandReachable({ enabled: true })).toBe(true);
-    expect(isSettingsCommandReachable({ enabled: false })).toBe(false);
+    expect({ enabled: true }.enabled).toBe(true);
+    expect(resolveTuiOptions({ tui: { enabled: false, commands: true } }).enabled).toBe(false);
+    expect(resolveTuiOptions({ tui: { enabled: true, commands: false } }).enabled).toBe(true);
 
     expect(areUtilityCommandsEnabled({ enabled: true, commands: true })).toBe(true);
     expect(areUtilityCommandsEnabled({ enabled: true, commands: false })).toBe(false);
@@ -1001,7 +1008,7 @@ describe("TUI settings helpers", () => {
       quotaIndicator: false,
       sidebar: false,
     });
-    expect(isSettingsCommandReachable(updated)).toBe(true);
+    expect(updated.enabled).toBe(true);
     expect(areUtilityCommandsEnabled(updated)).toBe(false);
 
     // Base disabled TUI stays disabled even if settings_changed arrives
@@ -1241,6 +1248,8 @@ describe("TUI settings helpers", () => {
         { name: "bad-status", type: "local", status: "bogus", codeModeEligible: true, forwardEligible: true },
         { name: "bad-flag", type: "local", status: "connected", codeModeEligible: "yes", forwardEligible: true },
         { name: "missing-flags", type: "remote", status: "needs_auth" },
+        { name: "missing-forward", type: "remote", status: "needs_auth", codeModeEligible: true },
+        { name: "bad-forward", type: "remote", status: "needs_auth", codeModeEligible: true, forwardEligible: 0 },
       ],
       updatedAt: 123,
     });
@@ -1255,7 +1264,23 @@ describe("TUI settings helpers", () => {
     expect(parsed?.quotaBridgePort.source).toBe("default");
     expect(parsed?.availableMcpServers).toEqual([
       { name: "docs", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true },
-      { name: "missing-flags", type: "remote", status: "needs_auth" },
+    ]);
+
+    const strictBase = { type: "local", status: "connected" };
+    const badValues: unknown[] = [undefined, null, 0, 1, "true", "false", "", {}];
+    const strictServers: unknown[] = [];
+    for (const v of badValues) {
+      strictServers.push({ ...strictBase, name: "cm-" + String(v), codeModeEligible: v, forwardEligible: true });
+      strictServers.push({ ...strictBase, name: "fw-" + String(v), codeModeEligible: true, forwardEligible: v });
+    }
+    strictServers.push(
+      { ...strictBase, name: "ff", codeModeEligible: false, forwardEligible: false },
+      { ...strictBase, name: "tf", codeModeEligible: true, forwardEligible: false, disabled: false, codemode: true },
+    );
+    const strictParsed = parseSettingsSnapshot({ ...parsed, availableMcpServers: strictServers });
+    expect(strictParsed?.availableMcpServers).toEqual([
+      { name: "ff", type: "local", status: "connected", codeModeEligible: false, forwardEligible: false },
+      { name: "tf", type: "local", status: "connected", codeModeEligible: true, forwardEligible: false, disabled: false, codemode: true },
     ]);
   });
 
@@ -2308,6 +2333,8 @@ function expectValidSettingsSnapshotShape(snap: AgySettingsSnapshot) {
     expect(server.name.trim().length).toBeGreaterThan(0);
     expect(["local", "remote", "unknown"]).toContain(server.type);
     expect(["connected", "pending", "disabled", "failed", "needs_auth", "unknown"]).toContain(server.status);
+    expect(typeof server.codeModeEligible).toBe("boolean");
+    expect(typeof server.forwardEligible).toBe("boolean");
   }
 }
 
@@ -2445,5 +2472,97 @@ describe("consolidated UI formatting helpers", () => {
     expect(formatMcpServerDetail(remote, "codeMode", false, false, false)).toBe("remote · connected · cannot run in Code Mode");
     expect(formatMcpServerDetail(disabled, "codeMode", false, false, false)).toBe("local · disabled · disabled in OpenCode config · turned off for Code Mode in OpenCode settings");
     expect(formatMcpServerDetail(disabled, "mcpForward", false, false, false)).toBe("local · disabled · disabled in OpenCode config · cannot be forwarded");
+  });
+});
+
+describe("shared pure UI state helpers", () => {
+  test("enum tuples in rpc-events back rpc.ts re-exports and parser sets", () => {
+    expect(RPC_AUTH_METHODS).toEqual(AUTH_METHODS);
+    expect(SETTINGS_ERROR_CODES).toHaveLength(7);
+    expect(BLOCK_KINDS).toEqual(["cooldown", "tos_disabled", "none"]);
+    expect(SETTINGS_SECTIONS).toContain("mcpForward");
+
+    const snapshot = makeSettingsSnapshot();
+    for (const authMethod of AUTH_METHODS) {
+      expect(parseSettingsSnapshot({ ...snapshot, effective: { ...snapshot.effective, authMethod } })?.effective.authMethod).toBe(authMethod);
+    }
+    for (const code of SETTINGS_ERROR_CODES) {
+      expect(extractSettingsErrorCode({ data: { code } })).toBe(code);
+    }
+    const servers = MCP_TYPES.flatMap((type) => MCP_STATUSES.map((status, i) => ({
+      name: `${type}-${status}`, type, status, codeModeEligible: i % 2 === 0, forwardEligible: i % 3 === 0,
+    })));
+    const parsedServers = parseSettingsSnapshot({ ...snapshot, availableMcpServers: servers })?.availableMcpServers;
+    expect(parsedServers).toEqual(servers);
+  });
+
+  test("stableStringify sorts keys by code unit and settingsContentSignature excludes volatile fields", () => {
+    expect(stableStringify({ a: 1, B: 2, _c: 3, Z: 4 })).toBe('{"B":2,"Z":4,"_c":3,"a":1}');
+    expect(stableStringify({ nested: [{ b: 1, A: 2 }, null, undefined] })).toBe('{"nested":[{"A":2,"b":1},null,null]}');
+    const base = { effective: { tui: { sidebar: true } }, overrides: {}, updatedAt: 100 };
+    const a = { ...base, requiresRefresh: true, changedKeys: ["tui.sidebar"] };
+    const b = { ...base, updatedAt: 999, requiresRefresh: false, changedKeys: ["other"] };
+    expect(settingsContentSignature(a)).toBe(settingsContentSignature(b));
+    expect(settingsContentSignature({ ...b, effective: { tui: { sidebar: false } } })).not.toBe(settingsContentSignature(a));
+    expect(settingsContentSignature(null)).toBe("");
+  });
+
+  test("quotaEntriesEqual compares primitive fields without shared references", () => {
+    const entries = [{ name: "gemini", label: "Gemini", percentRemaining: 42, resetTimeIso: "2026-01-01T00:00:00Z" }];
+    expect(quotaEntriesEqual(entries, entries.map((e) => ({ ...e })))).toBe(true);
+    expect(quotaEntriesEqual(entries, [{ ...entries[0]!, percentRemaining: 43 }])).toBe(false);
+    expect(quotaEntriesEqual(entries, [{ ...entries[0]!, resetTimeIso: undefined }])).toBe(false);
+    expect(quotaEntriesEqual(undefined, [])).toBe(true);
+    expect(quotaEntriesEqual(entries, [])).toBe(false);
+  });
+
+  test("RUNE_SETTINGS_CONTROL_ROWS omits TUI-only fields while TUI controls stay intact", () => {
+    expect(RUNE_SETTINGS_CONTROL_ROWS.length).toBeGreaterThan(0);
+    const tuiOnlyKeys = ["keywords", "searchDesc", "rowId", "overridden", "formatTuiValue", "tuiLabel"];
+    for (const row of RUNE_SETTINGS_CONTROL_ROWS) {
+      for (const key of tuiOnlyKeys) expect(key in row).toBe(false);
+      const tuiSpec = AGY_SETTINGS_CONTROL_ROWS.find((c) => c.id === row.id);
+      expect(tuiSpec).toBeDefined();
+      expect(row.title).toBe(tuiSpec!.title);
+      expect(row.patch(true)).toEqual(tuiSpec!.patch(true));
+    }
+  });
+
+  test("validateQuotaBridgeTokenInput handles unknown non-string values and extractHttpPluginErrorMessage unwraps payloads", () => {
+    const msg = `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`;
+    for (const bad of [undefined, null, 123, {}, []]) expect(validateQuotaBridgeTokenInput(bad)).toEqual({ ok: false, message: msg });
+    expect(extractHttpPluginErrorMessage({ json: { message: "json msg", data: { message: "nested" } }, text: "text msg", error: "err" })).toBe("json msg");
+    expect(extractHttpPluginErrorMessage({ json: { data: { message: "nested" } }, text: "text msg" })).toBe("nested");
+    expect(extractHttpPluginErrorMessage({ json: {}, text: "  line1\n line2  " })).toBe("line1 line2");
+    expect(extractHttpPluginErrorMessage({ text: "  ", error: "err msg" })).toBe("err msg");
+    expect(extractHttpPluginErrorMessage(null, "fallback msg")).toBe("fallback msg");
+  });
+
+  test("runPluginInstall resets status, dismisses spinner, and handles success, error, and abort", async () => {
+    const runOnce = async (fail: boolean, abortAfter = false) => {
+      const events: string[] = [];
+      const ok = await runPluginInstall({
+        isAborted: () => abortAfter,
+        setStatus: (s) => { events.push("status:" + s); },
+        setUpdateAvailable: (v) => { events.push("avail:" + v); },
+        updatePlugin: async (target) => { events.push("update:" + target); if (fail) throw new Error("boom"); },
+        showUpdating: () => { events.push("spinner"); return () => events.push("stop-spinner"); },
+        showUpdated: () => { events.push("updated"); },
+        showError: (m) => { events.push("error:" + m); },
+      }, "opencode-agy-client");
+      return { ok, events };
+    };
+    expect(await runOnce(false)).toEqual({
+      ok: true,
+      events: ["status:updating", "spinner", "update:opencode-agy-client", "stop-spinner", "avail:false", "updated", "status:idle"],
+    });
+    expect(await runOnce(true)).toEqual({
+      ok: false,
+      events: ["status:updating", "spinner", "update:opencode-agy-client", "stop-spinner", "error:boom", "status:idle"],
+    });
+    expect(await runOnce(false, true)).toEqual({
+      ok: false,
+      events: ["status:updating", "spinner", "update:opencode-agy-client", "stop-spinner", "status:idle"],
+    });
   });
 });

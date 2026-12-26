@@ -4,21 +4,18 @@
 
 import { type AgyAvailableMcpServer, type AgyGuiQuotaPillSetting, type AgyQuotaBridgePortInfo, type AgyQuotaBridgeTokenInfo } from "./rpc.js";
 import {
-  buildMcpServerRowEntries,
+  buildMcpServerRowModels,
   classifyQuotaModel,
   formatBadgeReset,
   formatCompactCooldown,
-  formatMcpServerDetail,
   formatQuotaBadge,
-  formatQuotaBridgeStatusDescription,
+  formatQuotaBridgePortFieldStatus,
+  formatQuotaBridgeTokenFieldStatus,
   formatSidebarAlert,
-  isMcpServerEnabled,
   normalizeGuiQuotaPillSetting,
   normalizeQuotaEntries,
   quotaLevel,
   resolveActiveBlockForBadge,
-  resolveQuotaBridgePortState,
-  resolveQuotaBridgeTokenState,
   selectLowestQuotaEntry,
   type AgyBlockState,
   type QuotaBadgeView,
@@ -52,7 +49,6 @@ export interface GuiComposerPillInput {
 }
 
 const formatGuiPillLabel = (badge: QuotaBadgeView): string => `${badge.prefix.trim()}${badge.pctText}${badge.resetText}`;
-const formatGuiQuotaRowDetail = (badge: QuotaBadgeView): string => `${badge.pctText.trim()}${badge.resetText}`;
 
 export type GuiComposerPillCapsuleInput = Omit<GuiComposerPillInput, "actions">;
 
@@ -61,7 +57,6 @@ interface ComposerPillCapsuleState {
   readonly icon: IconName;
   readonly tone?: ComposerPillTone;
   readonly title: string;
-  readonly quotaDetail?: string;
   readonly quotaBadge?: QuotaBadgeView;
   readonly sidebarAlert?: ReturnType<typeof formatSidebarAlert>;
   readonly activeBlock?: AgyBlockState;
@@ -92,18 +87,17 @@ export function computeComposerPillCapsule(
 
   const capsule = quotaBadge
     ? quotaBadge.isAlert
-      ? { label: formatGuiPillLabel(quotaBadge), icon: (quotaBadge.level === "low" ? "circle-exclamation" : "warning") as IconName, tone: (quotaBadge.level === "low" ? "danger" : "warning") as ComposerPillTone, quotaDetail: formatGuiQuotaRowDetail(quotaBadge) }
-      : { label: formatGuiPillLabel(quotaBadge), icon: idleIcon, tone: undefined, quotaDetail: formatGuiQuotaRowDetail(quotaBadge) }
+      ? { label: formatGuiPillLabel(quotaBadge), icon: (quotaBadge.level === "low" ? "circle-exclamation" : "warning") as IconName, tone: (quotaBadge.level === "low" ? "danger" : "warning") as ComposerPillTone }
+      : { label: formatGuiPillLabel(quotaBadge), icon: idleIcon, tone: undefined }
     : sidebarAlert || input.hasError
-      ? { label: "AGY", icon: "warning" as IconName, tone: "warning" as ComposerPillTone, quotaDetail: "unavailable" }
-      : { label: input.loading ? "AGY …" : "AGY", icon: idleIcon, tone: undefined, quotaDetail: input.loading ? "loading…" : undefined };
+      ? { label: "AGY", icon: "warning" as IconName, tone: "warning" as ComposerPillTone }
+      : { label: input.loading ? "AGY …" : "AGY", icon: idleIcon, tone: undefined };
 
   return {
     label: capsule.label,
     icon: capsule.icon,
     ...(capsule.tone !== undefined ? { tone: capsule.tone } : {}),
     title: "Antigravity",
-    ...(capsule.quotaDetail !== undefined ? { quotaDetail: capsule.quotaDetail } : {}),
     ...(quotaBadge !== undefined ? { quotaBadge } : {}),
     ...(sidebarAlert !== undefined ? { sidebarAlert } : {}),
     ...(activeBlock !== undefined ? { activeBlock } : {}),
@@ -143,6 +137,7 @@ export function buildModelQuotaBadges(
     }
   }
   const safeEntries: readonly QuotaEntryLike[] = Array.isArray(entries) ? entries : [];
+  const normalizedEntries = normalizeQuotaEntries(safeEntries);
   const effectiveNowMs = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
   const active = resolveActiveBlockForBadge({ block, alert: alertText }, effectiveNowMs);
   const classCache = new Map<QuotaModelClass, { readonly label: string; readonly critical: boolean } | undefined>();
@@ -154,7 +149,7 @@ export function buildModelQuotaBadges(
         ? { label: "disabled", critical: true }
         : { label: `paused${formatCompactCooldown(active.untilMs, effectiveNowMs)}`.trim(), critical: true };
     } else {
-      const lowest = selectLowestQuotaEntry(safeEntries, classKey);
+      const lowest = selectLowestQuotaEntry(safeEntries, classKey, normalizedEntries);
       if (lowest) {
         const label = `${lowest.pct}%${formatBadgeReset(lowest.entry, lowest.pct, effectiveNowMs)}`.trim();
         if (label) result = { label, critical: quotaLevel(lowest.pct, lowest.entry, effectiveNowMs) === "low" };
@@ -180,22 +175,19 @@ export function buildModelQuotaBadges(
 }
 
 export function buildMcpServerRows(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
-  const hasExplicitAllow = allow.length > 0;
-  return buildMcpServerRowEntries(availableServers, allow, deny, scope).map((entry) => ({
-    name: entry.name,
-    enabled: entry.available && entry.eligible && isMcpServerEnabled(allow, deny, entry.name, scope),
-    available: entry.available,
-    eligible: entry.eligible,
-    description: entry.server ? formatMcpServerDetail(entry.server, scope, hasExplicitAllow, entry.allow, entry.deny) : "Not in OpenCode MCP settings",
+  return buildMcpServerRowModels(availableServers, allow, deny, scope).map((row) => ({
+    name: row.name,
+    enabled: row.enabled,
+    available: row.available,
+    eligible: row.eligible,
+    description: row.available ? row.detail : "Not in OpenCode MCP settings",
   }));
 }
 
 export function formatQuotaBridgeTokenDescription(tokenInfo: AgyQuotaBridgeTokenInfo): string {
-  const state = resolveQuotaBridgeTokenState(tokenInfo);
-  return formatQuotaBridgeStatusDescription("token", state.kind, "gui", { masked: tokenInfo.masked, configured: tokenInfo.configured });
+  return formatQuotaBridgeTokenFieldStatus(tokenInfo, "gui").description;
 }
 
 export function formatQuotaBridgePortDescription(portInfo: AgyQuotaBridgePortInfo): string {
-  const st = resolveQuotaBridgePortState(portInfo);
-  return formatQuotaBridgeStatusDescription("port", st, "gui", { port: portInfo.port });
+  return formatQuotaBridgePortFieldStatus(portInfo, "gui").description;
 }

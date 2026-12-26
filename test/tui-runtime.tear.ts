@@ -47,6 +47,7 @@ interface FakeTimer {
 interface PendingQuota {
   readonly id: number;
   readonly epoch: number;
+  readonly gen: number;
   readonly kind: "background" | "command";
   resolve(value: any): void;
   reject(error: any): void;
@@ -85,6 +86,9 @@ interface TuiApp {
   staleIgnoredTotal: number;
   blockTransitionsTotal: number;
   reconnectsTotal: number;
+  clockNow: number;
+  quotaGen: number;
+  cooldownWakeRefreshTotal: number;
   queue: Promise<void>;
   restoreClock(): void;
 }
@@ -120,6 +124,7 @@ interface TuiSnap {
   readonly staleIgnoredTotal: number;
   readonly blockTransitionsTotal: number;
   readonly reconnectsTotal: number;
+  readonly cooldownWakeRefreshTotal: number;
 }
 
 type BlockKind = "none" | "cooldown" | "tos_disabled";
@@ -136,6 +141,7 @@ type Act =
   | { readonly op: "serverReconnect" }
   | { readonly op: "fireReconnectTimer" }
   | { readonly op: "resolveStatus" }
+  | { readonly op: "advancePastCooldown" }
   | { readonly op: "dispose" };
 
 interface TuiReply {
@@ -148,6 +154,8 @@ interface TuiReply {
   readonly flightKind?: string;
   readonly staleQuota?: boolean;
   readonly staleDialog?: boolean;
+  readonly staleToast?: boolean;
+  readonly quotaTimerFired?: boolean;
   readonly errorKind?: string;
   readonly quotaCallsDelta?: number;
   readonly firedTimer?: boolean;
@@ -157,7 +165,7 @@ interface TuiReply {
 }
 
 function blockPayload(kind: BlockKind) {
-  if (kind === "cooldown") return { kind: "cooldown", untilMs: COOLDOWN_UNTIL, message: COOLDOWN_MESSAGE };
+  if (kind === "cooldown") return { kind: "cooldown", untilMs: Date.now() + 60_000, message: COOLDOWN_MESSAGE };
   if (kind === "tos_disabled") return { kind: "tos_disabled", message: TOS_MESSAGE };
   return { kind: "none" };
 }
@@ -219,6 +227,7 @@ function snap(app: TuiApp): TuiSnap {
     staleIgnoredTotal: app.staleIgnoredTotal,
     blockTransitionsTotal: app.blockTransitionsTotal,
     reconnectsTotal: app.reconnectsTotal,
+    cooldownWakeRefreshTotal: app.cooldownWakeRefreshTotal,
   };
 }
 
@@ -238,7 +247,7 @@ function emit(app: TuiApp, type: string, event: any) {
 }
 
 function quotaErrorPayload(kind: ErrorKind) {
-  if (kind === "cooldown") return { data: { kind: "cooldown", untilMs: COOLDOWN_UNTIL, message: COOLDOWN_MESSAGE } };
+  if (kind === "cooldown") return { data: { kind: "cooldown", untilMs: Date.now() + 60_000, message: COOLDOWN_MESSAGE } };
   if (kind === "tos_disabled") return { data: { kind: "tos_disabled", message: TOS_MESSAGE } };
   return new Error(NETWORK_MESSAGE);
 }
@@ -277,6 +286,9 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
       staleIgnoredTotal: 0,
       blockTransitionsTotal: 0,
       reconnectsTotal: 0,
+      clockNow: NOW,
+      quotaGen: 0,
+      cooldownWakeRefreshTotal: 0,
       queue: Promise.resolve(),
       restoreClock() {
         globalThis.setTimeout = realSetTimeout;
@@ -287,7 +299,7 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
 
     // Deterministic clock and timers for the whole trial: Date.now is pinned
     // and setTimeout only registers the callback for an explicit fire action.
-    Date.now = () => NOW;
+    Date.now = () => app.clockNow;
     globalThis.setTimeout = ((fn: (...args: any[]) => void, delay?: number, ...args: any[]) => {
       const timer: FakeTimer = {
         fn: () => { timer.fired = true; fn(...args); },
@@ -319,11 +331,13 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
       },
       quota: () => {
         app.quotaCalls += 1;
+        app.quotaGen += 1;
+        const gen = app.quotaGen;
         const id = ++app.nextQuotaRequestId;
         const kind = app.nextQuotaKind;
         if (kind === "command") app.latestCommandId = id;
         return new Promise((resolve, reject) => {
-          app.pendingQuota.push({ id, epoch: app.epoch, kind, resolve, reject });
+          app.pendingQuota.push({ id, epoch: app.epoch, gen, kind, resolve, reject });
         });
       },
       reset: async () => ({ reset: true }),
@@ -366,6 +380,7 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
         if (!app.disposed) {
           app.epoch += 1;
           app.disposed = true;
+          app.quotaGen += 1;
           try { app.cleanup?.(); } catch {}
         }
         await flushMicrotasks(20);
@@ -432,8 +447,8 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
         if (app.pendingQuota.length === 0) return { op, before, after: before, skipped: "missing" };
         const idx = action.which === "newest" ? app.pendingQuota.length - 1 : 0;
         const entry = app.pendingQuota.splice(idx, 1)[0]!;
-        const staleQuota = entry.id !== app.nextQuotaRequestId || entry.epoch !== app.epoch;
-        const staleDialog = entry.kind === "command" && entry.id !== app.latestCommandId;
+        const staleQuota = entry.gen !== app.quotaGen;
+        const staleDialog = entry.kind === "command" && (entry.id !== app.latestCommandId || staleQuota);
         entry.resolve({ text: "manual", entries: quotaEntries(action.percent) });
         await flushMicrotasks();
         let after = snap(app);
@@ -448,8 +463,8 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
         if (app.pendingQuota.length === 0) return { op, before, after: before, skipped: "missing" };
         const idx = action.which === "newest" ? app.pendingQuota.length - 1 : 0;
         const entry = app.pendingQuota.splice(idx, 1)[0]!;
-        const staleQuota = entry.id !== app.nextQuotaRequestId || entry.epoch !== app.epoch;
-        const staleDialog = entry.kind === "command" && entry.id !== app.latestCommandId;
+        const staleQuota = entry.gen !== app.quotaGen;
+        const staleDialog = entry.kind === "command" && (entry.id !== app.latestCommandId || staleQuota);
         entry.reject(quotaErrorPayload(action.kind));
         await flushMicrotasks();
         let after = snap(app);
@@ -457,11 +472,12 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
           app.staleIgnoredTotal += 1;
           after = snap(app);
         }
-        return { op, before, after, requestId: entry.id, errorKind: action.kind, flightKind: entry.kind, staleQuota, staleDialog };
+        return { op, before, after, requestId: entry.id, errorKind: action.kind, flightKind: entry.kind, staleQuota, staleDialog, staleToast: entry.kind === "command" && entry.id !== app.latestCommandId };
       }
 
       if (op === "sseQuotaUpdated") {
         app.epoch += 1;
+        app.quotaGen += 1;
         emit(app, "rpc.agy-client.quota_updated", { data: { entries: quotaEntries(action.percent), updatedAt: NOW } });
         await flushMicrotasks(40);
         return { op, before, after: snap(app), percent: action.percent };
@@ -469,6 +485,7 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
 
       if (op === "sseStateChanged") {
         app.epoch += 1;
+        app.quotaGen += 1;
         const callsBefore = app.quotaCalls;
         emit(app, "rpc.agy-client.state_changed", { data: blockPayload(action.blockKind) });
         await flushMicrotasks(40);
@@ -519,6 +536,19 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
         return { op, before, after: snap(app), firedTimer: true, syncInFlightAtFire };
       }
 
+      if (op === "advancePastCooldown") {
+        const timer = [...app.timers].reverse().find((candidate) => candidate.delay !== 2_000 && candidate.delay !== 1_500 && !candidate.cleared && !candidate.fired);
+        if (!timer || before.blockKind !== "cooldown") return { op, before, after: before, skipped: "missing", quotaTimerFired: false };
+        const untilMs = typeof app.quotaMemory?.block?.untilMs === "number" ? app.quotaMemory.block.untilMs : COOLDOWN_UNTIL;
+        app.clockNow = Math.max(app.clockNow + 1, untilMs + 1_000);
+        timer.fn();
+        await flushMicrotasks(40);
+        const callsDelta = app.quotaCalls - before.quotaCalls;
+        const midAfter = snap(app);
+        if (midAfter.blockKind === "none" && before.pendingQuotaCount === 0 && callsDelta === 1) app.cooldownWakeRefreshTotal += 1;
+        return { op, before, after: snap(app), quotaTimerFired: true, quotaCallsDelta: callsDelta };
+      }
+
       // resolveStatus
       const pending = app.pendingStatus.shift();
       if (!pending) return { op, before, after: before, skipped: "missing" };
@@ -562,6 +592,7 @@ export default test<Act, Record<string, never>, { tui: typeof tuiHost }>({
     "block-transition": 5,
     "reconnect": 5,
     "disposed": 5,
+    "cooldown-wake-refresh": 2,
   },
   hosts: { tui: tuiHost },
   state: () => ({}),
@@ -603,6 +634,7 @@ export default test<Act, Record<string, never>, { tui: typeof tuiHost }>({
     ];
     if (s.activeReconnectTimers > 0) choices.push(choice<Act>({ op: "fireReconnectTimer" }, 3));
     if (s.pendingStatusCount > 0) choices.push(choice<Act>({ op: "resolveStatus" }, 3));
+    if (s.blockKind === "cooldown") choices.push(choice<Act>({ op: "advancePastCooldown" }, 4));
     if (s.pendingQuotaCount > 0) {
       choices.push(
         choice<Act>({ op: "rpcQuotaReply", which: "oldest", percent: 20 }, 2),
@@ -682,9 +714,9 @@ export default test<Act, Record<string, never>, { tui: typeof tuiHost }>({
     if (action.op === "rpcQuotaError") {
       const dialogDelta = after.dialogShows - before.dialogShows;
       const toastDelta = after.toasts - before.toasts;
-      const expectedToast = reply.flightKind === "command" && reply.staleDialog !== true ? 1 : 0;
+      const expectedToast = reply.flightKind === "command" && reply.staleToast !== true ? 1 : 0;
       assert(dialogDelta === 0, "quota-error-opens-no-dialog", "dialog delta " + String(dialogDelta));
-      if (reply.staleQuota === true && reply.staleDialog === true) {
+      if (reply.staleQuota === true && reply.staleToast === true) {
         assert(coreUnchanged(before, after), "stale-quota-error-ignored", "stale error changed state");
         return;
       }
@@ -802,6 +834,18 @@ export default test<Act, Record<string, never>, { tui: typeof tuiHost }>({
       return;
     }
 
+    if (action.op === "advancePastCooldown") {
+      if (reply.quotaTimerFired !== true) {
+        assert(coreUnchanged(before, after), "missing-cooldown-timer-is-noop", "missing timer changed core state");
+        return;
+      }
+      assert(after.blockKind === "none" && after.alertText === null, "cooldown-wake-clears-expired-block", "block=" + after.blockKind + " alert=" + String(after.alertText));
+      if (before.pendingQuotaCount === 0) {
+        assert(reply.quotaCallsDelta === 1, "cooldown-wake-refreshes-immediately", "quota delta " + String(reply.quotaCallsDelta));
+      }
+      return;
+    }
+
     if (action.op === "resolveStatus") {
       assert(after.pendingStatusCount === before.pendingStatusCount - 1, "status-reply-clears-pending", "pendingStatus=" + String(after.pendingStatusCount));
       assert(reply.quotaCreated === true, "reconnect-status-restarts-quota", "status reply did not start quota refresh");
@@ -821,6 +865,7 @@ export default test<Act, Record<string, never>, { tui: typeof tuiHost }>({
     if (s.blockTransitionsTotal > 0) w.collect("block-transition");
     if (s.reconnectsTotal > 0) w.collect("reconnect");
     if (s.disposed) w.collect("disposed");
+    if (s.cooldownWakeRefreshTotal > 0) w.collect("cooldown-wake-refresh");
     const blocked = s.blockKind !== "none";
     assert((s.homeAlertText !== null) === blocked, "home-alert-matches-block", "blockKind=" + s.blockKind + " home=" + String(s.homeAlertText));
     assert((s.composerBannerKind === "blocked") === blocked, "composer-banner-matches-block", "blockKind=" + s.blockKind + " banner=" + String(s.composerBannerKind));

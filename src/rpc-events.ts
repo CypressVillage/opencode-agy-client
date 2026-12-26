@@ -4,6 +4,13 @@ export const AGY_RPC_ID = "agy-client" as const;
 /** Minimum length accepted for a user-supplied Quota Bridge token. */
 export const QUOTA_BRIDGE_TOKEN_MIN_LENGTH = 32;
 
+export const AUTH_METHODS = ["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"] as const;
+export const SETTINGS_ERROR_CODES = ["token_env_locked", "invalid_token", "port_env_locked", "invalid_port", "invalid_auth_method", "invalid_input", "storage_failed"] as const;
+export const MCP_TYPES = ["local", "remote", "unknown"] as const;
+export const MCP_STATUSES = ["connected", "pending", "disabled", "failed", "needs_auth", "unknown"] as const;
+export const BLOCK_KINDS = ["cooldown", "tos_disabled", "none"] as const;
+export const SETTINGS_SECTIONS = ["tui", "gui", "updates", "codeMode", "skills", "worktrees", "quotaBridge", "authMethod", "mcpForward"] as const;
+
 export const AGY_RPC_EVENT_TYPES = {
   quotaUpdated: `rpc.${AGY_RPC_ID}.quota_updated`,
   stateChanged: `rpc.${AGY_RPC_ID}.state_changed`,

@@ -11,8 +11,11 @@ import {
   type IconName,
 } from "../src/gui-helpers.js";
 import {
+  buildMcpServerPickerItems,
   countSettingsOverrides,
   formatMcpServerDetail,
+  formatQuotaBridgePortStatus,
+  formatQuotaBridgeTokenStatus,
   normalizeGuiQuotaPillSetting,
   parseQuotaResponse,
   parseStatusResponse,
@@ -96,7 +99,6 @@ describe("GUI pure helpers", () => {
     expect(geminiCapsule!.icon).toBe("status");
     expect(geminiCapsule!.tone).toBeUndefined();
     expect(geminiCapsule!.title).toBe("Antigravity");
-    expect(geminiCapsule!.quotaDetail).toBe("85% · 2h15m");
     expect(geminiCapsule!.quotaBadge?.pctText).toBe(" 85%");
     expect(geminiCapsule!.sidebarAlert).toBeUndefined();
     expect(geminiCapsule!.activeBlock).toBeUndefined();
@@ -119,7 +121,6 @@ describe("GUI pure helpers", () => {
     expect(cooldownCapsule!.label).toBe("AGY paused · 5m");
     expect(cooldownCapsule!.tone).toBe("warning");
     expect(cooldownCapsule!.icon).toBe("warning");
-    expect(cooldownCapsule!.quotaDetail).toBe("paused · 5m");
     expect(cooldownCapsule!.quotaBadge).toMatchObject({ level: "warn", isAlert: true });
     expect(cooldownCapsule!.sidebarAlert).toEqual({
       level: "warn",
@@ -143,7 +144,6 @@ describe("GUI pure helpers", () => {
     expect(tosCapsule!.label).toBe("AGY disabled");
     expect(tosCapsule!.tone).toBe("danger");
     expect(tosCapsule!.icon).toBe("circle-exclamation");
-    expect(tosCapsule!.quotaDetail).toBe("disabled");
     expect(tosCapsule!.quotaBadge).toMatchObject({ level: "low", isAlert: true });
     expect(tosCapsule!.sidebarAlert).toEqual({
       level: "low",
@@ -164,7 +164,6 @@ describe("GUI pure helpers", () => {
     expect(alertCapsule!.label).toBe("AGY paused");
     expect(alertCapsule!.tone).toBe("warning");
     expect(alertCapsule!.icon).toBe("warning");
-    expect(alertCapsule!.quotaDetail).toBe("paused");
     expect(alertCapsule!.activeBlock).toEqual({ kind: "cooldown" });
 
     const alertTosCapsule = computeComposerPillCapsule({
@@ -179,7 +178,6 @@ describe("GUI pure helpers", () => {
     expect(alertTosCapsule!.label).toBe("AGY disabled");
     expect(alertTosCapsule!.tone).toBe("danger");
     expect(alertTosCapsule!.icon).toBe("circle-exclamation");
-    expect(alertTosCapsule!.quotaDetail).toBe("disabled");
     expect(alertTosCapsule!.activeBlock).toEqual({ kind: "tos_disabled" });
 
     // Expired cooldown does not mask quota
@@ -199,7 +197,6 @@ describe("GUI pure helpers", () => {
     expect(expiredCooldownCapsule!.label).toBe("AGY 85% · 2h15m");
     expect(expiredCooldownCapsule!.tone).toBeUndefined();
     expect(expiredCooldownCapsule!.icon).toBe("status");
-    expect(expiredCooldownCapsule!.quotaDetail).toBe("85% · 2h15m");
     expect(expiredCooldownCapsule!.sidebarAlert).toBeUndefined();
     expect(expiredCooldownCapsule!.activeBlock).toBeUndefined();
 
@@ -214,7 +211,6 @@ describe("GUI pure helpers", () => {
     expect(claudeCapsule!.label).toBe("AGY 28% · 30m");
     expect(claudeCapsule!.tone).toBeUndefined();
     expect(claudeCapsule!.icon).toBe("status");
-    expect(claudeCapsule!.quotaDetail).toBe("28% · 30m");
 
     const lowCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
@@ -227,12 +223,10 @@ describe("GUI pure helpers", () => {
     expect(lowCapsule!.label).toBe("AGY 10%");
     expect(lowCapsule!.tone).toBeUndefined();
     expect(lowCapsule!.icon).toBe("status");
-    expect(lowCapsule!.quotaDetail).toBe("10%");
     expect(lowCapsule).toEqual({
       label: "AGY 10%",
       icon: "status",
       title: "Antigravity",
-      quotaDetail: "10%",
       quotaBadge: { prefix: "AGY ", filled: "█", empty: "░░░░", pctText: " 10%", resetText: "", level: "low" },
     });
     const brandedCapsule = computeComposerPillCapsule({
@@ -248,7 +242,6 @@ describe("GUI pure helpers", () => {
       label: "AGY 85% · 2h15m",
       icon: BRAND_ICON,
       title: "Antigravity",
-      quotaDetail: "85% · 2h15m",
       quotaBadge: { prefix: "AGY ", filled: "████", empty: "░", pctText: " 85%", resetText: " · 2h15m", level: "ok" },
     });
 
@@ -263,7 +256,6 @@ describe("GUI pure helpers", () => {
     expect(loadingCapsule!.label).toBe("AGY …");
     expect(loadingCapsule!.icon).toBe("status");
     expect(loadingCapsule!.tone).toBeUndefined();
-    expect(loadingCapsule!.quotaDetail).toBe("loading…");
 
     const errorCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
@@ -276,7 +268,6 @@ describe("GUI pure helpers", () => {
     expect(errorCapsule!.label).toBe("AGY");
     expect(errorCapsule!.tone).toBe("warning");
     expect(errorCapsule!.icon).toBe("warning");
-    expect(errorCapsule!.quotaDetail).toBe("unavailable");
 
     const idleCapsule = computeComposerPillCapsule({
       providerID: GUI_PROVIDER_ID,
@@ -289,7 +280,6 @@ describe("GUI pure helpers", () => {
     expect(idleCapsule!.label).toBe("AGY");
     expect(idleCapsule!.icon).toBe("status");
     expect(idleCapsule!.tone).toBeUndefined();
-    expect(idleCapsule!.quotaDetail).toBeUndefined();
   });
 
   test("computeComposerPillCapsule honors idle icon and quotaPillMode across providers while keeping alert semantics", () => {
@@ -309,7 +299,6 @@ describe("GUI pure helpers", () => {
     expect(healthy!.icon).toBe(BRAND_ICON);
     expect(healthy!.tone).toBeUndefined();
     expect(healthy!.label).toBe("AGY 85% · 2h15m");
-    expect(healthy!.quotaDetail).toBe("85% · 2h15m");
 
     const fallback = computeComposerPillCapsule({
       ...base,
@@ -328,7 +317,6 @@ describe("GUI pure helpers", () => {
     });
     expect(loadingCapsule!.icon).toBe(BRAND_ICON);
     expect(loadingCapsule!.label).toBe("AGY …");
-    expect(loadingCapsule!.quotaDetail).toBe("loading…");
 
     const idleCapsule = computeComposerPillCapsule({
       ...base,
@@ -339,7 +327,6 @@ describe("GUI pure helpers", () => {
     });
     expect(idleCapsule!.icon).toBe(BRAND_ICON);
     expect(idleCapsule!.label).toBe("AGY");
-    expect(idleCapsule!.quotaDetail).toBeUndefined();
 
     const warnCapsule = computeComposerPillCapsule({
       ...base,
@@ -373,7 +360,6 @@ describe("GUI pure helpers", () => {
     });
     expect(errorCapsule!.icon).toBe("warning");
     expect(errorCapsule!.tone).toBe("warning");
-    expect(errorCapsule!.quotaDetail).toBe("unavailable");
     expect(normalizeGuiQuotaPillSetting("always")).toBe("always");
     expect(normalizeGuiQuotaPillSetting("off")).toBe("off");
     expect(normalizeGuiQuotaPillSetting(false)).toBe("off");
@@ -988,6 +974,37 @@ propTest(
 );
 
 describe("GUI/TUI MCP detail parity", () => {
+  test("capsules never expose dead quotaDetail and share MCP and quota-bridge row mappers with TUI", () => {
+    const capsule = computeComposerPillCapsule({
+      providerID: GUI_PROVIDER_ID, modelID: "gemini-3-pro", entries: SAMPLE_ENTRIES, loading: false, hasError: false, nowMs: NOW_MS,
+    });
+    expect(capsule).toBeDefined();
+    expect("quotaDetail" in capsule!).toBe(false);
+
+    const servers = [
+      { name: "docs", type: "local" as const, status: "connected" as const, codeModeEligible: true, forwardEligible: true },
+      { name: "api", type: "remote" as const, status: "connected" as const, codeModeEligible: false, forwardEligible: true },
+    ];
+    for (const scope of ["codeMode", "mcpForward"] as const) {
+      const guiRows = buildMcpServerRows(servers, ["docs", "ghost"], [], scope);
+      const pickerItems = buildMcpServerPickerItems(servers, ["docs", "ghost"], [], scope);
+      expect(guiRows.map((r) => [r.name, r.enabled, r.eligible, r.available])).toEqual(
+        pickerItems.map((p) => [p.name, p.enabled, p.eligible, !p.stale]),
+      );
+      for (const row of guiRows) {
+        const item = pickerItems.find((p) => p.name === row.name)!;
+        expect(row.description).toBe(row.available ? item.detail : "Not in OpenCode MCP settings");
+      }
+    }
+
+    const tokenInfo = { configured: true, source: "storage" as const, readOnly: false, masked: "abcd…wxyz" };
+    expect(formatQuotaBridgeTokenDescription(tokenInfo)).not.toBe(formatQuotaBridgeTokenStatus(tokenInfo).description);
+    expect(formatQuotaBridgeTokenDescription(tokenInfo)).toContain("abcd…wxyz");
+    const portInfo = { port: 47921, source: "storage" as const, readOnly: false };
+    expect(formatQuotaBridgePortDescription(portInfo)).toContain("47921");
+    expect(formatQuotaBridgePortStatus(portInfo).canEdit).toBe(true);
+  });
+
   test("buildMcpServerRows delegates descriptions to formatMcpServerDetail", () => {
     const servers = [
       { name: "docs", type: "local" as const, status: "connected" as const, codeModeEligible: true, forwardEligible: true },
