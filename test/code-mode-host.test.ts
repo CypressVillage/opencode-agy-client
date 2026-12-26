@@ -7492,4 +7492,57 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
       await host.dispose().catch(() => {});
     }
   });
+
+  test("isTransientMcpError classifies string numeric HTTP codes without allocating", () => {
+    const coded = (code: unknown, message = "") => Object.assign(new Error(message), { code });
+    expect(isTransientMcpError(coded("429", "rate limited"))).toBe(true);
+    expect(isTransientMcpError(coded("503", "service unavailable"))).toBe(true);
+    expect(isTransientMcpError(coded("408", "request timeout"))).toBe(true);
+    expect(isTransientMcpError(coded("501", "not implemented"))).toBe(false);
+    expect(isTransientMcpError(coded("400", "bad request"))).toBe(false);
+  });
+
+  test("CodeModeHost clears derived tool caches on updateOptions and invalidateProxiedToolList", async () => {
+    const cwd = process.cwd();
+    const mkTool = (name: string) => ({
+      name,
+      description: `desc ${name}`,
+      options: { namespace: "reg", annotations: { readOnlyHint: true } },
+      input: { type: "object", properties: {} },
+      execute: async () => ({ output: {} }),
+    });
+    let currentTools = [mkTool("alpha")];
+    const serverEntries: Array<readonly [string, any]> = [["reg", { type: "remote", url: "https://mcp.example.com" }]];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["reg"] },
+      () => serverEntries,
+      { tool: { list: async () => currentTools } } as any,
+      () => "build",
+    );
+    try {
+      const firstTargets = (host as any).resolveMcpTargets();
+      expect((host as any).resolveMcpTargets()).toBe(firstTargets);
+      expect((host as any).proxiedTargetsCache?.servers).toBeUndefined();
+
+      const firstSearch = await (host as any).handleProxiedSearch({ server: "reg" }, Date.now() + 5_000) as Array<{ tool: string }>;
+      expect(firstSearch.map((i) => i.tool)).toEqual(["alpha"]);
+      expect((host as any).searchCatalogCache.size).toBeGreaterThan(0);
+
+      host.updateOptions({ enabled: true, mcpAllow: ["reg"], maxOutputBytes: 32_768 });
+      expect((host as any).proxiedTargetsCache).toBeUndefined();
+      expect((host as any).searchCatalogCache.size).toBe(0);
+      expect((host as any).searchServerIndexCache.size).toBe(0);
+      expect((host as any).resolveMcpTargets()).not.toBe(firstTargets);
+
+      currentTools = [mkTool("beta")];
+      host.invalidateProxiedToolList();
+      expect((host as any).proxiedTargetsCache).toBeUndefined();
+      expect((host as any).searchCatalogCache.size).toBe(0);
+      const afterInvalidate = await (host as any).handleProxiedSearch({ server: "reg" }, Date.now() + 5_000) as Array<{ tool: string }>;
+      expect(afterInvalidate.map((i) => i.tool)).toEqual(["beta"]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
 });

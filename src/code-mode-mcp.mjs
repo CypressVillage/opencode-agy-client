@@ -677,10 +677,11 @@ function scanReadLineWindow(text, offset, limit) {
 
 async function readTool(input, root, limits, checkExternalPath) {
   const requested = requiredString(input, "path");
+  const offset = boundedNumber(input.offset, 1, -1_000_000, 1_000_000), limit = boundedNumber(input.limit, 2_000, 1, 20_000);
+  const lineNumbers = assertBoolean(input, "lineNumbers", false);
   const resolved = await resolveAccessiblePath(root, requested, { tool: "read", checkExternalPath });
   const { real: absolute, boundary, isExternal } = resolved;
   const stat = resolved.stat ?? await fs.stat(absolute);
-  const offset = boundedNumber(input.offset, 1, -1_000_000, 1_000_000), limit = boundedNumber(input.limit, 2_000, 1, 20_000);
   const displayPath = formatDisplayPath(root, absolute, isExternal);
   if (stat.isDirectory()) {
     const names = await listSafeEntryNames(absolute, boundary, isExternal);
@@ -692,7 +693,7 @@ async function readTool(input, root, limits, checkExternalPath) {
     return { path: displayPath, entries: selected, totalEntries: names.length, truncated, ...(tail ? { tail: true } : {}), ...(truncated ? { next: startOffset + selected.length } : {}) };
   }
   if (!stat.isFile()) throw new Error(`Path is not a file: ${displayPath}`);
-  const text = await readTextFile(boundary, absolute, limits.maxFileBytes, stat, isExternal), lineNumbers = assertBoolean(input, "lineNumbers", false);
+  const text = await readTextFile(boundary, absolute, limits.maxFileBytes, stat, isExternal);
   const scanned = scanReadLineWindow(text, offset, limit);
   const { totalLines, startOffset, tail, startIdx, endIdx, winStart } = scanned;
   const selectedRaw = redactMultilineSecrets(scanned.rawText).split("\n").slice(startIdx - winStart, endIdx - winStart);
@@ -860,19 +861,32 @@ async function grepTool(input, root, limits, checkExternalPath) {
         return scanner.result();
       }
       const scanner = createLineScanner(rel), decoder = new TextDecoder(), buf = Buffer.allocUnsafe(64 * 1024);
-      let pending = "", position = 0, firstChunk = true;
+      let pendingChunks = [], position = 0, firstChunk = true;
       const drainLines = (chunkText, flush) => {
-        pending += chunkText;
-        let start = 0, nl;
-        while ((nl = pending.indexOf("\n", start)) !== -1) {
-          const end = nl > start && pending.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
-          if (scanner.feed(pending.slice(start, end))) return true;
-          start = nl + 1;
+        if (!flush) {
+          let nl = chunkText.indexOf("\n");
+          if (nl === -1) {
+            if (chunkText.length > 0) pendingChunks.push(chunkText);
+            return false;
+          }
+          const combined = pendingChunks.length > 0 ? pendingChunks.join("") + chunkText : chunkText;
+          if (pendingChunks.length > 0) { nl = combined.indexOf("\n"); pendingChunks = []; }
+          let start = 0;
+          do {
+            const end = nl > start && combined.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+            if (scanner.feed(combined.slice(start, end))) return true;
+            start = nl + 1;
+            nl = combined.indexOf("\n", start);
+          } while (nl !== -1);
+          if (start < combined.length) pendingChunks.push(combined.slice(start));
+          return false;
         }
-        pending = pending.slice(start);
-        if (!flush || pending.length === 0) return false;
+        if (chunkText.length > 0) pendingChunks.push(chunkText);
+        if (pendingChunks.length === 0) return false;
+        const pending = pendingChunks.length === 1 ? pendingChunks[0] : pendingChunks.join("");
+        pendingChunks = [];
+        if (pending.length === 0) return false;
         const last = pending.charCodeAt(pending.length - 1) === 13 ? pending.slice(0, -1) : pending;
-        pending = "";
         return scanner.feed(last);
       };
       for (;;) {
@@ -1259,7 +1273,7 @@ export function requestPinnedTarget(target, headers, signal, method = "GET") {
 
 const abortErrorFromSignal = (signal) => (signal.reason instanceof Error ? signal.reason : new DOMException(typeof signal.reason === "string" && signal.reason ? signal.reason : "This operation was aborted", "AbortError"));
 
-async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, signal: callerSignal, redirect = "follow", maxFileBytes, readBody, errorPrefix }) {
+async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, signal: callerSignal, redirect = "follow", maxFileBytes, validateResponse, readBody, errorPrefix }) {
   if (callerSignal?.aborted) throw abortErrorFromSignal(callerSignal);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -1290,11 +1304,14 @@ async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, si
     }
     const status = response.statusCode ?? 0, statusText = response.statusMessage ?? "", responseHeaders = response.headers;
     let result = {};
-    if (readBody) {
-      const onAbort = () => { response.destroy(abortErrorFromSignal(requestSignal)); };
-      requestSignal.addEventListener("abort", onAbort, { once: true });
-      try { result = await readBody(response, maxFileBytes); } finally { requestSignal.removeEventListener("abort", onAbort); response.destroy(); }
-    } else {
+    try {
+      if (validateResponse) validateResponse(responseHeaders);
+      if (readBody) {
+        const onAbort = () => { response.destroy(abortErrorFromSignal(requestSignal)); };
+        requestSignal.addEventListener("abort", onAbort, { once: true });
+        try { result = await readBody(response, maxFileBytes); } finally { requestSignal.removeEventListener("abort", onAbort); }
+      }
+    } finally {
       response.destroy();
     }
     return { target, status, statusText, redirectCount, responseHeaders, ...result };
@@ -1322,13 +1339,16 @@ export async function webfetchTool(input, limits, signal) {
   const accept = format === "markdown" ? "text/markdown;q=1.0, text/html;q=0.9, application/xhtml+xml;q=0.8, application/json;q=0.7, text/plain;q=0.6, */*;q=0.1" : "text/html,application/xhtml+xml,application/json,text/plain,*/*";
   const { target, status, responseHeaders, body, truncated: initialTruncated } = await fetchPinnedResponse({
     url: rawUrl, headers: { Accept: accept, "User-Agent": "code/0.12.3" }, timeoutMs, signal, maxFileBytes: limits.maxFileBytes, errorPrefix: "webfetch",
+    validateResponse: (headers) => {
+      const ct = firstHeaderValue(headers["content-type"]) ?? "";
+      if (!isTextualContentType(ct)) {
+        const mime = ct.split(";")[0].trim().toLowerCase();
+        throw new Error(`webfetch rejected non-textual content type "${mime}": binary content can be fetched via global fetch() and arrayBuffer()`);
+      }
+    },
     readBody: readLimitedResponseBody,
   });
   const contentType = firstHeaderValue(responseHeaders["content-type"]) ?? "";
-  if (!isTextualContentType(contentType)) {
-    const mime = contentType.split(";")[0].trim().toLowerCase();
-    throw new Error(`webfetch rejected non-textual content type "${mime}": binary content can be fetched via global fetch() and arrayBuffer()`);
-  }
   if (format === "json") {
     if (initialTruncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
     return { url: target.url.href, status, contentType, json: scrubJsonValue(body), truncated: false };
@@ -1375,12 +1395,12 @@ export async function readLimitedResponseBytes(response, maxFileBytes) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     if (received + buffer.byteLength > maxFileBytes) {
       const remaining = maxFileBytes - received;
-      if (remaining > 0) { chunks.push(Buffer.from(buffer.subarray(0, remaining))); received += remaining; }
+      if (remaining > 0) { chunks.push(buffer.subarray(0, remaining)); received += remaining; }
       truncated = true;
       break;
     }
     received += buffer.byteLength;
-    chunks.push(Buffer.from(buffer));
+    chunks.push(buffer);
   }
   return { bytes: Buffer.concat(chunks, received), truncated };
 }
@@ -1450,7 +1470,7 @@ export async function fetchTool(rawUrl, init, limits) {
     truncated: truncated === true,
     text: Host.fn(async () => getBodyText(), { type: "async" }),
     json: Host.fn(async () => scrubJsonValue(getRawText()), { type: "async" }),
-    arrayBuffer: Host.fn(async () => { const buf = Buffer.from(rawBytes); return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); }, { type: "async" }),
+    arrayBuffer: Host.fn(async () => rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength), { type: "async" }),
   };
 }
 

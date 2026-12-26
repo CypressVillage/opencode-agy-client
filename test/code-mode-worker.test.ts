@@ -5089,4 +5089,98 @@ describe("code-mode-mcp Round 1 regressions", () => {
       fs.rmSync(ws, { recursive: true, force: true });
     }
   });
+
+  test("readTool validates lineNumbers before checkExternalPath", async () => {
+    await withTempDir("cm-read-early-ws-", async (ws) => {
+      await withTempDir("cm-read-early-ext-", async (extDir) => {
+        const extFile = path.join(extDir, "note.txt");
+        fs.writeFileSync(extFile, "hello\n", "utf8");
+        let checked = 0;
+        await expect(
+          executeCodeModeScript(
+            {
+              code: `return await tools.read({ path: ${JSON.stringify(extFile)}, lineNumbers: "yes" });`,
+              workspaceRoot: ws,
+              timeoutMs: 5_000,
+              maxOutputBytes: 65_536,
+              maxFileBytes: 65_536,
+            },
+            {
+              search: async () => [],
+              call: async () => null,
+              checkExternalPath: async () => { checked += 1; return { allowed: true }; },
+            },
+          ),
+        ).rejects.toThrow("lineNumbers must be a boolean");
+        expect(checked).toBe(0);
+      });
+    });
+  });
+
+  test("webfetchTool rejects binary Content-Type on headers before consuming body", async () => {
+    let bodySent = false;
+    let bodyTimer: ReturnType<typeof setTimeout> | undefined;
+    let resClosed = false;
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.flushHeaders();
+      res.on("close", () => {
+        resClosed = true;
+        if (bodyTimer) { clearTimeout(bodyTimer); bodyTimer = undefined; }
+      });
+      bodyTimer = setTimeout(() => {
+        bodySent = true;
+        res.end(Buffer.alloc(1024, 0xff));
+      }, 150);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("expected TCP server address");
+    const origLookup = dns.lookup;
+    const origRequest = http.request;
+    dns.lookup = (async () => [{ address: "93.184.216.34", family: 4 }]) as any;
+    http.request = ((options: any, callback?: any) =>
+      origRequest.call(http, { ...options, host: "127.0.0.1", port: address.port, family: 4 }, callback)) as any;
+    try {
+      await expect(
+        webfetchTool(
+          { url: "http://example.test/bin", format: "raw" },
+          { maxFileBytes: 1024, maxOutputBytes: 4096, maxToolCalls: 4, timeoutMs: 5_000 },
+        ),
+      ).rejects.toThrow('webfetch rejected non-textual content type "application/octet-stream": binary content can be fetched via global fetch() and arrayBuffer()');
+      for (let i = 0; i < 50 && !resClosed; i += 1) await new Promise((r) => setTimeout(r, 10));
+      expect(resClosed).toBe(true);
+      expect(bodySent).toBe(false);
+    } finally {
+      if (bodyTimer) clearTimeout(bodyTimer);
+      dns.lookup = origLookup;
+      http.request = origRequest;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("streaming grepTool handles >64 KB files with long un-newlined lines", async () => {
+    await withTempDir("cm-grep-long-line-", async (ws) => {
+      const longLine = `${"a".repeat(140 * 1024)}NEEDLE_END`;
+      const crlfLine = `${"b".repeat(64 * 1024 - 1)}\r\nNEEDLE_CRLF`;
+      fs.writeFileSync(path.join(ws, "long.txt"), `${longLine}\n${crlfLine}`, "utf8");
+      const res = await executeCodeModeScript(
+        {
+          code: 'return await tools.grep({ pattern: "NEEDLE_END|NEEDLE_CRLF", path: "long.txt" });',
+          workspaceRoot: ws,
+          timeoutMs: 5_000,
+          maxOutputBytes: 65_536,
+          maxFileBytes: 512 * 1024,
+        },
+        { search: async () => [], call: async () => null },
+      );
+      const matches = res.output.result.matches as Array<{ line: number; text: string }>;
+      expect(matches.map((m) => m.line)).toEqual([1, 3]);
+      expect(matches[0]!.text).toContain("NEEDLE_END");
+      expect(matches[1]!.text).toContain("NEEDLE_CRLF");
+    });
+  });
 });

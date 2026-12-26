@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import type { Plugin } from "@opencode/plugin";
 import { terminateProcessTree } from "./binary.js";
 import {
@@ -14,7 +15,7 @@ import {
 } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer, MCP_SERVER_VERSION, RpcError, assertCapabilityActive, canonicalizePathAsync, createNdjsonLineParser,
-  dispatchMcpRpc, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, type McpSessionCapability,
+  dispatchMcpRpc, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, setBoundedMapEntry, type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
 import { SECRET_ENV_KEY_RE, buildSanitizedEnv, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, utf8SafePrefixEnd, utf8SafeSuffixStart } from "./security.mjs";
@@ -31,10 +32,14 @@ const MCP_IDLE_TIMEOUT_MS = 15 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_M
 const STDIO_ANNOTATION_PROBE_FAILURE_TTL_MS = 10_000;
 const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
 const CODE_MODE_PRETTY_THRESHOLD_BYTES = 16_000;
-const realpathCanonical = (targetPath: string): Promise<string> =>
-  typeof fs.realpath?.native === "function"
-    ? new Promise<string>((resolve, reject) => { fs.realpath.native(targetPath, (err, resolved) => { if (err) reject(err); else resolve(String(resolved)); }); })
-    : fs.promises.realpath(targetPath);
+const realpathNativeInitial = typeof fs.realpath?.native === "function" ? fs.realpath.native : undefined;
+const realpathNativePromisified = realpathNativeInitial ? promisify(realpathNativeInitial) : undefined;
+const realpathCanonical = (targetPath: string): Promise<string> => {
+  const nativeFn = fs.realpath?.native;
+  if (typeof nativeFn !== "function") return fs.promises.realpath(targetPath);
+  if (nativeFn === realpathNativeInitial) return realpathNativePromisified!(targetPath);
+  return new Promise<string>((resolve, reject) => { nativeFn(targetPath, (err, resolved) => { if (err) reject(err); else resolve(String(resolved)); }); });
+};
 
 interface WarmWorkerSlot {
   readonly child: ChildProcessWithoutNullStreams;
@@ -74,7 +79,7 @@ const CODE_MODE_MAX_WAIT_MS = 270_000;
 const CODE_MODE_DEFAULT_WAIT_MS = 120_000;
 const CODE_MODE_COMPLETED_JOB_TTL_MS = 5 * 60_000;
 const CODE_MODE_MAX_COMPLETED_JOBS = 128;
-const normalizeMcpNamespace = (serverName: string) => serverName.replace(/[^a-zA-Z0-9_-]/g, "_");
+const normalizeMcpNamespace = (serverName: string) => serverName.replace(/[^a-zA-Z0-9_-]+/g, "_");
 function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): string[] {
   const seen = new Set<string>();
   for (const tool of tools) {
@@ -546,7 +551,11 @@ export function isTransientMcpError(error: unknown): boolean {
     return false;
   }
   if (typeof code === "string" && code) {
-    if (/^\d+$/.test(code)) return isTransientMcpError(Object.assign(new Error(message), { code: Number(code) }));
+    if (/^\d+$/.test(code)) {
+      const numeric = Number(code);
+      if (numeric === 408 || numeric === 429) return true;
+      return numeric >= 500 && numeric <= 599 && numeric !== 501;
+    }
     if (TRANSIENT_MCP_ERROR_CODES.has(code.toUpperCase())) return true;
   }
   if (/was aborted|\baborted\b|cancelled|canceled/i.test(message)) return false;
@@ -633,10 +642,16 @@ export function summarizeProcessStderr(stderrTail: string, extraSecrets?: readon
   return scrubbed.length > PROCESS_STDERR_MAX_CHARS ? `${scrubbed.slice(0, PROCESS_STDERR_MAX_CHARS - 3)}...` : scrubbed;
 }
 
+const proxiedTargetSignatureCache = new WeakMap<CodeModeStdioMcpTarget, string>();
+
 function proxiedTargetSignature(t: CodeModeStdioMcpTarget): string {
+  const cached = proxiedTargetSignatureCache.get(t);
+  if (cached !== undefined) return cached;
   const env = Object.entries(t.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
   const { type, name, command, args, cwd, protocol, startupTimeoutMs, catalogTimeoutMs, executionTimeoutMs } = t;
-  return JSON.stringify({ type, name, command, args: Array.isArray(args) ? args : [], env, cwd: cwd ?? null, protocol: protocol ?? null, startupTimeoutMs: startupTimeoutMs ?? null, catalogTimeoutMs: catalogTimeoutMs ?? null, executionTimeoutMs: executionTimeoutMs ?? null });
+  const sig = JSON.stringify({ type, name, command, args: Array.isArray(args) ? args : [], env, cwd: cwd ?? null, protocol: protocol ?? null, startupTimeoutMs: startupTimeoutMs ?? null, catalogTimeoutMs: catalogTimeoutMs ?? null, executionTimeoutMs: executionTimeoutMs ?? null });
+  proxiedTargetSignatureCache.set(t, sig);
+  return sig;
 }
 
 class StdioMcpProxyClient {
@@ -957,7 +972,7 @@ export class CodeModeHost {
   private lastRegisteredNamespaces: string[] = [];
   private readonly registeredMcpToolsCache = new Map<string, { readonly version: number; readonly match: OpenCodeMcpToolMatch }>();
   private openCodeToolListSignature?: string;
-  private proxiedTargetsCache?: { readonly servers: ReadonlyArray<readonly [string, any]>; readonly serverEntries: readonly (readonly [string, any])[]; readonly limits: NormalizedCodeModeOptions; readonly namespaces: readonly string[]; readonly targets: readonly CodeModeProxiedMcpTarget[]; readonly secrets: readonly string[] };
+  private proxiedTargetsCache?: { readonly serverEntries: readonly (readonly [string, any])[]; readonly limits: NormalizedCodeModeOptions; readonly namespaces: readonly string[]; readonly targets: readonly CodeModeProxiedMcpTarget[]; readonly secrets: readonly string[] };
   private readonly openCodeModelsListCache = new Map<string, { expiresAt: number; promise: Promise<{ readonly modelsData: unknown; readonly providersData: unknown }> }>();
   private readonly openCodeReferencesListCache = new Map<string, { expiresAt: number; promise: Promise<unknown> }>();
   private readonly openCodeSkillsListCache = new Map<string, { expiresAt: number; promise: Promise<unknown> }>();
@@ -999,15 +1014,18 @@ export class CodeModeHost {
     this.searchCatalogCache.clear();
     this.searchServerIndexCache.clear();
   }
-  updateOptions = (rawOptions: CodeModeOptions | undefined) => {
-    this.limits = normalizeCodeModeOptions(rawOptions);
-    this.searchCatalogOptionsVersion += 1;
+  private clearDerivedToolCaches(): void {
     this.proxiedTargetsCache = undefined;
     this.registeredMcpToolsCache.clear();
     this.clearSearchCaches();
     this.openCodeVirtualToolsCache = undefined;
     this.toolDefinitionCache = undefined;
     this.instructionBlockCache = undefined;
+  }
+  updateOptions = (rawOptions: CodeModeOptions | undefined) => {
+    this.limits = normalizeCodeModeOptions(rawOptions);
+    this.searchCatalogOptionsVersion += 1;
+    this.clearDerivedToolCaches();
     this.clearOpenCodeListCaches();
     if (!this.limits.enabled) {
       for (const w of this.evictAllWarmWorkers()) void this.trackTermination(terminateProcessTree(w, 0));
@@ -1031,7 +1049,7 @@ export class CodeModeHost {
       if (entriesUnchanged || (servers.length === 0 && cached.serverEntries.length === 0)) return cached.targets;
     }
     const targets = resolveCodeModeMcpTargets(servers, this.limits, this.lastRegisteredNamespaces);
-    this.proxiedTargetsCache = { servers, serverEntries: [...servers], limits: this.limits, namespaces: this.lastRegisteredNamespaces, targets, secrets: this.collectSecretsFromTargets(targets) };
+    this.proxiedTargetsCache = { serverEntries: [...servers], limits: this.limits, namespaces: this.lastRegisteredNamespaces, targets, secrets: this.collectSecretsFromTargets(targets) };
     return targets;
   };
   private collectProxiedEnvSecrets = (): readonly string[] => {
@@ -1389,12 +1407,7 @@ export class CodeModeHost {
     this.openCodeToolListInFlight = undefined;
     this.openCodeToolListVersion += 1;
     this.openCodeToolListSignature = undefined;
-    this.proxiedTargetsCache = undefined;
-    this.registeredMcpToolsCache.clear();
-    this.clearSearchCaches();
-    this.openCodeVirtualToolsCache = undefined;
-    this.toolDefinitionCache = undefined;
-    this.instructionBlockCache = undefined;
+    this.clearDerivedToolCaches();
   }
 
   private getOpenCodeRegisteredTools(): Promise<readonly RegisteredOpenCodeTool[]> {
@@ -1420,12 +1433,7 @@ export class CodeModeHost {
           this.openCodeToolListSignature = signature;
           this.openCodeToolListCache = { expiresAt: Date.now() + OPENCODE_MCP_TOOL_LIST_TTL_MS, tools };
           this.lastRegisteredNamespaces = extractRegisteredNamespaces(tools);
-          this.proxiedTargetsCache = undefined;
-          this.registeredMcpToolsCache.clear();
-          this.clearSearchCaches();
-          this.openCodeVirtualToolsCache = undefined;
-          this.toolDefinitionCache = undefined;
-          this.instructionBlockCache = undefined;
+          this.clearDerivedToolCaches();
           this.clearOpenCodeListCaches();
         }
         return tools;
@@ -1897,22 +1905,12 @@ export class CodeModeHost {
               fullItem: { server, tool: tool.name, description: tool.description, inputSchema: tool.inputSchema },
             });
           }
-          while (this.searchServerIndexCache.size >= MAX_SEARCH_CATALOG_CACHE_ENTRIES) {
-            const oldest = this.searchServerIndexCache.keys().next().value as string | undefined;
-            if (oldest === undefined) break;
-            this.searchServerIndexCache.delete(oldest);
-          }
-          this.searchServerIndexCache.set(serverCacheKey, slice);
+          setBoundedMapEntry(this.searchServerIndexCache, serverCacheKey, slice, MAX_SEARCH_CATALOG_CACHE_ENTRIES);
           serverEntries = slice;
         }
         built.push(...serverEntries);
       }
-      while (this.searchCatalogCache.size >= MAX_SEARCH_CATALOG_CACHE_ENTRIES) {
-        const oldest = this.searchCatalogCache.keys().next().value as string | undefined;
-        if (oldest === undefined) break;
-        this.searchCatalogCache.delete(oldest);
-      }
-      this.searchCatalogCache.set(catalogSignature, built);
+      setBoundedMapEntry(this.searchCatalogCache, catalogSignature, built, MAX_SEARCH_CATALOG_CACHE_ENTRIES);
       indexedCatalog = built;
     }
     if (rawQuery && !/\s/.test(rawQuery)) {
@@ -2393,7 +2391,10 @@ export class CodeModeHost {
   }
 
   private hasActiveCapabilityForWorkspace(workspaceKey: string): boolean {
-    return [...this.server.capabilities.values()].some((c) => normalizePathKey(path.resolve(c.cwd)) === workspaceKey);
+    for (const c of this.server.capabilities.values()) {
+      if (normalizePathKey(path.resolve(c.cwd)) === workspaceKey) return true;
+    }
+    return false;
   }
 
   private takeWarmWorker(workspaceRoot: string, nodeBinary: string): { child: ChildProcessWithoutNullStreams; spawnedAt: number; spawnSeq: number } | undefined {
