@@ -73,6 +73,12 @@ export function parseBlockState(raw: unknown): AgyBlockState | undefined {
   return { kind: p.kind, ...(typeof p.untilMs === "number" ? { untilMs: p.untilMs } : {}), ...(message !== undefined ? { message: normalizeSingleLine(message) } : {}) };
 }
 
+export function blockStatesEqual(left: AgyBlockState | undefined, right: AgyBlockState | undefined): boolean {
+  const l: AgyBlockState = left?.kind ? left : { kind: "none" };
+  const r: AgyBlockState = right?.kind ? right : { kind: "none" };
+  return l.kind === r.kind && l.untilMs === r.untilMs && l.message === r.message;
+}
+
 export function isBlockActive(block: AgyBlockState | undefined, nowMs = Date.now()): boolean {
   if (!block || block.kind === "none") return false;
   if (block.kind === "tos_disabled") return true;
@@ -787,7 +793,7 @@ const formatBooleanLabel = (v: boolean) => (v ? "On" : "Off");
 export const formatMcpListSummary = (names: readonly string[], emptyLabel = "None"): string =>
   names.length === 0 ? emptyLabel : names.length <= 2 ? names.join(", ") : `${names.length} selected (${names.slice(0, 2).join(", ")}, …)`;
 
-export function isMcpServerEnabled(allow: readonly string[], deny: readonly string[], serverName: string, scope: "codeMode" | "mcpForward"): boolean {
+function isMcpServerEnabled(allow: readonly string[], deny: readonly string[], serverName: string, scope: "codeMode" | "mcpForward"): boolean {
   if (deny.includes(serverName)) return false;
   if (allow.includes(serverName)) return true;
   return scope === "codeMode" ? !allow.some((x) => x.trim().length > 0) : false;
@@ -827,7 +833,7 @@ export function formatMcpServerDetail(server: AgyAvailableMcpServer, scope: "cod
   return parts.join(" · ");
 }
 
-export function buildMcpServerRowEntries(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
+function buildMcpServerRowEntries(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
   const allowSet = new Set(allow), denySet = new Set(deny), seen = new Set<string>();
   const entries: Array<{ readonly name: string; readonly available: boolean; readonly eligible: boolean; readonly allow: boolean; readonly deny: boolean; readonly server?: AgyAvailableMcpServer }> = [];
   for (const s of availableServers) {
@@ -868,7 +874,7 @@ export const resolveQuotaBridgeTokenState = (info: AgyQuotaBridgeTokenInfo) => {
 export const resolveQuotaBridgePortState = (info: AgyQuotaBridgePortInfo) =>
   info.readOnly ? ("env" as const) : info.source === "storage" ? ("stored" as const) : ("auto" as const);
 
-export function formatQuotaBridgeStatusDescription(
+function formatQuotaBridgeStatusDescription(
   field: "token" | "port",
   state: "env" | "stored" | "auto",
   surface: "tui" | "gui",
@@ -1006,7 +1012,7 @@ const AUTH_METHOD_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyAuthMethodS
   { value: "agent-platform", label: "Vertex AI / Agent Platform", description: "Sign in with Google Cloud Vertex AI / Agent Platform when no account is connected in OpenCode." },
 ];
 
-export interface RuneSettingsControlSpec {
+interface RuneSettingsControlSpec {
   readonly section: GuiSectionKey; readonly id: string; readonly title: string; readonly description: string; readonly kind: "switch" | "select";
   readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string; readonly description?: string }>;
   readonly read: (e: AgyEffectiveSettings) => any; readonly readSelect?: (e: AgyEffectiveSettings) => string;

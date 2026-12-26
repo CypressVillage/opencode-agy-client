@@ -2,20 +2,21 @@
 import { Plugin } from "@opencode/plugin/tui";
 import { For, Show, createEffect, createMemo, createRoot, createSignal } from "solid-js";
 import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
+import { AGY_RPC_ID } from "./rpc-events.js";
 import {
   AGY_COMMAND_DESCRIPTORS, AUTO_UPDATE_COMMAND_TITLES, QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE,
-  applySettingsToTuiOptions, areUtilityCommandsEnabled, buildComposerTopBanner, buildMcpServerPickerItems, buildSettingsMenuRows, compactQuotaBadgeForWidth, createQuotaSequenceGuard,
+  applySettingsToTuiOptions, areUtilityCommandsEnabled, blockStatesEqual, buildComposerTopBanner, buildMcpServerPickerItems, buildSettingsMenuRows, compactQuotaBadgeForWidth, createQuotaSequenceGuard,
   extractBlockStateFromRpcError, filterSelectOptions, formatDialogCloseTitle, formatQuotaBadge, formatQuotaDialogMessage, formatQuotaSidebar, formatSidebarAlert,
   formatRpcError, formatSettingsError, formatUpdateAvailableMessage, getAgyControlByRowId, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
   isBlockActive, isRecord, nextBlockAlertState, parseQuotaResponse, parseSettingsChangedEvent,
   parseSettingsSnapshot, parseStatusResponse, quotaEntriesEqual, resolveTuiOptions, runAgyUpdateFlow, scheduleAutoUpdateCheck,
-  removeMcpServerFromLists, settingsContentSignature, shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, subscribeAgyRpcEvents, subscribePluginUpdated, subscribeServerReconnect, toggleMcpServerAccess,
+  removeMcpServerFromLists, settingsContentSignature, shouldRunAutoUpdateCheck, shouldShowQuotaIndicator, stableStringify, subscribeAgyRpcEvents, subscribePluginUpdated, subscribeServerReconnect, toggleMcpServerAccess,
   validateQuotaBridgePortInput, validateQuotaBridgeTokenInput,
   type AgyCommandId, type AgyMcpListKind, type AgyTuiOptions, type ComposerTopBannerView, type PluginUpdateStatus, type QuotaBadgeLevel, type QuotaBadgeView,
   type QuotaEntryLike, type QuotaSidebarAlert, type QuotaSidebarRow, type QuotaSidebarView, type SettingsRowId,
 } from "./tui-helpers.js";
 
-const PROVIDER_ID = "agy-client";
+const PROVIDER_ID = AGY_RPC_ID;
 const RECONNECT_DEBOUNCE_MS = 2_000;
 
 const MCP_LIST_META: Record<AgyMcpListKind, { readonly title: string }> = {
@@ -50,24 +51,6 @@ function scrollboxViewportHeight(scrollbox: ScrollBoxLike | undefined, fallback:
     if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) return Math.floor(candidate);
   }
   return typeof fallback === "number" && Number.isFinite(fallback) && fallback > 0 ? Math.floor(fallback) : 1;
-}
-
-function stableThemeTokenValue(value: unknown): string {
-  if (value === null || value === undefined) return "null";
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((entry) => stableThemeTokenValue(entry)).join(",")}]`;
-  if (typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
-    if (entries.length > 0) return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableThemeTokenValue(entry)}`).join(",")}}`;
-    return JSON.stringify(String(value));
-  }
-  return JSON.stringify(String(value));
-}
-
-function quotaBlockEqual(left: AgyBlockState | undefined, right: AgyBlockState | undefined): boolean {
-  if (left === right) return true;
-  if (!left || !right) return false;
-  return left.kind === right.kind && left.untilMs === right.untilMs && left.message === right.message;
 }
 
 const SUBMENU_KINDS: Partial<Record<SettingsRowId, AgyMcpListKind>> = {
@@ -175,7 +158,7 @@ export default Plugin.define({
         cachedThemeFingerprint !== undefined && cachedThemeMode === mode && previousTokens !== undefined &&
         previousTokens.length === tokens.length && tokens.every((token, index) => Object.is(token, previousTokens[index]))
       ) return cachedThemeFingerprint;
-      const fingerprint = `${mode}:${stableThemeTokenValue(tokens)}`;
+      const fingerprint = `${mode}:${stableStringify(tokens)}`;
       cachedThemeMode = mode;
       cachedThemeTokens = tokens;
       cachedThemeFingerprint = fingerprint;
@@ -294,7 +277,7 @@ export default Plugin.define({
       const nextAlert = alert || undefined;
       const entriesProvided = entries !== undefined;
       const entriesEqual = !entriesProvided || quotaEntriesEqual(quotaState.entries, entries);
-      const blockEqual = quotaBlockEqual(quotaState.block, nextBlock);
+      const blockEqual = blockStatesEqual(quotaState.block, nextBlock);
       const alertEqual = quotaState.alert === nextAlert;
       if (entriesEqual && blockEqual && alertEqual) return;
       updateQuotaState((d) => {
@@ -339,7 +322,7 @@ export default Plugin.define({
           applyBlockTransition({ kind: "quota_updated" }, res.entries);
         }
         if (dialog && quotaDialogSeq.isLatest(dialogSeq) && quotaSeq.isLatest(seq)) {
-          showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text), "large", { markdown: false });
+          showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text, Date.now()), "large", { markdown: false });
         }
       } catch (err) {
         if (disposed) return;

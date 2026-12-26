@@ -162,11 +162,9 @@ describe("Rune helper units", () => {
     expect(runeAuthRow.options[1].label).toContain("Work");
     expect(runeAuthRow.options[1].description).toContain("Enterprise");
     const token = "k".repeat(32);
-    expect(helpers.validateQuotaBridgeToken(token)).toEqual({ ok: true, token });
-    expect(helpers.validateQuotaBridgeToken("short")).toEqual({ ok: false, message: "Quota bridge token must be at least 32 characters." });
-    expect(helpers.validateQuotaBridgeToken(" " + token).message).toBe("Remove spaces at the start or end of the token.");
     expect(helpers.validateQuotaBridgeTokenInput(token)).toEqual({ ok: true, token });
     expect(helpers.validateQuotaBridgeTokenInput("short")).toEqual({ ok: false, message: "Quota bridge token must be at least 32 characters." });
+    expect(helpers.validateQuotaBridgeTokenInput(" " + token).message).toBe("Remove spaces at the start or end of the token.");
     expect(helpers.validateQuotaBridgeTokenInput(null)).toEqual({ ok: false, message: "Quota bridge token must be at least 32 characters." });
     expect(helpers.describeQuotaBridgeToken({ configured: false, source: "none", readOnly: false })).toBe(
       "Using a temporary session token. Enter 32+ characters to set a fixed token.",
@@ -4712,5 +4710,53 @@ describe("Rune host runtime", () => {
     expect(slashNames.toSorted()).toEqual(["agy-settings", "agy-status-verbose", "agy-update-auto", "agy-update-check"]);
     expect(slashNames.some((name: string) => ["agy-status", "agy-quota", "agy-refresh"].includes(name))).toBe(false);
     expect(() => byId.get("settings")?.run()).not.toThrow();
+  });
+
+  test("AddComposerPill.show caches capsule on unchanged ticks and invalidates on quota, model, and cooldown changes", async () => {
+    const entries = [
+      { name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80 },
+      { name: "claude-sonnet-4", label: "Claude Sonnet 4", percentRemaining: 35 },
+    ];
+    const harness = createRuneHarness();
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries, text: "80%" }));
+    harness.boot();
+    await flushMicrotasks();
+    const pillComp = harness.composerPills[0];
+    const first = pillComp.show({ sessionId: "s1" });
+    const second = pillComp.show({ sessionId: "s1" });
+    expect(first).toEqual({ label: "AGY 80%", icon: "antigravity", title: "Antigravity" });
+    expect(second).toBe(first);
+
+    const updatedEntries = [
+      { name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 60 },
+      { name: "claude-sonnet-4", label: "Claude Sonnet 4", percentRemaining: 35 },
+    ];
+    harness.emit("rpc.agy-client.quota_updated", { entries: updatedEntries, text: "60%", updatedAt: NOW + 1_000 });
+    const afterQuota = pillComp.show({ sessionId: "s1" });
+    expect(afterQuota).not.toBe(first);
+    expect(afterQuota.label).toBe("AGY 60%");
+    expect(pillComp.show({ sessionId: "s1" })).toBe(afterQuota);
+
+    harness.sessions.routed = { ...harness.sessions.routed, modelId: "claude-sonnet-4" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.emitSessionChanged(harness.sessions.routed);
+    const afterModel = pillComp.show({ sessionId: "s1" });
+    expect(afterModel).not.toBe(afterQuota);
+    expect(afterModel.label).toBe("AGY 35%");
+    expect(pillComp.show({ sessionId: "s1" })).toBe(afterModel);
+
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 30_000, message: "Cooldown active." });
+    const paused = pillComp.show({ sessionId: "s1" });
+    expect(paused).not.toBe(afterModel);
+    expect(paused.label).toBe("AGY paused · 30s");
+    expect(pillComp.show({ sessionId: "s1" })).toBe(paused);
+
+    harness.setNow(NOW + 30_000);
+    const expired = pillComp.show({ sessionId: "s1" });
+    expect(expired).not.toBe(paused);
+    expect(expired.label).toBe("AGY 35%");
   });
 });

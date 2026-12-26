@@ -2,12 +2,15 @@
  * Runtime surface of the generated `src/rune/helpers.js` bundle.
  */
 
+export { AGY_RPC_ID } from "./rpc-events.js";
 export {
   AGY_COMMAND_DESCRIPTORS,
   RUNE_SETTINGS_CONTROL_ROWS,
   AUTO_UPDATE_DELAY_MS,
   QUOTA_REFRESH_INTERVAL_MS,
+  SESSION_RESET_TOAST_MESSAGE,
   UPDATE_CHECK_INTERVAL_MS,
+  blockStatesEqual,
   countSettingsOverrides,
   createQuotaSequenceGuard,
   describeAgyControlValue,
@@ -45,10 +48,8 @@ export {
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
 } from "./gui-helpers.js";
 import { computeComposerPillCapsule, type GuiComposerPillCapsuleInput, type GuiComposerPillInput } from "./gui-helpers.js";
-import { describeQuotaPace, extractHttpPluginErrorMessage, formatCompactCooldown, formatDurationMinutes, isRecord, normalizeQuotaEntries, normalizeSingleLine, validateQuotaBridgeTokenInput, type QuotaBadgeLevel } from "./tui-helpers.js";
+import { describeQuotaPace, extractHttpPluginErrorMessage, formatCompactCooldown, formatDurationMinutes, isRecord, normalizeQuotaEntries, normalizeSingleLine, type QuotaBadgeLevel } from "./tui-helpers.js";
 export { isRecord, normalizeSingleLine };
-
-export const validateQuotaBridgeToken = (raw: unknown) => validateQuotaBridgeTokenInput(raw);
 
 export function unwrapRpcPayload(method: string, response: unknown): unknown {
   const fallbackType = `rpc.${method}`;
@@ -140,21 +141,19 @@ function formatResetBrief(resetMs: number, nowMs: number, resetOffsetSeconds: nu
   return style === "monthDayYearTime" ? `${datePart} ${target.year} ${time}` : `${datePart} ${time}`;
 }
 
-function resolveRuneCapsuleTone(tone: string | undefined, quotaBadge: { readonly isAlert?: boolean; readonly level: QuotaBadgeLevel } | undefined) {
-  return tone !== undefined ? tone : quotaBadge && !quotaBadge.isAlert && quotaBadge.level === "low" ? ("accent" as const) : undefined;
-}
-
-export function buildComposerPillCapsule(input: GuiComposerPillCapsuleInput) {
-  const nowMs = input.nowMs ?? Date.now();
-  const capsule = computeComposerPillCapsule(input, nowMs, { includeAlert: false });
-  if (!capsule) return undefined;
-  const capsuleTone = resolveRuneCapsuleTone(capsule.tone, capsule.quotaBadge);
+function projectRuneCapsule(capsule: NonNullable<ReturnType<typeof computeComposerPillCapsule>>) {
+  const capsuleTone = capsule.tone !== undefined ? capsule.tone : capsule.quotaBadge && !capsule.quotaBadge.isAlert && capsule.quotaBadge.level === "low" ? ("accent" as const) : undefined;
   return {
     label: capsule.label,
     ...(capsule.icon !== undefined ? { icon: capsule.icon } : {}),
     ...(capsuleTone !== undefined ? { tone: capsuleTone } : {}),
     ...(capsule.title !== undefined ? { title: capsule.title } : {}),
   };
+}
+
+export function buildComposerPillCapsule(input: GuiComposerPillCapsuleInput) {
+  const capsule = computeComposerPillCapsule(input, input.nowMs ?? Date.now(), { includeAlert: false });
+  return capsule ? projectRuneCapsule(capsule) : undefined;
 }
 
 export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions"> & { readonly actions?: GuiComposerPillInput["actions"]; readonly quotaRefreshed?: boolean; readonly quotaUpdatedAt?: number; readonly utcOffset?: (ms: number) => number; readonly formatDate?: (ms: number, style: string) => string | undefined; readonly formatPercent?: (pct: number) => string | undefined }) {
@@ -208,12 +207,8 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
           : []),
       ]
     : [];
-  const capsuleTone = resolveRuneCapsuleTone(capsule.tone, quotaBadge);
   return {
-    label: capsule.label,
-    ...(capsule.icon !== undefined ? { icon: capsule.icon } : {}),
-    ...(capsuleTone !== undefined ? { tone: capsuleTone } : {}),
-    ...(capsule.title !== undefined ? { title: capsule.title } : {}),
+    ...projectRuneCapsule(capsule),
     rows: [...infoRows, ...actionRows],
   };
 }

@@ -7,8 +7,9 @@ const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 const helpers = /** @type {any} */ (require("./helpers.js"));
 
-const RPC_ID = "agy-client";
-const PROVIDER_ID = "agy-client";
+const RPC_ID = helpers.AGY_RPC_ID;
+const PROVIDER_ID = helpers.AGY_RPC_ID;
+const QUOTA_STALE_MS = 60_000;
 const QUOTA_REFRESH_SECONDS = helpers.QUOTA_REFRESH_INTERVAL_MS / 1000;
 const QUOTA_REFRESHED_FEEDBACK_SECONDS = 2.5;
 const RPC_RETRY_DELAY_SECONDS = 1.5;
@@ -333,12 +334,7 @@ module.exports = plugin.defineWindow((ctx) => {
         return next;
     }
 
-    /** @param {any} left @param {any} right @returns {boolean} */
-    const blockStatesEqual = (left, right) => {
-        const l = left && left.kind ? left : { kind: "none" };
-        const r = right && right.kind ? right : { kind: "none" };
-        return l.kind === r.kind && l.untilMs === r.untilMs && l.message === r.message;
-    };
+    const isQuotaStale = () => !state.quotaUpdatedAt || (System.Now() - state.quotaUpdatedAt) >= QUOTA_STALE_MS;
 
     /**
      * @param {any} block
@@ -347,7 +343,7 @@ module.exports = plugin.defineWindow((ctx) => {
     function applyBlock(block) {
         if (!block) return undefined;
         const next = helpers.nextBlockAlertState({ block: state.block, alert: state.alert }, { kind: "state_changed", block }, System.Now());
-        if (!next.notice && blockStatesEqual(state.block, next.block) && state.alert === next.alert) {
+        if (!next.notice && helpers.blockStatesEqual(state.block, next.block) && state.alert === next.alert) {
             if (state.quotaLoading) { state.quotaLoading = false; fireQuota(); }
             return next;
         }
@@ -368,7 +364,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const serverKey = currentServerKey() || state.quotaServerKey;
         const unchanged =
             helpers.quotaEntriesEqual(state.quotaEntries, entries) &&
-            blockStatesEqual(state.block, next.block) &&
+            helpers.blockStatesEqual(state.block, next.block) &&
             state.alert === next.alert &&
             state.quotaSessionId === sessionId &&
             state.quotaServerKey === serverKey &&
@@ -439,7 +435,7 @@ module.exports = plugin.defineWindow((ctx) => {
             windowVisible === true &&
             state.connected === true &&
             !helpers.isBlockActive(state.block, System.Now()) &&
-            (!state.quotaUpdatedAt || (System.Now() - state.quotaUpdatedAt) >= 60_000)
+            isQuotaStale()
         ) {
             void refreshQuota(false);
         }
@@ -922,6 +918,23 @@ module.exports = plugin.defineWindow((ctx) => {
         return helpers.stableStringify(includeSaving ? [values, state.saving === true] : values);
     };
 
+    let settingsKeysCache = /** @type {any} */ (null);
+    /** @param {any} snap @returns {Record<string, string>} */
+    function getSettingsSectionKeys(snap) {
+        const saving = state.saving === true;
+        if (settingsKeysCache && settingsKeysCache.snap === snap && settingsKeysCache.saving === saving) return settingsKeysCache.keys;
+        const { effective: e, overrides, quotaBridgePort: port, quotaBridgeToken: token } = snap;
+        const cv = (/** @type {string} */ s) => controlRowsVersion(s, e, true);
+        const keys = {
+            "desktop-tui": cv("desktop-tui"), updates: cv("updates"), bridges: cv("bridges"),
+            "code-mode": `${cv("code-mode")}|${helpers.stableStringify([e.codeMode.mcpAllow, e.codeMode.mcpDeny, snap.availableMcpServers])}`,
+            "mcp-forward": `${cv("mcp-forward")}|${helpers.stableStringify([e.mcpForward.allow, e.mcpForward.deny, snap.availableMcpServers])}`,
+            "quota-bridge-base": `${cv("quota-bridge")}|${helpers.stableStringify([port, token, overrides.quotaBridge])}`,
+            "port-info": helpers.stableStringify(port), "token-info": helpers.stableStringify(token),
+        };
+        return (settingsKeysCache = { snap, saving, keys }).keys;
+    }
+
     /** @param {any} view @returns {any} */
     function renderSettingsPage(view) {
         settingsChanged.Version();
@@ -938,6 +951,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
         const snap = state.snapshot;
         const { effective, overrides, quotaBridgePort: portInfo, quotaBridgeToken: tokenInfo } = snap;
+        const sectionKeys = getSettingsSectionKeys(snap);
 
         const noticeSection = view.Memo("agy-settings-notice", [snap.legacyOptionsNotice ?? "", snap.duplicateConnectionsNotice ?? "", state.settingsError, state.needsRefresh ? 1 : 0, routedSession() ? 1 : 0].join("|"), () => {
             const noticeRows = [];
@@ -952,10 +966,10 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             return noticeRows.length > 0 ? renderSection("agy-notice", "Notice", noticeRows) : null;
         });
-        const desktopSection = view.Memo("agy-settings-desktop-tui-section", controlRowsVersion("desktop-tui", effective, true), () =>
+        const desktopSection = view.Memo("agy-settings-desktop-tui-section", sectionKeys["desktop-tui"], () =>
             renderSection("agy-section-desktop-tui", "Desktop & TUI", renderControlRows("desktop-tui", effective), "UI changes apply immediately."),
         );
-        const updatesSection = view.Memo("agy-settings-updates-section", [controlRowsVersion("updates", effective, true), state.updateAvailable ? 1 : 0, state.updateStatus].join("|"), () =>
+        const updatesSection = view.Memo("agy-settings-updates-section", [sectionKeys.updates, state.updateAvailable ? 1 : 0, state.updateStatus].join("|"), () =>
             renderSection("agy-section-updates", "Updates", [
                 ...renderControlRows("updates", effective),
                 ui.settingsRow(
@@ -964,10 +978,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 ),
             ]),
         );
-        const bridgesSection = view.Memo("agy-settings-bridges-section", controlRowsVersion("bridges", effective, true), () =>
+        const bridgesSection = view.Memo("agy-settings-bridges-section", sectionKeys.bridges, () =>
             renderSection("agy-section-bridges", "Integrations & Sign-in", renderControlRows("bridges", effective), "Changes apply to new sessions. Refresh active sessions to apply them now."),
         );
-        const codeModeSection = view.Memo("agy-settings-code-mode-section", [controlRowsVersion("code-mode", effective, true), helpers.stableStringify([effective.codeMode.mcpAllow, effective.codeMode.mcpDeny, snap.availableMcpServers])].join("|"), () =>
+        const codeModeSection = view.Memo("agy-settings-code-mode-section", sectionKeys["code-mode"], () =>
             renderMcpSection({
                 key: "agy-section-code-mode", title: "Code Mode", footer: CODE_MODE_FOOTER, scope: "codeMode",
                 /** @param {any} e @returns {any} */
@@ -985,7 +999,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 emptyRow: () => ui.settingsRow({ id: "agy-codemode-mcp-empty", key: "agy-codemode-mcp-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage them here." }),
             }),
         );
-        const forwardSection = view.Memo("agy-settings-forward-section", [controlRowsVersion("mcp-forward", effective, true), helpers.stableStringify([effective.mcpForward.allow, effective.mcpForward.deny, snap.availableMcpServers])].join("|"), () =>
+        const forwardSection = view.Memo("agy-settings-forward-section", sectionKeys["mcp-forward"], () =>
             renderMcpSection({
                 key: "agy-section-forward", title: "MCP Forwarding", footer: FORWARD_FOOTER, scope: "mcpForward",
                 /** @param {any} e @returns {any} */
@@ -996,10 +1010,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage forwarding here." }),
             }),
         );
-        const quotaBridgeSection = view.Memo("agy-settings-quota-bridge-section", [controlRowsVersion("quota-bridge", effective, true), String(portEditor.Version()), String(tokenEditor.Version()), helpers.stableStringify([portInfo, tokenInfo, overrides.quotaBridge])].join("|"), () => {
+        const quotaBridgeSection = view.Memo("agy-settings-quota-bridge-section", [sectionKeys["quota-bridge-base"], String(portEditor.Version()), String(tokenEditor.Version())].join("|"), () => {
             const canClearPort = (overrides.quotaBridge && overrides.quotaBridge.port !== undefined) || (portInfo.source === "storage" && portInfo.port > 0);
             const canClearToken = (overrides.quotaBridge && overrides.quotaBridge.hasTokenOverride === true) || tokenInfo.source === "storage";
-            const portRow = view.Memo("agy-quota-bridge-port-row", [String(portEditor.Version()), String(state.saving), helpers.stableStringify(portInfo), String(Boolean(canClearPort))].join("|"), () =>
+            const portRow = view.Memo("agy-quota-bridge-port-row", [String(portEditor.Version()), String(state.saving), sectionKeys["port-info"], String(Boolean(canClearPort))].join("|"), () =>
                 ui.settingsRow({ id: "agy-quota-bridge-port", title: "Quota bridge port", description: helpers.describeQuotaBridgePort(portInfo) }, renderBridgeFieldControl({
                     keyPrefix: "agy-quota-bridge-port", editor: portEditor, label: "Quota bridge port", readOnly: portInfo.readOnly,
                     readOnlyPlaceholder: portInfo.port > 0 ? String(portInfo.port) : "Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT",
@@ -1008,7 +1022,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     validate: helpers.validateQuotaBridgePortInput, onSave: () => { void saveQuotaBridgeField("port"); },
                 })),
             );
-            const tokenRow = view.Memo("agy-quota-bridge-token-row", [String(tokenEditor.Version()), String(state.saving), helpers.stableStringify(tokenInfo), String(Boolean(canClearToken))].join("|"), () =>
+            const tokenRow = view.Memo("agy-quota-bridge-token-row", [String(tokenEditor.Version()), String(state.saving), sectionKeys["token-info"], String(Boolean(canClearToken))].join("|"), () =>
                 ui.settingsRow({ id: "agy-quota-bridge-token", title: "Quota bridge token", description: helpers.describeQuotaBridgeToken(tokenInfo) }, renderBridgeFieldControl({
                     keyPrefix: "agy-quota-bridge-token", editor: tokenEditor, label: "Quota bridge token", secure: true, readOnly: tokenInfo.readOnly,
                     readOnlyPlaceholder: tokenInfo.masked ? tokenInfo.masked : "Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
@@ -1069,16 +1083,22 @@ module.exports = plugin.defineWindow((ctx) => {
         return { mode, session: s, isAgy, serverKey, serverMatches, quotaMatches };
     }
 
-    /** @param {string} sessionId @returns {any} */
-    function buildPillCapsuleForSession(sessionId) {
-        const pillContext = resolvePillContext(sessionId);
-        if (!pillContext) return undefined;
-        const { mode, session: s, quotaMatches } = pillContext;
-        return helpers.buildComposerPillCapsule({
+    let pillCache = /** @type {any} */ (null);
+    /** @param {string} sessionId @param {any} pillCtx @returns {any} */
+    function buildPillCapsuleForSession(sessionId, pillCtx) {
+        if (!pillCtx) return (pillCache = null) || undefined;
+        const { mode, session: s, serverKey, serverMatches, quotaMatches } = pillCtx;
+        const nowMs = System.Now(), block = serverMatches ? state.block : { kind: "none" };
+        const rem = block?.kind === "cooldown" && Number.isFinite(block.untilMs) ? block.untilMs - nowMs : 0;
+        const bucket = rem > 0 ? (rem <= 60_000 ? Math.ceil(rem / 1000) : 1000 + Math.ceil(rem / 60_000)) : 0;
+        const loading = state.quotaLoading && quotaMatches, alert = serverMatches ? state.alert : "";
+        const key = `${sessionId}|${mode}|${quotaStateVersion}|${serverKey}|${state.quotaServerKey}|${state.quotaSessionId}|${quotaMatches}|${serverMatches}|${s.providerId || ""}|${s.modelId || ""}|${loading}|${alert}|${block?.kind || "none"}|${block?.untilMs ?? ""}|${block?.message ?? ""}|${bucket}`;
+        if (pillCache && pillCache.key === key) return pillCache.value;
+        const value = helpers.buildComposerPillCapsule({
             providerID: s.providerId, modelID: s.modelId, quotaPillMode: mode, entries: quotaMatches ? state.quotaEntries : [],
-            loading: state.quotaLoading && quotaMatches, hasError: pillContext.serverMatches && state.alert !== "", idleIcon: "antigravity",
-            block: pillContext.serverMatches ? state.block : { kind: "none" }, alert: pillContext.serverMatches ? state.alert : "", nowMs: System.Now(),
-        });
+            loading, hasError: serverMatches && alert !== "", idleIcon: "antigravity", block, alert, nowMs,
+        }) ?? null;
+        return (pillCache = { key, value }).value;
     }
 
     let cachedPillFormatters = /** @type {any} */ (null);
@@ -1117,7 +1137,7 @@ module.exports = plugin.defineWindow((ctx) => {
         show: (props) => {
             if (!isQuotaPillEnabled()) return null;
             quotaChanged.Version();
-            return buildPillCapsuleForSession(props.sessionId) ?? null;
+            return buildPillCapsuleForSession(props.sessionId, resolvePillContext(props.sessionId)) ?? null;
         },
         renderMenu: (view, props) => {
             const mode = getQuotaPillMode();
@@ -1316,7 +1336,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 persistQuotaMemory();
                 fireQuota();
                 publishModelBadges();
-                getToast().Info("Antigravity", "Antigravity session reset.");
+                getToast().Info("Antigravity", helpers.SESSION_RESET_TOAST_MESSAGE);
                 if (session && targetsRouted && !helpers.isBlockActive(state.block, System.Now())) void refreshQuota(false);
             },
         },
@@ -1356,12 +1376,21 @@ module.exports = plugin.defineWindow((ctx) => {
         const flightSessionId = typeof quotaRefreshFlight.sessionId === "string" ? quotaRefreshFlight.sessionId : state.quotaSessionId;
         return flightSessionId === (sessionId || "");
     };
+    const routedKeyFor = (/** @type {any} */ s) => (s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "");
+    const providerFromRoutedKey = (/** @type {string} */ key) => key.split("|")[1] || "";
+    /** @param {string} serverKey @param {string} sessionId @returns {boolean} */
+    const refreshStaleQuotaFor = (serverKey, sessionId) => {
+        if (quotaFlightMatches(serverKey, sessionId)) return false;
+        if (!quotaRefreshFlight) quotaSeq.invalidate();
+        void refreshQuota(false);
+        return true;
+    };
     const stopRoutedChanged = Sessions.RoutedChanged.Connect(() => {
         if (disposed) return;
         const prevKey = lastRoutedKey;
-        const prevProvider = prevKey.split("|")[1] || "";
+        const prevProvider = providerFromRoutedKey(prevKey);
         const s = routedSession();
-        const nextKey = s ? [s.id, s.providerId || "", s.modelId || ""].join("|") : "";
+        const nextKey = routedKeyFor(s);
         const routeChanged = nextKey !== prevKey;
         lastRoutedKey = nextKey;
         const nextServerKey = currentServerKey();
@@ -1369,60 +1398,33 @@ module.exports = plugin.defineWindow((ctx) => {
             handleServerSwitch(nextServerKey);
             return;
         }
-        const sessionId = s ? s.id : "";
-        const flightMatches = quotaFlightMatches(nextServerKey, sessionId);
-        const quotaFresh = state.quotaUpdatedAt > 0 && (System.Now() - state.quotaUpdatedAt) < 60_000;
+        const stale = isQuotaStale();
         const enteredProviderWithoutFreshQuota = Boolean(
-            s && s.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID && (!quotaFresh || state.quotaEntries.length === 0),
+            s && s.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID && (stale || state.quotaEntries.length === 0),
         );
-        if (!routeChanged) {
-            if (flightMatches) {
-                if (state.needsRefresh) fireSettings();
-                return;
-            }
-            if (!quotaFresh || enteredProviderWithoutFreshQuota) {
-                if (!quotaRefreshFlight) quotaSeq.invalidate();
-                if (state.needsRefresh) fireSettings();
-                void refreshQuota(false);
-            } else if (state.needsRefresh) {
-                fireSettings();
-            }
-            return;
-        }
-        if (!quotaFresh || enteredProviderWithoutFreshQuota) {
-            if (flightMatches) {
-                fireQuota();
-                if (state.needsRefresh) fireSettings();
-                return;
-            }
-            if (!quotaRefreshFlight) quotaSeq.invalidate();
-            fireQuota();
-            if (state.needsRefresh) fireSettings();
-            void refreshQuota(false);
-        } else {
-            if (s && s.providerId === PROVIDER_ID && state.quotaSessionId !== s.id) {
+        const shouldRefresh = stale || enteredProviderWithoutFreshQuota;
+        if (routeChanged) {
+            if (!shouldRefresh && s && s.providerId === PROVIDER_ID && state.quotaSessionId !== s.id) {
                 state.quotaSessionId = s.id;
                 state.quotaServerKey = nextServerKey || state.quotaServerKey;
                 persistQuotaMemory();
             }
             fireQuota();
-            if (state.needsRefresh) fireSettings();
         }
+        if (state.needsRefresh) fireSettings();
+        if (shouldRefresh) refreshStaleQuotaFor(nextServerKey, s ? s.id : "");
     });
     const stopSessionChanged = Sessions.Changed && typeof Sessions.Changed.Connect === "function" ? Sessions.Changed.Connect((updated) => {
         if (disposed || !updated) return;
         const routed = routedSession();
         if (!routed || updated.id !== routed.id) return;
-        const nextKey = [updated.id, updated.providerId || "", updated.modelId || ""].join("|");
+        const nextKey = routedKeyFor(updated);
         if (nextKey === lastRoutedKey) return;
-        const prevProvider = lastRoutedKey.split("|")[1] || "";
+        const prevProvider = providerFromRoutedKey(lastRoutedKey);
         lastRoutedKey = nextKey;
         fireQuota();
-        if (updated.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID && (!state.quotaUpdatedAt || System.Now() - state.quotaUpdatedAt >= 60_000)) {
-            const requestServerKey = currentServerKey();
-            if (quotaFlightMatches(requestServerKey, updated.id)) return;
-            if (!quotaRefreshFlight) quotaSeq.invalidate();
-            void refreshQuota(false);
+        if (updated.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID && isQuotaStale()) {
+            refreshStaleQuotaFor(currentServerKey(), updated.id);
         }
     }) : null;
     /** @param {string} nextKey */
@@ -1472,13 +1474,13 @@ module.exports = plugin.defineWindow((ctx) => {
         if (disposed) return;
         const wasVisible = windowVisible;
         windowVisible = visible !== false;
-        if (windowVisible && !wasVisible && (!state.quotaUpdatedAt || (System.Now() - state.quotaUpdatedAt) >= 60_000)) void refreshQuota(false);
+        if (windowVisible && !wasVisible && isQuotaStale()) void refreshQuota(false);
     }) : null;
     const stopPickerChanged = Composer && Composer.PickerChanged && typeof Composer.PickerChanged.Connect === "function" ? Composer.PickerChanged.Connect((kind) => {
         if (disposed || kind !== "model") return;
         modelsChangedGeneration += 1;
         publishModelBadges();
-        if (!state.quotaUpdatedAt || (System.Now() - state.quotaUpdatedAt) >= 60_000) void refreshQuota(false);
+        if (isQuotaStale()) void refreshQuota(false);
     }) : null;
     publishModelBadges();
     void loadSettings();
