@@ -238,17 +238,8 @@ function validateDiagnosticStat(cache: Map<string, CachedCodeModeRuntimeDiagnost
   return { ...entry.diagnostic };
 }
 
-type MaybeAsync<T> = T | Promise<T>;
-const bindMaybe = <A, B>(value: MaybeAsync<A>, fn: (v: A) => MaybeAsync<B>): MaybeAsync<B> => value instanceof Promise ? value.then(fn) : fn(value);
 const statOrUndefinedSync = (p: string): fs.Stats | undefined => { try { return fs.statSync(p); } catch { return undefined; } };
 const statOrUndefinedAsync = async (p: string): Promise<fs.Stats | undefined> => { try { return await fs.promises.stat(p); } catch { return undefined; } };
-
-function getCachedRuntimeDiagnosticWith(probeFn: object, key: string, statFn: (p: string) => MaybeAsync<fs.Stats | undefined>): MaybeAsync<CodeModeRuntimeDiagnostic | undefined> {
-  const live = getLiveDiagnosticEntry(probeFn, key);
-  if (!live) return undefined;
-  const foundPath = live.entry.diagnostic.path;
-  return foundPath ? bindMaybe(statFn(foundPath), (stat) => validateDiagnosticStat(live.cache, key, live.entry, stat)) : { ...live.entry.diagnostic };
-}
 
 function rememberRuntimeDiagnostic(probeFn: object, key: string, diagnostic: CodeModeRuntimeDiagnostic, mtimeMs?: number, size?: number): void {
   let cache = diagnosticCacheByProbe.get(probeFn);
@@ -335,43 +326,51 @@ const foundRuntimeDiagnostic = (candidate: string, probe: CodeModeRuntimeProbeRe
   ...(probe.version ? { version: probe.version } : {}),
 });
 
-function resolveRuntimeDiagnosticCore(
-  env: NodeJS.ProcessEnv,
-  platform: NodeJS.Platform,
-  probeFn: (binaryPath: string) => MaybeAsync<CodeModeRuntimeProbeResult>,
-  io: { readonly isExecutable: (p: string, isWin: boolean) => MaybeAsync<boolean>; readonly stat: (p: string) => MaybeAsync<fs.Stats | undefined> },
-): MaybeAsync<CodeModeRuntimeDiagnostic> {
-  const cacheKey = runtimeDiagnosticCacheKey(env, platform);
-  return bindMaybe(getCachedRuntimeDiagnosticWith(probeFn, cacheKey, io.stat), (cached): MaybeAsync<CodeModeRuntimeDiagnostic> => {
-    if (cached) return cached;
-    const isWin = platform === "win32", override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
-    const scan = (candidates: readonly string[], index: number, firstFailure?: CodeModeRuntimeProbeResult): MaybeAsync<CodeModeRuntimeDiagnostic> => {
-      if (index >= candidates.length) return firstFailure ? firstFailureDiagnostic(firstFailure) : { ...NO_RUNTIME_DIAGNOSTIC };
-      const candidate = candidates[index]!;
-      return bindMaybe(io.isExecutable(candidate, isWin), (ok): MaybeAsync<CodeModeRuntimeDiagnostic> => ok
-        ? bindMaybe(probeFn(candidate), (probe) => probe.ok ? foundRuntimeDiagnostic(candidate, probe) : scan(candidates, index + 1, firstFailure ?? probe))
-        : scan(candidates, index + 1, firstFailure));
-    };
-    const resolved: MaybeAsync<CodeModeRuntimeDiagnostic> = override
-      ? bindMaybe(io.isExecutable(path.resolve(override), isWin), (ok): MaybeAsync<CodeModeRuntimeDiagnostic> => {
-        const abs = path.resolve(override);
-        return ok ? bindMaybe(probeFn(abs), (p) => overrideRuntimeDiagnostic(override, p)) : missingOverrideDiagnostic(abs);
-      })
-      : scan(collectRuntimeCandidatePaths(env, platform), 0);
-    return bindMaybe(resolved, (diagnostic) => {
-      if (!diagnostic.path) { rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic); return diagnostic; }
-      return bindMaybe(io.stat(diagnostic.path), (stat) => { rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, stat?.mtimeMs, stat?.size); return diagnostic; });
-    });
-  });
-}
-
 /** Resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
 export function resolveCodeModeRuntimeDiagnostic(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   probeFn: (binaryPath: string) => CodeModeRuntimeProbeResult = probeCodeModeRuntime,
 ): CodeModeRuntimeDiagnostic {
-  return resolveRuntimeDiagnosticCore(env, platform, probeFn, { isExecutable: isExecutableFile, stat: statOrUndefinedSync }) as CodeModeRuntimeDiagnostic;
+  const cacheKey = runtimeDiagnosticCacheKey(env, platform);
+  const live = getLiveDiagnosticEntry(probeFn, cacheKey);
+  if (live) {
+    const foundPath = live.entry.diagnostic.path;
+    const cached = foundPath
+      ? validateDiagnosticStat(live.cache, cacheKey, live.entry, statOrUndefinedSync(foundPath))
+      : { ...live.entry.diagnostic };
+    if (cached !== undefined) return cached;
+  }
+
+  const isWin = platform === "win32";
+  const override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
+  let diagnostic: CodeModeRuntimeDiagnostic | undefined;
+  if (override) {
+    const abs = path.resolve(override);
+    diagnostic = isExecutableFile(abs, isWin)
+      ? overrideRuntimeDiagnostic(override, probeFn(abs))
+      : missingOverrideDiagnostic(abs);
+  } else {
+    let firstFailure: CodeModeRuntimeProbeResult | undefined;
+    for (const candidate of collectRuntimeCandidatePaths(env, platform)) {
+      if (!isExecutableFile(candidate, isWin)) continue;
+      const probe = probeFn(candidate);
+      if (probe.ok) {
+        diagnostic = foundRuntimeDiagnostic(candidate, probe);
+        break;
+      }
+      firstFailure ??= probe;
+    }
+    diagnostic ??= firstFailure ? firstFailureDiagnostic(firstFailure) : { ...NO_RUNTIME_DIAGNOSTIC };
+  }
+
+  if (!diagnostic.path) {
+    rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic);
+    return diagnostic;
+  }
+  const stat = statOrUndefinedSync(diagnostic.path);
+  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, stat?.mtimeMs, stat?.size);
+  return diagnostic;
 }
 
 /** Asynchronously resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
@@ -380,7 +379,45 @@ export async function resolveCodeModeRuntimeDiagnosticAsync(
   platform: NodeJS.Platform = process.platform,
   probeFn: (binaryPath: string) => Promise<CodeModeRuntimeProbeResult> = probeCodeModeRuntimeAsync,
 ): Promise<CodeModeRuntimeDiagnostic> {
-  return Promise.resolve(resolveRuntimeDiagnosticCore(env, platform, probeFn, { isExecutable: isExecutableFileAsync, stat: statOrUndefinedAsync }));
+  const cacheKey = runtimeDiagnosticCacheKey(env, platform);
+  const live = getLiveDiagnosticEntry(probeFn, cacheKey);
+  if (live) {
+    const foundPath = live.entry.diagnostic.path;
+    const cached = foundPath
+      ? validateDiagnosticStat(live.cache, cacheKey, live.entry, await statOrUndefinedAsync(foundPath))
+      : { ...live.entry.diagnostic };
+    if (cached !== undefined) return cached;
+  }
+
+  const isWin = platform === "win32";
+  const override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
+  let diagnostic: CodeModeRuntimeDiagnostic | undefined;
+  if (override) {
+    const abs = path.resolve(override);
+    diagnostic = await isExecutableFileAsync(abs, isWin)
+      ? overrideRuntimeDiagnostic(override, await probeFn(abs))
+      : missingOverrideDiagnostic(abs);
+  } else {
+    let firstFailure: CodeModeRuntimeProbeResult | undefined;
+    for (const candidate of collectRuntimeCandidatePaths(env, platform)) {
+      if (!(await isExecutableFileAsync(candidate, isWin))) continue;
+      const probe = await probeFn(candidate);
+      if (probe.ok) {
+        diagnostic = foundRuntimeDiagnostic(candidate, probe);
+        break;
+      }
+      firstFailure ??= probe;
+    }
+    diagnostic ??= firstFailure ? firstFailureDiagnostic(firstFailure) : { ...NO_RUNTIME_DIAGNOSTIC };
+  }
+
+  if (!diagnostic.path) {
+    rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic);
+    return diagnostic;
+  }
+  const stat = await statOrUndefinedAsync(diagnostic.path);
+  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, stat?.mtimeMs, stat?.size);
+  return diagnostic;
 }
 
 /** Asynchronously resolves a compatible Node.js 24+ or Bun 1.4+ executable, without blocking the event loop on version probes. */

@@ -437,13 +437,13 @@ const binaryCacheHost = host<BinaryCacheApp, BinaryAct, BinaryReply, BinarySnap>
       fs.rmSync(expected, { force: true });
       const miss1 = withClock(app.clockMs, () => resolveAgyBinaryDiagnostic(env, "win32"));
       writeFakeExe(expected);
-      const negHit = withClock(app.clockMs, () => resolveAgyBinaryDiagnostic(env, "win32"));
-      const expired = withClock(app.clockMs + 31_000, () => resolveAgyBinaryDiagnostic(env, "win32"));
-      app.clockMs += 31_000;
+      const negHit = withClock(app.clockMs + 4_999, () => resolveAgyBinaryDiagnostic(env, "win32"));
+      const expired = withClock(app.clockMs + 5_000, () => resolveAgyBinaryDiagnostic(env, "win32"));
+      app.clockMs += 5_000;
 
       clearAgyBinaryCache();
       fs.rmSync(expected, { force: true });
-      withClock(Date.now() - 31_000, () => resolveAgyBinaryDiagnostic(env, "win32"));
+      withClock(Date.now() - 5_000, () => resolveAgyBinaryDiagnostic(env, "win32"));
       writeFakeExe(expected);
       const asyncFresh = await resolveAgyBinaryDiagnosticAsync(env, "win32");
       return { op: a.op, freshMissPath: miss1.path, negHitPath: negHit.path, expiredPath: expired.path, asyncAfterClearPath: asyncFresh.path };

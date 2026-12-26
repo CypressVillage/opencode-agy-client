@@ -2675,7 +2675,7 @@ describe("resolveAgyBinary memoization and Windows early exit", () => {
     }
   });
 
-  test("caches negative lookup results for 30s and clears immediately via clearAgyBinaryCache", () => {
+  test("caches negative lookup results for 5s and clears immediately via clearAgyBinaryCache", () => {
     clearAgyBinaryCache();
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-neg-"));
     const realNow = Date.now;
@@ -2695,22 +2695,20 @@ describe("resolveAgyBinary memoization and Windows early exit", () => {
 
       const exe = path.join(binDir, "agy.exe");
       fs.writeFileSync(exe, "");
-      // Still cached as missing inside the 30s negative TTL, well past the old 5s window.
+      // Still cached as missing inside the 5s negative TTL.
       now += 4_999;
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
-      now += 20_000;
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
 
       // Explicit cache clear immediately drops negative cache.
       clearAgyBinaryCache();
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
 
-      // Re-populate negative cache and confirm expiry after 30s.
+      // Re-populate negative cache and confirm expiry after 5s.
       fs.unlinkSync(exe);
       clearAgyBinaryCache();
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
       fs.writeFileSync(exe, "");
-      now += 29_999;
+      now += 4_999;
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
       now += 1;
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
@@ -2880,8 +2878,6 @@ describe("resolveAgyBinaryDiagnosticAsync memoization, in-flight dedupe, and Win
       await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: null, error: null });
       fs.writeFileSync(exe, "");
       now += 4_999;
-      await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: null, error: null });
-      now += 25_000;
       await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: null, error: null });
       now += 1;
       await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: exe, error: null });
