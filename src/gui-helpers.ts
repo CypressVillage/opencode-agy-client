@@ -184,10 +184,8 @@ export function buildMcpServerRows(availableServers: readonly AgyAvailableMcpSer
   }));
 }
 
-export function formatQuotaBridgeTokenDescription(tokenInfo: AgyQuotaBridgeTokenInfo): string {
-  return formatQuotaBridgeTokenFieldStatus(tokenInfo, "gui").description;
-}
+export const formatQuotaBridgeTokenDescription = (tokenInfo: AgyQuotaBridgeTokenInfo): string =>
+  formatQuotaBridgeTokenFieldStatus(tokenInfo, "gui").description;
 
-export function formatQuotaBridgePortDescription(portInfo: AgyQuotaBridgePortInfo): string {
-  return formatQuotaBridgePortFieldStatus(portInfo, "gui").description;
-}
+export const formatQuotaBridgePortDescription = (portInfo: AgyQuotaBridgePortInfo): string =>
+  formatQuotaBridgePortFieldStatus(portInfo, "gui").description;

@@ -4759,4 +4759,146 @@ describe("Rune host runtime", () => {
     expect(expired).not.toBe(paused);
     expect(expired.label).toBe("AGY 35%");
   });
+
+  test("model picker cooldown badges update across second and minute buckets", async () => {
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80 }], text: "" }),
+    );
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+
+    harness.emit("rpc.agy-client.state_changed", { kind: "cooldown", untilMs: NOW + 125_000, message: "Cooldown active." });
+    expect(harness.modelBadgesCalls.at(-1)?.[0]?.label).toBe("paused · 3m");
+
+    harness.setNow(NOW + 65_000);
+    harness.emitPickerChanged("model");
+    expect(harness.modelBadgesCalls.at(-1)?.[0]?.label).toBe("paused · 1m");
+
+    harness.setNow(NOW + 66_000);
+    harness.emitPickerChanged("model");
+    expect(harness.modelBadgesCalls.at(-1)?.[0]?.label).toBe("paused · 59s");
+
+    harness.setNow(NOW + 67_000);
+    harness.emitPickerChanged("model");
+    expect(harness.modelBadgesCalls.at(-1)?.[0]?.label).toBe("paused · 58s");
+  });
+
+  test("pillCache keeps per-session entries warm across sessions and invalidates on minute rollover", async () => {
+    const resetIso = new Date(NOW + 10 * 60_000).toISOString();
+    const entries = [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80, resetTimeIso: resetIso }];
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () => rpcOutput({ entries, text: "" }));
+    const s1 = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    const s2 = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.routed = s1;
+    harness.sessions.byId.set("s1", s1);
+    harness.sessions.byId.set("s2", s2);
+    harness.boot();
+    await flushMicrotasks();
+
+    const pill = harness.composerPills[0];
+    const s1First = pill.show({ sessionId: "s1" });
+    const s2First = pill.show({ sessionId: "s2" });
+    expect(pill.show({ sessionId: "s1" })).toBe(s1First);
+    expect(pill.show({ sessionId: "s2" })).toBe(s2First);
+
+    const beforeRolloverMenu = harness.memoCalls.filter((c) => c.key === "agy-quota-pill-menu-s1").at(-1)?.version;
+    pill.renderMenu(harness.view, { sessionId: "s1" });
+    const v0 = harness.memoCalls.filter((c) => c.key === "agy-quota-pill-menu-s1").at(-1)?.version;
+    expect(v0).not.toBe(beforeRolloverMenu);
+
+    harness.setNow(NOW + 60_000);
+    const s1NextMinute = pill.show({ sessionId: "s1" });
+    expect(s1NextMinute).not.toBe(s1First);
+    expect(s1NextMinute.label).toBe("AGY 80% · 9m");
+
+    pill.renderMenu(harness.view, { sessionId: "s1" });
+    const v1 = harness.memoCalls.filter((c) => c.key === "agy-quota-pill-menu-s1").at(-1)?.version;
+    expect(v1).not.toBe(v0);
+  });
+
+  test("getPillFormatters retries when I18n initializes after an early menu render", async () => {
+    const session = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    const noopConn = () => ({ Connect: () => ({ Disconnect() {} }) });
+    const makeSig = () => {
+      let version = 0;
+      return { Version: () => version, Fire: () => { version += 1; } };
+    };
+    const composerPills: any[] = [];
+    let i18nService: any = undefined;
+    let disposeFn: (() => void) | undefined;
+    const services: Record<string, any> = {
+      Sessions: { Routed: () => session, Get: (id: string) => (id === "s1" ? session : undefined), RoutedChanged: noopConn(), Changed: noopConn() },
+      Server: {
+        IsLive: () => true,
+        Connected: noopConn(),
+        OnEvent: () => noopConn(),
+        RpcAsync: async (_rpcId: string, method: string) =>
+          method === "getSettings"
+            ? rpcOutput(settingsPayload())
+            : rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 75 }], text: "" }),
+      },
+      Store: {
+        Value: (_k: string, initial: any) => { let v = initial; return { Get: () => v, Set: (n: any) => { v = n; } }; },
+        Memory: (_k: string, initial: any) => { let v = initial; return { Get: () => v, Set: (n: any) => { v = n; } }; },
+      },
+      System: { Now: () => NOW, UtcOffset: () => 0, CopyText: () => {} },
+      Popover: { Close: () => {} },
+    };
+    const ctx = {
+      GetService: (name: string) => services[name],
+      services: { get I18n() { return i18nService; } },
+      CreateSignal: makeSig,
+      CreateEditor: (init: string) => { let t = init; return { Text: () => t, SetText: (n: string) => { t = n; }, Version: () => 0, Focused: () => false }; },
+      AddSettingsPage: () => {},
+      AddComposerPill: (p: any) => { composerPills.push(p); },
+      AddCommand: () => {},
+      AddDialog: () => {},
+      Disposing: { Connect: (fn: () => void) => { disposeFn = fn; return { Disconnect() {} }; } },
+    };
+    const node = (type: string, props: any, children: any[] = []) => ({ type, props, children });
+    const fakeUi = {
+      col: (props: any, children: any[] = []) => node("col", props, children),
+      row: (props: any, children: any[] = []) => node("row", props, children),
+      text: (text: string, props: any = {}) => node("text", { ...props, text }),
+      icon: (name: string, props: any = {}) => node("icon", { ...props, name }),
+      badge: (props: any) => node("badge", props),
+      divider: (props: any) => node("divider", props),
+      progressCircle: (props: any) => node("progressCircle", props),
+    };
+    const view = { dark: false, Memo: (_k: string, _v: string, fn: () => any) => fn() };
+    const taskApi = { spawn: () => ({ cancel() {} }), delay: () => ({ cancel() {} }), wait: () => new Promise(() => {}) };
+    const mod = { exports: {} as any };
+    const fakeRequire = (spec: string) => {
+      if (spec === "@opencode/plugin") return { defineWindow: (setup: (c: any) => void) => ({ setup }) };
+      if (spec === "@opencode/ui") return fakeUi;
+      if (spec === "./helpers.js") return helpers;
+      throw new Error(`unexpected require(${spec})`);
+    };
+    new Function("require", "module", "exports", "task", readFileSync(path.join(runeDir, "init.js"), "utf8"))(fakeRequire, mod, mod.exports, taskApi);
+    mod.exports.setup(ctx);
+    try {
+      await flushMicrotasks();
+      const pill = composerPills[0];
+      const earlyMenu = pill.renderMenu(view, { sessionId: "s1" });
+      const earlyTop = collectNodes(findByKey(earlyMenu, "agy-pill-row-top-bucket-0")).filter((n) => n.type === "text");
+      expect(earlyTop.map((n) => n.props.text)).toEqual(["Gemini 2.5 Pro", "75%"]);
+
+      i18nService = {
+        Locale: () => ({ id: "de" }),
+        Date: (ms: number, style: string) => `LATE:${style}:${ms}`,
+        Number: (value: number) => `LATEPCT:${value}`,
+      };
+      const lateMenu = pill.renderMenu(view, { sessionId: "s1" });
+      const lateTop = collectNodes(findByKey(lateMenu, "agy-pill-row-top-bucket-0")).filter((n) => n.type === "text");
+      expect(lateTop.map((n) => n.props.text)).toEqual(["Gemini 2.5 Pro", "LATEPCT:0.75"]);
+    } finally {
+      disposeFn?.();
+    }
+  });
 });

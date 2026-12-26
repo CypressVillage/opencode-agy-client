@@ -7,8 +7,12 @@ export {
   AGY_COMMAND_DESCRIPTORS,
   RUNE_SETTINGS_CONTROL_ROWS,
   AUTO_UPDATE_DELAY_MS,
+  AUTO_UPDATE_TOAST_MESSAGES,
+  QUOTA_BRIDGE_PORT_ENV,
+  QUOTA_BRIDGE_TOKEN_ENV,
   QUOTA_REFRESH_INTERVAL_MS,
   SESSION_RESET_TOAST_MESSAGE,
+  TOS_DISABLED_MESSAGE,
   UPDATE_CHECK_INTERVAL_MS,
   blockStatesEqual,
   countSettingsOverrides,
@@ -48,8 +52,10 @@ export {
   formatQuotaBridgeTokenDescription as describeQuotaBridgeToken,
 } from "./gui-helpers.js";
 import { computeComposerPillCapsule, type GuiComposerPillCapsuleInput, type GuiComposerPillInput } from "./gui-helpers.js";
-import { describeQuotaPace, extractHttpPluginErrorMessage, formatCompactCooldown, formatDurationMinutes, isRecord, normalizeQuotaEntries, normalizeSingleLine, type QuotaBadgeLevel } from "./tui-helpers.js";
-export { isRecord, normalizeSingleLine };
+import { describeQuotaPace, extractHttpPluginErrorMessage, formatCompactCooldown, formatDurationMinutes, isRecord, normalizeQuotaEntries, type QuotaBadgeLevel } from "./tui-helpers.js";
+export { isRecord };
+
+export const defaultUtcOffsetSeconds = (ms: number): number => -new Date(ms).getTimezoneOffset() * 60;
 
 export function unwrapRpcPayload(method: string, response: unknown): unknown {
   const fallbackType = `rpc.${method}`;
@@ -162,7 +168,7 @@ export function buildComposerPillView(input: Omit<GuiComposerPillInput, "actions
   const capsule = computeComposerPillCapsule(input, nowMs, { normalizedEntries });
   if (!capsule) return undefined;
   const { activeBlock, sidebarAlert, quotaBadge } = capsule;
-  const getOffset = input.utcOffset ?? ((ms: number) => -new Date(ms).getTimezoneOffset() * 60);
+  const getOffset = input.utcOffset ?? defaultUtcOffsetSeconds;
   const nowOffset = getOffset(nowMs);
   const updatedClock = typeof input.quotaUpdatedAt === "number" && input.quotaUpdatedAt > 0
     ? (callFormatDate(input.formatDate, input.quotaUpdatedAt, "time") ?? formatLocalTime(input.quotaUpdatedAt, input.quotaUpdatedAt === nowMs ? nowOffset : getOffset(input.quotaUpdatedAt)))

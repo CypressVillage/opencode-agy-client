@@ -4,7 +4,7 @@ import { For, Show, createEffect, createMemo, createRoot, createSignal } from "s
 import { AgyRpc, type AgyBlockState, type AgySettingsSnapshot, type AgyUpdateSettingsInput } from "./rpc.js";
 import { AGY_RPC_ID } from "./rpc-events.js";
 import {
-  AGY_COMMAND_DESCRIPTORS, AUTO_UPDATE_COMMAND_TITLES, QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE,
+  AGY_COMMAND_DESCRIPTORS, AUTO_UPDATE_COMMAND_TITLES, AUTO_UPDATE_TOAST_MESSAGES, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, QUOTA_REFRESH_INTERVAL_MS, SESSION_RESET_TOAST_MESSAGE,
   applySettingsToTuiOptions, areUtilityCommandsEnabled, blockStatesEqual, buildComposerTopBanner, buildMcpServerPickerItems, buildSettingsMenuRows, compactQuotaBadgeForWidth, createQuotaSequenceGuard,
   extractBlockStateFromRpcError, filterSelectOptions, formatDialogCloseTitle, formatQuotaBadge, formatQuotaDialogMessage, formatQuotaSidebar, formatSidebarAlert,
   formatRpcError, formatSettingsError, formatUpdateAvailableMessage, getAgyControlByRowId, hasAnySettingsOverride, hasOpencodeQuotaPlugin,
@@ -220,6 +220,7 @@ export default Plugin.define({
     let reconnectSyncInFlight = false;
     let refreshingCount = 0;
     let lastRefreshedAt = 0;
+    let blockStateVersion = 0;
     let updateStatus: PluginUpdateStatus = "idle";
 
     const [updatePrefs, setUpdatePrefs] = context.storage.store("agy-update-prefs", { initial: { lastCheckedAt: 0, updateAvailable: false } });
@@ -262,6 +263,7 @@ export default Plugin.define({
     function applySettingsSnapshot(snapshot: AgySettingsSnapshot, opts?: { readonly requiresRefresh?: boolean; readonly changedKeys?: readonly string[] }): void {
       if (opts?.requiresRefresh) setRequiresRefresh(true);
       else if (opts?.requiresRefresh === false && (!Array.isArray(opts.changedKeys) || opts.changedKeys.length > 0)) setRequiresRefresh(false);
+      if (snapshot === settingsSnapshot()) return;
       const signature = settingsContentSignature(snapshot);
       if (signature !== "" && signature === lastSettingsSignature) return;
       lastSettingsSignature = signature;
@@ -383,7 +385,6 @@ export default Plugin.define({
       if (reconnectSyncInFlight || disposed) return;
       reconnectSyncInFlight = true;
       try {
-        lastRefreshedAt = 0;
         const rpcOpts = currentRpcOptions(currentSessionID());
         const [status, latestRaw] = await Promise.all([rpc.status({}, rpcOpts).catch(() => undefined), rpc.getSettings({}, rpcOpts).catch(() => undefined)]);
         if (disposed) return;
@@ -391,6 +392,7 @@ export default Plugin.define({
         if (latestSettings) applySettingsSnapshot(latestSettings);
         if (!checkedQuotaPlugin && tuiOpts().quotaIndicator !== false) void ensureQuotaPluginChecked();
         if (status === undefined) return;
+        lastRefreshedAt = 0;
         const block = parseStatusResponse(status).block;
         if (block) {
           quotaSeq.invalidate();
@@ -650,7 +652,7 @@ export default Plugin.define({
 
     async function editQuotaBridgePrompt(snap: AgySettingsSnapshot, field: "port" | "token"): Promise<void> {
       if (field === "port") {
-        if (snap.quotaBridgePort.readOnly) { toast("Quota bridge port", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_PORT is set.", "info"); return; }
+        if (snap.quotaBridgePort.readOnly) { toast("Quota bridge port", `Read-only while ${QUOTA_BRIDGE_PORT_ENV} is set.`, "info"); return; }
         const raw = await context.ui.dialog.prompt({ title: "Quota bridge port", description: "Enter a port from 1 to 65535, or leave empty for an automatic port.", value: snap.quotaBridgePort.source === "storage" && snap.quotaBridgePort.port > 0 ? String(snap.quotaBridgePort.port) : "", placeholder: "Automatic" });
         if (raw === undefined || disposed) return;
         const parsed = validateQuotaBridgePortInput(raw);
@@ -658,7 +660,7 @@ export default Plugin.define({
         await commitSettingsPatch({ quotaBridge: { port: parsed.port } }, parsed.port === null ? "Quota bridge port set to automatic." : `Quota bridge port set to ${parsed.port}.`);
         return;
       }
-      if (snap.quotaBridgeToken.readOnly) { toast("Quota bridge token", "Read-only while OPENCODE_AGY_QUOTA_BRIDGE_TOKEN is set.", "info"); return; }
+      if (snap.quotaBridgeToken.readOnly) { toast("Quota bridge token", `Read-only while ${QUOTA_BRIDGE_TOKEN_ENV} is set.`, "info"); return; }
       const raw = await context.ui.dialog.prompt({ title: "Quota bridge token", description: "Enter 32+ characters with no spaces at the start or end. Submit empty to clear.", placeholder: "Leave empty to clear saved token" });
       if (raw === undefined || disposed) return;
       if (raw === "") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Quota bridge token cleared."); return; }
@@ -745,7 +747,7 @@ export default Plugin.define({
       refresh: () => runRefresh(), "update.check": () => runCheckForUpdates({ manual: true }),
       "update.auto": async () => {
         const next = !autoUpdateCheckEnabled();
-        await commitSettingsPatch({ updates: { autoCheck: next } }, next ? "Automatic update checks are on." : "Automatic update checks are off.");
+        await commitSettingsPatch({ updates: { autoCheck: next } }, next ? AUTO_UPDATE_TOAST_MESSAGES.on : AUTO_UPDATE_TOAST_MESSAGES.off);
       },
     };
 
@@ -907,12 +909,14 @@ export default Plugin.define({
     cleanups.push(subscribeAgyRpcEvents(context.data, {
         onQuotaUpdated: (p) => {
           quotaSeq.next();
+          blockStateVersion += 1;
           lastRefreshedAt = p.updatedAt;
           applyBlockTransition({ kind: "quota_updated" }, p.entries);
           scheduleQuotaPoll();
         },
         onStateChanged: (block) => {
           quotaSeq.invalidate();
+          blockStateVersion += 1;
           const tr = applyBlockTransition({ kind: "state_changed", block });
           if (tr.notice) {
             toast(tr.notice.title, tr.notice.message, tr.notice.transition === "blocked" ? "warning" : "success", undefined, currentSessionID());
@@ -925,6 +929,7 @@ export default Plugin.define({
           const active = currentSessionID();
           if (payload.sessionID && active && payload.sessionID !== active) return;
           quotaSeq.invalidate();
+          blockStateVersion += 1;
           applyBlockTransition({ kind: "session_reset" });
           lastRefreshedAt = 0;
           scheduleQuotaPoll();
@@ -949,6 +954,7 @@ export default Plugin.define({
     async function hydrateInitialState(): Promise<void> {
       const seq = ++hydrationSeq;
       const startSettingsVersion = settingsVersion;
+      const startBlockStateVersion = blockStateVersion;
       const quotaPluginPromise = tuiOpts().quotaIndicator !== false ? ensureQuotaPluginChecked() : Promise.resolve();
       const rpcOpts = currentRpcOptions();
       try {
@@ -960,7 +966,7 @@ export default Plugin.define({
         const settings = parseSettingsSnapshot(settingsRaw);
         const settingsAdvanced = settingsVersion !== startSettingsVersion;
         if (!settings && !settingsAdvanced) setTuiOpts(resolveTuiOptions({ tui: status?.tui }));
-        if (status !== undefined) {
+        if (status !== undefined && blockStateVersion === startBlockStateVersion) {
           const block = parseStatusResponse(status).block;
           if (block && isBlockActive(block)) {
             updateQuotaState((d) => { d.block = block; d.alert = block.message; });

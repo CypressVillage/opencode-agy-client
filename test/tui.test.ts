@@ -2066,4 +2066,29 @@ describe("src/tui.tsx", () => {
       expect(refreshCommand.suggested).toBe(false);
     } finally { cleanup(); await flushMicrotasks(10); }
   });
+
+  test("hydrateInitialState does not overwrite a newer state_changed push when slow rpc.status resolves", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    let quotaMemory: any;
+    const origMemory = h.context.storage.memory;
+    h.context.storage.memory = (key: string, opts: any) => {
+      if (key === "agy-quota-indicator") {
+        quotaMemory = opts.initial;
+        return [opts.initial, (mutate: (d: any) => void) => { mutate(opts.initial); }];
+      }
+      return origMemory(key, opts);
+    };
+    const pendingStatus = deferred<any>();
+    h.rpc.status = () => pendingStatus.promise;
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(5);
+      const pushedBlock = { kind: "cooldown" as const, untilMs: Date.now() + 45_000, message: "Pushed cooldown." };
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: pushedBlock });
+      pendingStatus.resolve({ ...baseStatus, block: { kind: "none" } });
+      await flushMicrotasks(20);
+      expect(quotaMemory.block).toEqual(pushedBlock);
+      expect(quotaMemory.alert).toBe("Pushed cooldown.");
+    } finally { cleanup(); await flushMicrotasks(10); }
+  });
 });

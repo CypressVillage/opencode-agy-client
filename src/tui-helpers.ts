@@ -28,6 +28,11 @@ const QUOTA_PLUGIN_PATTERN = /opencode-quota/i;
 const TOS_DISABLED_PATTERN = /terms of service|account disabled|\btos\b|violation/i;
 const COOLDOWN_PAUSE_PATTERN = /cooldown|paused|rate.?limit|429|resource_exhausted/i;
 
+export const QUOTA_BRIDGE_PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
+export const QUOTA_BRIDGE_TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
+export const TOS_DISABLED_MESSAGE = "Google disabled Antigravity on this account for a Terms of Service violation.";
+export const AUTO_UPDATE_TOAST_MESSAGES = { on: "Automatic update checks are on.", off: "Automatic update checks are off." } as const;
+
 export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 export const normalizeSingleLine = (text: string): string => text.split(/\r?\n/).map((p) => p.trim()).filter(Boolean).join(" ");
 const optStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
@@ -94,7 +99,7 @@ export function formatBlockTransitionNotice(previous: AgyBlockState | undefined,
     ? {
         transition: "blocked", title: "Antigravity paused",
         message: next?.kind === "tos_disabled"
-          ? "Google disabled Antigravity on this account for a Terms of Service violation."
+          ? TOS_DISABLED_MESSAGE
           : "Antigravity quota is paused during cooldown.",
       }
     : { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." };
@@ -406,7 +411,7 @@ export function truncateText(text: string, maxLength = 160): string {
 
 export function formatSidebarAlert(rawAlert?: string, block?: AgyBlockState, nowMs = Date.now()): QuotaSidebarAlert | undefined {
   if (block?.kind === "tos_disabled") {
-    const line = normalizeSingleLine(block.message ?? rawAlert ?? "Google disabled Antigravity on this account for a Terms of Service violation.");
+    const line = normalizeSingleLine(block.message ?? rawAlert ?? TOS_DISABLED_MESSAGE);
     return line ? { level: "low", text: truncateText(line) } : undefined;
   }
   if (block?.kind === "cooldown") {
@@ -885,8 +890,8 @@ function formatQuotaBridgeStatusDescription(
     const masked = gui && detail.masked ? ` (${detail.masked})` : "";
     if (state === "env") {
       return gui
-        ? `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN${masked}. Remove that variable to edit it here.`
-        : "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN. Remove that variable to edit it here.";
+        ? `Read-only. Set by ${QUOTA_BRIDGE_TOKEN_ENV}${masked}. Remove that variable to edit it here.`
+        : `Read-only. Set by ${QUOTA_BRIDGE_TOKEN_ENV}. Remove that variable to edit it here.`;
     }
     if (state === "stored" && (!gui || detail.configured === true)) {
       return gui
@@ -900,8 +905,8 @@ function formatQuotaBridgeStatusDescription(
   const shownPort = typeof detail.port === "number" && detail.port > 0 ? String(detail.port) : "Auto";
   if (state === "env") {
     return gui
-      ? `Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (${shownPort}). Remove that variable to edit it here.`
-      : "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT. Remove that variable to edit it here.";
+      ? `Read-only. Set by ${QUOTA_BRIDGE_PORT_ENV} (${shownPort}). Remove that variable to edit it here.`
+      : `Read-only. Set by ${QUOTA_BRIDGE_PORT_ENV}. Remove that variable to edit it here.`;
   }
   if (state === "stored") {
     return gui
@@ -955,9 +960,9 @@ export function extractSettingsErrorCode(err: unknown): AgySettingsErrorCode | u
 }
 
 const SETTINGS_ERROR_FALLBACKS: Record<AgySettingsErrorCode, string> = {
-  token_env_locked: "Quota bridge token is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN).",
+  token_env_locked: `Quota bridge token is read-only (set by ${QUOTA_BRIDGE_TOKEN_ENV}).`,
   invalid_token: `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters.`,
-  port_env_locked: "Quota bridge port is read-only (set by OPENCODE_AGY_QUOTA_BRIDGE_PORT).",
+  port_env_locked: `Quota bridge port is read-only (set by ${QUOTA_BRIDGE_PORT_ENV}).`,
   invalid_port: "Enter a whole number from 1 to 65535, or leave empty for automatic.",
   invalid_auth_method: "Invalid sign-in method.",
   invalid_input: "Invalid setting value.",
@@ -970,8 +975,8 @@ export function formatSettingsError(err: unknown): string {
   const rawErrMsg = err instanceof Error && err.message.trim() ? normalizeSingleLine(err.message) : isRecord(err) && typeof err.message === "string" && err.message.trim() ? normalizeSingleLine(err.message) : "";
   if (!rawDataMsg && !rawErrMsg && code) return SETTINGS_ERROR_FALLBACKS[code];
   const message = rawDataMsg || formatRpcError(err);
-  if (code === "token_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_TOKEN/i.test(message)) return `${message} (OPENCODE_AGY_QUOTA_BRIDGE_TOKEN)`;
-  if (code === "port_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_PORT/i.test(message)) return `${message} (OPENCODE_AGY_QUOTA_BRIDGE_PORT)`;
+  if (code === "token_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_TOKEN/i.test(message)) return `${message} (${QUOTA_BRIDGE_TOKEN_ENV})`;
+  if (code === "port_env_locked" && !/OPENCODE_AGY_QUOTA_BRIDGE_PORT/i.test(message)) return `${message} (${QUOTA_BRIDGE_PORT_ENV})`;
   return message;
 }
 
@@ -1090,11 +1095,17 @@ export function getAgyControlByRowId(id: SettingsRowId): AgySettingsControlSpec 
   return cachedControlByRowId.get(id);
 }
 
+function classifyMcpServerNames(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
+  const eligible: string[] = [], enabledNames: string[] = [];
+  for (const row of buildMcpServerRowModels(availableServers, allow, deny, scope)) {
+    if (!row.stale && row.eligible) { eligible.push(row.name); if (row.enabled) enabledNames.push(row.name); }
+  }
+  return { eligible, enabledNames };
+}
+
 function formatCodeModeMcpSummary(snapshot: AgySettingsSnapshot): string {
   const eff = snapshot.effective;
-  const items = buildMcpServerPickerItems(snapshot.availableMcpServers, eff.codeMode.mcpAllow, eff.codeMode.mcpDeny, "codeMode");
-  const eligible = items.filter((x) => !x.stale && x.eligible);
-  const enabledNames = eligible.filter((x) => x.enabled).map((x) => x.name);
+  const { eligible, enabledNames } = classifyMcpServerNames(snapshot.availableMcpServers, eff.codeMode.mcpAllow, eff.codeMode.mcpDeny, "codeMode");
   if (eligible.length === 0) {
     const fallback = eff.codeMode.mcpAllow.length > 0 ? formatMcpListSummary(eff.codeMode.mcpAllow) : eff.codeMode.mcpDeny.length > 0 ? `${eff.codeMode.mcpDeny.length} blocked` : "All connected";
     return fallback + " ▸";
@@ -1106,9 +1117,8 @@ function formatCodeModeMcpSummary(snapshot: AgySettingsSnapshot): string {
 function formatMcpForwardSummary(snapshot: AgySettingsSnapshot): string {
   const eff = snapshot.effective;
   if (snapshot.availableMcpServers.length === 0) return formatMcpListSummary(eff.mcpForward.allow, "None") + " ▸";
-  const items = buildMcpServerPickerItems(snapshot.availableMcpServers, eff.mcpForward.allow, eff.mcpForward.deny, "mcpForward");
-  const eligibleEnabledNames = items.filter((x) => !x.stale && x.eligible && x.enabled).map((x) => x.name);
-  return `${formatMcpListSummary(eligibleEnabledNames, "None")} ▸`;
+  const { enabledNames } = classifyMcpServerNames(snapshot.availableMcpServers, eff.mcpForward.allow, eff.mcpForward.deny, "mcpForward");
+  return `${formatMcpListSummary(enabledNames, "None")} ▸`;
 }
 
 export function buildSettingsMenuRows(snapshot: AgySettingsSnapshot): SettingsMenuItem[] {
