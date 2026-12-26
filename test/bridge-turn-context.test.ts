@@ -1,7 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { ACP_PROVIDER_ID, buildHistoryCheckpointWindow, fingerprintPromptGroups, FULL_HANDOFF_MAX_CHARS } from "../src/prompt-guard.js";
 import { AcpProcess, buildModelCatalog, resolveAcpModelTarget } from "../src/acp-client.js";
@@ -32,17 +31,13 @@ import {
   createReloadTestStorage,
   drainStream,
   drainStreamSummary,
+  makeFakeAcpProc,
+  makeTestActiveTurn,
   type ReloadTestStorage,
 } from "./helpers/bridge-harness.js";
+import { withTempDir } from "./helpers/mcp-harness.js";
 
 const createStorage = createReloadTestStorage;
-
-function withTempDir<T>(prefix: string, fn: (directory: string) => Promise<T>): Promise<T> {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  return fn(directory).finally(() => {
-    fs.rmSync(directory, { recursive: true, force: true });
-  });
-}
 
 function writeSkill(directory: string, id: string): void {
   const skillDirectory = path.join(directory, ".opencode", "skills", id);
@@ -113,32 +108,18 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
     };
     let cancelCallback: (() => void) | undefined;
     const currentModelId = "gemini-4-neon";
-    return {
-      isClosed: false,
-      agentVersion: "1.6.0",
-      supportsEmbeddedContext: () => true,
-      supportsImage: () => true,
-      supportsAudio: () => false,
-      supportsSystemPromptAppend: () => false,
-      supportsResumeSession: () => true,
-      supportsForkSession: () => true,
-      supportsCloseSession: () => true,
-      initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-      authenticateIfConfigured: async () => false,
-      withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-      newSession: async () => {
+    return makeFakeAcpProc({
+newSession: async () => {
         await options.beforeNewSession?.();
         newSessionCalls.push(nextSessionNum + 1);
         return { sessionId: `acp-${++nextSessionNum}`, models: { currentModelId } };
       },
-      resumeSession: async (sessionId: string) => {
+resumeSession: async (sessionId: string) => {
         resumeSessionCalls.push(sessionId);
         return { sessionId, models: { currentModelId } };
       },
-      forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId } }),
-      setConfigOption: async () => ({ configOptions: [] }),
-      setModel: async () => ({}),
-      prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
+forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId } }),
+prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
         promptCalls.push({ sessionId, blocks });
         if (promptControl.nextError) {
           const err = promptControl.nextError;
@@ -163,17 +144,15 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
         });
         return { stopReason: "end_turn", ...(options.promptUsage ? { usage: options.promptUsage } : {}) };
       },
-      notifyCancel: () => {
+notifyCancel: () => {
         order.push("notifyCancel");
         cancelCallback?.();
       },
-      closeSession: async () => {},
-      rebindHandlers: (next: any) => Object.assign(handlers, next),
-      setMcpServers: () => {},
-      dispose: async () => {
+rebindHandlers: (next: any) => Object.assign(handlers, next),
+dispose: async () => {
         cancelCallback = undefined;
-      },
-    };
+      }
+});
   };
 
   const bridge = new AgySessionBridge(
@@ -645,56 +624,45 @@ describe("native /btw generate support", () => {
         onElicitationRequest: procOptions?.onElicitationRequest,
         onExit: procOptions?.onExit,
       };
-      const proc: any = {
-        isClosed: false,
-        agentVersion: "1.6.0",
-        options: procOptions,
-        handlers,
-        disposed: false,
-        initializeCalls: 0,
-        authenticateCalls: 0,
-        notifyCancelCalls: [] as string[],
-        closeSessionCalls: [] as string[],
-        supportsEmbeddedContext: () => true,
-        supportsImage: () => true,
-        supportsAudio: () => false,
-        supportsSystemPromptAppend: () => false,
-        supportsResumeSession: () => true,
-        supportsForkSession: () => true,
-        supportsCloseSession: () => true,
-        initialize: async () => { proc.initializeCalls += 1; return { agentInfo: { version: "1.6.0" } }; },
-        authenticateIfConfigured: async () => { proc.authenticateCalls += 1; return false; },
-        withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-        newSession: async (...args: any[]) => {
+      const proc: any = makeFakeAcpProc({
+options: procOptions,
+handlers,
+disposed: false,
+initializeCalls: 0,
+authenticateCalls: 0,
+notifyCancelCalls: [] as string[],
+closeSessionCalls: [] as string[],
+initialize: async () => { proc.initializeCalls += 1; return { agentInfo: { version: "1.6.0" } }; },
+authenticateIfConfigured: async () => { proc.authenticateCalls += 1; return false; },
+newSession: async (...args: any[]) => {
           newSessionCalls.push(args);
           return { sessionId: `acp-new-${++seq}`, models: { currentModelId: "gemini-default" } };
         },
-        resumeSession: async (sessionId: string) => ({ sessionId, models: { currentModelId: "gemini-default" } }),
-        forkSession: async (...args: any[]) => {
+resumeSession: async (sessionId: string) => ({ sessionId, models: { currentModelId: "gemini-default" } }),
+forkSession: async (...args: any[]) => {
           forkCalls.push(args);
           if (options.forkError) throw options.forkError;
           return { sessionId: `acp-fork-${++seq}`, models: { currentModelId: "gemini-default" } };
         },
-        setConfigOption: async (sessionId: string, configId: string, value: string) => {
+setConfigOption: async (sessionId: string, configId: string, value: string) => {
           setConfigCalls.push({ sessionId, configId, value });
           return { configOptions: [] };
         },
-        setModel: async (sessionId: string, modelId: string) => {
+setModel: async (sessionId: string, modelId: string) => {
           setModelCalls.push({ sessionId, modelId });
           return {};
         },
-        prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
+prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
           promptCalls.push({ sessionId, blocks });
           if (options.promptImpl) return await options.promptImpl(proc, sessionId, blocks);
           handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "side answer" } });
           return { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20 } };
         },
-        notifyCancel: (sessionId: string) => { proc.notifyCancelCalls.push(sessionId); },
-        closeSession: async (sessionId: string) => { proc.closeSessionCalls.push(sessionId); },
-        rebindHandlers: (next: any) => Object.assign(handlers, next),
-        setMcpServers: () => {},
-        dispose: async () => { proc.disposed = true; proc.isClosed = true; },
-      };
+notifyCancel: (sessionId: string) => { proc.notifyCancelCalls.push(sessionId); },
+closeSession: async (sessionId: string) => { proc.closeSessionCalls.push(sessionId); },
+rebindHandlers: (next: any) => Object.assign(handlers, next),
+dispose: async () => { proc.disposed = true; proc.isClosed = true; }
+});
       procs.push(proc);
       return proc;
     };
@@ -1531,52 +1499,42 @@ function createLifecycleHarness(directory: string) {
       onExit: procOptions?.onExit,
     };
     let exitEmitted = false;
-    const proc: LifecycleProc & Record<string, any> = {
-      id,
-      sessionID,
-      isClosed: false,
-      disposed: false,
-      agentVersion: undefined,
-      supportsEmbeddedContext: () => true,
-      supportsImage: () => true,
-      supportsAudio: () => false,
-      supportsSystemPromptAppend: () => false,
-      supportsResumeSession: () => true,
-      supportsForkSession: () => true,
-      supportsCloseSession: () => true,
-      initialize: async () => {
+    const proc: LifecycleProc & Record<string, any> = makeFakeAcpProc({
+id,
+sessionID,
+disposed: false,
+agentVersion: undefined,
+initialize: async () => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { agentInfo: { version: "1.6.0" } };
       },
-      authenticateIfConfigured: async () => false,
-      withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-      newSession: async () => {
+newSession: async () => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
-      resumeSession: async (_sessionId: string) => {
+resumeSession: async (_sessionId: string) => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
-      forkSession: async (_sessionId: string) => {
+forkSession: async (_sessionId: string) => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { sessionId: `acp-fork-${id}`, models: { currentModelId: "gemini-4-neon" } };
       },
-      setConfigOption: async () => {
+setConfigOption: async () => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return { configOptions: [] };
       },
-      setModel: async () => {
+setModel: async () => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         return {};
       },
-      prompt: async (_sessionId: string, blocks?: ReadonlyArray<any>) => {
+prompt: async (_sessionId: string, blocks?: ReadonlyArray<any>) => {
         await yieldTick();
         if (proc.isClosed) throw new Error("proc closed");
         const hook = promptHooks.get(sessionID);
@@ -1597,13 +1555,12 @@ function createLifecycleHarness(directory: string) {
         });
         return { stopReason: "end_turn" };
       },
-      notifyCancel: () => {},
-      closeSession: async () => ({}),
-      setMcpServers: (servers: readonly unknown[]) => {
+closeSession: async () => ({}),
+setMcpServers: (servers: readonly unknown[]) => {
         proc.mcpServers = servers;
       },
-      rebindHandlers: (next: any) => Object.assign(handlers, next),
-      dispose: async () => {
+rebindHandlers: (next: any) => Object.assign(handlers, next),
+dispose: async () => {
         proc.disposed = true;
         proc.isClosed = true;
         liveProcs.delete(id);
@@ -1611,8 +1568,8 @@ function createLifecycleHarness(directory: string) {
           exitEmitted = true;
           handlers.onExit?.(0, null, "");
         }
-      },
-    };
+      }
+});
     liveProcs.set(id, proc);
     return proc;
   };
@@ -1738,20 +1695,12 @@ function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}
     const snapshotIndex = mcpServerSnapshots.length;
     mcpServerSnapshots.push(procOptions?.mcpServers ?? []);
     const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
-    const proc: any = {
-      isClosed: false,
-      agentVersion: "1.5.31",
-      supportsEmbeddedContext: () => true,
-      supportsImage: () => true,
-      supportsAudio: () => true,
-      supportsSystemPromptAppend: () => options.supportsSystemPromptAppend === true,
-      supportsResumeSession: () => true,
-      supportsForkSession: () => true,
-      supportsCloseSession: () => true,
-      initialize: async () => ({ agentInfo: { version: "1.5.31" } }),
-      authenticateIfConfigured: async () => false,
-      withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-      newSession: async (...args: any[]) => {
+    const proc: any = makeFakeAcpProc({
+agentVersion: "1.5.31",
+supportsAudio: () => true,
+supportsSystemPromptAppend: () => options.supportsSystemPromptAppend === true,
+initialize: async () => ({ agentInfo: { version: "1.5.31" } }),
+newSession: async (...args: any[]) => {
         newSessionCalls.push(args);
         return {
           sessionId: `acp-${++nextSessionNum}`,
@@ -1760,34 +1709,31 @@ function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}
           ...(options.newSessionExtra ?? {}),
         };
       },
-      resumeSession: async (...args: any[]) => {
+resumeSession: async (...args: any[]) => {
         resumeSessionCalls.push(args);
         return { sessionId: args[0], models: { currentModelId: "gemini-4-neon" } };
       },
-      forkSession: async (...args: any[]) => {
+forkSession: async (...args: any[]) => {
         forkSessionCalls.push(args);
         return { sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId: "gemini-4-neon" } };
       },
-      setConfigOption: async (sessionId: string, configId: string, value: string) => {
+setConfigOption: async (sessionId: string, configId: string, value: string) => {
         setConfigOptionCalls.push({ sessionId, configId, value });
         return { configOptions: [] };
       },
-      setModel: async () => ({}),
-      prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
+prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
         promptCalls.push({ sessionId, blocks });
         handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Completed" } });
         return { stopReason: "end_turn" };
       },
-      notifyCancel: () => {},
-      closeSession: async () => {},
-      rebindHandlers: (next: any) => Object.assign(handlers, next),
-      setMcpServers: (servers: ReadonlyArray<any>) => { mcpServerSnapshots[snapshotIndex] = servers; },
-      dispose: async () => {
+rebindHandlers: (next: any) => Object.assign(handlers, next),
+setMcpServers: (servers: ReadonlyArray<any>) => { mcpServerSnapshots[snapshotIndex] = servers; },
+dispose: async () => {
         if (proc.isClosed) return;
         proc.isClosed = true;
         handlers.onExit?.(0, null, "");
-      },
-    };
+      }
+});
     return proc;
   };
 
@@ -5394,33 +5340,15 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
       let currentSessionId = "";
       const createProc = () => {
         let onUpdate: ((sid: string, u: any) => void) | undefined;
-        return {
-          isClosed: false,
-          agentVersion: "1.6.0",
-          supportsEmbeddedContext: () => true,
-          supportsImage: () => true,
-          supportsAudio: () => false,
-          supportsSystemPromptAppend: () => false,
-          supportsResumeSession: () => true,
-          supportsForkSession: () => true,
-          supportsCloseSession: () => true,
-          initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-          authenticateIfConfigured: async () => false,
-          withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-          newSession: async () => ({ sessionId: `acp-${currentSessionId}`, models: { currentModelId: "gemini-4-neon" } }),
-          resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
-          setConfigOption: async () => ({ configOptions: [] }),
-          setModel: async () => ({}),
-          prompt: async (sid: string) => {
+        return makeFakeAcpProc({
+newSession: async () => ({ sessionId: `acp-${currentSessionId}`, models: { currentModelId: "gemini-4-neon" } }),
+resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+prompt: async (sid: string) => {
             onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
             return { stopReason: "end_turn" };
           },
-          notifyCancel: () => {},
-          closeSession: async () => {},
-          rebindHandlers: () => {},
-          setMcpServers: () => {},
-          dispose: async () => {},
-        };
+rebindHandlers: () => {}
+});
       };
 
       const sessionsById = new Map<string, any>([
@@ -5659,22 +5587,15 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
             createProc: ((opts: any) => {
               let currentServers: ReadonlyArray<any> = opts?.mcpServers ?? [];
               const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
-              const proc: any = {
-                isClosed: false,
-                agentVersion: "1.5.31",
-                supportsEmbeddedContext: () => true,
-                supportsImage: () => true,
-                supportsAudio: () => true,
-                supportsSystemPromptAppend: () => false,
-                supportsResumeSession: () => true,
-                supportsForkSession: () => true,
-                supportsCloseSession: () => true,
-                setMcpServers: (servers: ReadonlyArray<any>) => {
+              const proc: any = makeFakeAcpProc({
+agentVersion: "1.5.31",
+supportsAudio: () => true,
+setMcpServers: (servers: ReadonlyArray<any>) => {
                   currentServers = servers;
                   setMcpCalls.push(servers);
                   events.push("setMcpServers");
                 },
-                initialize: async () => {
+initialize: async () => {
                   events.push("init:start");
                   initInFlight = true;
                   initStarted();
@@ -5683,31 +5604,25 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
                   events.push("init:end");
                   return { agentInfo: { version: "1.5.31" } };
                 },
-                authenticateIfConfigured: async () => false,
-                withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-                newSession: async () => {
+newSession: async () => {
                   newSessionMcpSnapshot = currentServers;
                   events.push("newSession");
                   return { sessionId: "acp-overlap-1", models: { currentModelId: "gemini-4-neon" } };
                 },
-                resumeSession: async () => ({ sessionId: "acp-overlap-1" }),
-                forkSession: async () => ({ sessionId: "acp-overlap-1" }),
-                setConfigOption: async () => ({ configOptions: [] }),
-                setModel: async () => ({}),
-                prompt: async (sid: string) => {
+resumeSession: async () => ({ sessionId: "acp-overlap-1" }),
+forkSession: async () => ({ sessionId: "acp-overlap-1" }),
+prompt: async (sid: string) => {
                   handlers.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                   return { stopReason: "end_turn" };
                 },
-                notifyCancel: () => {},
-                closeSession: async () => {},
-                rebindHandlers: (next: any) => Object.assign(handlers, next),
-                dispose: async () => {
+rebindHandlers: (next: any) => Object.assign(handlers, next),
+dispose: async () => {
                   if (proc.isClosed) return;
                   proc.isClosed = true;
                   disposedCount += 1;
                   handlers.onExit?.(0, null, "");
-                },
-              };
+                }
+});
               return proc;
             }) as any,
           },
@@ -5948,33 +5863,16 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
             skills: false,
             worktrees: false,
             disableHandover: true,
-            createProc: (opts: any) => ({
-              isClosed: false,
-              agentVersion: "1.6.0",
-              supportsEmbeddedContext: () => true,
-              supportsImage: () => true,
-              supportsAudio: () => false,
-              supportsSystemPromptAppend: () => true,
-              supportsResumeSession: () => true,
-              supportsForkSession: () => true,
-              supportsCloseSession: () => true,
-              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-              authenticateIfConfigured: async () => false,
-              withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-              resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
-              newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
-              setConfigOption: async () => ({ configOptions: [] }),
-              setModel: async () => ({}),
-              prompt: async (sid: string) => {
+            createProc: (opts: any) => (makeFakeAcpProc({
+supportsSystemPromptAppend: () => true,
+resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
+prompt: async (sid: string) => {
                 opts.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                 return { stopReason: "end_turn" };
               },
-              notifyCancel: () => {},
-              closeSession: async () => {},
-              rebindHandlers: () => {},
-              setMcpServers: () => {},
-              dispose: async () => {},
-            }) as any,
+rebindHandlers: () => {}
+})) as any,
           },
         );
         const origCompute = (bridge as any).computeSessionInstructions.bind(bridge);
@@ -7259,17 +7157,7 @@ describe("OpenCode todowrite mapping", () => {
   ): any[] {
     const session = (bridge as any).getOrCreateSession(sessionID);
     const parts: any[] = [];
-    session.activeTurn = {
-      modelID: "gemini-4-neon",
-      controller: { enqueue: (part: any) => parts.push(part) },
-      partSeq: 0,
-      activeNativeTools: new Map(),
-      emittedStepCallIds: new Set(),
-      pendingStepCallIds: new Set(),
-      resolvedQuestionsByCallId: new Map(),
-      resolvedQuestionQueue: [],
-      hasStreamedContent: false,
-    };
+    session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) } });
     (bridge as any).handleAcpUpdate(session, buildStepsUpdate(kind));
     return parts;
   }
@@ -7429,30 +7317,16 @@ describe("history checkpoint interrupted state", () => {
       const id = ++nextProcId;
       const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
       let cancelCallback: (() => void) | undefined;
-      const proc: any = {
-        id,
-        isClosed: false,
-        agentVersion: "1.6.0",
-        supportsEmbeddedContext: () => true,
-        supportsImage: () => true,
-        supportsAudio: () => false,
-        supportsSystemPromptAppend: () => false,
-        supportsResumeSession: () => true,
-        supportsForkSession: () => true,
-        supportsCloseSession: () => true,
-        initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-        authenticateIfConfigured: async () => false,
-        withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-        newSession: async () => {
+      const proc: any = makeFakeAcpProc({
+id,
+newSession: async () => {
           const sid = `acp-${++nextSessionNum}`;
           newSessionIds.push(sid);
           return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
         },
-        resumeSession: async (sid: string) => ({ sessionId: sid, models: { currentModelId: "gemini-4-neon" } }),
-        forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId: "gemini-4-neon" } }),
-        setConfigOption: async () => ({ configOptions: [] }),
-        setModel: async () => ({}),
-        prompt: async (sessionId: string, blocks: readonly any[]) => {
+resumeSession: async (sid: string) => ({ sessionId: sid, models: { currentModelId: "gemini-4-neon" } }),
+forkSession: async () => ({ sessionId: `acp-fork-${++nextSessionNum}`, models: { currentModelId: "gemini-4-neon" } }),
+prompt: async (sessionId: string, blocks: readonly any[]) => {
           const callIndex = ++promptCallCount;
           promptCalls.push({ sessionId, blocks });
           cancelCallback = undefined;
@@ -7466,18 +7340,16 @@ describe("history checkpoint interrupted state", () => {
             },
           });
         },
-        notifyCancel: () => {
+notifyCancel: () => {
           cancelCallback?.();
         },
-        closeSession: async () => {},
-        rebindHandlers: (next: any) => Object.assign(handlers, next),
-        setMcpServers: () => {},
-        dispose: async () => {
+rebindHandlers: (next: any) => Object.assign(handlers, next),
+dispose: async () => {
           if (proc.isClosed) return;
           proc.isClosed = true;
           handlers.onExit?.(0, null, "");
-        },
-      };
+        }
+});
       return proc;
     };
 
@@ -8329,18 +8201,7 @@ describe("Code Mode live inner tool streaming", () => {
       try {
         const session = (bridge as any).getOrCreateSession("ses_cm_turn_live");
         const parts: any[] = [];
-        session.activeTurn = {
-          modelID: "gemini-4-neon",
-          controller: { enqueue: (part: any) => parts.push(part) },
-          partSeq: 0,
-          activeNativeTools: new Map(),
-          codeModeExecutions: new Map(),
-          emittedStepCallIds: new Set(),
-          pendingStepCallIds: new Set(),
-          resolvedQuestionsByCallId: new Map(),
-          resolvedQuestionQueue: [],
-          hasStreamedContent: false,
-        };
+        session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) }, codeModeExecutions: new Map() });
         (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_turn_live", executionId: "exec-9", event: "start", callId: 1, tool: "read", status: "running", input: { path: "README.md" } });
         (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_turn_live", executionId: "exec-9", event: "end", callId: 1, tool: "read", status: "completed", input: { path: "README.md" }, durationMs: 7 });
         (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_turn_live", executionId: "exec-9", event: "detach" });
@@ -8370,18 +8231,7 @@ describe("Code Mode live inner tool streaming", () => {
       try {
         const session = (bridge as any).getOrCreateSession("ses_cm_search_live");
         const parts: any[] = [];
-        session.activeTurn = {
-          modelID: "gemini-4-neon",
-          controller: { enqueue: (part: any) => parts.push(part) },
-          partSeq: 0,
-          activeNativeTools: new Map(),
-          codeModeExecutions: new Map(),
-          emittedStepCallIds: new Set(),
-          pendingStepCallIds: new Set(),
-          resolvedQuestionsByCallId: new Map(),
-          resolvedQuestionQueue: [],
-          hasStreamedContent: false,
-        };
+        session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) }, codeModeExecutions: new Map() });
         (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_search_live", executionId: "exec-search", event: "start", callId: 1, tool: "search", status: "running", input: { server: "opencode-memory", query: "sessions" } });
         (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_search_live", executionId: "exec-search", event: "start", callId: 2, tool: "search", status: "running", input: { server: "opencode-memory", namespace: "explicit-ns", query: "sessions" } });
         const calls = parts.filter((part) => part.type === "tool-call");
@@ -8408,18 +8258,7 @@ describe("Code Mode live inner tool streaming", () => {
       try {
         const session = (bridge as any).getOrCreateSession("ses_cm_turn_abort");
         const parts: any[] = [];
-        session.activeTurn = {
-          modelID: "gemini-4-neon",
-          controller: { enqueue: (part: any) => parts.push(part) },
-          partSeq: 0,
-          activeNativeTools: new Map(),
-          codeModeExecutions: new Map(),
-          emittedStepCallIds: new Set(),
-          pendingStepCallIds: new Set(),
-          resolvedQuestionsByCallId: new Map(),
-          resolvedQuestionQueue: [],
-          hasStreamedContent: false,
-        };
+        session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) }, codeModeExecutions: new Map() });
         (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_turn_abort", executionId: "exec-abort", event: "start", callId: 1, tool: "read", status: "running", input: { path: "README.md" } });
         (bridge as any).closePendingToolsOnAbort(session.activeTurn, () => ({ status: "cancelled", message: "Tool call cancelled before completion." }));
         const results = parts.filter((part) => part.type === "tool-result");
@@ -8647,35 +8486,22 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       let seq = 0;
       const createProc = (procOptions: any): any => {
         const handlers = { onUpdate: procOptions?.onUpdate, onExit: procOptions?.onExit };
-        const proc: any = {
-          isClosed: false,
-          agentVersion: "1.5.31",
-          supportsEmbeddedContext: () => true,
-          supportsImage: () => true,
-          supportsAudio: () => false,
-          supportsSystemPromptAppend: () => true,
-          supportsResumeSession: () => true,
-          supportsForkSession: () => true,
-          supportsCloseSession: () => true,
-          initialize: async () => ({ agentInfo: { version: "1.5.31" } }),
-          authenticateIfConfigured: async () => false,
-          withAuthRetry: async (fn: () => Promise<any>) => await fn(),
-          newSession: async (...args: any[]) => { newSessionCalls.push(args); return { sessionId: `acp-${++seq}`, models: { currentModelId: "gemini-4-neon" } }; },
-          resumeSession: async (...args: any[]) => { resumeSessionCalls.push(args); return { sessionId: args[0], models: { currentModelId: "gemini-4-neon" } }; },
-          forkSession: async () => ({ sessionId: `acp-fork-${++seq}`, models: { currentModelId: "gemini-4-neon" } }),
-          setConfigOption: async () => ({ configOptions: [] }),
-          setModel: async () => ({}),
-          prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
+        const proc: any = makeFakeAcpProc({
+agentVersion: "1.5.31",
+supportsSystemPromptAppend: () => true,
+initialize: async () => ({ agentInfo: { version: "1.5.31" } }),
+withAuthRetry: async (fn: () => Promise<any>) => await fn(),
+newSession: async (...args: any[]) => { newSessionCalls.push(args); return { sessionId: `acp-${++seq}`, models: { currentModelId: "gemini-4-neon" } }; },
+resumeSession: async (...args: any[]) => { resumeSessionCalls.push(args); return { sessionId: args[0], models: { currentModelId: "gemini-4-neon" } }; },
+forkSession: async () => ({ sessionId: `acp-fork-${++seq}`, models: { currentModelId: "gemini-4-neon" } }),
+prompt: async (sessionId: string, blocks: ReadonlyArray<any>) => {
             promptCalls.push({ sessionId, blocks });
             handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Completed" } });
             return { stopReason: "end_turn" };
           },
-          notifyCancel: () => {},
-          closeSession: async () => {},
-          rebindHandlers: (next: any) => Object.assign(handlers, next),
-          setMcpServers: () => {},
-          dispose: async () => { if (proc.isClosed) return; proc.isClosed = true; handlers.onExit?.(0, null, ""); },
-        };
+rebindHandlers: (next: any) => Object.assign(handlers, next),
+dispose: async () => { if (proc.isClosed) return; proc.isClosed = true; handlers.onExit?.(0, null, ""); }
+});
         return proc;
       };
       const makeBridge = () => new AgySessionBridge(
@@ -9059,7 +8885,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
         expect(anyBridge.warmProc?.proc).toBe(procs[0]);
 
-        anyBridge.bridgeOptions = { ...anyBridge.bridgeOptions, authMethod: "oauth-business" };
+        anyBridge.bridgeOptions = { ...anyBridge.bridgeOptions, authMethod: "agent-platform" };
         anyBridge.invalidateAuthCache();
 
         const model = bridge.createLanguageModel("gemini-4-neon");
@@ -9230,29 +9056,13 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
             codeMode: { enabled: false },
             skills: false,
             worktrees: false,
-            createProc: () => ({
-              isClosed: false,
-              agentVersion: "1.6.0",
-              supportsEmbeddedContext: () => true,
-              supportsImage: () => true,
-              supportsAudio: () => false,
-              supportsSystemPromptAppend: () => false,
-              supportsResumeSession: () => false,
-              supportsForkSession: () => false,
-              supportsCloseSession: () => true,
-              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-              authenticateIfConfigured: async () => false,
-              withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-              newSession: async () => ({ sessionId: `acp-new-${nextId++}`, models: { currentModelId: "gemini-4-neon" } }),
-              setConfigOption: async () => ({ configOptions: [] }),
-              setModel: async () => ({}),
-              prompt: async () => ({ stopReason: "end_turn" }),
-              notifyCancel: () => {},
-              closeSession: async () => {},
-              dispose: async () => {},
-              setMcpServers: () => {},
-              rebindHandlers: () => {},
-            }),
+            createProc: () => (makeFakeAcpProc({
+supportsResumeSession: () => false,
+supportsForkSession: () => false,
+newSession: async () => ({ sessionId: `acp-new-${nextId++}`, models: { currentModelId: "gemini-4-neon" } }),
+prompt: async () => ({ stopReason: "end_turn" }),
+rebindHandlers: () => {}
+})),
           } as any,
         );
 
@@ -9373,43 +9183,26 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
           createProc: (opts: any): any => {
             const idx = ++procIndex;
             const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
-            return {
-              isClosed: false,
-              agentVersion: "1.6.0",
-              supportsEmbeddedContext: () => true,
-              supportsImage: () => true,
-              supportsAudio: () => false,
-              supportsSystemPromptAppend: () => false,
-              supportsResumeSession: () => true,
-              supportsForkSession: () => true,
-              supportsCloseSession: () => true,
-              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-              authenticateIfConfigured: async () => false,
-              withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-              newSession: async () => ({ sessionId: `acp-${idx}`, models: { currentModelId: "gemini-4-neon" } }),
-              resumeSession: async (sessionId: string) => {
+            return makeFakeAcpProc({
+newSession: async () => ({ sessionId: `acp-${idx}`, models: { currentModelId: "gemini-4-neon" } }),
+resumeSession: async (sessionId: string) => {
                 order.push(`resume-start-${idx}`);
                 return { sessionId, models: { currentModelId: "gemini-4-neon" } };
               },
-              forkSession: async () => ({ sessionId: `acp-fork-${idx}`, models: { currentModelId: "gemini-4-neon" } }),
-              setConfigOption: async () => ({ configOptions: [] }),
-              setModel: async () => ({}),
-              prompt: async (sessionId: string) => {
+forkSession: async () => ({ sessionId: `acp-fork-${idx}`, models: { currentModelId: "gemini-4-neon" } }),
+prompt: async (sessionId: string) => {
                 handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                 return { stopReason: "end_turn" };
               },
-              notifyCancel: () => {},
-              closeSession: async () => {},
-              rebindHandlers: (next: any) => Object.assign(handlers, next),
-              setMcpServers: () => {},
-              dispose: async () => {
+rebindHandlers: (next: any) => Object.assign(handlers, next),
+dispose: async () => {
                 if (idx === 1) {
                   order.push("old-dispose-start");
                   await disposeGate;
                   order.push("old-dispose-done");
                 }
-              },
-            };
+              }
+});
           },
         } as any,
       );
@@ -9471,37 +9264,19 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
           worktrees: false,
           createProc: (opts: any): any => {
             const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
-            return {
-              isClosed: false,
-              agentVersion: "1.6.0",
-              supportsEmbeddedContext: () => true,
-              supportsImage: () => true,
-              supportsAudio: () => false,
-              supportsSystemPromptAppend: () => false,
-              supportsResumeSession: () => true,
-              supportsForkSession: () => true,
-              supportsCloseSession: () => true,
-              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-              authenticateIfConfigured: async () => false,
-              withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-              newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
-              resumeSession: async (sessionId: string) => {
+            return makeFakeAcpProc({
+newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
+resumeSession: async (sessionId: string) => {
                 order.push("new-resume-start");
                 return { sessionId, models: { currentModelId: "gemini-4-neon" } };
               },
-              forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
-              setConfigOption: async () => ({ configOptions: [] }),
-              setModel: async () => ({}),
-              prompt: async (sessionId: string) => {
+forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
+prompt: async (sessionId: string) => {
                 handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                 return { stopReason: "end_turn" };
               },
-              notifyCancel: () => {},
-              closeSession: async () => {},
-              rebindHandlers: (next: any) => Object.assign(handlers, next),
-              setMcpServers: () => {},
-              dispose: async () => {},
-            };
+rebindHandlers: (next: any) => Object.assign(handlers, next)
+});
           },
         } as any,
       );
@@ -9556,40 +9331,22 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
             resumeRetryDelayMs: 5,
             createProc: (opts: any): any => {
               const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
-              return {
-                isClosed: false,
-                agentVersion: "1.6.0",
-                supportsEmbeddedContext: () => true,
-                supportsImage: () => true,
-                supportsAudio: () => false,
-                supportsSystemPromptAppend: () => false,
-                supportsResumeSession: () => true,
-                supportsForkSession: () => true,
-                supportsCloseSession: () => true,
-                initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-                authenticateIfConfigured: async () => false,
-                withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-                newSession: async () => {
+              return makeFakeAcpProc({
+newSession: async () => {
                   newSessionCalls += 1;
                   return { sessionId: `acp-fresh-${newSessionCalls}`, models: { currentModelId: "gemini-4-neon" } };
                 },
-                resumeSession: async (sessionId: string) => {
+resumeSession: async (sessionId: string) => {
                   resumeCalls += 1;
                   return await onResume(resumeCalls, sessionId);
                 },
-                forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
-                setConfigOption: async () => ({ configOptions: [] }),
-                setModel: async () => ({}),
-                prompt: async (sessionId: string) => {
+forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
+prompt: async (sessionId: string) => {
                   handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                   return { stopReason: "end_turn" };
                 },
-                notifyCancel: () => {},
-                closeSession: async () => {},
-                rebindHandlers: (next: any) => Object.assign(handlers, next),
-                setMcpServers: () => {},
-                dispose: async () => {},
-              };
+rebindHandlers: (next: any) => Object.assign(handlers, next)
+});
             },
           } as any,
         );
@@ -9689,38 +9446,20 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
           resumeRetryDelayMs: 5,
           createProc: (opts: any): any => {
             const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
-            return {
-              isClosed: false,
-              agentVersion: "1.6.0",
-              supportsEmbeddedContext: () => true,
-              supportsImage: () => true,
-              supportsAudio: () => false,
-              supportsSystemPromptAppend: () => false,
-              supportsResumeSession: () => true,
-              supportsForkSession: () => true,
-              supportsCloseSession: () => true,
-              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-              authenticateIfConfigured: async () => false,
-              withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-              newSession: async () => ({ sessionId: "acp-fresh", models: { currentModelId: "gemini-4-neon" } }),
-              resumeSession: async (sessionId: string) => {
+            return makeFakeAcpProc({
+newSession: async () => ({ sessionId: "acp-fresh", models: { currentModelId: "gemini-4-neon" } }),
+resumeSession: async (sessionId: string) => {
                 if (resumeError) throw resumeError;
                 return { sessionId, models: { currentModelId: "gemini-4-neon" } };
               },
-              forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
-              setConfigOption: async () => ({ configOptions: [] }),
-              setModel: async () => ({}),
-              prompt: async (sessionId: string) => {
+forkSession: async () => ({ sessionId: "acp-fork", models: { currentModelId: "gemini-4-neon" } }),
+prompt: async (sessionId: string) => {
                 if (nextUsed > 0) handlers.onUpdate?.(sessionId, { sessionUpdate: "usage_update", used: nextUsed, size: 1_048_576 });
                 handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
                 return { stopReason: "end_turn" };
               },
-              notifyCancel: () => {},
-              closeSession: async () => {},
-              rebindHandlers: (next: any) => Object.assign(handlers, next),
-              setMcpServers: () => {},
-              dispose: async () => {},
-            };
+rebindHandlers: (next: any) => Object.assign(handlers, next)
+});
           },
         } as any,
       );
@@ -10154,35 +9893,21 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
         createProc: (procOptions: any): any => {
           const handlers: any = { onUpdate: procOptions.onUpdate };
           let closedOnce = false;
-          const proc: any = {
-            isClosed: false,
-            agentVersion: "1.6.0",
-            supportsEmbeddedContext: () => true,
-            supportsImage: () => true,
-            supportsAudio: () => false,
-            supportsSystemPromptAppend: () => false,
-            supportsResumeSession: () => true,
-            supportsForkSession: () => false,
-            supportsCloseSession: () => true,
-            initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-            authenticateIfConfigured: async () => false,
-            withAuthRetry: async <T,>(fn: () => Promise<T>) => fn(),
-            newSession: async () => ({ sessionId: `acp-btw-${procs.indexOf(proc) + 1}-${++sessionSeq}`, models: { currentModelId: "gemini-4-neon" } }),
-            setConfigOption: async () => ({ configOptions: [] }),
-            setModel: async () => ({}),
-            prompt: async (sessionId: string) => {
+          const proc: any = makeFakeAcpProc({
+supportsForkSession: () => false,
+withAuthRetry: async <T,>(fn: () => Promise<T>) => fn(),
+newSession: async () => ({ sessionId: `acp-btw-${procs.indexOf(proc) + 1}-${++sessionSeq}`, models: { currentModelId: "gemini-4-neon" } }),
+prompt: async (sessionId: string) => {
               const idx = ++callSeq;
               const emit = (text: string) => handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
               return options.onPrompt(idx, emit);
             },
-            notifyCancel: () => {},
-            closeSession: async () => {
+closeSession: async () => {
               if (!closedOnce && options.onCloseSession) { closedOnce = true; await options.onCloseSession(); }
             },
-            rebindHandlers: (next: any) => Object.assign(handlers, next),
-            setMcpServers: () => {},
-            dispose: async () => { proc.isClosed = true; },
-          };
+rebindHandlers: (next: any) => Object.assign(handlers, next),
+dispose: async () => { proc.isClosed = true; }
+});
           procs.push(proc);
           return proc;
         },

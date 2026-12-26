@@ -5,9 +5,7 @@ import {
   clearReloadHandoverRegistry,
   type BridgeContext,
 } from "../src/session-bridge.js";
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-const yieldTick = () => new Promise<void>((r) => setImmediate(r));
+import { yieldTick, sleep } from "./helpers/mcp-harness.js";
 
 interface FakeProc {
   readonly id: number;

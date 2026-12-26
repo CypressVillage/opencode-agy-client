@@ -4,8 +4,8 @@ import { join, resolve } from "node:path";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { CodeModeHost } from "../src/code-mode-host.js";
 import { normalizePathKey } from "../src/mcp-http.js";
+import { sleep } from "./helpers/mcp-harness.js";
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 let fsProbeChain: Promise<unknown> = Promise.resolve();
 function runFsProbeExclusive<T>(fn: () => Promise<T>): Promise<T> {
   const next = fsProbeChain.then(fn, fn);

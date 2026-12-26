@@ -1,6 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
@@ -19,16 +18,8 @@ import {
   resolveOpenCodeSkills,
   skillBridgeCacheSizesForTests,
 } from "../src/skill-bridge.js";
-import { callMcpRpc } from "./helpers/mcp-harness.js";
-
-function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  return Promise.resolve()
-    .then(() => fn(dir))
-    .finally(() => {
-      fs.rmSync(dir, { recursive: true, force: true });
-    });
-}
+import { callMcpRpc, withTempDir } from "./helpers/mcp-harness.js";
+import { makeTestActiveTurn } from "./helpers/bridge-harness.js";
 
 describe("opencode-skill resolution and instructions", () => {
   test("extractOpenCodeSkillEntries merges core/skill-guidance with mid-session system deltas and ignores user/diff text", () => {
@@ -1043,20 +1034,7 @@ describe("session-bridge lazy MCP unwrap, permissions, and status", () => {
 
         // handleAcpUpdate unwraps lazy MCP tool names and inputs
         const emitted: any[] = [];
-        session.activeTurn = {
-          controller: { enqueue: (part: any) => emitted.push(part) },
-          closed: false,
-          partSeq: 0,
-          activeNativeTools: new Map(),
-          emittedStepCallIds: new Set(),
-          pendingStepCallIds: new Set(),
-          resolvedQuestionsByCallId: new Map(),
-          resolvedQuestionQueue: [],
-          hasStreamedContent: false,
-          trimNextTextLeadingNewlines: false,
-          abortedOnApiError: false,
-          sawToolUse: false,
-        };
+        session.activeTurn = makeTestActiveTurn({ controller: { enqueue: (part: any) => emitted.push(part) }, closed: false, trimNextTextLeadingNewlines: false, abortedOnApiError: false, sawToolUse: false });
 
         (bridge as any).handleAcpUpdate(session, {
           sessionUpdate: "tool_call",

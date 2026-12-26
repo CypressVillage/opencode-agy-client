@@ -335,56 +335,67 @@ function readStaticString(node) {
 function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts") {
   const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const rows = [];
+  const metaSearchDesc = new Map();
+  let metaInitializer = null;
+  let rowsInitializer = null;
+  const metaLines = new Map();
+
+  function readProps(objLit, allowedNames) {
+    const fields = {};
+    for (const prop of objLit.properties) {
+      if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && allowedNames.includes(prop.name.text)) {
+        const val = readStaticString(prop.initializer);
+        if (val !== null) fields[prop.name.text] = val;
+      }
+    }
+    return fields;
+  }
 
   function visit(node) {
-    if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.name.text === "AGY_SETTINGS_CONTROL_ROWS" &&
-      node.initializer &&
-      ts.isArrayLiteralExpression(node.initializer)
-    ) {
-      for (const el of node.initializer.elements) {
-        const line = sf.getLineAndCharacterOfPosition(el.getStart(sf)).line + 1;
-        if (ts.isCallExpression(el) && el.expression.getText(sf) === "sw") {
-          const args = el.arguments;
-          const id = readStaticString(args[2]);
-          const title = readStaticString(args[3]);
-          const description = readStaticString(args[5]);
-          let searchDesc = null;
-          if (args[7] && ts.isObjectLiteralExpression(args[7])) {
-            for (const prop of args[7].properties) {
-              if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && prop.name.text === "searchDesc") {
-                searchDesc = readStaticString(prop.initializer);
-              }
-            }
-          }
-          if (id) rows.push({ line, id, title: title ?? "", description: description ?? "", searchDesc });
-        } else if (ts.isObjectLiteralExpression(el)) {
-          const fields = {};
-          for (const prop of el.properties) {
-            if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) {
-              const val = readStaticString(prop.initializer);
-              if (val !== null) fields[prop.name.text] = val;
-            }
-          }
-          if (fields.id) {
-            rows.push({
-              line,
-              id: fields.id,
-              title: fields.title ?? "",
-              description: fields.description ?? "",
-              searchDesc: fields.searchDesc ?? null,
-            });
-          }
-        }
-      }
-      return;
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      if (node.name.text === "TUI_CONTROL_META" && ts.isObjectLiteralExpression(node.initializer)) metaInitializer = node.initializer;
+      if (
+        (node.name.text === "RUNE_SETTINGS_CONTROL_ROWS" || node.name.text === "AGY_SETTINGS_CONTROL_ROWS") &&
+        ts.isArrayLiteralExpression(node.initializer)
+      ) rowsInitializer = node.initializer;
     }
     ts.forEachChild(node, visit);
   }
 
   visit(sf);
+  if (metaInitializer) {
+    for (const prop of metaInitializer.properties) {
+      if (ts.isPropertyAssignment(prop) && ts.isStringLiteral(prop.name) && ts.isObjectLiteralExpression(prop.initializer)) {
+        metaSearchDesc.set(prop.name.text, readProps(prop.initializer, ["searchDesc"]).searchDesc ?? null);
+        metaLines.set(prop.name.text, sf.getLineAndCharacterOfPosition(prop.getStart(sf)).line + 1);
+      }
+    }
+  }
+  for (const el of rowsInitializer ? rowsInitializer.elements : []) {
+    const line = sf.getLineAndCharacterOfPosition(el.getStart(sf)).line + 1;
+    if (ts.isCallExpression(el) && (el.expression.getText(sf) === "sw" || el.expression.getText(sf) === "rsw")) {
+      const isSw = el.expression.getText(sf) === "sw";
+      const args = el.arguments;
+      const id = readStaticString(args[2]);
+      const title = readStaticString(args[3]);
+      const description = readStaticString(args[isSw ? 5 : 4]);
+      let searchDesc = isSw ? null : metaSearchDesc.get(id) ?? null;
+      if (isSw && args[7] && ts.isObjectLiteralExpression(args[7])) searchDesc = readProps(args[7], ["searchDesc"]).searchDesc ?? null;
+      if (id) rows.push({ line, metaLine: metaLines.get(id) ?? line, id, title: title ?? "", description: description ?? "", searchDesc });
+    } else if (ts.isObjectLiteralExpression(el)) {
+      const fields = readProps(el, ["id", "title", "description", "searchDesc"]);
+      if (fields.id) {
+        rows.push({
+          line,
+          metaLine: metaLines.get(fields.id) ?? line,
+          id: fields.id,
+          title: fields.title ?? "",
+          description: fields.description ?? "",
+          searchDesc: fields.searchDesc ?? metaSearchDesc.get(fields.id) ?? null,
+        });
+      }
+    }
+  }
   return rows;
 }
 
@@ -942,7 +953,10 @@ function collectCopyCheckWork(repoRoot, opts) {
       const tomlChanged = changedByFile.get("src/rune/plugin.toml");
       const shouldCheckDrift =
         (tomlChanged && tomlChanged.size > 0) ||
-        (tuiChanged && allPairs.some((pair) => tuiChanged.has(pair.tuiLine)));
+        (tuiChanged && (
+          allPairs.some((pair) => tuiChanged.has(pair.tuiLine)) ||
+          controlRows.some((row) => row.metaLine && tuiChanged.has(row.metaLine))
+        ));
       if (shouldCheckDrift) driftPairs = allPairs;
     }
   }

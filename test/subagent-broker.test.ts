@@ -8,15 +8,16 @@ import { SubagentBroker, clearResolveResourcePathCache, hasSensitiveShellToken, 
 import { LoopbackMcpHttpServer, assertCapabilityActive, mcpErrorResult, mcpJsonResult, setBoundedMapEntry, type McpSessionCapability } from "../src/mcp-http.js";
 import plugin from "../src/index.js";
 import { createReloadTestStorage, withPluginServices } from "./helpers/bridge-harness.js";
-
-function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  return Promise.resolve()
-    .then(() => fn(dir))
-    .finally(() => {
-      fs.rmSync(dir, { recursive: true, force: true });
-    });
-}
+import {
+  callSubagentTool,
+  errorCodeOf,
+  flushWaiters,
+  makeSubagentChildState,
+  makeSubagentRunRecord,
+  sleep as delay,
+  withTempDir,
+  yieldTick,
+} from "./helpers/mcp-harness.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
 
@@ -59,50 +60,6 @@ interface BrokerHarness {
   childPromptGate?: Promise<void>;
   readonly hookRefs: Partial<Record<HookSlot, (event: any) => any>>;
   activeHooks: number;
-}
-
-function yieldTick(): Promise<void> {
-  return new Promise<void>((resolve) => setImmediate(resolve));
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise<void>((resolve) => setTimeout(resolve, ms));
-}
-
-function flushWaiters(child: ChildState): void {
-  for (const resolve of child.waiters.splice(0)) resolve();
-}
-
-function errorCodeOf(error: unknown): string {
-  if (typeof error === "object" && error !== null && typeof (error as any).code === "string") {
-    return (error as any).code;
-  }
-  return error instanceof Error ? error.message : String(error);
-}
-
-async function callTool(harness: BrokerHarness, name: "run" | "cancel", args: Record<string, unknown>): Promise<ToolOutcome> {
-  try {
-    const result = (await (harness.broker as any).handleMcpRpc(
-      harness.cap,
-      { jsonrpc: "2.0", id: ++harness.nextRpcId, method: "tools/call", params: { name, arguments: args } },
-      new AbortController().signal,
-    )) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
-    const text = Array.isArray(result?.content)
-      ? result.content.map((part) => (typeof part?.text === "string" ? part.text : "")).join("\n")
-      : "";
-    if (result?.isError) {
-      let code = "MCP_ERROR";
-      try {
-        const parsed = JSON.parse(text);
-        if (typeof parsed?.error?.code === "string") code = parsed.error.code;
-      } catch {}
-      return { ok: false, childSessionID: null, errorCode: code };
-    }
-    const match = /\[subagent session: ([^ |\]]+)/.exec(text);
-    return { ok: true, childSessionID: match ? match[1] : null, errorCode: null };
-  } catch (error) {
-    return { ok: false, childSessionID: null, errorCode: errorCodeOf(error) };
-  }
 }
 
 interface HarnessOptions {
@@ -352,7 +309,7 @@ async function runParentEventCase(kind: "forked" | "failed" | "deleted" | "archi
     harness.childPromptGate = new Promise<void>((resolve) => {
       releaseGate = resolve;
     });
-    activeRun = callTool(harness, "run", { description: `parent event ${kind}`, prompt: "do work", agent: "explore" });
+    activeRun = callSubagentTool(harness, "run", { description: `parent event ${kind}`, prompt: "do work", agent: "explore" });
     const childID = await activeChildID(harness);
     const forkID = `forked-${kind}`;
     const event =
@@ -395,7 +352,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "drift event task", prompt: "do work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "drift event task", prompt: "do work", agent: "explore" });
       const childID = await activeChildID(harness);
       const child = harness.sessions.get(childID) as ChildState | undefined;
       expect(child).toBeDefined();
@@ -428,7 +385,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "hook probe task", prompt: "do work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "hook probe task", prompt: "do work", agent: "explore" });
       const childID = await activeChildID(harness);
       const evaluate = harness.hookRefs.evaluate;
       const prepareContext = harness.hookRefs.context;
@@ -522,7 +479,7 @@ describe("SubagentBroker node tests", () => {
         harness.childPromptGate = new Promise<void>((resolve) => {
           releaseGate = resolve;
         });
-        activeRun = callTool(harness, "run", { description: `worktree guard ${agent}`, prompt: "do work", agent });
+        activeRun = callSubagentTool(harness, "run", { description: `worktree guard ${agent}`, prompt: "do work", agent });
         const childID = await activeChildID(harness);
         const evaluate = harness.hookRefs.evaluate;
         const prepareContext = harness.hookRefs.context;
@@ -570,7 +527,7 @@ describe("SubagentBroker node tests", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      const roundOne = await callTool(harness, "run", { description: "round one task", prompt: "first prompt", agent: "explore" });
+      const roundOne = await callSubagentTool(harness, "run", { description: "round one task", prompt: "first prompt", agent: "explore" });
       expect(roundOne.ok).toBe(true);
       expect(roundOne.childSessionID).toBeTruthy();
       const childID = roundOne.childSessionID!;
@@ -592,7 +549,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      roundTwo = callTool(harness, "run", { description: "round two task", prompt: "second prompt", sessionID: childID });
+      roundTwo = callSubagentTool(harness, "run", { description: "round two task", prompt: "second prompt", sessionID: childID });
       const updateDeadline = Date.now() + 2000;
       while (harness.sessionUpdateCalls.length === 0 && Date.now() < updateDeadline) await yieldTick();
       expect(harness.sessionUpdateCalls).toHaveLength(1);
@@ -648,35 +605,15 @@ describe("SubagentBroker node tests", () => {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
       const childSessionID = "resume-positive";
-      harness.sessions.set(childSessionID, {
-        id: childSessionID,
-        parentID: "p1",
-        agent: "explore",
-        model: { providerID: "openai", id: "gpt-5.4" },
-        location: { directory: process.cwd() },
-        metadata: {
+      harness.sessions.set(childSessionID, makeSubagentChildState({ id: childSessionID, metadata: {
           opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-positive-run" },
-        },
-        permissions: [],
-        messages: [],
-        waiters: [],
-        inFlightPrompts: 0,
-      });
+        } }));
       harness.seededResumeChildIDs.add(childSessionID);
       const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
       harness.store.set(storageKey, {
         savedAt: Date.now(),
         runs: [
-          {
-            runID: "resume-positive-run",
-            parentSessionID: "p1",
-            childSessionID,
-            parentCwd: process.cwd(),
-            description: "resumed task",
-            agent: "explore",
-            model: { providerID: "openai", id: "gpt-5.4" },
-            readOnly: true,
-          },
+          makeSubagentRunRecord({ runID: "resume-positive-run", childSessionID, description: "resumed task" }),
         ],
       });
       await harness.broker.restoreInterruptedRuns();
@@ -707,7 +644,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "variant drift task", prompt: "do work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "variant drift task", prompt: "do work", agent: "explore" });
       const childID = await activeChildID(harness);
       const eventP = harness.broker.handleEvent({
         type: "session.model.selected",
@@ -737,7 +674,7 @@ describe("SubagentBroker node tests", () => {
         harness.childPromptGate = new Promise<void>((resolve) => {
           releaseGate = resolve;
         });
-        activeRun = callTool(harness, "run", { description: `child ${kind} task`, prompt: "do work", agent: "explore" });
+        activeRun = callSubagentTool(harness, "run", { description: `child ${kind} task`, prompt: "do work", agent: "explore" });
         const childID = await activeChildID(harness);
         releaseGate();
         harness.childPromptGate = undefined;
@@ -792,34 +729,14 @@ describe("SubagentBroker node tests", () => {
     const broker = new SubagentBroker(ctx, process.cwd());
     try {
       const childSessionID = "resume-error";
-      harness.sessions.set(childSessionID, {
-        id: childSessionID,
-        parentID: "p1",
-        agent: "explore",
-        model: { providerID: "openai", id: "gpt-5.4" },
-        location: { directory: process.cwd() },
-        metadata: {
+      harness.sessions.set(childSessionID, makeSubagentChildState({ id: childSessionID, metadata: {
           opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-error-run" },
-        },
-        permissions: [],
-        messages: [],
-        waiters: [],
-        inFlightPrompts: 0,
-      });
+        } }));
       const storageKey = (broker as any).interruptedRunsStorageKey() as string;
       harness.store.set(storageKey, {
         savedAt: Date.now(),
         runs: [
-          {
-            runID: "resume-error-run",
-            parentSessionID: "p1",
-            childSessionID,
-            parentCwd: process.cwd(),
-            description: "resumed task",
-            agent: "explore",
-            model: { providerID: "openai", id: "gpt-5.4" },
-            readOnly: true,
-          },
+          makeSubagentRunRecord({ runID: "resume-error-run", childSessionID, description: "resumed task" }),
         ],
       });
       await broker.restoreInterruptedRuns();
@@ -865,7 +782,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "git link task", prompt: "do work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "git link task", prompt: "do work", agent: "explore" });
       const childID = await activeChildID(harness);
       const beforeTool = harness.hookRefs.beforeTool;
       expect(typeof beforeTool).toBe("function");
@@ -997,26 +914,7 @@ describe("SubagentBroker node tests", () => {
       for (const item of cases) {
         const childID = `empty-check-${item.name}`;
         broker.waitForChild = async () => item.text;
-        const run: any = {
-          runID: `empty-check-run-${item.name}`,
-          parentSessionID: "p1",
-          parentAgent: "build",
-          parentCwd: process.cwd(),
-          description: "empty check task",
-          agent: "explore",
-          model: { providerID: "openai", id: "gpt-5.4" },
-          readOnly: true,
-          autoAllowedByParentAgent: false,
-          controller: new AbortController(),
-          backgroundJobs: new Map(),
-          activeJobs: new Map(),
-          persistentShellIds: new Set(),
-          awaitingBackground: false,
-          detached: false,
-          succeeded: false,
-          childSettled: true,
-          childSessionID: childID,
-        };
+        const run: any = makeSubagentRunRecord({ runID: `empty-check-run-${item.name}`, parentAgent: "build", description: "empty check task", autoAllowedByParentAgent: false, controller: new AbortController(), backgroundJobs: new Map(), activeJobs: new Map(), persistentShellIds: new Set(), awaitingBackground: false, detached: false, succeeded: false, childSettled: true, childSessionID: childID });
         await broker.completeBackgroundRun(run, childID, 0, "secret-token-value");
         expect(run.succeeded).toBe(item.expectedSucceeded);
         expect(broker.completedRuns.get(childID)?.status).toBe(item.expectedStatus);
@@ -1040,7 +938,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "readonly guard task", prompt: "do work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "readonly guard task", prompt: "do work", agent: "explore" });
       const childID = await activeChildID(harness);
       const beforeTool = harness.hookRefs.beforeTool;
       expect(typeof beforeTool).toBe("function");
@@ -1130,7 +1028,7 @@ describe("SubagentBroker node tests", () => {
     try {
       await broker.start();
       harness.cap = await broker.issueCapability("p1", process.cwd(), "build");
-      const outcome = await callTool(harness, "run", { description: "dispose race", prompt: "do work", agent: "explore" });
+      const outcome = await callSubagentTool(harness, "run", { description: "dispose race", prompt: "do work", agent: "explore" });
       expect(outcome.ok).toBe(false);
       expect(outcome.errorCode).toBe("DISPOSED");
       expect(createdID).not.toBe("");
@@ -1203,16 +1101,7 @@ describe("SubagentBroker node tests", () => {
     const record = {
       savedAt: Date.now(),
       runs: [
-        {
-          runID: "read-fail-run",
-          parentSessionID: "p1",
-          childSessionID: "read-fail-child",
-          parentCwd: process.cwd(),
-          description: "task",
-          agent: "explore",
-          model: { providerID: "openai", id: "gpt-5.4" },
-          readOnly: true,
-        },
+        makeSubagentRunRecord({ runID: "read-fail-run", childSessionID: "read-fail-child", description: "task" }),
       ],
     };
     harness.store.set(storageKey, record);
@@ -1254,34 +1143,14 @@ describe("SubagentBroker node tests", () => {
     for (const item of cases) {
       const harness = createHarness();
       const childSessionID = "resume-rejected";
-      harness.sessions.set(childSessionID, {
-        id: childSessionID,
-        parentID: "p1",
-        agent: "explore",
-        model: { providerID: "openai", id: "gpt-5.4" },
-        location: { directory: process.cwd() },
-        metadata: {
+      harness.sessions.set(childSessionID, makeSubagentChildState({ id: childSessionID, metadata: {
           opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-rejected-run" },
-        },
-        permissions: [],
-        messages: [],
-        waiters: [],
-        inFlightPrompts: 0,
-      });
+        } }));
       harness.seededResumeChildIDs.add(childSessionID);
       const record = {
         savedAt: Date.now(),
         runs: [
-          {
-            runID: "resume-rejected-run",
-            parentSessionID: "p1",
-            childSessionID,
-            parentCwd: process.cwd(),
-            description: "resumed task",
-            agent: "explore",
-            model: { providerID: "openai", id: "gpt-5.4" },
-            readOnly: true,
-          },
+          makeSubagentRunRecord({ runID: "resume-rejected-run", childSessionID, description: "resumed task" }),
         ],
       };
       item.mutate(harness.sessions.get("p1"), record.runs[0]);
@@ -1309,7 +1178,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "session guard task", prompt: "do work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "session guard task", prompt: "do work", agent: "explore" });
       const childID = await activeChildID(harness);
       const beforeTool = harness.hookRefs.beforeTool;
       expect(typeof beforeTool).toBe("function");
@@ -1361,32 +1230,12 @@ describe("SubagentBroker node tests", () => {
     harness.store.set(storageKey, {
       savedAt: Date.now(),
       runs: [
-        {
-          runID: "resume-visible-run",
-          parentSessionID: "p1",
-          childSessionID,
-          parentCwd: process.cwd(),
-          description: "visible resumed task",
-          agent: "explore",
-          model: { providerID: "openai", id: "gpt-5.4" },
-          readOnly: true,
-        },
+        makeSubagentRunRecord({ runID: "resume-visible-run", childSessionID, description: "visible resumed task" }),
       ],
     });
-    harness.sessions.set(childSessionID, {
-      id: childSessionID,
-      parentID: "p1",
-      agent: "explore",
-      model: { providerID: "openai", id: "gpt-5.4" },
-      location: { directory: process.cwd() },
-      metadata: {
+    harness.sessions.set(childSessionID, makeSubagentChildState({ id: childSessionID, metadata: {
         opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-visible-run" },
-      },
-      permissions: [],
-      messages: [],
-      waiters: [],
-      inFlightPrompts: 0,
-    });
+      } }));
     harness.seededResumeChildIDs.add(childSessionID);
     try {
       await harness.broker.start();
@@ -1423,32 +1272,12 @@ describe("SubagentBroker node tests", () => {
       harness.store.set(storageKey, {
         savedAt: Date.now(),
         runs: [
-          {
-            runID: "resume-fail-visible-run",
-            parentSessionID: "p1",
-            childSessionID,
-            parentCwd: process.cwd(),
-            description: "failing resumed task",
-            agent: "explore",
-            model: { providerID: "openai", id: "gpt-5.4" },
-            readOnly: true,
-          },
+          makeSubagentRunRecord({ runID: "resume-fail-visible-run", childSessionID, description: "failing resumed task" }),
         ],
       });
-      harness.sessions.set(childSessionID, {
-        id: childSessionID,
-        parentID: "p1",
-        agent: "explore",
-        model: { providerID: "openai", id: "gpt-5.4" },
-        location: { directory: process.cwd() },
-        metadata: {
+      harness.sessions.set(childSessionID, makeSubagentChildState({ id: childSessionID, metadata: {
           opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "resume-fail-visible-run" },
-        },
-        permissions: [],
-        messages: [],
-        waiters: [],
-        inFlightPrompts: 0,
-      });
+        } }));
       try {
         await broker.start();
         await broker.hydrateReloadCancelledChildren();
@@ -1468,16 +1297,7 @@ describe("SubagentBroker node tests", () => {
       harness.store.set(storageKey, {
         savedAt: Date.now(),
         runs: [
-          {
-            runID: "resume-skip-visible-run",
-            parentSessionID: "p1",
-            childSessionID,
-            parentCwd: process.cwd(),
-            description: "skipped resumed task",
-            agent: "explore",
-            model: { providerID: "openai", id: "gpt-5.4" },
-            readOnly: true,
-          },
+          makeSubagentRunRecord({ runID: "resume-skip-visible-run", childSessionID, description: "skipped resumed task" }),
         ],
       });
       try {
@@ -1499,16 +1319,7 @@ describe("SubagentBroker node tests", () => {
       harness.store.set(storageKey, {
         savedAt: Date.now(),
         runs: [
-          {
-            runID: "resume-dispose-visible-run",
-            parentSessionID: "p1",
-            childSessionID,
-            parentCwd: process.cwd(),
-            description: "disposed resumed task",
-            agent: "explore",
-            model: { providerID: "openai", id: "gpt-5.4" },
-            readOnly: true,
-          },
+          makeSubagentRunRecord({ runID: "resume-dispose-visible-run", childSessionID, description: "disposed resumed task" }),
         ],
       });
       try {
@@ -1658,9 +1469,9 @@ describe("SubagentBroker node tests", () => {
         await harness.broker.start();
         harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
         harness.childPromptGate = new Promise<void>((resolve) => { releaseGate = resolve; });
-        firstRun = callTool(harness, "run", { description: "  Check   Logs  ", prompt: "first prompt", agent: "explore" });
+        firstRun = callSubagentTool(harness, "run", { description: "  Check   Logs  ", prompt: "first prompt", agent: "explore" });
         await activeChildID(harness);
-        const dup = await callTool(harness, "run", { description: "check logs", prompt: "different prompt", agent: "explore" });
+        const dup = await callSubagentTool(harness, "run", { description: "check logs", prompt: "different prompt", agent: "explore" });
         expect(dup.ok).toBe(false);
         expect(dup.errorCode).toBe("DUPLICATE_ACTIVE_RUN");
         releaseGate();
@@ -1682,9 +1493,9 @@ describe("SubagentBroker node tests", () => {
         await harness.broker.start();
         harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
         harness.childPromptGate = new Promise<void>((resolve) => { releaseGate = resolve; });
-        firstRun = callTool(harness, "run", { description: "task one", prompt: " identical prompt ", agent: "explore" });
+        firstRun = callSubagentTool(harness, "run", { description: "task one", prompt: " identical prompt ", agent: "explore" });
         await activeChildID(harness);
-        const dup = await callTool(harness, "run", { description: "task two", prompt: "identical prompt", agent: "explore" });
+        const dup = await callSubagentTool(harness, "run", { description: "task two", prompt: "identical prompt", agent: "explore" });
         expect(dup.ok).toBe(false);
         expect(dup.errorCode).toBe("DUPLICATE_ACTIVE_RUN");
         releaseGate();
@@ -1708,8 +1519,8 @@ describe("SubagentBroker node tests", () => {
         harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
         harness.childPromptGate = new Promise<void>((resolve) => { releaseGate = resolve; });
         const settled: ToolOutcome[] = [];
-        firstRun = callTool(harness, "run", { description: "same tick task", prompt: "same tick prompt", agent: "explore" });
-        secondRun = callTool(harness, "run", { description: "same tick task", prompt: "same tick prompt", agent: "explore" });
+        firstRun = callSubagentTool(harness, "run", { description: "same tick task", prompt: "same tick prompt", agent: "explore" });
+        secondRun = callSubagentTool(harness, "run", { description: "same tick task", prompt: "same tick prompt", agent: "explore" });
         firstRun.then((outcome) => settled.push(outcome));
         secondRun.then((outcome) => settled.push(outcome));
         const deadline = Date.now() + 1000;
@@ -1740,8 +1551,8 @@ describe("SubagentBroker node tests", () => {
         await harness.broker.start();
         harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
         harness.childPromptGate = new Promise<void>((resolve) => { releaseGate = resolve; });
-        firstRun = callTool(harness, "run", { description: "parallel A", prompt: "prompt A", agent: "explore" });
-        secondRun = callTool(harness, "run", { description: "parallel B", prompt: "prompt B", agent: "explore" });
+        firstRun = callSubagentTool(harness, "run", { description: "parallel A", prompt: "prompt A", agent: "explore" });
+        secondRun = callSubagentTool(harness, "run", { description: "parallel B", prompt: "prompt B", agent: "explore" });
         const deadline = Date.now() + 1000;
         while ((harness.broker as any).childRuns.size < 2 && Date.now() < deadline) await yieldTick();
         expect((harness.broker as any).childRuns.size).toBe(2);
@@ -1767,7 +1578,7 @@ describe("SubagentBroker node tests", () => {
       try {
         await harness.broker.start();
         harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-        const first = await callTool(harness, "run", { description: "cancel relaunch task", prompt: "relaunch prompt", agent: "explore" });
+        const first = await callSubagentTool(harness, "run", { description: "cancel relaunch task", prompt: "relaunch prompt", agent: "explore" });
         expect(first.ok).toBe(true);
         const childID = first.childSessionID!;
         harness.hookRefs["experimental.idle"]?.({
@@ -1776,9 +1587,9 @@ describe("SubagentBroker node tests", () => {
         });
         await delay(25);
         expect(harness.broker.hasActiveRuns("p1")).toBe(true);
-        const cancelled = await callTool(harness, "cancel", { sessionID: childID });
+        const cancelled = await callSubagentTool(harness, "cancel", { sessionID: childID });
         expect(cancelled.ok).toBe(true);
-        const relaunched = await callTool(harness, "run", { description: "cancel relaunch task", prompt: "relaunch prompt", agent: "explore" });
+        const relaunched = await callSubagentTool(harness, "run", { description: "cancel relaunch task", prompt: "relaunch prompt", agent: "explore" });
         expect(relaunched.ok).toBe(true);
         expect(relaunched.childSessionID).toBeTruthy();
         expect(relaunched.childSessionID).not.toBe(childID);
@@ -1806,7 +1617,7 @@ describe("SubagentBroker node tests", () => {
       expect(() => (harness.broker as any).validateInput({ action: "cancel", sessionID: "" })).toThrow(
         "sessionID must be a valid OpenCode session ID",
       );
-      const outcome = await callTool(harness, "run", {
+      const outcome = await callSubagentTool(harness, "run", {
         description: "blank optionals task",
         prompt: "do work",
         model: "",
@@ -1817,7 +1628,7 @@ describe("SubagentBroker node tests", () => {
       expect(outcome.errorCode).toBeNull();
       expect(typeof outcome.childSessionID).toBe("string");
       expect(outcome.childSessionID!.length).toBeGreaterThan(0);
-      const cancelOutcome = await callTool(harness, "cancel", { sessionID: "" });
+      const cancelOutcome = await callSubagentTool(harness, "cancel", { sessionID: "" });
       expect(cancelOutcome.ok).toBe(false);
     } finally {
       await harness.broker.dispose();
@@ -1838,7 +1649,7 @@ describe("SubagentBroker node tests", () => {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
 
-      const nonChat = await callTool(harness, "run", {
+      const nonChat = await callSubagentTool(harness, "run", {
         description: "non-chat model task",
         prompt: "do work",
         agent: "general",
@@ -1849,7 +1660,7 @@ describe("SubagentBroker node tests", () => {
       expect(nonChat.childSessionID).toBeNull();
       expect((harness.broker as any).childRuns.size).toBe(0);
 
-      const unknown = await callTool(harness, "run", {
+      const unknown = await callSubagentTool(harness, "run", {
         description: "unknown model task",
         prompt: "do work",
         agent: "general",
@@ -1874,7 +1685,7 @@ describe("SubagentBroker node tests", () => {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
 
-      const badVariant = await callTool(harness, "run", {
+      const badVariant = await callSubagentTool(harness, "run", {
         description: "bad variant task",
         prompt: "do work",
         agent: "general",
@@ -1884,7 +1695,7 @@ describe("SubagentBroker node tests", () => {
       expect(badVariant.errorCode).toBe("MODEL_INVALID");
       expect((harness.broker as any).childRuns.size).toBe(0);
 
-      const valid = await callTool(harness, "run", {
+      const valid = await callSubagentTool(harness, "run", {
         description: "valid variant task",
         prompt: "do work",
         agent: "general",
@@ -1912,7 +1723,7 @@ describe("SubagentBroker node tests", () => {
         };
         await harness.broker.start();
         harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-        const outcome = await callTool(harness, "run", {
+        const outcome = await callSubagentTool(harness, "run", {
           description: `fail open ${mode} task`,
           prompt: "do work",
           agent: "general",
@@ -1948,7 +1759,7 @@ describe("SubagentBroker node tests", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      const first = await callTool(harness, "run", {
+      const first = await callSubagentTool(harness, "run", {
         description: "explore with bg shell",
         prompt: "inspect",
         agent: "explore",
@@ -1976,7 +1787,7 @@ describe("SubagentBroker node tests", () => {
       expect(permEvent.effect).toBe("deny");
       await expect(harness.hookRefs.beforeTool?.({ sessionID: childID, tool: "shell", args: { command: "agy status" } })).rejects.toThrow("cannot invoke agy");
 
-      const second = await callTool(harness, "run", {
+      const second = await callSubagentTool(harness, "run", {
         description: "parallel sibling",
         prompt: "other work",
         agent: "explore",
@@ -2008,7 +1819,7 @@ describe("SubagentBroker node tests", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      const started = await callTool(harness, "run", {
+      const started = await callSubagentTool(harness, "run", {
         description: "child with shell",
         prompt: "run shell",
         agent: "explore",
@@ -2042,7 +1853,7 @@ describe("SubagentBroker node tests", () => {
       try {
         await harness.broker.start();
         harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-        const started = await callTool(harness, "run", {
+        const started = await callSubagentTool(harness, "run", {
           description: `child ${mode} job`,
           prompt: "work",
           agent: "explore",
@@ -2089,7 +1900,7 @@ describe("SubagentBroker node tests", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      const started = await callTool(harness, "run", {
+      const started = await callSubagentTool(harness, "run", {
         description: "reload bg shell",
         prompt: "work",
         agent: "explore",
@@ -2158,7 +1969,7 @@ describe("SubagentBroker node tests", () => {
         harness.childPromptGate = new Promise<void>((resolve) => {
           releaseGate = resolve;
         });
-        activeRun = callTool(harness, "run", {
+        activeRun = callSubagentTool(harness, "run", {
           description: `parent interrupt ${reason ?? "omitted"}`,
           prompt: "do work",
           agent: "explore",
@@ -2239,25 +2050,25 @@ describe("SubagentBroker node tests", () => {
       expect(agentEnum).toContain("general");
       expect(agentEnum).not.toContain("agy-orch");
 
-      const configuredRun = await callTool(harness, "run", { description: "configured agy child", prompt: "inspect", agent: "agy-reader" });
+      const configuredRun = await callSubagentTool(harness, "run", { description: "configured agy child", prompt: "inspect", agent: "agy-reader" });
       expect(configuredRun.ok).toBe(true);
       const deadline1 = Date.now() + 2000;
       while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline1) await yieldTick();
       expect(harness.sessions.get(configuredRun.childSessionID!)?.model).toEqual({ providerID: "agy-client", id: "gemini-4-neon", variant: "high" });
 
-      const defaultRun = await callTool(harness, "run", { description: "default agy child", prompt: "inspect", agent: "general" });
+      const defaultRun = await callSubagentTool(harness, "run", { description: "default agy child", prompt: "inspect", agent: "general" });
       expect(defaultRun.ok).toBe(true);
       const deadline2 = Date.now() + 2000;
       while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline2) await yieldTick();
       expect(harness.sessions.get(defaultRun.childSessionID!)?.model).toEqual({ providerID: "agy-client", id: "gemini-4-hydrogen" });
 
-      const overrideRun = await callTool(harness, "run", { description: "override agy child", prompt: "inspect", agent: "general", model: "agy-client/gemini-4-neon#low" });
+      const overrideRun = await callSubagentTool(harness, "run", { description: "override agy child", prompt: "inspect", agent: "general", model: "agy-client/gemini-4-neon#low" });
       expect(overrideRun.ok).toBe(true);
       const deadline3 = Date.now() + 2000;
       while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline3) await yieldTick();
       expect(harness.sessions.get(overrideRun.childSessionID!)?.model).toEqual({ providerID: "agy-client", id: "gemini-4-neon", variant: "low" });
 
-      const orchReject = await callTool(harness, "run", { description: "orch child", prompt: "inspect", agent: "general", model: "agy-client/gemini-pro-orchestrator-neon" });
+      const orchReject = await callSubagentTool(harness, "run", { description: "orch child", prompt: "inspect", agent: "general", model: "agy-client/gemini-pro-orchestrator-neon" });
       expect(orchReject).toEqual({ ok: false, childSessionID: null, errorCode: "MODEL_INVALID" });
     } finally {
       await harness.broker.dispose();
@@ -2290,7 +2101,7 @@ describe("SubagentBroker node tests", () => {
       )) as { instructions?: string };
       expect(initRes.instructions).toContain("- general [requires model]");
 
-      const missingModel = await callTool(harness, "run", { description: "missing", prompt: "inspect", agent: "general" });
+      const missingModel = await callSubagentTool(harness, "run", { description: "missing", prompt: "inspect", agent: "general" });
       expect(missingModel).toEqual({ ok: false, childSessionID: null, errorCode: "MODEL_REQUIRED" });
 
       const persistedOrchId = "resume-orch-blocked";
@@ -2328,7 +2139,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "valid child", prompt: "inspect", agent: "general", model: "agy-client/gemini-4-neon" });
+      activeRun = callSubagentTool(harness, "run", { description: "valid child", prompt: "inspect", agent: "general", model: "agy-client/gemini-4-neon" });
       const cid = await activeChildID(harness);
       const eventP = harness.broker.handleEvent({
         type: "session.model.selected",
@@ -2369,12 +2180,12 @@ describe("SubagentBroker node tests", () => {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
 
-      const blocked = await callTool(harness, "run", { description: "blocked agy", prompt: "inspect", agent: "general", model: "agy-client/gemini-4-neon" });
+      const blocked = await callSubagentTool(harness, "run", { description: "blocked agy", prompt: "inspect", agent: "general", model: "agy-client/gemini-4-neon" });
       expect(blocked).toEqual({ ok: false, childSessionID: null, errorCode: "MODEL_BLOCKED" });
       expect(approvalAssertCalls).toBe(0);
       expect(harness.sessions.size).toBe(1);
 
-      const nonAgy = await callTool(harness, "run", { description: "allowed openai", prompt: "inspect", agent: "general", model: "openai/gpt-5.4" });
+      const nonAgy = await callSubagentTool(harness, "run", { description: "allowed openai", prompt: "inspect", agent: "general", model: "openai/gpt-5.4" });
       expect(nonAgy.ok).toBe(true);
       expect(approvalAssertCalls).toBe(1);
       const deadline = Date.now() + 2000;
@@ -2406,7 +2217,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      agyRun = callTool(harness, "run", { description: "agy ro child", prompt: "inspect", agent: "explore" });
+      agyRun = callSubagentTool(harness, "run", { description: "agy ro child", prompt: "inspect", agent: "explore" });
       const agyChildId = await activeChildID(harness);
       expect(harness.broker.isChildSession(agyChildId)).toBe(true);
       expect(harness.broker.isReadOnlyChildSession(agyChildId)).toBe(true);
@@ -2453,7 +2264,7 @@ describe("SubagentBroker node tests", () => {
       await evaluate(sensRead);
       expect(sensRead.effect).toBe("deny");
 
-      nonAgyRun = callTool(harness, "run", { description: "non-agy child", prompt: "inspect", agent: "non-agy" });
+      nonAgyRun = callSubagentTool(harness, "run", { description: "non-agy child", prompt: "inspect", agent: "non-agy" });
       const deadlineNonAgy = Date.now() + 2000;
       while ((harness.broker as any).childRuns.size < 2 && Date.now() < deadlineNonAgy) await yieldTick();
       const nonAgyId = [...((harness.broker as any).childRuns.keys() as Iterable<string>)].find((id) => id !== agyChildId)!;
@@ -2525,7 +2336,7 @@ describe("SubagentBroker node tests", () => {
         harness.childPromptGate = new Promise<void>((resolve) => {
           releaseGate = resolve;
         });
-        activeRun = callTool(harness, "run", {
+        activeRun = callSubagentTool(harness, "run", {
           description: `child interrupt ${reason ?? "omitted"}`,
           prompt: "do work",
           agent: "explore",
@@ -2568,7 +2379,7 @@ describe("SubagentBroker node tests", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      const started = await callTool(harness, "run", {
+      const started = await callSubagentTool(harness, "run", {
         description: "shutdown bg shell",
         prompt: "work",
         agent: "explore",
@@ -2646,7 +2457,7 @@ describe("SubagentBroker node tests", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      activeRun = callTool(harness, "run", { description: "detached task", prompt: "work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "detached task", prompt: "work", agent: "explore" });
       await waitStarted;
       const childID = await activeChildID(harness);
       const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
@@ -2721,7 +2532,7 @@ describe("SubagentBroker node tests", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      activeRun = callTool(harness, "run", { description: "shutdown task", prompt: "work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "shutdown task", prompt: "work", agent: "explore" });
       await waitStarted;
       const childID = await activeChildID(harness);
       const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
@@ -2771,7 +2582,7 @@ describe("SubagentBroker node tests", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      activeRun = callTool(harness, "run", {
+      activeRun = callSubagentTool(harness, "run", {
         description: "agy reload task",
         prompt: "work",
         agent: "explore",
@@ -2809,7 +2620,7 @@ describe("SubagentBroker node tests", () => {
       try {
         await harness.broker.start();
         harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-        const started = await callTool(harness, "run", { description: "child1", prompt: "work", agent: "explore" });
+        const started = await callSubagentTool(harness, "run", { description: "child1", prompt: "work", agent: "explore" });
         const child1 = started.childSessionID!;
         await harness.broker.dispose({ reason: "reload" });
 
@@ -2841,14 +2652,14 @@ describe("SubagentBroker node tests", () => {
       try {
         await harness.broker.start();
         harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-        const started1 = await callTool(harness, "run", { description: "child1", prompt: "work", agent: "explore" });
+        const started1 = await callSubagentTool(harness, "run", { description: "child1", prompt: "work", agent: "explore" });
         const child1 = started1.childSessionID!;
         await harness.broker.dispose({ reason: "reload" });
 
         const brokerB = new SubagentBroker(ctx, process.cwd());
         await brokerB.start();
         const capB = await brokerB.issueCapability("p1", process.cwd(), "build");
-        const started2 = await callTool({ ...harness, broker: brokerB, cap: capB }, "run", { description: "child2", prompt: "work2", agent: "explore" });
+        const started2 = await callSubagentTool({ ...harness, broker: brokerB, cap: capB }, "run", { description: "child2", prompt: "work2", agent: "explore" });
         const child2 = started2.childSessionID!;
         await brokerB.dispose({ reason: "reload" });
 
@@ -2876,7 +2687,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "launch race", prompt: "work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "launch race", prompt: "work", agent: "explore" });
       await activeChildID(harness);
 
       const storageKey = (harness.broker as any).interruptedRunsStorageKey() as string;
@@ -2905,7 +2716,7 @@ describe("SubagentBroker node tests", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      const started = await callTool(harness, "run", { description: "child to drop", prompt: "work", agent: "explore" });
+      const started = await callSubagentTool(harness, "run", { description: "child to drop", prompt: "work", agent: "explore" });
       const childID = started.childSessionID!;
       await harness.broker.dispose({ reason: "reload" });
 
@@ -3010,7 +2821,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "agy child", prompt: "inspect", agent: "general" });
+      activeRun = callSubagentTool(harness, "run", { description: "agy child", prompt: "inspect", agent: "general" });
       const childID = await activeChildID(harness);
 
       const evaluate = harness.hookRefs.evaluate!;
@@ -3121,7 +2932,7 @@ describe("SubagentBroker node tests", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "openai child", prompt: "inspect", agent: "general" });
+      activeRun = callSubagentTool(harness, "run", { description: "openai child", prompt: "inspect", agent: "general" });
       const childID = await activeChildID(harness);
 
       const evaluate = harness.hookRefs.evaluate!;
@@ -3168,7 +2979,7 @@ describe("SubagentBroker node tests", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      const started = await callTool(harness, "run", {
+      const started = await callSubagentTool(harness, "run", {
         description: "failing child",
         prompt: "fail now",
         agent: "explore",
@@ -4931,16 +4742,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       harness.store.set(storageKey, {
         savedAt: now - 10_000,
         runs: [
-          {
-            runID: "resume-already-running-run",
-            parentSessionID: "p1",
-            childSessionID,
-            parentCwd: process.cwd(),
-            description: "already running task",
-            agent: "explore",
-            model: { providerID: "openai", id: "gpt-5.4" },
-            readOnly: true,
-          },
+          makeSubagentRunRecord({ runID: "resume-already-running-run", childSessionID, description: "already running task" }),
         ],
       });
       await harness.broker.restoreInterruptedRuns();
@@ -4983,16 +4785,7 @@ describe("SubagentBroker regression: dispose race, settled cancel, and reload re
       harness.store.set(storageKey, {
         savedAt: now - 10_000,
         runs: [
-          {
-            runID: "resume-already-succeeded-run",
-            parentSessionID: "p1",
-            childSessionID,
-            parentCwd: process.cwd(),
-            description: "already succeeded task",
-            agent: "explore",
-            model: { providerID: "openai", id: "gpt-5.4" },
-            readOnly: true,
-          },
+          makeSubagentRunRecord({ runID: "resume-already-succeeded-run", childSessionID, description: "already succeeded task" }),
         ],
       });
       await harness.broker.restoreInterruptedRuns();
@@ -5323,7 +5116,7 @@ describe("SubagentBroker parent drain notifications", () => {
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
       const started: string[] = [];
       for (const label of ["a", "b", "c", "d"]) {
-        const outcome = await callTool(harness, "run", { description: `count sibling ${label}`, prompt: `work ${label}`, agent: "explore" });
+        const outcome = await callSubagentTool(harness, "run", { description: `count sibling ${label}`, prompt: `work ${label}`, agent: "explore" });
         expect(outcome.ok).toBe(true);
         started.push(outcome.childSessionID!);
       }
@@ -5368,7 +5161,7 @@ describe("SubagentBroker parent drain notifications", () => {
       const started: Array<{ readonly sessionID: string; readonly agent: string; readonly description: string }> = [];
       for (const label of ["a", "b", "c", "d"]) {
         const description = `list sibling ${label}`;
-        const outcome = await callTool(harness, "run", { description, prompt: `work ${label}`, agent: "explore" });
+        const outcome = await callSubagentTool(harness, "run", { description, prompt: `work ${label}`, agent: "explore" });
         expect(outcome.ok).toBe(true);
         started.push({ sessionID: outcome.childSessionID!, agent: "explore", description });
       }
@@ -5445,8 +5238,8 @@ describe("SubagentBroker parent drain notifications", () => {
     try {
       await harness.broker.start();
       harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
-      const first = await callTool(harness, "run", { description: "drain sibling one", prompt: "work one", agent: "explore" });
-      const second = await callTool(harness, "run", { description: "drain sibling two", prompt: "work two", agent: "explore" });
+      const first = await callSubagentTool(harness, "run", { description: "drain sibling one", prompt: "work one", agent: "explore" });
+      const second = await callSubagentTool(harness, "run", { description: "drain sibling two", prompt: "work two", agent: "explore" });
       expect(first.ok && second.ok).toBe(true);
       const firstID = first.childSessionID!;
       const secondID = second.childSessionID!;
@@ -5464,7 +5257,7 @@ describe("SubagentBroker parent drain notifications", () => {
 
       const setterDrained: string[] = [];
       harness.broker.setOnParentRunsDrained((parentID) => setterDrained.push(parentID));
-      const third = await callTool(harness, "run", { description: "drain sibling three", prompt: "work three", agent: "explore" });
+      const third = await callSubagentTool(harness, "run", { description: "drain sibling three", prompt: "work three", agent: "explore" });
       expect(third.ok).toBe(true);
       await finishChild(third.childSessionID!);
       await waitUntil(() => setterDrained.length > 0);
@@ -5472,7 +5265,7 @@ describe("SubagentBroker parent drain notifications", () => {
       expect(drained).toEqual(["p1"]);
 
       harness.broker.setOnParentRunsDrained(undefined);
-      const fourth = await callTool(harness, "run", { description: "drain sibling four", prompt: "work four", agent: "explore" });
+      const fourth = await callSubagentTool(harness, "run", { description: "drain sibling four", prompt: "work four", agent: "explore" });
       expect(fourth.ok).toBe(true);
       await finishChild(fourth.childSessionID!);
       await waitUntil(() => !harness.broker.hasActiveRuns("p1"));
@@ -5495,7 +5288,7 @@ describe("SubagentBroker parent drain notifications", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "dispose drain sibling", prompt: "work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "dispose drain sibling", prompt: "work", agent: "explore" });
       const deadline = Date.now() + 2_000;
       while (Date.now() < deadline && (harness.broker as any).childRuns.size === 0) await yieldTick();
       expect(harness.broker.hasActiveRuns("p1")).toBe(true);
@@ -5537,7 +5330,7 @@ describe("SubagentBroker parent drain notifications", () => {
           if (input?.sessionID === "p1") parentGets += 1;
           return originalGet(input);
         };
-        activeRun = callTool(harness, "run", { description: "review patch", prompt: "Check diff", agent: "reviewer" });
+        activeRun = callSubagentTool(harness, "run", { description: "review patch", prompt: "Check diff", agent: "reviewer" });
         const outcome = await activeRun;
         expect(outcome.ok).toBe(true);
         return { parentGets, permissionAsserts };
@@ -5617,7 +5410,7 @@ describe("SubagentBroker parent drain notifications", () => {
       harness.childPromptGate = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-      activeRun = callTool(harness, "run", { description: "grep glob websearch regression", prompt: "do work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "grep glob websearch regression", prompt: "do work", agent: "explore" });
       const childID = await activeChildID(harness);
       const evaluate = harness.hookRefs.evaluate!;
       const beforeTool = harness.hookRefs.beforeTool!;
@@ -5953,7 +5746,7 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
     let activeRun: Promise<ToolOutcome> | undefined;
     try {
       harness.childPromptGate = new Promise<void>((resolve) => { releaseGate = resolve; });
-      activeRun = callTool(harness, "run", { description: "healthy active subagent", prompt: "work", agent: "explore" });
+      activeRun = callSubagentTool(harness, "run", { description: "healthy active subagent", prompt: "work", agent: "explore" });
       const childID = await activeChildID(harness);
       const runRecord = (harness.broker as any).childRuns.get(childID);
 

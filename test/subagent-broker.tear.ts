@@ -1,5 +1,6 @@
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { SubagentBroker, type SubagentCapability } from "../src/subagent-broker.js";
+import { callSubagentTool, errorCodeOf, flushWaiters, makeSubagentRunRecord, yieldTick } from "./helpers/mcp-harness.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
 
@@ -168,50 +169,10 @@ type Reply =
   | { readonly op: "dispose" }
   | { readonly op: "reloadAfterDispose"; readonly restoredCount: number; readonly expectedCount: number };
 
-function yieldTick(): Promise<void> {
-  return new Promise<void>((resolve) => setImmediate(resolve));
-}
-
-function flushWaiters(child: ChildState): void {
-  for (const resolve of child.waiters.splice(0)) resolve();
-}
-
-function errorCodeOf(error: unknown): string {
-  if (typeof error === "object" && error !== null && typeof (error as any).code === "string") {
-    return (error as any).code;
-  }
-  return error instanceof Error ? error.message : String(error);
-}
-
 interface ToolOutcome {
   readonly ok: boolean;
   readonly childSessionID: string | null;
   readonly errorCode: string | null;
-}
-
-async function callTool(app: BrokerApp, name: "run" | "cancel", args: Record<string, unknown>): Promise<ToolOutcome> {
-  try {
-    const result = (await (app.broker as any).handleMcpRpc(
-      app.cap,
-      { jsonrpc: "2.0", id: ++app.nextRpcId, method: "tools/call", params: { name, arguments: args } },
-      new AbortController().signal,
-    )) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
-    const text = Array.isArray(result?.content)
-      ? result.content.map((part) => (typeof part?.text === "string" ? part.text : "")).join("\n")
-      : "";
-    if (result?.isError) {
-      let code = "MCP_ERROR";
-      try {
-        const parsed = JSON.parse(text);
-        if (typeof parsed?.error?.code === "string") code = parsed.error.code;
-      } catch {}
-      return { ok: false, childSessionID: null, errorCode: code };
-    }
-    const match = /\[subagent session: ([^ |\]]+)/.exec(text);
-    return { ok: true, childSessionID: match ? match[1] : null, errorCode: null };
-  } catch (error) {
-    return { ok: false, childSessionID: null, errorCode: errorCodeOf(error) };
-  }
 }
 
 function makeBrokerContext(app: BrokerApp): BrokerContext {
@@ -546,7 +507,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
   async act(app, action): Promise<Reply> {
     if (action.op === "runNew") {
       const faultBefore = app.agentListFailing;
-      const outcome = await callTool(app, "run", { description: "task", prompt: "do work", agent: "explore" });
+      const outcome = await callSubagentTool(app, "run", { description: "task", prompt: "do work", agent: "explore" });
       if (
         !faultBefore &&
         !app.agentListFailing &&
@@ -560,7 +521,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
 
     if (action.op === "runNewAgy") {
       const faultBefore = app.agentListFailing;
-      const outcome = await callTool(app, "run", {
+      const outcome = await callSubagentTool(app, "run", {
         description: "agy task",
         prompt: "do agy work",
         agent: "explore",
@@ -578,7 +539,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
     }
 
     if (action.op === "runOrchestratorRejected") {
-      const outcome = await callTool(app, "run", {
+      const outcome = await callSubagentTool(app, "run", {
         description: "orch task",
         prompt: "do orch work",
         agent: "explore",
@@ -588,7 +549,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
     }
 
     if (action.op === "runDenied") {
-      const outcome = await callTool(app, "run", {
+      const outcome = await callSubagentTool(app, "run", {
         description: DENIED_DESCRIPTION,
         prompt: "do denied work",
         agent: "explore",
@@ -603,7 +564,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         local.cap = await local.broker.issueCapability("p1", process.cwd(), "build");
         const before = local.knownChildren.length;
         local.revokeDuringDiscover = true;
-        const outcome = await callTool(local, "run", { description: "race task", prompt: "do work", agent: "explore" });
+        const outcome = await callSubagentTool(local, "run", { description: "race task", prompt: "do work", agent: "explore" });
         return {
           op: "runDuringRevoke",
           ok: outcome.ok,
@@ -644,16 +605,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         savedAt: Date.now(),
         runs: [
           ...runs.filter((item: any) => item?.childSessionID !== childSessionID),
-          {
-            runID: "resume-run",
-            parentSessionID: "p1",
-            childSessionID,
-            parentCwd: process.cwd(),
-            description: "resumed task",
-            agent: "explore",
-            model: { providerID: "openai", id: "gpt-5.4" },
-            readOnly: true,
-          },
+          makeSubagentRunRecord({ runID: "resume-run", childSessionID, description: "resumed task" }),
         ],
       });
       return { op: action.op, childSessionID };
@@ -724,13 +676,13 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       try {
         await local.broker.start();
         local.cap = await local.broker.issueCapability("p1", process.cwd(), "build");
-        const nonAgyRun = callTool(local, "run", {
+        const nonAgyRun = callSubagentTool(local, "run", {
           description: "openai task",
           prompt: "do openai work",
           agent: "explore",
           model: "openai/gpt-5.4",
         });
-        const agyRun = callTool(local, "run", {
+        const agyRun = callSubagentTool(local, "run", {
           description: "agy task",
           prompt: "do agy work",
           agent: "explore",
@@ -827,16 +779,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
           savedAt: busyTs - 5,
           reason: "reload",
           runs: [
-            {
-              runID: "restore-busy-run",
-              parentSessionID: "p1",
-              childSessionID: childID,
-              parentCwd: process.cwd(),
-              description: "busy restored task",
-              agent: "explore",
-              model: { providerID: "openai", id: "gpt-5.4" },
-              readOnly: true,
-            },
+            makeSubagentRunRecord({ runID: "restore-busy-run", childSessionID: childID, description: "busy restored task" }),
           ],
         });
         await Promise.all([
@@ -888,7 +831,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       }
       const wasDriftedBefore = app.driftedChildren.has(targetChildID);
       const wasAgentDriftedBefore = app.agentDriftedChildren.has(targetChildID);
-      const outcome = await callTool(app, "run", { description: "follow-up", prompt: "more work", sessionID: targetChildID });
+      const outcome = await callSubagentTool(app, "run", { description: "follow-up", prompt: "more work", sessionID: targetChildID });
       return {
         op: "continueChild",
         childSlot: action.childSlot,
@@ -904,7 +847,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       if (!targetChildID) {
         return { op: "cancelChild", childSlot: action.childSlot, ok: false, errorCode: "NO_CHILD" };
       }
-      const outcome = await callTool(app, "cancel", { sessionID: targetChildID });
+      const outcome = await callSubagentTool(app, "cancel", { sessionID: targetChildID });
       return { op: "cancelChild", childSlot: action.childSlot, ok: outcome.ok, errorCode: outcome.errorCode };
     }
 

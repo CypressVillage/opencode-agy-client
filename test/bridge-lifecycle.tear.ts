@@ -1,6 +1,6 @@
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { AgySessionBridge, type BridgeContext } from "../src/session-bridge.js";
-import { createFakeAcpCapabilities, createFakeAcpHandlers, createTearBridgeContext } from "./helpers/bridge-harness.js";
+import { createFakeAcpCapabilities, createFakeAcpHandlers, createTearBridgeContext, makeTestActiveTurn } from "./helpers/bridge-harness.js";
 
 type ModelID = "gemini-4-neon" | "claude-sonnet-4-6";
 type SessionID = "s1" | "s2" | "s3";
@@ -809,18 +809,7 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
         };
         s.proc = proc;
         s.acpSessionId = `acp-${sid}`;
-        const turn: any = {
-          modelID: "gemini-4-neon",
-          partSeq: 0,
-          promptPromise,
-          activeNativeTools: new Map(),
-          emittedStepCallIds: new Set(),
-          pendingStepCallIds: new Set(),
-          resolvedQuestionsByCallId: new Map(),
-          resolvedQuestionQueue: [],
-          hasStreamedContent: false,
-          controller: { enqueue() {}, close() {} },
-        };
+        const turn: any = makeTestActiveTurn({ modelID: "gemini-4-neon", promptPromise, controller: { enqueue() {}, close() {} } });
         s.activeTurn = turn;
         (isolated as any).handleUpstreamApiError(
           s,

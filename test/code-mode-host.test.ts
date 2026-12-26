@@ -23,8 +23,7 @@ import {
 } from "../src/code-mode-config.js";
 import { buildCodeModeInstructionBlock, deriveCodeModeSummary, formatCodeModeToolOutput, normalizeToolInput } from "../src/session-tools.js";
 import { LoopbackMcpHttpServer, isAllowedLoopbackOrigin, isLoopbackHostHeader, normalizePathKey, sha256, verifyBearerAuthorization, type McpSessionCapability } from "../src/mcp-http.js";
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+import { callCodeModeRpc, withCodeModeHostSession, withTempDir, sleep } from "./helpers/mcp-harness.js";
 
 const UNSAFE_MCP_TOOL_NAMES = ["zebra_read", "../secret", "alpha_read", "dir/tool", "bad\ntool", "get_thing"] as const;
 const SAFE_MCP_TOOL_NAMES_SORTED = ["alpha_read", "get_thing", "zebra_read"] as const;
@@ -4753,32 +4752,6 @@ describe("CodeModeHost P1 pre-spawn and P3 direct output scrubbing", () => {
   });
 });
 
-function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  return Promise.resolve()
-    .then(() => fn(dir))
-    .finally(() => {
-      fs.rmSync(dir, { recursive: true, force: true });
-    });
-}
-
-
-async function callCodeModeRpc(
-  server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
-  method: string,
-  params?: unknown,
-) {
-  const token = server.headers[0]!.value.replace(/^Bearer /, "");
-  const res = await fetch(server.url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
-  expect(res.status).toBe(200);
-  return (await res.json()) as any;
-}
-
-
 describe("Code Mode tools.opencode.websearch", () => {
   test("stays hidden when disabled by websearch transform, without providers, or without permission.assert", async () => {
     await withTempDir("agy-cm-ws-hidden-", async (root) => {
@@ -4946,24 +4919,10 @@ describe("Code Mode tools.opencode.websearch", () => {
   });
 });
 
-
 describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
   async function withCodeModeHost<T>(root: string, fn: (call: (code: string) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>): Promise<T> {
-    const host = new CodeModeHost(root, { enabled: true }, () => []);
-    try {
-      const server = await host.buildMcpServer("sess-cm2", root);
-      expect(server).toBeDefined();
-      const call = async (code: string) => {
-        const res = await callCodeModeRpc(server!, "tools/call", { name: "execute", arguments: { code } });
-        const textValue = res.result.content[0].text as string;
-        return { isError: res.result.isError === true, payload: JSON.parse(textValue), text: textValue };
-      };
-      return await fn(call);
-    } finally {
-      await host.dispose();
-    }
-  }
-
+  return withCodeModeHostSession(root, "sess-cm2", undefined, fn);
+}
 
   test("tools.read supports lineNumbers with offset, keeps default output unchanged, and supports final-expression return", async () => {
     await withTempDir("agy-cm2-read-", async (root) => {
@@ -4982,7 +4941,6 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
     });
   });
 
-
   test("read-only fetch global is exposed in Code Mode and enforces validation and SSRF blocking", async () => {
     await withTempDir("agy-cm2-fetch-", async (root) => {
       await withCodeModeHost(root, async (call) => {
@@ -4995,7 +4953,6 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
       });
     });
   });
-
 
   test("search discovers built-in tools, ranks fields, and paginates with offset and limit", async () => {
     await withTempDir("agy-cm2-search-", async (root) => {
@@ -5123,7 +5080,6 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
     });
   });
 
-
   test("normalizeToolInput derives code execute summaries from comments and referenced tools without overwriting existing ones", () => {
     const commentedCode = "// Inspect auth flow\nreturn await tools.read({ path: 'a.ts' });";
     const commented = normalizeToolInput({ code: commentedCode }, "execute") as Record<string, unknown>;
@@ -5157,7 +5113,6 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
     const invalidOptions = normalizeToolInput({ code: "// Run it\nreturn 1;", background: false, timeout: "soon" }, "execute") as Record<string, unknown>;
     expect(invalidOptions).toEqual({ code: "// Run it\nreturn 1;", description: "Run it" });
   });
-
 
   describe("Code Mode live inner tool events", () => {
     async function withLiveHost<T>(root: string, events: CodeModeLiveToolEvent[], fn: (call: (name: string, args: Record<string, unknown>) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>): Promise<T> {
@@ -5257,7 +5212,6 @@ describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
     expect(scrubbed).not.toContain("sk-abcdefghijklmnop");
     expect(formatCodeModeToolOutput("plain raw")).toBe("plain raw");
   });
-
 
   test("CodeModeHost initialize instructions match buildCodeModeInstructionBlock and tool definition documents v2 features", async () => {
     await withTempDir("agy-cm2-instr-", async (root) => {
@@ -5408,7 +5362,6 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
     expect(forwarded.names).not.toContain("remote-denied");
   });
 
-
   test("resolveValidatedProxiedMcpCwd validates realpath, directory type, and sensitive paths", async () => {
     await withTempDir("agy-mcp-cwd-", async (root) => {
       const validDir = path.join(root, "assets");
@@ -5432,7 +5385,6 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
       expect(() => resolveValidatedProxiedMcpCwd(filePath)).toThrow(/not a directory/i);
     });
   });
-
 
   test("CodeModeHost reconciles removed/reconfigured stdio MCP clients and refreshes tools on notifications/tools/list_changed", async () => {
     await withTempDir("agy-mcp-reconcile-", async (root) => {
@@ -5562,7 +5514,6 @@ rl.on("line", (line) => {
     });
   }, 15_000);
 
-
   test("CodeModeHost enforces timeout.catalog, timeout.execution, and blocks sensitive MCP cwd before spawn", async () => {
     await withTempDir("agy-mcp-timeouts-", async (root) => {
       const slowServerScript = path.join(root, "slow-mcp.cjs");
@@ -5675,7 +5626,6 @@ rl.on("line", (line) => {
     });
   }, 15_000);
 });
-
 
 describe("Code Mode v2 OpenCode MCP bridging and read-only tools.opencode.*", () => {
   test("proxies remote and OAuth MCP servers through ctx.tool.list() with read-only filtering, scrubbing, and ToolContext", async () => {
@@ -6488,7 +6438,6 @@ propTest(
     .example(["5000"]),
 );
 
-
 const RESERVED_MCP_NAMES_LOWER = new Set([
   "code",
   "opencode",
@@ -6653,7 +6602,6 @@ propTest(
   ]),
 );
 
-
 const pbtCmOutputCaseGen = gen.record({
   variant: gen.constantFrom(
     "error",
@@ -6675,7 +6623,6 @@ const pbtCmOutputCaseGen = gen.record({
     .string({ charset: "alphanumeric", minLength: 12, maxLength: 16 })
     .map((token) => ({ token, raw: `ghp_${token}` })),
 });
-
 
 propTest(
   "formatCodeModeToolOutput formats structured results/errors, scrubs secrets, and caps output length",

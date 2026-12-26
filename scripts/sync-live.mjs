@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { findOpenCodeExeOnWindows } from "./lib/isolated-opencode.mjs";
+import { findOpenCodeExeOnWindows, gitCmd, runNpm, samePath } from "./lib/isolated-opencode.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -41,14 +41,6 @@ function canonical(p) {
   }
 }
 
-function samePath(a, b) {
-  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
-}
-
-function gitCmd() {
-  return process.platform === "win32" ? "git.exe" : "git";
-}
-
 function runCapture(cmd, args, options = {}) {
   return spawnSync(cmd, args, {
     encoding: "utf8",
@@ -61,28 +53,6 @@ function runCapture(cmd, args, options = {}) {
 function runInherit(cmd, args, options = {}) {
   return spawnSync(cmd, args, {
     stdio: "inherit",
-    shell: false,
-    windowsHide: true,
-    ...options,
-  });
-}
-
-function runNpm(npmArgs, options = {}) {
-  const binDir = path.dirname(process.execPath);
-  const candidates = [
-    path.join(binDir, "node_modules", "npm", "bin", "npm-cli.js"),
-    path.join(binDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return spawnSync(process.execPath, [candidate, ...npmArgs], {
-        shell: false,
-        windowsHide: true,
-        ...options,
-      });
-    }
-  }
-  return spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", npmArgs, {
     shell: false,
     windowsHide: true,
     ...options,

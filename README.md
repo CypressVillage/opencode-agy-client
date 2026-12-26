@@ -144,6 +144,7 @@ Run these slash commands in chat (matching actions are also in the Desktop and T
 - `/agy-status` (add `verbose` for full paths and diagnostics): Shows plugin and `agy` versions, sign-in source, active sessions, models, quota, and feature status.
 - `/agy-quota`: Shows your current Antigravity quota.
 - `/agy-refresh`: Refreshes the current session's `agy` connection while keeping your chat history.
+- Client palette slash commands: `/agy-settings`, `/agy-status-verbose`, `/agy-update-check`, and `/agy-update-auto` run directly in TUI and Desktop without starting a model turn.
 
 Native Antigravity slash commands (such as `/plan`, `/grill-me`, `/browser`, `/schedule`, `/teamwork`, `/learn`, `/boost`, and `/swarm`) pass through as normal prompt text on `agy-client/*` models, while OpenCode's own slash commands (`/goal`, `/compact`, `/btw`) stay native.
 
@@ -154,7 +155,7 @@ To change settings, open **Settings → Antigravity** in Desktop or Web, or run 
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| **Fallback sign-in method** | `Automatic` | Sign-in method when no OpenCode connection is set (uses `ANTIGRAVITY_ACP_AUTH_METHOD` if set, or your saved `agy` login): `oauth-personal`, `oauth-business`, `gemini-api-key`, or `agent-platform`. |
+| **Fallback sign-in method** | `Automatic` | Sign-in method when no OpenCode connection is set (takes precedence over `ANTIGRAVITY_ACP_AUTH_METHOD`, falling back to your saved `agy` login): `oauth-personal` (legacy `oauth-business` normalizes to `oauth-personal`), `gemini-api-key`, or `agent-platform`. |
 | **Code Mode** | on | Enables the Code Mode runner. |
 | **Code Mode MCP servers** | `All connected` | Turn individual OpenCode MCP servers on or off for Code Mode (shown as per-server switches in Desktop and a toggle picker in TUI). |
 | **MCP forwarding** | on | Enables passing selected OpenCode MCP servers directly to Antigravity sessions. |
@@ -175,10 +176,9 @@ To change settings, open **Settings → Antigravity** in Desktop or Web, or run 
 
 ## Sign-in and account safety
 
-Run `/connect` (or `opencode auth login agy-client`) and pick one of four sign-in methods:
+Run `/connect` (or `opencode auth login agy-client`) and pick one of three sign-in methods:
 
-- `Google login (personal, with agy)`
-- `Google login (Work or Enterprise, with agy)`
+- `Google login (personal, Work, or Enterprise)`
 - `Gemini API key` (stored in OpenCode's credential store)
 - `Vertex AI / Agent Platform (Application Default Credentials)`
 
@@ -186,7 +186,7 @@ If you skip `/connect`, the plugin uses your saved **Fallback sign-in method** o
 
 **How this plugin follows Antigravity Terms:** `opencode-agy-client` runs the unmodified `agy acp --stdio` binary, keeps Antigravity's agent, tools, permissions, and credentials inside `agy`, and adds optional features only through standard MCP extensions. Each user must sign in with an individual account; sharing or pooling accounts is prohibited. Read the [Antigravity Terms](https://antigravity.google/terms) (Section 6) and [FAQ](https://antigravity.google/docs/faq) for the full policy.
 
-**Personal Google login notice:** Google's automated enforcement can still suspend personal Antigravity accounts due to false positives or policy lag, and appeals grant only one reinstatement per account. If you use `Google login (personal, with agy)`, avoid high-concurrency sessions, automated spawn/kill test loops, or other third-party Antigravity proxies on the same account. To avoid personal-account suspension risk, use `Gemini API key` or `Vertex AI / Agent Platform (Application Default Credentials)`.
+**Personal Google login notice:** Google's automated enforcement can still suspend personal Antigravity accounts due to false positives or policy lag, and appeals grant only one reinstatement per account. If you use `Google login (personal, Work, or Enterprise)`, avoid high-concurrency sessions, automated spawn/kill test loops, or other third-party Antigravity proxies on the same account. To avoid personal-account suspension risk, use `Gemini API key` or `Vertex AI / Agent Platform (Application Default Credentials)`.
 
 ## Troubleshooting and FAQ
 

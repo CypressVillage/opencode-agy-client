@@ -109,7 +109,7 @@ export interface AgyUpdateSettingsInput {
   readonly skills?: boolean;
   readonly worktrees?: boolean;
   readonly quotaBridge?: { readonly enabled?: boolean; readonly port?: number | null; readonly token?: string | null };
-  readonly authMethod?: AgyAuthMethodSetting;
+  readonly authMethod?: AgyAuthMethodSetting | "oauth-business";
   readonly mcpForward?: Partial<AgyEffectiveSettings["mcpForward"]>;
 }
 
@@ -150,6 +150,7 @@ const GUI_QUOTA_PILL_SCHEMA = enu(GUI_QUOTA_PILL_MODES);
 const GUI_QUOTA_PILL_INPUT_SCHEMA = { anyOf: [GUI_QUOTA_PILL_SCHEMA, bool] } as const;
 const QUOTA_BRIDGE_PORT_SCHEMA = { type: "number", minimum: 0, maximum: 65535 } as const;
 const AUTH_METHOD_SCHEMA = enu(AUTH_METHODS);
+const AUTH_METHOD_INPUT_SCHEMA = enu([...AUTH_METHODS, "oauth-business"]);
 
 const TUI_PROPS = { quotaIndicator: QUOTA_INDICATOR_SCHEMA, sidebar: bool, commands: bool } as const;
 const GUI_PROPS = { quotaPill: GUI_QUOTA_PILL_SCHEMA, commands: bool } as const;
@@ -198,7 +199,7 @@ const UPDATE_SETTINGS_INPUT_SCHEMA = obj({
     port: { anyOf: [QUOTA_BRIDGE_PORT_SCHEMA, { type: "null" }] },
     token: { anyOf: [str, { type: "null" }] },
   }),
-  authMethod: AUTH_METHOD_SCHEMA,
+  authMethod: AUTH_METHOD_INPUT_SCHEMA,
   mcpForward: obj(MCP_FORWARD_PROPS),
 });
 

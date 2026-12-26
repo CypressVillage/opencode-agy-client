@@ -1042,7 +1042,7 @@ describe("TUI settings helpers", () => {
     expect(formatQuotaIndicatorLabel(true)).toBe("Always");
     expect(formatQuotaIndicatorLabel(false)).toBe("Off");
     expect(formatAuthMethodLabel("")).toBe("Automatic");
-    expect(formatAuthMethodLabel("oauth-personal")).toBe("Google login (personal)");
+    expect(formatAuthMethodLabel("oauth-personal")).toBe("Google login (personal, Work, or Enterprise)");
   });
 
   test("MCP server picker includes discovered servers, eligibility notes, and stale configured entries", () => {
@@ -1993,10 +1993,10 @@ describe("filterSelectOptions", () => {
       "Use your saved Antigravity sign-in automatically when no account is connected in OpenCode.",
     );
     expect(describe("authMethod", { ...base, authMethod: "oauth-personal" })).toBe(
-      "Sign in with a personal Google account when no account is connected in OpenCode.",
+      "Sign in with a personal, Work, or Enterprise Google account when no account is connected in OpenCode.",
     );
-    expect(describe("authMethod", { ...base, authMethod: "oauth-business" })).toBe(
-      "Sign in with a Google Work or Enterprise account when no account is connected in OpenCode.",
+    expect(describe("authMethod", { ...base, authMethod: "oauth-business" as any })).toBe(
+      "Choose how Antigravity signs in when no account is connected in OpenCode.",
     );
     expect(describe("authMethod", { ...base, authMethod: "gemini-api-key" })).toBe(
       "Sign in with a Gemini API key when no account is connected in OpenCode.",
@@ -2014,10 +2014,12 @@ describe("filterSelectOptions", () => {
         expect(option.description).not.toBe(option.label);
       }
     }
+    const authOptionValues = getAgyControlByRowId("authMethod")?.options?.map((option) => option.value);
+    expect(authOptionValues).toEqual(["", "oauth-personal", "gemini-api-key", "agent-platform"]);
+    expect(authOptionValues).not.toContain("oauth-business");
     expect(getAgyControlByRowId("authMethod")?.options?.map((option) => option.label)).toEqual([
       "Automatic",
-      "Google login (personal)",
-      "Google login (Work or Enterprise)",
+      "Google login (personal, Work, or Enterprise)",
       "Gemini API key",
       "Vertex AI / Agent Platform",
     ]);
@@ -2319,7 +2321,7 @@ function expectValidSettingsSnapshotShape(snap: AgySettingsSnapshot) {
   expect(typeof snap.effective.worktrees).toBe("boolean");
   expect(typeof snap.effective.quotaBridge.enabled).toBe("boolean");
   expect(typeof snap.effective.quotaBridge.port).toBe("number");
-  expect(["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]).toContain(snap.effective.authMethod);
+  expect(["", "oauth-personal", "gemini-api-key", "agent-platform"]).toContain(snap.effective.authMethod);
   expect(typeof snap.effective.mcpForward.enabled).toBe("boolean");
   expect(typeof snap.quotaBridgeToken.configured).toBe("boolean");
   expect(["env", "storage", "none"]).toContain(snap.quotaBridgeToken.source);
@@ -2358,7 +2360,7 @@ propTest(
     gen.record({
       quotaIndicator: gen.constantFrom("auto", true, false),
       quotaPill: gen.constantFrom("auto", "always", "off"),
-      authMethod: gen.constantFrom("", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"),
+      authMethod: gen.constantFrom("", "oauth-personal", "gemini-api-key", "agent-platform"),
       tokenSource: gen.constantFrom("none", "storage", "env"),
       portSource: gen.constantFrom("default", "storage", "env"),
       port: gen.int({ min: 0, max: 65_535 }),
@@ -2478,6 +2480,8 @@ describe("consolidated UI formatting helpers", () => {
 describe("shared pure UI state helpers", () => {
   test("enum tuples in rpc-events back rpc.ts re-exports and parser sets", () => {
     expect(RPC_AUTH_METHODS).toEqual(AUTH_METHODS);
+    expect(AUTH_METHODS).toEqual(["", "oauth-personal", "gemini-api-key", "agent-platform"]);
+    expect(AUTH_METHODS).not.toContain("oauth-business");
     expect(SETTINGS_ERROR_CODES).toHaveLength(7);
     expect(BLOCK_KINDS).toEqual(["cooldown", "tos_disabled", "none"]);
     expect(SETTINGS_SECTIONS).toContain("mcpForward");

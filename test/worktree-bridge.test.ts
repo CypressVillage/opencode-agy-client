@@ -16,18 +16,9 @@ import {
   normalizeRecordedWorktrees,
   type OpenCodeWorktreeHostContext,
 } from "../src/worktree-bridge.js";
-import { callMcpRpc } from "./helpers/mcp-harness.js";
+import { callMcpRpc, withTempDir } from "./helpers/mcp-harness.js";
 
 const PACKAGE_VERSION: string = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
-
-function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
-  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  return Promise.resolve()
-    .then(() => fn(dir))
-    .finally(() => {
-      fs.rmSync(dir, { recursive: true, force: true });
-    });
-}
 
 function tokenOf(server: { headers: readonly { readonly name: string; readonly value: string }[] }): string {
   return server.headers[0]!.value.replace(/^Bearer /, "");

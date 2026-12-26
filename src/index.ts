@@ -20,8 +20,7 @@ import {
 } from "./settings-store.js";
 
 const AUTH_METHODS = [
-  { id: "oauth-personal", type: "external", label: "Google login (personal, with agy)" },
-  { id: "oauth-business", type: "external", label: "Google login (Work or Enterprise, with agy)" },
+  { id: "oauth-personal", type: "external", label: "Google login (personal, Work, or Enterprise)" },
   { type: "key", label: "Gemini API key" },
   { id: "agent-platform", type: "external", label: "Vertex AI / Agent Platform (Application Default Credentials)" },
 ] as const;

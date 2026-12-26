@@ -6,6 +6,7 @@ import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { walkSrc } from "./lib/walk-src.mjs";
+import { escapeRegExp } from "./lib/isolated-opencode.mjs";
 
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -18,10 +19,6 @@ function fail(message) {
 
 function countOccurrences(text, needle) {
   return text.split(needle).length - 1;
-}
-
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 const args = process.argv.slice(2);

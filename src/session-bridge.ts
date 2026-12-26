@@ -9,7 +9,7 @@ import {
   type AcpDiscoveredModel, type AcpElicitationOutcome, type AcpElicitationRequestParams, type AcpPermissionOutcome,
   type AcpPermissionRequestParams, type AcpProcessOptions, type AcpPromptResult, type AcpSessionUpdate,
 } from "./acp-client.js";
-import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isAbortError, isKnownAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAgyBinaryDiagnosticAsync, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic, type AgyQuotaBucket, type AgyQuotaSnapshot } from "./binary.js";
+import { AgyNotFoundError, getLastSeenAgyQuota, hasEnvGeminiApiKey, isAbortError, isKnownAcpAuthMethod, normalizeAcpAuthMethod, resolveAgyBinaryDiagnostic, resolveAgyBinaryDiagnosticAsync, resolveAuthMethodDetailed, scrubSecrets, type AgyBinaryDiagnostic, type AgyQuotaBucket, type AgyQuotaSnapshot } from "./binary.js";
 import { buildForwardedMcpServers, normalizeCodeModeOptions, prewarmCodeModeRuntime, resolveCodeModeRuntimeDiagnostic, resolveCodeModeRuntimeDiagnosticAsync, type AcpMcpServer, type CodeModeOptions, type CodeModeRuntimeDiagnostic, type McpForwardOptions } from "./code-mode-config.js";
 import { CodeModeHost, type CodeModeLiveToolEvent } from "./code-mode-host.js";
 import { normalizePathKey } from "./mcp-http.js";
@@ -1756,11 +1756,11 @@ const connectionKey = (conn: unknown) => {
 const catalogConnStorageKey = (key: string) => `${KEY_PREFIX.catalogConn}${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
 
 const DUPLICATE_METHOD_LABELS = new Map<string, string>([
-  ["oauth-personal", "Google login (personal)"], ["oauth-business", "Google login (Work or Enterprise)"], ["agent-platform", "Vertex AI / Agent Platform"],
+  ["oauth-personal", "Google login (personal)"], ["agent-platform", "Vertex AI / Agent Platform"],
 ]);
 const PERMISSION_WT_ACTIONS = new Map<string, string>([["remove", "edit"], ["list", "read"], ["create", "antigravity.opencode_worktree"], ["session_move", "antigravity.opencode_session_move"]]);
 const PERMISSION_KIND_ACTIONS = new Map<string, string>([["read", "read"], ["search", "read"], ["edit", "edit"], ["delete", "edit"], ["move", "edit"], ["execute", "shell"], ["fetch", "webfetch"]]);
-const methodLabel = (id: string) => DUPLICATE_METHOD_LABELS.get(id) ?? id;
+const methodLabel = (id: string) => DUPLICATE_METHOD_LABELS.get(id === "oauth-business" ? "oauth-personal" : id) ?? id;
 
 const SESSION_NOT_FOUND_RE = /\bnot\s*found\b|does\s+not\s+exist|no\s+such\s+session|unknown\s+session|\b404\b/i;
 
@@ -2158,11 +2158,12 @@ export class AgySessionBridge {
         this.lastAuthSummary = { method: "gemini-api-key", source: "connection", apiKeyFingerprint: fp, ...(label ? { connectionLabel: label } : {}) };
         return cache({ method: "gemini-api-key", source: "connection", apiKey: key, identity, connection: conn, ...(label ? { connectionLabel: label } : {}) });
       }
-      if (cred?.type === "external" && typeof cred.methodID === "string" && isKnownAcpAuthMethod(cred.methodID)) {
-        const identity = `conn:${String(conn.id ?? conn.name ?? cred.methodID)}:${cred.methodID}`;
+      const connMethod = cred?.type === "external" && typeof cred.methodID === "string" ? normalizeAcpAuthMethod(cred.methodID) : "";
+      if (isKnownAcpAuthMethod(connMethod)) {
+        const identity = `conn:${String(conn.id ?? conn.name ?? connMethod)}:${connMethod}`;
         this.recordAuthIdentity(identity); this.activeSourceConnection = conn;
-        this.lastAuthSummary = { method: cred.methodID, source: "connection", ...(label ? { connectionLabel: label } : {}) };
-        return cache({ method: cred.methodID, source: "connection", identity, connection: conn, ...(label ? { connectionLabel: label } : {}) });
+        this.lastAuthSummary = { method: connMethod, source: "connection", ...(label ? { connectionLabel: label } : {}) };
+        return cache({ method: connMethod, source: "connection", identity, connection: conn, ...(label ? { connectionLabel: label } : {}) });
       }
     }
     this.activeSourceConnection = undefined;

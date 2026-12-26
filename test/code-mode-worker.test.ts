@@ -29,6 +29,7 @@ import {
 import { scrubSecrets } from "../src/security.mjs";
 import { resolveCodeModeRuntimeDiagnostic } from "../src/code-mode-config.js";
 import { CodeModeHost } from "../src/code-mode-host.js";
+import { callCodeModeRpc, withCodeModeHostSession, withTempDir } from "./helpers/mcp-harness.js";
 
 const safeSegment = gen.constantFrom("src", "lib", "*.ts", "*.md", "a b", "file.txt", "sub", "**");
 
@@ -4049,30 +4050,6 @@ describe("multi-line secret redaction whole-string fast path", () => {
   );
 });
 
-function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  return Promise.resolve()
-    .then(() => fn(dir))
-    .finally(() => {
-      fs.rmSync(dir, { recursive: true, force: true });
-    });
-}
-
-
-async function callCodeModeRpc(
-  server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
-  method: string,
-  params?: unknown,
-) {
-  const token = server.headers[0]!.value.replace(/^Bearer /, "");
-  const res = await fetch(server.url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
-  expect(res.status).toBe(200);
-  return (await res.json()) as any;
-}
 
 
 describe("Code Mode webfetch htmlToMarkdown", () => {
@@ -4118,20 +4095,8 @@ describe("Code Mode webfetch htmlToMarkdown", () => {
 
 describe("Code Mode v2 worker DX, fetch, search, and telemetry", () => {
   async function withCodeModeHost<T>(root: string, fn: (call: (code: string) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>): Promise<T> {
-    const host = new CodeModeHost(root, { enabled: true }, () => []);
-    try {
-      const server = await host.buildMcpServer("sess-cm2", root);
-      expect(server).toBeDefined();
-      const call = async (code: string) => {
-        const res = await callCodeModeRpc(server!, "tools/call", { name: "execute", arguments: { code } });
-        const textValue = res.result.content[0].text as string;
-        return { isError: res.result.isError === true, payload: JSON.parse(textValue), text: textValue };
-      };
-      return await fn(call);
-    } finally {
-      await host.dispose();
-    }
-  }
+  return withCodeModeHostSession(root, "sess-cm2", undefined, fn);
+}
 
 
   test("tools.glob sortBy mtime sorts across more than 1,000 matching files", async () => {
@@ -4284,20 +4249,8 @@ describe("Bug 6 aborted sibling tool call tracking", () => {
 
 describe("Code Mode multiline grep pre-check and bounded read windows", () => {
   async function withCodeModeHostForDir<T>(root: string, fn: (call: (code: string) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>): Promise<T> {
-    const host = new CodeModeHost(root, { enabled: true }, () => []);
-    try {
-      const server = await host.buildMcpServer("sess-cm-perf", root);
-      expect(server).toBeDefined();
-      const call = async (code: string) => {
-        const res = await callCodeModeRpc(server!, "tools/call", { name: "execute", arguments: { code } });
-        const textValue = res.result.content[0].text as string;
-        return { isError: res.result.isError === true, payload: JSON.parse(textValue), text: textValue };
-      };
-      return await fn(call);
-    } finally {
-      await host.dispose();
-    }
-  }
+  return withCodeModeHostSession(root, "sess-cm-perf", undefined, fn);
+}
 
   test(
     "multiline grep handles non-matching files, matching files, filesOnly, zero-length patterns, and context",
@@ -4414,27 +4367,9 @@ describe("external path permissions (OpenCode V2)", () => {
     try { fs.unlinkSync(linkPath); } catch { try { fs.rmdirSync(linkPath); } catch {} }
   };
 
-  async function withPermissionCodeModeHost<T>(
-    root: string,
-    permissionAssert: ((req: any) => Promise<void> | void) | undefined,
-    fn: (call: (code: string) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>,
-  ): Promise<T> {
-    const host = permissionAssert === undefined
-      ? new CodeModeHost(root, { enabled: true }, () => [])
-      : new CodeModeHost(root, { enabled: true }, () => [], { permission: { assert: permissionAssert } } as any);
-    try {
-      const server = await host.buildMcpServer("sess-ext-perm", root);
-      expect(server).toBeDefined();
-      const call = async (code: string) => {
-        const res = await callCodeModeRpc(server!, "tools/call", { name: "execute", arguments: { code } });
-        const textValue = res.result.content[0].text as string;
-        return { isError: res.result.isError === true, payload: JSON.parse(textValue), text: textValue };
-      };
-      return await fn(call);
-    } finally {
-      await host.dispose();
-    }
-  }
+  async function withPermissionCodeModeHost<T>(root: string, permissionAssert: ((req: any) => Promise<void> | void) | undefined, fn: (call: (code: string) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>): Promise<T> {
+  return withCodeModeHostSession(root, "sess-ext-perm", permissionAssert, fn);
+}
 
   test(
     "in-workspace read, glob, and grep bypass permission checks and return workspace-relative paths",

@@ -9,18 +9,27 @@
 - Cached session instruction hashes, added in-memory resume fallbacks, armed the idle session reaper lazily, switched `/agy-quota` last-seen lookups to async binary resolution, bounded quota caches, eliminated O(N^2) sync-boundary slicing, deferred non-terminal diff-block formatting, and consolidated bridge, binary, prompt-guard, and tool helpers. ([`586fe27`](https://github.com/bukanpeneliti/opencode-agy-client/commit/586fe27))
 - Switched async path canonicalization to `fs.realpath.native`, cut cache-miss `opencode-skill` `load` stats to a single call, coalesced `worktree_remove` refreshes, and reused `scrubDeepValue` and lexical-first worktree matching. ([`1cd80fe`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1cd80fe))
 - Cleared expired TUI cooldown banners and alerts on poll wakeup, replaced `localeCompare` key sorting in Rune snapshot signatures with code-unit comparison, synced Code Mode settings descriptions across TUI and Rune, and consolidated UI formatting helpers. ([`331042c`](https://github.com/bukanpeneliti/opencode-agy-client/commit/331042c))
+- Gated cooldown and ToS checks at `doStream` entry, pinned ACP handshake to `protocolVersion: 1` with `initialize.authMethods` validation, switched warm-claim and `/btw` paths to async canonicalization, coalesced `usage_update` baselines, parallelized rule and fork I/O, added `onActivity` event keepalive tracking and dirty-flag coalescing for MCP and websearch bursts, unified `binary.ts` lookup with a 30 s negative cache TTL, added a 10 s TTL to `opencode-skill` companion listings, scoped Rune settings memos, exposed client-side slash commands (`/agy-settings`, `/agy-status-verbose`, `/agy-update-check`, `/agy-update-auto`), normalized `build:rune` to LF without dead export trailers, and migrated removed `oauth-business` sign-in to unified `oauth-personal`. ([`a5fe18f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a5fe18f), [`27da99a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/27da99a), [`0f150d5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0f150d5))
+
+#### Bug fixes
+
+- Drained and recycled ACP processes when non-global 429 stream notices fail to settle, and ignored quoted 429 notices inside open assistant text blocks. ([`3687c35`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3687c35), [`cc71f72`](https://github.com/bukanpeneliti/opencode-agy-client/commit/cc71f72))
+- Fixed `/btw` queue timeout start, teardown slot release, and cross-chunk secret scrubbing; ran ACP exit cleanup once on `close`; filtered non-secret HTTP MCP headers from stderr scrubbing; added prototype-safe lookup guards, scoped permission cancellation, OpenCode context-overflow and empty `tool-calls` parity, per-session `LoopbackMcpHttpServer` capability rotation locks, HTTP 413 `Connection: close`, and multi-workspace quota-bridge token isolation. ([`a5fe18f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a5fe18f), [`27da99a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/27da99a))
+- Fixed TUI post-cooldown refresh delays, inverted hydration timestamp checks, and `requiresRefresh: false` clearing; fixed Rune session-reset cooldown refreshes, background error-toast leaks, cross-session pill binding, `serverMatches` alert gating, `off` to `auto` stale refreshes, and flight deduplication. ([`0f150d5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0f150d5))
 
 ### Code Mode
 
 #### Improvements
 
 - Skipped idle dummy worker warmup on cold runs, cached canonical worker workspace roots, added a plain-JS fast path to TypeScript stripping, sliced windowed `read` ranges directly with CRLF normalization, cached per-server `search` indexes, unified `scrubSecrets` prefix prechecks, and consolidated shared security, pool, schema, and runtime-probe helpers. ([`dd0cd64`](https://github.com/bukanpeneliti/opencode-agy-client/commit/dd0cd64))
+- Added IP-pinned keep-alive HTTP(S) agents, cross-origin redirect header stripping, single-pass streaming `grep` and `read` newline scans, `psychoscript` 0.21 `{ signal }` and `call.signal` abort propagation, per-run external `realpath` caching, bounded `ensureToolsFresh` and `search()` stdio connects, and cycle-safe `scrubDeepValue` preserving `Date` and typed arrays. ([`846c2ef`](https://github.com/bukanpeneliti/opencode-agy-client/commit/846c2ef))
 
 ### Subagents
 
 #### Improvements
 
 - Parallelized child-directory canonicalization during active-run reconciliation, bounded `agentCatalogCache`, deduplicated permission resource checks, and factored shared sync and async resource-path helpers. ([`1cd80fe`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1cd80fe))
+- Merged child shell policy checks into one async-memoized traversal, cached per-parent filtered subagent catalogs, serialized interrupted-run storage updates, prevented transient `agent.list` failures from revoking active runs, and fixed `waitForChild` final context fetches with abortable sleeps. ([`27da99a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/27da99a))
 
 ## 0.12.3 - 2026-12-26
 

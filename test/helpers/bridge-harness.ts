@@ -148,3 +148,35 @@ export function createFakeAcpCapabilities() {
     supportsCloseSession: () => true,
   };
 }
+
+export function makeFakeAcpProc(overrides: Record<string, any> = {}) {
+  return {
+    isClosed: false,
+    agentVersion: "1.6.0",
+    ...createFakeAcpCapabilities(),
+    initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+    authenticateIfConfigured: async () => false,
+    withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
+    setConfigOption: async () => ({ configOptions: [] }),
+    setModel: async () => ({}),
+    notifyCancel: () => {},
+    closeSession: async () => {},
+    rebindHandlers: () => {},
+    setMcpServers: () => {},
+    dispose: async () => {},
+    ...overrides,
+  };
+}
+
+export function makeTestActiveTurn(overrides: Record<string, unknown> = {}) {
+  return {
+    partSeq: 0,
+    activeNativeTools: new Map(),
+    emittedStepCallIds: new Set(),
+    pendingStepCallIds: new Set(),
+    resolvedQuestionsByCallId: new Map(),
+    resolvedQuestionQueue: [],
+    hasStreamedContent: false,
+    ...overrides,
+  };
+}

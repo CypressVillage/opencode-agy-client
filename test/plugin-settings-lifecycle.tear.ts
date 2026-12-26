@@ -1828,7 +1828,7 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
     if (!snap.disposed && !snap.mutationsPending && typeof snap.effective?.authMethod === "string") {
       const authMethod = snap.effective.authMethod;
       const expectedActivation =
-        authMethod === "oauth-personal" || authMethod === "oauth-business" || authMethod === "agent-platform"
+        authMethod === "oauth-personal" || authMethod === "agent-platform"
           ? "enabled"
           : "auto";
       assert(

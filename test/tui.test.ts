@@ -1,14 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { AGY_RPC_EVENT_TYPES } from "../src/rpc-events.js";
 import { SESSION_RESET_TOAST_MESSAGE, filterSelectOptions } from "../src/tui-helpers.js";
-import {
-  createFakeTuiContext,
-  deferred,
-  findAll,
-  flushMicrotasks,
-  globalCommand,
-  registerTuiModuleMocks,
-} from "./helpers/tui-harness.ts";
+import { createFakeTuiContext, deferred, findAll, flushMicrotasks, globalCommand, registerTuiModuleMocks } from "./helpers/tui-harness.ts";
 
 const { core: coreState, solid: solidState } = registerTuiModuleMocks();
 const { default: plugin } = await import("../src/tui.tsx");
@@ -458,7 +451,7 @@ describe("src/tui.tsx", () => {
         { value: "false", title: "Off", description: "Hide the quota badge in the footer." },
       ]);
       const authOptions = byTitle("Fallback sign-in method");
-      expect(authOptions.map((option: any) => option.value)).toEqual(["", "oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]);
+      expect(authOptions.map((option: any) => option.value)).toEqual(["", "oauth-personal", "gemini-api-key", "agent-platform"]);
       for (const options of [byTitle("Desktop quota pill"), byTitle("TUI quota badge"), authOptions]) {
         expect(options.length).toBeGreaterThan(0);
         for (const option of options) expect(String(option.description ?? "").trim().length).toBeGreaterThan(0);

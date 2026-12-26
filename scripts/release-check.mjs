@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { extractReleaseNotes, validateReleaseNotes } from "./extract-release-notes.mjs";
 import { walkSrc } from "./lib/walk-src.mjs";
+import { gitCmd, runNpm } from "./lib/isolated-opencode.mjs";
 
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -71,29 +72,6 @@ const RUNE_MANIFEST_FILES = [
   "src/rune/helpers.js",
   "src/rune/icons/antigravity.svg",
 ];
-
-function npmCmd() {
-  return process.platform === "win32" ? "npm.cmd" : "npm";
-}
-
-// Node refuses to spawn .cmd/.bat files without a shell (EINVAL), and this
-// project requires shell: false, so run npm-cli.js through node directly.
-function runNpm(npmArgs) {
-  const binDir = dirname(process.execPath);
-  const candidates = [
-    join(binDir, "node_modules", "npm", "bin", "npm-cli.js"),
-    join(binDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return run(process.execPath, [candidate, ...npmArgs]);
-    }
-  }
-  return run(npmCmd(), npmArgs);
-}
-function gitCmd() {
-  return process.platform === "win32" ? "git.exe" : "git";
-}
 
 function run(cmd, cmdArgs) {
   return spawnSync(cmd, cmdArgs, {
@@ -472,7 +450,7 @@ if (skipGit) {
 if (skipPack) {
   console.log("SKIP pack check (--skip-pack)");
 } else {
-  const pack = runNpm(["pack", "--dry-run", "--json"]);
+  const pack = runNpm(["pack", "--dry-run", "--json"], { cwd: repoRoot });
   if (pack.error) {
     fail(`npm pack --dry-run --json runs (${pack.error.message})`);
   } else if (pack.status !== 0) {
@@ -553,7 +531,7 @@ if (!online) {
   warn("registry check skipped (use --online)");
 } else {
   const spec = `${pkg.name}@${pkgVersion}`;
-  const view = runNpm(["view", spec, "version"]);
+  const view = runNpm(["view", spec, "version"], { cwd: repoRoot });
   const out = `${view.stdout || ""}\n${view.stderr || ""}`;
   if (!view.error && view.status === 0) {
     fail(`version ${pkgVersion} already published on npm (npm view ${spec} succeeded)`);

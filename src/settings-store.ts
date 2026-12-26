@@ -1,4 +1,4 @@
-import { isKnownAcpAuthMethod } from "./binary.js";
+import { isKnownAcpAuthMethod, normalizeAcpAuthMethod } from "./binary.js";
 import { AUTH_METHODS } from "./rpc.js";
 import { buildForwardedMcpServers, getRootMcpNamespace, isReservedOrBuiltinMcpName, isSafeMcpIdentifier, RESERVED_MCP_NAMES, resolveCodeModeMcpTargets, type CodeModeOptions, type McpForwardOptions } from "./code-mode-config.js";
 import { isValidQuotaBridgePort, isValidQuotaBridgeToken, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV } from "./quota-bridge.js";
@@ -116,8 +116,8 @@ function normalizeStringList(raw: unknown): string[] {
 
 function normalizeAuthMethodValue(raw: unknown): AgyAuthMethodSetting | undefined {
   if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  return trimmed === "" ? "" : isKnownAcpAuthMethod(trimmed) ? (trimmed as AgyAuthMethodSetting) : undefined;
+  const normalized = normalizeAcpAuthMethod(raw);
+  return normalized === "" ? "" : isKnownAcpAuthMethod(normalized) ? (normalized as AgyAuthMethodSetting) : undefined;
 }
 
 const SPEC_HANDLERS: Record<SettingFieldKind, { sanitize: (v: unknown) => unknown; error: (k: string) => [AgySettingsErrorCode, string] }> = {

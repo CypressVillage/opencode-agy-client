@@ -101,6 +101,7 @@ async function setupMockPlugin(params?: {
   let providerReloadCount = 0;
   let latestProviderEntry: any;
   let connectExternalCalls = 0;
+  const integrationMethods: any[] = [];
   const applyProviderTransform = () => {
     if (!registeredProviderTransform) return;
     const entries = new Map<string, any>();
@@ -188,7 +189,10 @@ async function setupMockPlugin(params?: {
       transform: async () => ({ dispose: async () => {} }),
     },
     integration: {
-      transform: async () => ({ dispose: async () => {} }),
+      transform: async (fn: (editor: any) => void) => {
+        fn({ update: () => {}, method: { update: ({ method }: any) => { integrationMethods.push(method); } } });
+        return { dispose: async () => {} };
+      },
       ...(params?.integrationGet ? { get: async (input: any) => await params.integrationGet!(input) } : {}),
       connection: {
         active: async () => params?.integrationConnection,
@@ -268,6 +272,7 @@ async function setupMockPlugin(params?: {
     dir,
     storageMap,
     emittedEvents,
+    integrationMethods,
     callRpc,
     pushEvent,
     get providerReloadCount() {
@@ -1124,7 +1129,7 @@ describe("live provider activation on authMethod settings changes", () => {
       expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
       const updated = await harness.callRpc("updateSettings", { authMethod: "oauth-business" });
       expect(isRpcError(updated)).toBe(false);
-      expect(updated.effective.authMethod).toBe("oauth-business");
+      expect(updated.effective.authMethod).toBe("oauth-personal");
       expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
 
       const status = await harness.callRpc("status", { verbose: true });
@@ -1136,6 +1141,47 @@ describe("live provider activation on authMethod settings changes", () => {
       else process.env.ANTIGRAVITY_ACP_AUTH_METHOD = prevAcpAuth;
       if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = prevGeminiKey;
+    }
+  });
+
+  test("normalizes legacy oauth-business settings and connections while removing it from auth choices", async () => {
+    expect(sanitizeStoredOverrides({ authMethod: "oauth-business" })).toEqual({ authMethod: "oauth-personal" });
+    expect(importLegacyPluginOptions({ authMethod: "oauth-business" }).imported).toEqual({ authMethod: "oauth-personal" });
+    expect(applyPatchToOverrides({}, { authMethod: "oauth-business" }, () => undefined)).toEqual({
+      ok: true,
+      next: { authMethod: "oauth-personal" },
+    });
+    const inputAuthSchema = JSON.stringify((AgyRpc as any).methods.updateSettings.input.properties.authMethod);
+    const effectiveAuthSchema = JSON.stringify((AgyRpc as any).methods.getSettings.output.properties.effective.properties.authMethod);
+    expect(inputAuthSchema).toContain("oauth-business");
+    expect(effectiveAuthSchema).not.toContain("oauth-business");
+
+    const harness = await setupMockPlugin({
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { authMethod: "oauth-business", quotaBridge: { enabled: false } } },
+    });
+    try {
+      expect(harness.integrationMethods.map((m: any) => m.id ?? `key:${m.label}`)).toEqual([
+        "oauth-personal",
+        "key:Gemini API key",
+        "agent-platform",
+      ]);
+      const personal = harness.integrationMethods.find((m: any) => m.id === "oauth-personal");
+      expect(personal.label).toContain("Work");
+      expect(personal.label).toContain("Enterprise");
+
+      const loaded = await harness.callRpc("getSettings");
+      expect(loaded.effective.authMethod).toBe("oauth-personal");
+      expect(loaded.overrides.authMethod).toBe("oauth-personal");
+
+      const patched = await harness.callRpc("updateSettings", { authMethod: "oauth-business" });
+      expect(isRpcError(patched)).toBe(false);
+      expect(patched.effective.authMethod).toBe("oauth-personal");
+      expect(patched.overrides.authMethod).toBe("oauth-personal");
+
+      const invalid = await harness.callRpc("updateSettings", { authMethod: "oauth-business-v2" });
+      expect(isRpcError(invalid)).toBe(true);
+    } finally {
+      await harness.cleanup();
     }
   });
 
@@ -1177,7 +1223,7 @@ describe("formatDuplicateConnectionsWarning", () => {
     expect(
       formatDuplicateConnectionsWarning([
         { methodID: "oauth-personal", entries: [] },
-        { methodID: "oauth-business", entries: [{ label: "Work", active: true }] },
+        { methodID: "agent-platform", entries: [{ label: "Work", active: true }] },
       ]),
     ).toBeUndefined();
   });
@@ -1242,15 +1288,28 @@ describe("formatDuplicateConnectionsWarning", () => {
           ],
         },
         {
-          methodID: "oauth-business",
+          methodID: "agent-platform",
           entries: [
-            { label: "Work", active: false },
-            { label: "Work 2", active: false },
+            { label: "Vertex", active: false },
+            { label: "Vertex 2", active: false },
           ],
         },
       ]),
     ).toBe(
-      'Duplicate accounts found: Google login (personal) ("Personal" active, "Personal 2" unused); Google login (Work or Enterprise) ("Work", "Work 2"). Remove extra accounts in Provider settings or with /connect.',
+      'Duplicate accounts found: Google login (personal) ("Personal" active, "Personal 2" unused); Vertex AI / Agent Platform ("Vertex", "Vertex 2"). Remove extra accounts in Provider settings or with /connect.',
+    );
+    expect(
+      formatDuplicateConnectionsWarning([
+        {
+          methodID: "oauth-business",
+          entries: [
+            { label: "Legacy", active: true },
+            { label: "Legacy 2", active: false },
+          ],
+        },
+      ]),
+    ).toBe(
+      'Duplicate Google login (personal) accounts found ("Legacy" active, "Legacy 2" unused). Remove "Legacy 2" in Provider settings or with /connect.',
     );
   });
 });
@@ -1346,7 +1405,7 @@ describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshot
         active: () => connections[0],
         resolve: (conn) => ({
           type: "external",
-          methodID: conn.id === "personal-1" ? "oauth-personal" : "oauth-business",
+          methodID: conn.id === "personal-1" ? "oauth-personal" : "agent-platform",
         }),
       },
       async ({ bridge, resolveCalls }) => {
@@ -1912,7 +1971,7 @@ describe("AgyQuotaBridge pause gate, error callback, and closed suppression", ()
     let currentMethod: string | undefined = "oauth-personal";
     const handle = await startAgyQuotaBridge({
       getAgyVersion: () => undefined,
-      authMethod: "oauth-business",
+      authMethod: "oauth-personal",
       getAuthMethod: () => {
         getterCalls.push(currentMethod);
         return currentMethod;
@@ -2283,6 +2342,9 @@ propTest(
       expect(pruneEmptyOverrides(pruned)).toEqual(pruned);
       expect(areStoredOverridesEqual(sanitized, padded)).toBe(true);
       expect(areStoredOverridesEqual(padded, sanitized)).toBe(true);
+      if (typeof raw === "object" && raw !== null && !Array.isArray(raw) && (raw as Record<string, unknown>).authMethod === "oauth-business") {
+        expect(sanitized.authMethod).toBe("oauth-personal");
+      }
     }
   }),
 );

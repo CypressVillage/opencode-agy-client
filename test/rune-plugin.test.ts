@@ -156,6 +156,11 @@ describe("Rune helper units", () => {
     expect(helpers.describeAgyControlValue(helpers.RUNE_SETTINGS_CONTROL_ROWS.find((row: any) => row.id === "agy-gui-quota-pill"), snapshot.effective)).toBe(
       "Hide the quota pill.",
     );
+    const runeAuthRow = helpers.RUNE_SETTINGS_CONTROL_ROWS.find((row: any) => row.id === "agy-bridge-auth-method");
+    expect(runeAuthRow.options.map((option: any) => option.value)).toEqual(["", "oauth-personal", "gemini-api-key", "agent-platform"]);
+    expect(runeAuthRow.options.map((option: any) => option.value)).not.toContain("oauth-business");
+    expect(runeAuthRow.options[1].label).toContain("Work");
+    expect(runeAuthRow.options[1].description).toContain("Enterprise");
     const token = "k".repeat(32);
     expect(helpers.validateQuotaBridgeToken(token)).toEqual({ ok: true, token });
     expect(helpers.validateQuotaBridgeToken("short")).toEqual({ ok: false, message: "Quota bridge token must be at least 32 characters." });
@@ -792,7 +797,7 @@ describe("Rune host runtime", () => {
     expect(descriptionFor(tree, "agy-gui-quota-pill")).toBe("Show the quota pill for all models.");
     expect(descriptionFor(tree, "agy-tui-quota-indicator")).toBe("Show the quota badge in the footer even when opencode-quota is active.");
     expect(descriptionFor(tree, "agy-bridge-auth-method")).toBe(
-      "Sign in with a personal Google account when no account is connected in OpenCode.",
+      "Sign in with a personal, Work, or Enterprise Google account when no account is connected in OpenCode.",
     );
 
     harness.emit(

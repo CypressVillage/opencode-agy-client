@@ -39,15 +39,20 @@ import {
 } from "../src/prompt-guard.js";
 import {
   AgyNotFoundError,
+  buildAgySpawnEnv,
   clearAgyBinaryCache,
   clearAgyQuotaCache,
   fetchAgyQuotaStructured,
   getLastSeenAgyQuota,
   getLastSeenAgyQuotaAsync,
+  isKnownAcpAuthMethod,
+  normalizeAcpAuthMethod,
   resolveAgyBinary,
   resolveAgyBinaryAsync,
   resolveAgyBinaryDiagnostic,
   resolveAgyBinaryDiagnosticAsync,
+  resolveAuthMethodDetailed,
+  resolveExplicitAcpAuthMethod,
   shouldFallbackToPlainAgyUsage,
 } from "../src/binary.js";
 import {
@@ -63,6 +68,7 @@ import {
   toUpstreamApiCallError,
   type UnifiedFinishReason,
 } from "../src/session-errors.js";
+import { jsonUsage, withTempDir } from "./helpers/mcp-harness.js";
 
 const ndjsonFragment = gen.constantFrom(
   "hello",
@@ -2758,6 +2764,34 @@ describe("resolveAgyBinary memoization and Windows early exit", () => {
   });
 });
 
+describe("legacy oauth-business normalization in binary auth helpers", () => {
+  test("normalizes option and ANTIGRAVITY_ACP_AUTH_METHOD values to oauth-personal and strips conflicting env keys", () => {
+    expect(isKnownAcpAuthMethod("oauth-business")).toBe(false);
+    expect(isKnownAcpAuthMethod("oauth-personal")).toBe(true);
+    expect(normalizeAcpAuthMethod("  oauth-business ")).toBe("oauth-personal");
+    expect(normalizeAcpAuthMethod("oauth-personal")).toBe("oauth-personal");
+    expect(resolveExplicitAcpAuthMethod({}, "oauth-business", "linux")).toBe("oauth-personal");
+    expect(resolveExplicitAcpAuthMethod({ ANTIGRAVITY_ACP_AUTH_METHOD: " oauth-business " }, undefined, "linux")).toBe("oauth-personal");
+    expect(resolveExplicitAcpAuthMethod({ antigravity_acp_auth_method: "oauth-business" }, undefined, "win32")).toBe("oauth-personal");
+    expect(resolveExplicitAcpAuthMethod({ antigravity_acp_auth_method: "oauth-business" }, undefined, "linux")).toBeUndefined();
+    expect(resolveAuthMethodDetailed("oauth-business", {}, "linux")).toEqual({ method: "oauth-personal", source: "option" });
+    expect(resolveAuthMethodDetailed("bogus-method", { ANTIGRAVITY_ACP_AUTH_METHOD: "oauth-business" }, "linux")).toEqual({
+      method: "oauth-personal",
+      source: "environment",
+      warning: 'Unknown sign-in method "bogus-method". Using saved Antigravity login.',
+    });
+    const scrubbed = buildAgySpawnEnv(
+      { PATH: "/bin", GEMINI_API_KEY: "secret-key", GOOGLE_API_KEY: "google-key", GOOGLE_APPLICATION_CREDENTIALS: "/tmp/creds.json" },
+      "linux",
+      "oauth-business",
+    );
+    expect(scrubbed.PATH).toBe("/bin");
+    expect(scrubbed.GEMINI_API_KEY).toBeUndefined();
+    expect(scrubbed.GOOGLE_API_KEY).toBeUndefined();
+    expect(scrubbed.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined();
+  });
+});
+
 describe("resolveAgyBinaryDiagnosticAsync memoization, in-flight dedupe, and Windows .exe precedence", () => {
   test("resolves async, reuses the shared cache, dedupes in-flight calls, and clears caches and in-flight entries", async () => {
     clearAgyBinaryCache();
@@ -4299,20 +4333,6 @@ propTest(
   ),
 );
 
-const jsonUsage = (group: string) =>
-  JSON.stringify({
-    command: {
-      data: {
-        groups: [
-          {
-            name: group,
-            buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.75, reset_time: "2026-12-12T05:00:00Z" }],
-          },
-        ],
-      },
-    },
-  });
-
 describe("binary quota cache", () => {
   let prevAgyBin: string | undefined;
   beforeEach(() => {
@@ -4554,15 +4574,6 @@ describe("binary quota cache", () => {
     expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "alpha-key", nowMs: now + 500, maxAgeMs: 1000 })).toBeUndefined();
   });
 });
-
-function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  return Promise.resolve()
-    .then(() => fn(dir))
-    .finally(() => {
-      fs.rmSync(dir, { recursive: true, force: true });
-    });
-}
 
 describe("server polish shell and push hooks", () => {
   test("searchWindowsPathForAgy deduplicates normalized PATH directories and matches PATHEXT case-insensitively", async () => {

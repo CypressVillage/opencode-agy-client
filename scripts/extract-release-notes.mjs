@@ -5,16 +5,13 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { escapeRegExp } from "./lib/isolated-opencode.mjs";
 
 const ALLOWED_AREAS = ["Provider", "Code Mode", "Subagents", "Commands"];
 const ALLOWED_SUBSECTIONS = ["Improvements", "Bug fixes"];
 const HIGHLIGHT_LIMITS = { maxItems: 5, maxTitle: 60, maxBody: 300 };
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
-
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 function markFenceLines(lines) {
   const inFence = new Array(lines.length).fill(false);

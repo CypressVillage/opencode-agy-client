@@ -20,6 +20,31 @@ export function samePath(a, b) {
   return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
+export function gitCmd() {
+  return process.platform === "win32" ? "git.exe" : "git";
+}
+
+export function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function findNpmCli() {
+  const binDir = path.dirname(process.execPath);
+  const candidates = [
+    path.join(binDir, "node_modules", "npm", "bin", "npm-cli.js"),
+    path.join(binDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+  ];
+  return candidates.find((candidate) => existsSync(candidate));
+}
+
+// Run npm-cli.js through node directly so shell stays false (Windows .cmd EINVAL guard).
+export function runNpm(npmArgs, options = {}) {
+  const opts = { encoding: "utf8", shell: false, windowsHide: true, ...options };
+  const npmCli = findNpmCli();
+  if (npmCli) return spawnSync(process.execPath, [npmCli, ...npmArgs], opts);
+  return spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", npmArgs, opts);
+}
+
 function isInsideDir(root, target) {
   const norm = (value) => {
     const resolved = path.resolve(value);

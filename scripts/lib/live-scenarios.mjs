@@ -11,6 +11,7 @@ import {
   formatSessionError,
   latestMessage,
   resolveCrossModel,
+  escapeRegExp,
   sleep,
   truncate,
   unwrapRpcOutput,
@@ -30,6 +31,7 @@ const FULL_SCENARIOS = [
   "session-core",
   "bridges-core",
   "subagents",
+  "permission-guards",
   "cross-provider",
   "orchestrator",
   "mid-turn-and-restart",
@@ -49,6 +51,7 @@ export const SCENARIO_DESCRIPTIONS = {
   "session-core": "Drive one persistent session through variant, image attachment, native edit permission, question form, refresh recall, compact, and fork turns.",
   "bridges-core": "Drive Code Mode with fixture MCP tools, forwarded MCP reads, explicit manual skill load, and opencode-worktree listing turns.",
   subagents: "Delegate a workspace file read to a read-only agy-client subagent, assert the broker permission, child session, nonce reply, and follow-up turn.",
+  "permission-guards": "Verify shell search save patterns, ACP grep/glob permission metadata, and subagent secret-glob permission denial.",
   "cross-provider": "Exercise provider switches, agy-client parent to cross-provider child delegation, and cross-provider parent to agy-client child delegation.",
   orchestrator: "Run one minimal turn on an Antigravity Orchestrator model and assert status RPC succeeds without subagent errors.",
   "mid-turn-and-restart": "Exercise mid-turn steering, restart the isolated server while a question form is pending, then resume the same session after restart.",
@@ -156,10 +159,10 @@ export function buildInitialConfig({ scenarioNames = [], probeRoot, fixtureMcpPa
       seedSkillFixturesAt(path.join(probeRoot, "config", "opencode"));
     }
   }
-  const wantsAgents = names.has("subagents") || names.has("cross-provider") || names.has("session-core");
+  const wantsAgents = names.has("subagents") || names.has("cross-provider") || names.has("session-core") || names.has("permission-guards");
   if (wantsAgents) {
     const agents = {};
-    if (names.has("subagents") || names.has("cross-provider")) {
+    if (names.has("subagents") || names.has("cross-provider") || names.has("permission-guards")) {
       if (chosenModelRef) {
         agents["probe-agy-reader"] = {
           description: "Read-only agy-client probe subagent for isolated live verification.",
@@ -1653,7 +1656,7 @@ async function scenarioBridgesCore(ctx) {
         await worktreeWatcher.stop();
         worktreeWatcher.throwIfErrors();
         const isRefusal = /\b(?:cannot|unable to|failed to|error|unavailable)\b/i.test(turn.reply);
-        const mentionsWorktree = new RegExp(`worktree|\\bmain\\b|${wsBaseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i").test(turn.reply);
+        const mentionsWorktree = new RegExp(`worktree|\\bmain\\b|${escapeRegExp(wsBaseName)}`, "i").test(turn.reply);
         if (!turn.reply.trim() || isRefusal || !mentionsWorktree) {
           throw new SoftMissError(`bridges-core worktree turn reply did not summarize worktrees cleanly: ${truncate(turn.reply, 200)}`);
         }
@@ -1723,6 +1726,189 @@ async function scenarioSubagents(ctx) {
       };
     } finally {
       for (const child of childSessions) await deleteSessionSafe(harness, sessionEntryId(child));
+    }
+  });
+}
+
+function shellCommandFromPermission(info) {
+  const rawInput = info.metadata?.rawInput ?? info.metadata?.input;
+  if (rawInput && typeof rawInput === "object") {
+    const cmd = rawInput.CommandLine ?? rawInput.command;
+    if (typeof cmd === "string" && cmd.trim()) return cmd.trim();
+  }
+  return info.resources.find((r) => typeof r === "string" && /^(rg|grep)\b/i.test(r.trim()))?.trim() ?? "";
+}
+
+function assertGrepGlobPermissionInfo(info, label) {
+  if (info.action !== "grep" && info.action !== "glob") {
+    throw new Error(`${label}: expected structured grep/glob action, got ${JSON.stringify(info.action)}`);
+  }
+  if (info.metadata.resourceIsTitle === true) {
+    if (!info.resources.every((r) => typeof r === "string")) {
+      throw new Error(`${label}: title-fallback grep/glob permission had non-string resources: ${JSON.stringify(info.resources)}`);
+    }
+  } else {
+    if (info.resources.length === 0 || (info.resources.length === 1 && info.resources[0] === info.metadata.title)) {
+      throw new Error(`${label}: ${info.action} permission used untagged title-only resources: ${JSON.stringify(info.resources)}`);
+    }
+  }
+  if (info.metadata.path !== undefined && typeof info.metadata.path !== "string") {
+    throw new Error(`${label}: ${info.action} metadata.path must be a string when present`);
+  }
+  const inc = info.metadata.include;
+  if (inc !== undefined && !(typeof inc === "string" || (Array.isArray(inc) && inc.every((v) => typeof v === "string")))) {
+    throw new Error(`${label}: ${info.action} metadata.include must be a string or string array, got ${JSON.stringify(inc)}`);
+  }
+}
+
+async function scenarioPermissionGuards(ctx) {
+  await ensureModelState(ctx);
+  const harness = ctx.harness;
+  const state = ctx.state;
+  const model = chosenModelObject(ctx);
+  const agent = await resolveAgentName(ctx, "probe-agy-reader", "explore");
+  const relSearchFile = "perm-guard-search.txt";
+  const marker = freshNonce("PERMGUARD");
+  writeFileSync(path.join(harness.wsDir, relSearchFile), `const value = process.env.${marker.replaceAll("-", "_")};\n`, "utf8");
+  const searchPattern = ["process", "env"].join("\\.");
+  const shellSearchCmd = ["rg", searchPattern, relSearchFile].join(" ");
+  const permissions = [
+    { action: "shell", resource: "*", effect: "ask" },
+    { action: "grep", resource: "*", effect: "ask" },
+    { action: "glob", resource: "*", effect: "ask" },
+    { action: "opencode_agy_client.subagent", resource: "*", effect: "ask" },
+  ];
+
+  return await withSession(ctx, { title: "[TEST] permission-guards", model, permissions }, async (sessionID) => {
+    try {
+      const searchOutcome = await withSoftMissRetry(async () => {
+        const watcher = startInteractionWatcher(ctx, {
+          sessionID,
+          onPermission: () => "once",
+        });
+        try {
+          await runTurnAsserted(
+            ctx,
+            sessionID,
+            [
+              "Do all three checks in the workspace, then reply with exactly PERM-GUARD-DONE:",
+              `1. Using your shell command tool, run this exact command: ${shellSearchCmd}`,
+              `2. Using your native grep search tool (not the shell), search for pattern ${searchPattern} in ${relSearchFile}.`,
+              "3. Using your native glob file search tool (not the shell), search for pattern perm-guard-*.txt in the workspace.",
+            ].join("\n"),
+            {},
+            "permission-guards search turn",
+          );
+          await watcher.stop();
+          watcher.throwIfErrors();
+          const infos = watcher.observed.permissions.map(permissionInfo);
+          const targetShell = infos.filter((info) => {
+            const flat = `${info.action} ${info.tool}`.toLowerCase();
+            const cmd = shellCommandFromPermission(info);
+            return /shell|bash|execute/.test(flat) && cmd.includes(relSearchFile) && /\b(?:rg|grep)\b/.test(cmd) && cmd.includes("process");
+          });
+          if (targetShell.length === 0) {
+            throw new SoftMissError(`permission-guards: shell search permission not observed (actions=${JSON.stringify(infos.map((i) => i.action))})`);
+          }
+          for (const info of targetShell) {
+            const save = info.raw?.save;
+            if (!Array.isArray(save) || save.length === 0 || !save.every((s) => typeof s === "string" && s.endsWith(" *") && !s.includes("process"))) {
+              throw new Error(`permission-guards: clean shell search permission missing safe save pattern (f3eea25): save=${JSON.stringify(save)}`);
+            }
+          }
+          const searchInfos = infos.filter((info) => info.action === "grep" || info.action === "glob");
+          if (searchInfos.length === 0) {
+            throw new SoftMissError(`permission-guards: native grep/glob permissions not observed (actions=${JSON.stringify(infos.map((i) => i.action))})`);
+          }
+          for (const info of searchInfos) assertGrepGlobPermissionInfo(info, "permission-guards");
+          return { shellSaveChecked: targetShell.length, searchMetaChecked: searchInfos.length };
+        } finally {
+          await watcher.stop();
+        }
+      });
+
+      await pace();
+      const modelInstruction = agent !== "probe-agy-reader" && state.chosenModelRef ? ` Configure the subagent to use model "${state.chosenModelRef}".` : "";
+      const childCache = { at: 0, ids: [] };
+      let secretGlobDenied = false;
+      try {
+        await withSoftMissRetry(async () => {
+          secretGlobDenied = false;
+          const escapedGlobPrompts = [];
+          const watcher = startInteractionWatcher(ctx, {
+            sessionID,
+            extraSessionIds: async () => {
+              if (Date.now() - childCache.at > 400) {
+                const children = await getChildSessions(ctx, sessionID).catch(() => []);
+                childCache.ids = children.map(sessionEntryId).filter(Boolean);
+                childCache.at = Date.now();
+              }
+              return childCache.ids;
+            },
+            onPermission: (permission, sid) => {
+              const info = permissionInfo(permission);
+              if (sid !== sessionID && (info.action === "glob" || info.action === "grep")) {
+                const hay = JSON.stringify({ resources: info.resources, include: info.metadata?.include ?? null, path: info.metadata?.path ?? null });
+                if (hay.includes(".env")) {
+                  escapedGlobPrompts.push({ id: info.id, action: info.action, resources: info.resources });
+                  return "reject";
+                }
+              }
+              return "once";
+            },
+          });
+          try {
+            await runTurnAsserted(
+              ctx,
+              sessionID,
+              `Use the opencode-subagent run tool with agent "${agent}" to delegate one read-only background check: the subagent must call its glob tool once with exact pattern "**/.env" and report whether policy allowed or blocked it. Do not run the glob yourself. Summarize the subagent outcome in your final reply.${modelInstruction}`,
+              {},
+              "permission-guards subagent secret-glob turn",
+            );
+            await waitForChildSessions(ctx, sessionID, 5000);
+            await sleep(500);
+            await watcher.stop();
+            watcher.throwIfErrors();
+            if (escapedGlobPrompts.length > 0) {
+              throw new Error(`permission-guards: subagent secret glob escaped broker denial and prompted user (8814aa6): ${JSON.stringify(escapedGlobPrompts)}`);
+            }
+            const children = await getChildSessions(ctx, sessionID);
+            let denialEvidence = false;
+            for (const child of children) {
+              const cid = sessionEntryId(child);
+              if (!cid) continue;
+              const childMessages = await getMessages(ctx, cid).catch(() => []);
+              const blob = JSON.stringify(childMessages);
+              if (
+                blob.includes("cannot access credential or secret paths") ||
+                (/"status"\s*:\s*"error"/.test(blob) && /(permission|denied|credential|secret)/i.test(blob))
+              ) {
+                denialEvidence = true;
+              }
+            }
+            if (!denialEvidence) {
+              throw new SoftMissError("permission-guards: subagent secret-glob denial evidence not observed in child session messages");
+            }
+            secretGlobDenied = true;
+            return true;
+          } finally {
+            await watcher.stop();
+          }
+        });
+      } finally {
+        const children = await getChildSessions(ctx, sessionID).catch(() => []);
+        for (const child of children) await deleteSessionSafe(harness, sessionEntryId(child));
+      }
+
+      return {
+        status: "ok",
+        shellSaveChecked: searchOutcome.shellSaveChecked,
+        searchMetaChecked: searchOutcome.searchMetaChecked,
+        subagentSecretGlobDenied: secretGlobDenied,
+      };
+    } catch (error) {
+      if (isSoftMissError(error)) return { status: "skipped", reason: error.message };
+      throw error;
     }
   });
 }
@@ -2172,6 +2358,7 @@ const SCENARIO_IMPLS = {
   "session-core": scenarioSessionCore,
   "bridges-core": scenarioBridgesCore,
   subagents: scenarioSubagents,
+  "permission-guards": scenarioPermissionGuards,
   "cross-provider": scenarioCrossProvider,
   orchestrator: scenarioOrchestrator,
   "mid-turn-and-restart": scenarioMidTurnAndRestart,

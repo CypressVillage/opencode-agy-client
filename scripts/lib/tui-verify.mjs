@@ -1,18 +1,19 @@
 #!/usr/bin/env node
-// Isolated ConPTY TUI verification against an existing isolated `opencode serve` instance.
-// Usage: node scripts/lib/tui-verify.mjs --help
+// Subprocess CLI runner for isolated ConPTY TUI verification against an existing `opencode serve`.
+// Invoked by scripts/lib/live-scenarios.mjs (`--run-json <config>`). Usage: node scripts/lib/tui-verify.mjs --help
 
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { errorMessage, samePath, sleep } from "./isolated-opencode.mjs";
+import { errorMessage, findNpmCli, samePath, sleep } from "./isolated-opencode.mjs";
 
 const USAGE = `Usage: node scripts/lib/tui-verify.mjs [--help | --run-json <config>]
 
-Library module for isolated ConPTY TUI verification with @microsoft/tui-test.
-runTuiVerification() installs the package under <probeRoot>/tui-runner at
-runtime and never modifies the repository's package.json or node_modules.
+Subprocess CLI runner invoked by live-scenarios.mjs for isolated ConPTY TUI verification
+with @microsoft/tui-test. Prints one JSON result to stdout and exits 0 on pass, 1 on failure
+or unknown arguments. Installs @microsoft/tui-test under <probeRoot>/tui-runner at runtime
+and never modifies the repository's package.json or node_modules.
 
 Options:
   --run-json <config>  Run verification using a JSON options file and print JSON result
@@ -132,7 +133,7 @@ function createRedactor(password) {
 }
 
 async function installTuiTest(tuiRunnerDir, redact) {
-  const npmCli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  const npmCli = findNpmCli() ?? path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
   if (!existsSync(npmCli)) {
     throw new Error(`npm CLI not found beside node at ${npmCli}`);
   }
@@ -443,22 +444,17 @@ const invokedDirectly = typeof process.argv[1] === "string"
 
 if (invokedDirectly) {
   const args = process.argv.slice(2);
-  if (args.includes("--help") || args.includes("-h")) {
+  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
     console.log(USAGE);
     process.exit(0);
   }
-  const runJsonIndex = args.indexOf("--run-json");
-  if (runJsonIndex !== -1) {
-    const configPath = args[runJsonIndex + 1];
-    if (typeof configPath !== "string" || configPath.trim() === "") {
-      console.error("--run-json requires a config path");
-      process.exit(1);
-    }
-    const opts = JSON.parse(readFileSync(configPath, "utf8"));
-    const result = await runTuiVerification(opts);
-    process.stdout.write(`${JSON.stringify(result)}\n`);
-    process.exit(result.ok ? 0 : 1);
+  if (args.length !== 2 || args[0] !== "--run-json" || typeof args[1] !== "string" || args[1].trim() === "" || args[1].startsWith("-")) {
+    const unknown = args.filter((a) => a.startsWith("-") && a !== "--run-json");
+    console.error(unknown.length > 0 ? `error: unknown flag "${unknown[0]}" (expected only --run-json <config> or --help)` : "error: expected --run-json <config> or --help");
+    process.exit(1);
   }
-  console.error(USAGE);
-  process.exit(1);
+  const opts = JSON.parse(readFileSync(args[1], "utf8"));
+  const result = await runTuiVerification(opts);
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  process.exit(result.ok ? 0 : 1);
 }

@@ -70,9 +70,12 @@ import {
   createReloadTestBridge,
   createReloadTestStorage,
   drainStreamSummary as drainStream,
-  withPluginServices,
+  makeFakeAcpProc,
+  makeTestActiveTurn,
   type ReloadTestStorage,
+  withPluginServices,
 } from "./helpers/bridge-harness.js";
+import { jsonUsage, withTempDir } from "./helpers/mcp-harness.js";
 
 const octet = gen.int({ min: 0, max: 255 });
 const ipv4 = gen.tuple(octet, octet, octet, octet);
@@ -234,32 +237,13 @@ propTest(
   }),
 );
 
-function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  return Promise.resolve()
-    .then(() => fn(dir))
-    .finally(() => {
-      fs.rmSync(dir, { recursive: true, force: true });
-    });
-}
-
 
 
 
 
 function markInterruptedTurn(bridge: AgySessionBridge, sessionID: string): void {
   const session = (bridge as any).getOrCreateSession(sessionID);
-  session.activeTurn = {
-    modelID: "gemini-3-pro-preview",
-    partSeq: 0,
-    activeNativeTools: new Map(),
-    codeModeExecutions: new Map(),
-    emittedStepCallIds: new Set(),
-    pendingStepCallIds: new Set(),
-    resolvedQuestionsByCallId: new Map(),
-    resolvedQuestionQueue: [],
-    hasStreamedContent: false,
-  };
+  session.activeTurn = makeTestActiveTurn({ modelID: "gemini-3-pro-preview", codeModeExecutions: new Map() });
 }
 
 const RELOAD_RESUME_PROMPT = "[OpenCode plugin reloaded; continue from where you left off.]";
@@ -1571,42 +1555,25 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
         const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
         const rec = { id, disposed: false, resumedIds: [] as string[] };
         procs.push(rec);
-        const proc: any = {
-          id,
-          isClosed: false,
-          agentVersion: "1.6.0",
-          supportsEmbeddedContext: () => true,
-          supportsImage: () => true,
-          supportsAudio: () => false,
-          supportsSystemPromptAppend: () => false,
-          supportsResumeSession: () => true,
-          supportsForkSession: () => true,
-          supportsCloseSession: () => true,
-          initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-          authenticateIfConfigured: async () => false,
-          withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-          newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
-          resumeSession: async (sid: string) => {
+        const proc: any = makeFakeAcpProc({
+id,
+newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
+resumeSession: async (sid: string) => {
             rec.resumedIds.push(sid);
             return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
           },
-          setConfigOption: async () => ({ configOptions: [] }),
-          setModel: async () => ({}),
-          prompt: async () => {
+prompt: async () => {
             handlers.onUpdate?.("acp-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
             return { stopReason: "end_turn" };
           },
-          notifyCancel: () => {},
-          closeSession: async () => {},
-          rebindHandlers: (next: any) => Object.assign(handlers, next),
-          setMcpServers: () => {},
-          dispose: async () => {
+rebindHandlers: (next: any) => Object.assign(handlers, next),
+dispose: async () => {
             if (rec.disposed) return;
             rec.disposed = true;
             proc.isClosed = true;
             handlers.onExit?.(0, null, "");
-          },
-        };
+          }
+});
         return proc;
       };
 
@@ -1688,42 +1655,25 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
         const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
         const rec = { id, disposed: false, resumedIds: [] as string[] };
         procs.push(rec);
-        const proc: any = {
-          id,
-          isClosed: false,
-          agentVersion: "1.6.0",
-          supportsEmbeddedContext: () => true,
-          supportsImage: () => true,
-          supportsAudio: () => false,
-          supportsSystemPromptAppend: () => false,
-          supportsResumeSession: () => true,
-          supportsForkSession: () => true,
-          supportsCloseSession: () => true,
-          initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-          authenticateIfConfigured: async () => false,
-          withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-          newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
-          resumeSession: async (sid: string) => {
+        const proc: any = makeFakeAcpProc({
+id,
+newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
+resumeSession: async (sid: string) => {
             rec.resumedIds.push(sid);
             return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
           },
-          setConfigOption: async () => ({ configOptions: [] }),
-          setModel: async () => ({}),
-          prompt: async () => {
+prompt: async () => {
             handlers.onUpdate?.("acp-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
             return { stopReason: "end_turn" };
           },
-          notifyCancel: () => {},
-          closeSession: async () => {},
-          rebindHandlers: (next: any) => Object.assign(handlers, next),
-          setMcpServers: () => {},
-          dispose: async () => {
+rebindHandlers: (next: any) => Object.assign(handlers, next),
+dispose: async () => {
             if (rec.disposed) return;
             rec.disposed = true;
             proc.isClosed = true;
             handlers.onExit?.(0, null, "");
-          },
-        };
+          }
+});
         return proc;
       };
 
@@ -2626,16 +2576,7 @@ describe("ToS fail-stop hardening", () => {
         const auth = await bridge.resolveAuth();
         const session = (bridge as any).getOrCreateSession("ses_tos_1");
         session.authIdentity = auth.identity;
-        const turn: any = {
-          modelID: "gemini-4-hydrogen-low",
-          partSeq: 0,
-          activeNativeTools: new Map(),
-          emittedStepCallIds: new Set(),
-          pendingStepCallIds: new Set(),
-          resolvedQuestionsByCallId: new Map(),
-          resolvedQuestionQueue: [],
-          hasStreamedContent: false,
-        };
+        const turn: any = makeTestActiveTurn({ modelID: "gemini-4-hydrogen-low" });
         session.activeTurn = turn;
 
         (bridge as any).handleUpstreamApiError(
@@ -2743,18 +2684,7 @@ describe("Code Mode tool result wire format", () => {
   function collectToolResultParts(bridge: AgySessionBridge, sessionID: string, updates: any[]): any[] {
     const session = (bridge as any).getOrCreateSession(sessionID);
     const parts: any[] = [];
-    session.activeTurn = {
-      modelID: "gemini-4-neon",
-      controller: { enqueue: (part: any) => parts.push(part) },
-      partSeq: 0,
-      activeNativeTools: new Map(),
-      codeModeExecutions: new Map(),
-      emittedStepCallIds: new Set(),
-      pendingStepCallIds: new Set(),
-      resolvedQuestionsByCallId: new Map(),
-      resolvedQuestionQueue: [],
-      hasStreamedContent: false,
-    };
+    session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) }, codeModeExecutions: new Map() });
     for (const update of updates) (bridge as any).handleAcpUpdate(session, update);
     session.activeTurn = undefined;
     return parts;
@@ -3686,18 +3616,7 @@ describe("synchronous session fork hook", () => {
           const promptPromise = new Promise<any>((resolve) => {
             resolveCurrentPrompt = resolve;
           });
-          return {
-            modelID: "gemini-4-neon",
-            partSeq: 0,
-            activeNativeTools: new Map(),
-            emittedStepCallIds: new Set(),
-            pendingStepCallIds: new Set(),
-            resolvedQuestionsByCallId: new Map(),
-            resolvedQuestionQueue: [],
-            hasStreamedContent: false,
-            promptInFlight: true,
-            promptPromise,
-          } as any;
+          return makeTestActiveTurn({ modelID: "gemini-4-neon", promptInFlight: true, promptPromise }) as any;
         };
         const s = (bridge as any).getOrCreateSession(sid);
         s.proc = proc;
@@ -3793,18 +3712,7 @@ describe("synchronous session fork hook", () => {
         const turnPromptPromise = new Promise<any>((resolve) => {
           resolveTurnPrompt = resolve;
         });
-        const turn = {
-          modelID: "gemini-4-neon",
-          partSeq: 0,
-          activeNativeTools: new Map(),
-          emittedStepCallIds: new Set(),
-          pendingStepCallIds: new Set(),
-          resolvedQuestionsByCallId: new Map(),
-          resolvedQuestionQueue: [],
-          hasStreamedContent: false,
-          promptInFlight: true,
-          promptPromise: turnPromptPromise,
-        } as any;
+        const turn = makeTestActiveTurn({ modelID: "gemini-4-neon", promptInFlight: true, promptPromise: turnPromptPromise }) as any;
         const promptHookNotifyCalls: string[] = [];
         s.proc = {
           isClosed: false,
@@ -3930,7 +3838,7 @@ describe("Provider model limits and pricing lookup", () => {
           activeConnection = { id: "conn_oauth_business", label: "Business" };
           resolvedCredential = { type: "external", methodID: "oauth-business" };
           bridge.invalidateAuthCache();
-          await bridge.resolveAuth();
+          expect((await bridge.resolveAuth()).method).toBe("oauth-personal");
           expect(bridge.getPricingProviderId()).toBeUndefined();
 
           activeConnection = undefined;
@@ -4376,16 +4284,7 @@ function makeFakeTurn(
   modelID: string,
   captured: { text: string; rawFinish?: string; unifiedFinish?: string; error?: unknown },
 ): any {
-  return {
-    modelID,
-    partSeq: 0,
-    activeNativeTools: new Map(),
-    emittedStepCallIds: new Set(),
-    pendingStepCallIds: new Set(),
-    resolvedQuestionsByCallId: new Map(),
-    resolvedQuestionQueue: [],
-    hasStreamedContent: false,
-    controller: {
+  return makeTestActiveTurn({ modelID, controller: {
       enqueue(part: any) {
         if (part?.type === "text-delta" && typeof part.delta === "string") captured.text += part.delta;
         if (part?.type === "error") captured.error = part.error;
@@ -4395,8 +4294,7 @@ function makeFakeTurn(
         }
       },
       close() {},
-    },
-  };
+    } });
 }
 
 describe("quota error classification and bucket cooldown policy", () => {
@@ -4522,32 +4420,14 @@ describe("quota error classification and bucket cooldown policy", () => {
         createProc: (options: any): any => {
           procSpawns.push(options?.env?.OPENCODE_SESSION_ID ?? "unknown");
           const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
-          return {
-            isClosed: false,
-            agentVersion: "1.6.0",
-            supportsEmbeddedContext: () => true,
-            supportsImage: () => true,
-            supportsAudio: () => false,
-            supportsSystemPromptAppend: () => false,
-            supportsResumeSession: () => true,
-            supportsForkSession: () => true,
-            supportsCloseSession: () => true,
-            initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-            authenticateIfConfigured: async () => false,
-            withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-            newSession: async () => ({ sessionId: "acp-sib-1", models: { currentModelId: "claude-sonnet-4-6" } }),
-            setConfigOption: async () => ({ configOptions: [] }),
-            setModel: async () => ({}),
-            prompt: async () => {
+          return makeFakeAcpProc({
+newSession: async () => ({ sessionId: "acp-sib-1", models: { currentModelId: "claude-sonnet-4-6" } }),
+prompt: async () => {
               handlers.onUpdate?.("acp-sib-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "sibling ok" } });
               return { stopReason: "end_turn" };
             },
-            notifyCancel: () => {},
-            closeSession: async () => {},
-            rebindHandlers: (next: any) => Object.assign(handlers, next),
-            setMcpServers: () => {},
-            dispose: async () => {},
-          };
+rebindHandlers: (next: any) => Object.assign(handlers, next)
+});
         },
       });
 
@@ -5247,10 +5127,10 @@ describe("catalog and health probe", () => {
       expect(probedMethods).toEqual([]);
 
       // Explicit /connect switch for agy-client probes even though catalog was already hydrated.
-      h.setConnection({ authMethod: "oauth-business" });
+      h.setConnection({ authMethod: "agent-platform" });
       expect(await h.bridge.handleCredentialChanged("agy-client")).toBe(true);
       await h.bridge.waitForCatalogProbe();
-      expect(probedMethods).toEqual(["oauth-business"]);
+      expect(probedMethods).toEqual(["agent-platform"]);
       expect(h.bridge.getModels().some((m) => m.id === "gemini-business")).toBe(true);
       expect(h.publishedStatuses[h.publishedStatuses.length - 1]?.status).toBeUndefined();
 
@@ -5258,7 +5138,27 @@ describe("catalog and health probe", () => {
       h.setConnection({ active: false });
       await h.bridge.handleCredentialChanged("agy-client");
       await h.bridge.waitForCatalogProbe();
-      expect(probedMethods).toEqual(["oauth-business"]);
+      expect(probedMethods).toEqual(["agent-platform"]);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  });
+
+  test("normalizes legacy oauth-business connection methodID to oauth-personal for auth and probes", async () => {
+    const seenMethods: Array<string | undefined> = [];
+    const h = makeProbeHarness({
+      authMethod: "oauth-business",
+      probeRunner: async (input) => {
+        seenMethods.push(input.auth.method);
+        return sampleSessionModels("gemini-legacy-oauth", "Gemini Legacy OAuth");
+      },
+    });
+    try {
+      const auth = await h.bridge.resolveAuth();
+      expect(auth.method).toBe("oauth-personal");
+      expect(await h.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+      expect(seenMethods).toEqual(["oauth-personal"]);
+      expect(h.bridge.getModels().some((m) => m.id === "gemini-legacy-oauth")).toBe(true);
     } finally {
       await h.bridge.disposeAll({ allowHandover: false });
     }
@@ -5350,14 +5250,14 @@ describe("catalog and health probe", () => {
       const firstProbe = h.bridge.probeCatalogAndHealth({ force: true });
       await firstStarted;
 
-      h.setConnection({ authMethod: "oauth-business" });
+      h.setConnection({ authMethod: "agent-platform" });
       await h.bridge.handleCredentialChanged("agy-client");
       const firstOutcome = await firstProbe;
       await h.bridge.waitForCatalogProbe();
 
       expect(firstAborted).toBe(true);
       expect(firstOutcome).toEqual({ status: "skipped", reason: "aborted" });
-      expect(startedMethods).toEqual(["oauth-personal", "oauth-business"]);
+      expect(startedMethods).toEqual(["oauth-personal", "agent-platform"]);
       expect(maxInFlight).toBe(1);
       expect(h.bridge.getModels().some((m) => m.id === "gemini-switched-seq")).toBe(true);
     } finally {
@@ -5379,7 +5279,7 @@ describe("catalog and health probe", () => {
     const h = makeProbeHarness({
       authMethod: "oauth-personal",
       probeRunner: async (input) => {
-        if (input.auth.method === "oauth-business") return sampleSessionModels("gemini-business", "Gemini Business");
+        if (input.auth.method === "agent-platform") return sampleSessionModels("gemini-business", "Gemini Business");
         personalProbes += 1;
         if (personalProbes > 1) {
           notifyRefreshStarted();
@@ -5394,7 +5294,7 @@ describe("catalog and health probe", () => {
       await h.bridge.waitForCatalogProbe();
       expect(h.bridge.getModels().some((m) => m.id === "gemini-personal")).toBe(true);
 
-      h.setConnection({ authMethod: "oauth-business" });
+      h.setConnection({ authMethod: "agent-platform" });
       await h.bridge.handleCredentialChanged("agy-client");
       await h.bridge.waitForCatalogProbe();
       expect(h.bridge.getModels().some((m) => m.id === "gemini-business")).toBe(true);
@@ -5940,31 +5840,13 @@ describe("typed APICallError emission for hard upstream failures", () => {
         worktrees: false,
         createProc: (options: any): any => {
           const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
-          return {
-            isClosed: false,
-            agentVersion: "1.6.0",
-            supportsEmbeddedContext: () => true,
-            supportsImage: () => true,
-            supportsAudio: () => false,
-            supportsSystemPromptAppend: () => false,
-            supportsResumeSession: () => true,
-            supportsForkSession: () => true,
-            supportsCloseSession: () => true,
-            initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-            authenticateIfConfigured: async () => false,
-            withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-            newSession: async () => ({ sessionId: "acp-err-1", models: { currentModelId: "gemini-4-neon" } }),
-            setConfigOption: async () => ({ configOptions: [] }),
-            setModel: async () => ({}),
-            prompt: async () => {
+          return makeFakeAcpProc({
+newSession: async () => ({ sessionId: "acp-err-1", models: { currentModelId: "gemini-4-neon" } }),
+prompt: async () => {
               throw new Error("prompt is too long: input token count 2000000 exceeds the maximum context window");
             },
-            notifyCancel: () => {},
-            closeSession: async () => {},
-            rebindHandlers: (next: any) => Object.assign(handlers, next),
-            setMcpServers: () => {},
-            dispose: async () => {},
-          };
+rebindHandlers: (next: any) => Object.assign(handlers, next)
+});
         },
       });
       try {
@@ -10249,7 +10131,8 @@ propTest(
     ]),
 );
 
-const pbtAuthKnownSet = new Set(["oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"]);
+const pbtAuthKnownSet = new Set(["oauth-personal", "gemini-api-key", "agent-platform"]);
+const normPbtAuthMethod = (v: string): string => (v === "oauth-business" ? "oauth-personal" : v);
 
 const pbtAuthMethodInputGen = gen.oneOf(
   gen.constant(undefined as string | undefined),
@@ -10276,6 +10159,7 @@ propTest(
         env[key] = `${envValuePadding}${envKnown ? envKnownValue : envUnknownValue}${envValuePadding}`;
       }
       const configuredTrim = typeof configuredMethod === "string" ? configuredMethod.trim() : "";
+      const configuredNorm = normPbtAuthMethod(configuredTrim);
       const envRaw =
         envKeyMode === "none"
           ? undefined
@@ -10285,16 +10169,17 @@ propTest(
               ? env.antigravity_acp_auth_method
               : undefined;
       const envVal = (envRaw ?? "").trim();
+      const envNorm = normPbtAuthMethod(envVal);
       let warning: string | undefined;
       let expected: { method?: string; source: string; warning?: string };
-      if (configuredTrim && pbtAuthKnownSet.has(configuredTrim)) {
-        expected = { method: configuredTrim, source: "option" };
+      if (configuredNorm && pbtAuthKnownSet.has(configuredNorm)) {
+        expected = { method: configuredNorm, source: "option" };
       } else {
-        if (configuredTrim) warning = `Unknown authMethod "${configuredTrim}" ignored; using cached agy login.`;
-        if (envVal && pbtAuthKnownSet.has(envVal)) {
-          expected = { method: envVal, source: "environment", ...(warning ? { warning } : {}) };
+        if (configuredTrim) warning = `Unknown sign-in method "${configuredTrim}". Using saved Antigravity login.`;
+        if (envNorm && pbtAuthKnownSet.has(envNorm)) {
+          expected = { method: envNorm, source: "environment", ...(warning ? { warning } : {}) };
         } else {
-          if (envVal) warning ??= `Unknown authMethod "${envVal}" ignored; using cached agy login.`;
+          if (envVal) warning ??= `Unknown sign-in method "${envVal}". Using saved Antigravity login.`;
           expected = { source: "cached-login", ...(warning ? { warning } : {}) };
         }
       }
@@ -10340,9 +10225,11 @@ propTest(
             ? source[envKey]
             : undefined;
       const envVal = (envRaw ?? "").trim();
+      const configuredNorm = normPbtAuthMethod(configuredTrim);
+      const envNorm = normPbtAuthMethod(envVal);
       const method =
-        (configuredTrim && pbtAuthKnownSet.has(configuredTrim) ? configuredTrim : undefined) ??
-        (envVal && pbtAuthKnownSet.has(envVal) ? envVal : undefined);
+        (configuredNorm && pbtAuthKnownSet.has(configuredNorm) ? configuredNorm : undefined) ??
+        (envNorm && pbtAuthKnownSet.has(envNorm) ? envNorm : undefined);
 
       const expected: Record<string, string | undefined> = { ...source };
       const remove = (name: string) => {
@@ -10577,20 +10464,6 @@ propTest(
 );
 
 
-
-const jsonUsage = (group: string) =>
-  JSON.stringify({
-    command: {
-      data: {
-        groups: [
-          {
-            name: group,
-            buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.75, reset_time: "2026-12-12T05:00:00Z" }],
-          },
-        ],
-      },
-    },
-  });
 
 
 describe("quota bridge standalone scenarios", () => {
@@ -11810,31 +11683,22 @@ describe("bridge interaction gaps: read-only child enforcement, retire hardening
     const makeProc = (): any => {
       const rec = { servers: [] as string[], disposed: false };
       procRecords.push(rec);
-      const proc: any = {
-        isClosed: false,
-        agentVersion: "1.6.0",
-        supportsEmbeddedContext: () => false,
-        supportsImage: () => false,
-        supportsAudio: () => false,
-        supportsSystemPromptAppend: () => false,
-        supportsResumeSession: () => false,
-        supportsForkSession: () => false,
-        supportsCloseSession: () => false,
-        initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-        authenticateIfConfigured: async () => true,
-        withAuthRetry: async (fn: () => Promise<any>) => await fn(),
-        newSession: async () => ({ sessionId: `acp_${procRecords.length}` }),
-        resumeSession: async (sid: string) => ({ sessionId: sid }),
-        forkSession: async () => ({ sessionId: "acp_fork" }),
-        setConfigOption: async () => ({ configOptions: [] }),
-        setModel: async () => ({}),
-        prompt: async () => ({ stopReason: "end_turn" }),
-        notifyCancel: () => {},
-        closeSession: async () => {},
-        rebindHandlers: () => {},
-        setMcpServers: (servers: any[]) => { rec.servers = servers.map((srv) => srv.name); },
-        dispose: async () => { rec.disposed = true; proc.isClosed = true; },
-      };
+      const proc: any = makeFakeAcpProc({
+supportsEmbeddedContext: () => false,
+supportsImage: () => false,
+supportsResumeSession: () => false,
+supportsForkSession: () => false,
+supportsCloseSession: () => false,
+authenticateIfConfigured: async () => true,
+withAuthRetry: async (fn: () => Promise<any>) => await fn(),
+newSession: async () => ({ sessionId: `acp_${procRecords.length}` }),
+resumeSession: async (sid: string) => ({ sessionId: sid }),
+forkSession: async () => ({ sessionId: "acp_fork" }),
+prompt: async () => ({ stopReason: "end_turn" }),
+rebindHandlers: () => {},
+setMcpServers: (servers: any[]) => { rec.servers = servers.map((srv) => srv.name); },
+dispose: async () => { rec.disposed = true; proc.isClosed = true; }
+});
       return proc;
     };
     const infos: Record<string, any> = {
@@ -12203,32 +12067,14 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
     } as any);
   };
 
-  const makeBasicProc = (handlersRef: { current?: any }) => ({
-    isClosed: false,
-    agentVersion: "1.6.0",
-    supportsEmbeddedContext: () => true,
-    supportsImage: () => true,
-    supportsAudio: () => false,
-    supportsSystemPromptAppend: () => false,
-    supportsResumeSession: () => true,
-    supportsForkSession: () => true,
-    supportsCloseSession: () => true,
-    initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
-    authenticateIfConfigured: async () => false,
-    withAuthRetry: async <T,>(fn: () => Promise<T>) => await fn(),
-    newSession: async () => ({ sessionId: "acp-issue3-1", models: { currentModelId: "gemini-4-hydrogen-low" } }),
-    setConfigOption: async () => ({ configOptions: [] }),
-    setModel: async () => ({}),
-    prompt: async () => {
+  const makeBasicProc = (handlersRef: { current?: any }) => (makeFakeAcpProc({
+newSession: async () => ({ sessionId: "acp-issue3-1", models: { currentModelId: "gemini-4-hydrogen-low" } }),
+prompt: async () => {
       handlersRef.current?.onUpdate?.("acp-issue3-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered ok" } });
       return { stopReason: "end_turn" };
     },
-    notifyCancel: () => {},
-    closeSession: async () => {},
-    rebindHandlers: (next: any) => { handlersRef.current = { ...handlersRef.current, ...next }; },
-    setMcpServers: () => {},
-    dispose: async () => {},
-  });
+rebindHandlers: (next: any) => { handlersRef.current = { ...handlersRef.current, ...next }; }
+}));
 
   test("reconcileCooldownsFromQuota enforces 60s floor, fresh fetchedAtMs, all-windows > 0, and matching group", async () => {
     await withTempDir("agy-issue3-reconcile-", async (root) => {

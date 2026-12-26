@@ -286,6 +286,10 @@ export async function resolveAgyBinaryAsync(env: NodeJS.ProcessEnv = process.env
 export const scrubSecrets = (text: string, secrets?: Iterable<string>): string => scrubSecretsImpl(text, secrets);
 
 const KNOWN_AUTH_METHODS = new Set<string>(AUTH_METHODS.filter((method) => method !== ""));
+export const normalizeAcpAuthMethod = (value: string): string => {
+  const trimmed = value.trim();
+  return trimmed === "oauth-business" ? "oauth-personal" : trimmed;
+};
 export const isKnownAcpAuthMethod = (value: string): boolean => KNOWN_AUTH_METHODS.has(value);
 
 /** Resolves the ACP auth method with its source, warning when a configured value is unknown. */
@@ -295,15 +299,17 @@ export function resolveAuthMethodDetailed(
   platform: NodeJS.Platform = process.platform,
 ): { readonly method?: string; readonly source: "connection" | "option" | "environment" | "cached-login"; readonly warning?: string } {
   let warning: string | undefined;
-  const configured = typeof configuredMethod === "string" ? configuredMethod.trim() : "";
+  const configuredRaw = typeof configuredMethod === "string" ? configuredMethod.trim() : "";
+  const configured = normalizeAcpAuthMethod(configuredRaw);
   if (configured) {
     if (KNOWN_AUTH_METHODS.has(configured)) return { method: configured, source: "option" };
-    warning = `Unknown authMethod "${configured}" ignored; using cached agy login.`;
+    warning = `Unknown sign-in method "${configuredRaw}". Using saved Antigravity login.`;
   }
-  const envVal = (findEnvValue(env, "ANTIGRAVITY_ACP_AUTH_METHOD", platform === "win32") ?? "").trim();
+  const envRaw = (findEnvValue(env, "ANTIGRAVITY_ACP_AUTH_METHOD", platform === "win32") ?? "").trim();
+  const envVal = normalizeAcpAuthMethod(envRaw);
   if (envVal) {
     if (KNOWN_AUTH_METHODS.has(envVal)) return { method: envVal, source: "environment", ...(warning ? { warning } : {}) };
-    warning ??= `Unknown authMethod "${envVal}" ignored; using cached agy login.`;
+    warning ??= `Unknown sign-in method "${envRaw}". Using saved Antigravity login.`;
   }
   return { source: "cached-login", ...(warning ? { warning } : {}) };
 }

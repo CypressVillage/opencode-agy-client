@@ -1,3 +1,143 @@
+import { expect } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { CodeModeHost } from "../../src/code-mode-host.js";
+
+export function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  const cleanup = () => { fs.rmSync(dir, { recursive: true, force: true }); };
+  try {
+    return Promise.resolve(fn(dir)).finally(cleanup);
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+export async function callCodeModeRpc(
+  server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
+  method: string,
+  params?: unknown,
+) {
+  const token = server.headers[0]!.value.replace(/^Bearer /, "");
+  const res = await fetch(server.url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as any;
+}
+
+export async function withCodeModeHostSession<T>(
+  root: string,
+  sessionKey: string,
+  permissionAssert: ((req: any) => Promise<void> | void) | undefined,
+  fn: (call: (code: string) => Promise<{ readonly isError: boolean; readonly payload: any; readonly text: string }>) => Promise<T>,
+): Promise<T> {
+  const host = permissionAssert === undefined
+    ? new CodeModeHost(root, { enabled: true }, () => [])
+    : new CodeModeHost(root, { enabled: true }, () => [], { permission: { assert: permissionAssert } } as any);
+  try {
+    const server = await host.buildMcpServer(sessionKey, root);
+    expect(server).toBeDefined();
+    const call = async (code: string) => {
+      const res = await callCodeModeRpc(server!, "tools/call", { name: "execute", arguments: { code } });
+      const textValue = res.result.content[0].text as string;
+      return { isError: res.result.isError === true, payload: JSON.parse(textValue), text: textValue };
+    };
+    return await fn(call);
+  } finally {
+    await host.dispose();
+  }
+}
+
+export function errorCodeOf(error: unknown): string {
+  if (typeof error === "object" && error !== null && typeof (error as any).code === "string") return (error as any).code;
+  return error instanceof Error ? error.message : String(error);
+}
+
+export async function callSubagentTool(
+  target: { readonly broker: any; readonly cap: any; nextRpcId: number },
+  name: "run" | "cancel",
+  args: Record<string, unknown>,
+): Promise<{ readonly ok: boolean; readonly childSessionID: string | null; readonly errorCode: string | null }> {
+  try {
+    const result = (await target.broker.handleMcpRpc(
+      target.cap,
+      { jsonrpc: "2.0", id: ++target.nextRpcId, method: "tools/call", params: { name, arguments: args } },
+      new AbortController().signal,
+    )) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
+    const text = Array.isArray(result?.content)
+      ? result.content.map((part) => (typeof part?.text === "string" ? part.text : "")).join("\n")
+      : "";
+    if (result?.isError) {
+      let code = "MCP_ERROR";
+      try {
+        const parsed = JSON.parse(text);
+        if (typeof parsed?.error?.code === "string") code = parsed.error.code;
+      } catch {}
+      return { ok: false, childSessionID: null, errorCode: code };
+    }
+    const match = /\[subagent session: ([^ |\]]+)/.exec(text);
+    return { ok: true, childSessionID: match ? match[1] : null, errorCode: null };
+  } catch (error) {
+    return { ok: false, childSessionID: null, errorCode: errorCodeOf(error) };
+  }
+}
+
+export function yieldTick(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+export function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+export function flushWaiters(child: { waiters: (() => void)[] }): void {
+  for (const resolve of child.waiters.splice(0)) resolve();
+}
+
+export function makeSubagentRunRecord(overrides: Record<string, unknown> = {}) {
+  return {
+    parentSessionID: "p1",
+    parentCwd: process.cwd(),
+    agent: "explore",
+    model: { providerID: "openai", id: "gpt-5.4" },
+    readOnly: true,
+    ...overrides,
+  };
+}
+
+export function makeSubagentChildState(overrides: Record<string, unknown> = {}) {
+  return {
+    parentID: "p1",
+    agent: "explore",
+    model: { providerID: "openai", id: "gpt-5.4" },
+    location: { directory: process.cwd() },
+    permissions: [],
+    messages: [],
+    waiters: [],
+    inFlightPrompts: 0,
+    ...overrides,
+  };
+}
+
+export const jsonUsage = (group: string) =>
+  JSON.stringify({
+    command: {
+      data: {
+        groups: [
+          {
+            name: group,
+            buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.75, reset_time: "2026-12-12T05:00:00Z" }],
+          },
+        ],
+      },
+    },
+  });
+
 export interface Gate {
   readonly kind: string;
   markEntered(): void;

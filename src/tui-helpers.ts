@@ -782,7 +782,7 @@ const formatGuiQuotaPillLabel = (v: AgyGuiQuotaPillSetting | boolean) => {
   const mode = normalizeGuiQuotaPillSetting(v);
   return mode === "always" ? "Always" : mode === "off" ? "Off" : "Auto";
 };
-export const formatAuthMethodLabel = (v: AgyAuthMethodSetting) => AUTH_METHOD_SELECT_OPTIONS.find((o) => o.value === v)?.label ?? v;
+export const formatAuthMethodLabel = (v: string) => AUTH_METHOD_SELECT_OPTIONS.find((o) => o.value === v)?.label ?? v;
 const formatBooleanLabel = (v: boolean) => (v ? "On" : "Off");
 export const formatMcpListSummary = (names: readonly string[], emptyLabel = "None"): string =>
   names.length === 0 ? emptyLabel : names.length <= 2 ? names.join(", ") : `${names.length} selected (${names.slice(0, 2).join(", ")}, …)`;
@@ -1001,112 +1001,41 @@ const TUI_QUOTA_INDICATOR_SELECT_OPTIONS: ReadonlyArray<{ readonly value: TuiQuo
 ];
 const AUTH_METHOD_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyAuthMethodSetting; readonly label: string; readonly description: string }> = [
   { value: "", label: "Automatic", description: "Use your saved Antigravity sign-in automatically when no account is connected in OpenCode." },
-  { value: "oauth-personal", label: "Google login (personal)", description: "Sign in with a personal Google account when no account is connected in OpenCode." },
-  { value: "oauth-business", label: "Google login (Work or Enterprise)", description: "Sign in with a Google Work or Enterprise account when no account is connected in OpenCode." },
+  { value: "oauth-personal", label: "Google login (personal, Work, or Enterprise)", description: "Sign in with a personal, Work, or Enterprise Google account when no account is connected in OpenCode." },
   { value: "gemini-api-key", label: "Gemini API key", description: "Sign in with a Gemini API key when no account is connected in OpenCode." },
   { value: "agent-platform", label: "Vertex AI / Agent Platform", description: "Sign in with Google Cloud Vertex AI / Agent Platform when no account is connected in OpenCode." },
 ];
 
-interface AgySettingsControlSpec {
-  readonly section: GuiSectionKey; readonly rowId: SettingsRowId; readonly id: string; readonly title: string; readonly tuiLabel: string;
-  readonly description: string; readonly searchDesc?: string; readonly keywords: string;
-  readonly kind: "switch" | "select"; readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string; readonly description?: string }>;
+export interface RuneSettingsControlSpec {
+  readonly section: GuiSectionKey; readonly id: string; readonly title: string; readonly description: string; readonly kind: "switch" | "select";
+  readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string; readonly description?: string }>;
   readonly read: (e: AgyEffectiveSettings) => any; readonly readSelect?: (e: AgyEffectiveSettings) => string;
-  readonly overridden: (o: AgySettingsOverrides) => boolean; readonly patch: (next: any) => AgyUpdateSettingsInput;
-  readonly patchSelect?: (value: string) => AgyUpdateSettingsInput; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string; readonly toastMessage?: (next: boolean) => string;
+  readonly patch: (next: any) => AgyUpdateSettingsInput; readonly patchSelect?: (value: string) => AgyUpdateSettingsInput; readonly toastMessage?: (next: boolean) => string;
+}
+interface AgySettingsControlSpec extends RuneSettingsControlSpec {
+  readonly rowId: SettingsRowId; readonly tuiLabel: string; readonly keywords: string; readonly searchDesc?: string;
+  readonly overridden: (o: AgySettingsOverrides) => boolean; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string;
 }
 
 export function describeAgyControlValue(spec: Pick<AgySettingsControlSpec, "kind" | "options" | "readSelect" | "description">, effective: AgyEffectiveSettings): string {
   return spec.kind === "select" && spec.options && spec.readSelect ? spec.options.find((o) => o.value === spec.readSelect!(effective))?.description ?? spec.description : spec.description;
 }
-
-const getRowValue = (obj: Record<string, any>, rowId: SettingsRowId): unknown => {
+const getRowValue = (obj: Record<string, any>, rowId: SettingsRowId): unknown => { const [sec, key] = rowId.split("."); return key ? (isRecord(obj[sec!]) ? obj[sec!][key] : undefined) : obj[sec!]; };
+const rsw = (section: GuiSectionKey, rowId: SettingsRowId, id: string, title: string, description: string, toastMessage?: (next: boolean) => string): RuneSettingsControlSpec => {
   const [sec, key] = rowId.split(".");
-  return key ? (isRecord(obj[sec!]) ? obj[sec!][key] : undefined) : obj[sec!];
+  return { section, id, title, description, kind: "switch", ...(toastMessage ? { toastMessage } : {}), read: (e) => key ? (isRecord(e[sec!]) ? e[sec!][key] : undefined) : e[sec!], patch: (next) => (key ? { [sec!]: { [key]: next } } : { [sec!]: next }) as AgyUpdateSettingsInput };
 };
-const patchRowValue = (rowId: SettingsRowId, val: unknown): AgyUpdateSettingsInput => {
-  const [sec, key] = rowId.split(".");
-  return (key ? { [sec!]: { [key]: val } } : { [sec!]: val }) as AgyUpdateSettingsInput;
-};
-const sw = (
-  section: GuiSectionKey, rowId: SettingsRowId, id: string, title: string, tuiLabel: string, description: string, keywords: string,
-  extra?: Partial<Pick<AgySettingsControlSpec, "searchDesc" | "toastMessage">>,
-): AgySettingsControlSpec => ({
-  section, rowId, id, title, tuiLabel, description, keywords, ...extra, kind: "switch",
-  read: (e) => getRowValue(e, rowId), overridden: (o) => getRowValue(o, rowId) !== undefined, patch: (next) => patchRowValue(rowId, next),
-});
-
-export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = [
-  {
-    section: "desktop-tui", rowId: "gui.quotaPill", id: "agy-gui-quota-pill", title: "Desktop quota pill", tuiLabel: "Desktop quota pill",
-    description: "Show the Antigravity quota pill above the chat input box in OpenCode Desktop.",
-    searchDesc: "Show the Antigravity quota pill above the chat input box in OpenCode Desktop.", keywords: "antigravity agy gui desktop quota pill composer badge auto always off",
-    kind: "select", options: GUI_QUOTA_PILL_SELECT_OPTIONS, read: (e) => e.gui.quotaPill,
-    readSelect: (e) => normalizeGuiQuotaPillSetting(e.gui.quotaPill), overridden: (o) => o.gui?.quotaPill !== undefined,
-    patch: (next) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(next) } }), patchSelect: (v) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(v) } }),
-    formatTuiValue: (e) => formatGuiQuotaPillLabel(e.gui.quotaPill),
-  },
-  /* @__PURE__ */ sw("desktop-tui", "gui.commands", "agy-gui-commands", "Desktop command palette", "Desktop command palette", "Show Antigravity commands in the OpenCode Desktop command palette.", "antigravity agy gui desktop commands palette"),
-  {
-    section: "desktop-tui", rowId: "tui.quotaIndicator", id: "agy-tui-quota-indicator", title: "TUI quota badge", tuiLabel: "TUI quota badge",
-    description: "Show the Antigravity quota badge in the TUI footer.",
-    searchDesc: "Show the Antigravity quota badge in the TUI footer.", keywords: "antigravity agy tui quota indicator footer badge auto",
-    kind: "select", options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS, read: (e) => e.tui.quotaIndicator,
-    readSelect: (e) => quotaIndicatorToSelectValue(e.tui.quotaIndicator), overridden: (o) => o.tui?.quotaIndicator !== undefined,
-    patch: (next) => ({ tui: { quotaIndicator: next } }), patchSelect: (v) => ({ tui: { quotaIndicator: selectValueToQuotaIndicator(v) } }),
-    formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator),
-  },
-  /* @__PURE__ */ sw("desktop-tui", "tui.sidebar", "agy-tui-sidebar", "TUI sidebar quota panel", "TUI sidebar quota panel", "Show Antigravity quota and alerts in the TUI sidebar.", "antigravity agy tui sidebar quota panel"),
-  /* @__PURE__ */ sw("desktop-tui", "tui.commands", "agy-tui-commands", "TUI command palette", "TUI command palette", "Show status, quota, refresh, and update commands in the TUI palette. Settings stays available.", "antigravity agy tui commands palette"),
-  /* @__PURE__ */ sw("updates", "updates.autoCheck", "agy-updates-auto-check", "Automatic update checks", "Automatic update checks", "Check npm for Antigravity plugin updates every 24 hours.", "antigravity agy updates auto check 24h npm"),
-  /* @__PURE__ */ sw("code-mode", "codeMode.enabled", "agy-bridge-code-mode", "Code Mode", "Code Mode", "Allow Antigravity to run Code Mode scripts with OpenCode tools.", "antigravity agy bridge codemode code mode mcp servers allow deny", { searchDesc: "Allow Antigravity to run Code Mode scripts with OpenCode tools" }),
-  /* @__PURE__ */ sw("bridges", "skills", "agy-bridge-skills", "OpenCode skills", "OpenCode skills", "Allow Antigravity to list and load your OpenCode skills.", "antigravity agy bridge skills opencode-skill mcp"),
-  /* @__PURE__ */ sw("bridges", "worktrees", "agy-bridge-worktrees", "Git worktrees", "Git worktrees", "Allow Antigravity to list, create, remove, and switch Git worktrees.", "antigravity agy bridge worktrees git opencode-worktree mcp"),
-  {
-    section: "bridges", rowId: "authMethod", id: "agy-bridge-auth-method", title: "Fallback sign-in method", tuiLabel: "Fallback sign-in method",
-    description: "Choose how Antigravity signs in when no account is connected in OpenCode.",
-    keywords: "antigravity agy auth authentication oauth gemini-api-key agent-platform",
-    kind: "select", options: AUTH_METHOD_SELECT_OPTIONS, read: (e) => e.authMethod, readSelect: (e) => e.authMethod,
-    overridden: (o) => o.authMethod !== undefined, patch: (next) => ({ authMethod: next }), patchSelect: (v) => ({ authMethod: v as AgyAuthMethodSetting }),
-    formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod),
-  },
-  /* @__PURE__ */ sw("mcp-forward", "mcpForward.enabled", "agy-mcp-forward-enabled", "MCP forwarding", "MCP forwarding", "Connect allowed OpenCode MCP servers directly to Antigravity sessions.", "antigravity agy mcpForward mcp forwarding allow deny acp"),
-  /* @__PURE__ */ sw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Quota bridge", "Quota bridge", "Share Antigravity quota on localhost (127.0.0.1) for tools such as opencode-quota.", "antigravity agy quotaBridge quota bridge http opencode-quota", { toastMessage: (next) => (next ? "Quota bridge is on." : "Quota bridge is off.") }),
-];
-
-export interface RuneSettingsControlSpec {
-  readonly section: GuiSectionKey;
-  readonly id: string;
-  readonly title: string;
-  readonly description: string;
-  readonly kind: "switch" | "select";
-  readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string; readonly description?: string }>;
-  readonly read: (e: AgyEffectiveSettings) => any;
-  readonly readSelect?: (e: AgyEffectiveSettings) => string;
-  readonly patch: (next: any) => AgyUpdateSettingsInput;
-  readonly patchSelect?: (value: string) => AgyUpdateSettingsInput;
-  readonly toastMessage?: (next: boolean) => string;
-}
-
-const rsw = (section: GuiSectionKey, rowId: SettingsRowId, id: string, title: string, description: string, toastMessage?: (next: boolean) => string): RuneSettingsControlSpec => ({
-  section, id, title, description, kind: "switch", ...(toastMessage ? { toastMessage } : {}),
-  read: (e) => getRowValue(e, rowId), patch: (next) => patchRowValue(rowId, next),
-});
 
 export const RUNE_SETTINGS_CONTROL_ROWS: readonly RuneSettingsControlSpec[] = [
   {
-    section: "desktop-tui", id: "agy-gui-quota-pill", title: "Desktop quota pill",
-    description: "Show the Antigravity quota pill above the chat input box in OpenCode Desktop.",
-    kind: "select", options: GUI_QUOTA_PILL_SELECT_OPTIONS, read: (e) => e.gui.quotaPill,
-    readSelect: (e) => normalizeGuiQuotaPillSetting(e.gui.quotaPill),
+    section: "desktop-tui", id: "agy-gui-quota-pill", title: "Desktop quota pill", description: "Show the Antigravity quota pill above the chat input box in OpenCode Desktop.",
+    kind: "select", options: GUI_QUOTA_PILL_SELECT_OPTIONS, read: (e) => e.gui.quotaPill, readSelect: (e) => normalizeGuiQuotaPillSetting(e.gui.quotaPill),
     patch: (next) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(next) } }), patchSelect: (v) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(v) } }),
   },
   rsw("desktop-tui", "gui.commands", "agy-gui-commands", "Desktop command palette", "Show Antigravity commands in the OpenCode Desktop command palette."),
   {
-    section: "desktop-tui", id: "agy-tui-quota-indicator", title: "TUI quota badge",
-    description: "Show the Antigravity quota badge in the TUI footer.",
-    kind: "select", options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS, read: (e) => e.tui.quotaIndicator,
-    readSelect: (e) => quotaIndicatorToSelectValue(e.tui.quotaIndicator),
+    section: "desktop-tui", id: "agy-tui-quota-indicator", title: "TUI quota badge", description: "Show the Antigravity quota badge in the TUI footer.",
+    kind: "select", options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS, read: (e) => e.tui.quotaIndicator, readSelect: (e) => quotaIndicatorToSelectValue(e.tui.quotaIndicator),
     patch: (next) => ({ tui: { quotaIndicator: next } }), patchSelect: (v) => ({ tui: { quotaIndicator: selectValueToQuotaIndicator(v) } }),
   },
   rsw("desktop-tui", "tui.sidebar", "agy-tui-sidebar", "TUI sidebar quota panel", "Show Antigravity quota and alerts in the TUI sidebar."),
@@ -1116,14 +1045,37 @@ export const RUNE_SETTINGS_CONTROL_ROWS: readonly RuneSettingsControlSpec[] = [
   rsw("bridges", "skills", "agy-bridge-skills", "OpenCode skills", "Allow Antigravity to list and load your OpenCode skills."),
   rsw("bridges", "worktrees", "agy-bridge-worktrees", "Git worktrees", "Allow Antigravity to list, create, remove, and switch Git worktrees."),
   {
-    section: "bridges", id: "agy-bridge-auth-method", title: "Fallback sign-in method",
-    description: "Choose how Antigravity signs in when no account is connected in OpenCode.",
+    section: "bridges", id: "agy-bridge-auth-method", title: "Fallback sign-in method", description: "Choose how Antigravity signs in when no account is connected in OpenCode.",
     kind: "select", options: AUTH_METHOD_SELECT_OPTIONS, read: (e) => e.authMethod, readSelect: (e) => e.authMethod,
     patch: (next) => ({ authMethod: next }), patchSelect: (v) => ({ authMethod: v as AgyAuthMethodSetting }),
   },
   rsw("mcp-forward", "mcpForward.enabled", "agy-mcp-forward-enabled", "MCP forwarding", "Connect allowed OpenCode MCP servers directly to Antigravity sessions."),
   rsw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Quota bridge", "Share Antigravity quota on localhost (127.0.0.1) for tools such as opencode-quota.", (next) => (next ? "Quota bridge is on." : "Quota bridge is off.")),
 ];
+
+type TuiControlMeta = { readonly rowId: SettingsRowId; readonly keywords: string; readonly searchDesc?: string; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string };
+const TUI_CONTROL_META: Record<string, TuiControlMeta> = {
+  "agy-gui-quota-pill": { rowId: "gui.quotaPill", keywords: "antigravity agy gui desktop quota pill composer badge auto always off", formatTuiValue: (e) => formatGuiQuotaPillLabel(e.gui.quotaPill) },
+  "agy-gui-commands": { rowId: "gui.commands", keywords: "antigravity agy gui desktop commands palette" },
+  "agy-tui-quota-indicator": { rowId: "tui.quotaIndicator", keywords: "antigravity agy tui quota indicator footer badge auto", formatTuiValue: (e) => formatQuotaIndicatorLabel(e.tui.quotaIndicator) },
+  "agy-tui-sidebar": { rowId: "tui.sidebar", keywords: "antigravity agy tui sidebar quota panel" },
+  "agy-tui-commands": { rowId: "tui.commands", keywords: "antigravity agy tui commands palette" },
+  "agy-updates-auto-check": { rowId: "updates.autoCheck", keywords: "antigravity agy updates auto check 24h npm" },
+  "agy-bridge-code-mode": { rowId: "codeMode.enabled", keywords: "antigravity agy bridge codemode code mode mcp servers allow deny", searchDesc: "Allow Antigravity to run Code Mode scripts with OpenCode tools" },
+  "agy-bridge-skills": { rowId: "skills", keywords: "antigravity agy bridge skills opencode-skill mcp" },
+  "agy-bridge-worktrees": { rowId: "worktrees", keywords: "antigravity agy bridge worktrees git opencode-worktree mcp" },
+  "agy-bridge-auth-method": { rowId: "authMethod", keywords: "antigravity agy auth authentication oauth gemini-api-key agent-platform", formatTuiValue: (e) => formatAuthMethodLabel(e.authMethod) },
+  "agy-mcp-forward-enabled": { rowId: "mcpForward.enabled", keywords: "antigravity agy mcpForward mcp forwarding allow deny acp" },
+  "agy-quota-bridge-enabled": { rowId: "quotaBridge.enabled", keywords: "antigravity agy quotaBridge quota bridge http opencode-quota" },
+};
+
+export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = /* @__PURE__ */ RUNE_SETTINGS_CONTROL_ROWS.map((row) => {
+  const meta = TUI_CONTROL_META[row.id]!;
+  return {
+    ...row, rowId: meta.rowId, tuiLabel: row.title, keywords: meta.keywords, overridden: (o: AgySettingsOverrides) => getRowValue(o, meta.rowId) !== undefined,
+    ...(meta.searchDesc !== undefined ? { searchDesc: meta.searchDesc } : {}), ...(meta.formatTuiValue ? { formatTuiValue: meta.formatTuiValue } : {}),
+  };
+});
 
 let cachedControlByRowId: Map<SettingsRowId, AgySettingsControlSpec> | undefined;
 
