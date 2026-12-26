@@ -4,20 +4,9 @@ import path from "node:path";
 import type { Plugin } from "@opencode/plugin";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
-  LoopbackMcpHttpServer,
-  assertCapabilityActive,
-  canonicalizePathAsync,
-  dispatchMcpRpc,
-  mcpErrorResult,
-  mcpJsonResult,
-  mcpObjectSchema,
-  normalizePathKey,
-  readToolArguments,
-  validateMcpArgumentKeys,
-  validateMcpStringArg,
-  validateOptionalBooleanArg,
-  type McpSessionCapability,
-  type McpTextToolResult,
+  LoopbackMcpBridgeHost, canonicalizePathAsync, dispatchMcpRpc, isPlainRecord, mcpErrorResult, mcpJsonResult,
+  mcpObjectSchema, nonEmpty, normalizePathKey, readToolArguments, validateMcpArgumentKeys, validateMcpStringArg,
+  validateOptionalBooleanArg, type McpSessionCapability, type McpTextToolResult,
 } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubSecrets } from "./security.mjs";
 
@@ -70,12 +59,10 @@ export function normalizeRecordedWorktrees(raw: unknown): RecordedWorktree[] {
   if (!Array.isArray(raw)) return [];
   const out: RecordedWorktree[] = [];
   for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const directory = typeof rec.directory === "string" ? rec.directory.trim() : "";
+    if (!isPlainRecord(item)) continue;
+    const directory = nonEmpty(item.directory);
     if (!directory) continue;
-    const opt = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-    const name = opt(rec.name), branch = opt(rec.branch), strategy = opt(rec.strategy);
+    const name = nonEmpty(item.name), branch = nonEmpty(item.branch), strategy = nonEmpty(item.strategy);
     out.push({ ...(name ? { name } : {}), directory, ...(branch ? { branch } : {}), ...(strategy ? { strategy } : {}) });
   }
   return out;
@@ -85,12 +72,12 @@ function extractWorktreeError(error: unknown, seen = new Set<unknown>()): { read
   if (!error || typeof error !== "object" || seen.has(error)) return undefined;
   seen.add(error);
   const rec = error as Record<string, unknown>;
-  const data = rec.data && typeof rec.data === "object" && !Array.isArray(rec.data) ? (rec.data as Record<string, unknown>) : undefined;
+  const data = isPlainRecord(rec.data) ? rec.data : undefined;
   const tag = `${typeof rec._tag === "string" ? rec._tag : ""} ${typeof rec.name === "string" ? rec.name : ""}`;
   const isWt = /worktree/i.test(tag);
-  const ownMsg = typeof rec.message === "string" ? rec.message.trim() : "";
+  const ownMsg = nonEmpty(rec.message);
   if (data && (isWt || typeof data.forceRequired === "boolean")) {
-    const msg = typeof data.message === "string" && data.message.trim() ? data.message.trim() : ownMsg;
+    const msg = nonEmpty(data.message) || ownMsg;
     return { message: msg || "Worktree operation failed.", forceRequired: data.forceRequired === true || FORCE_REQUIRED_MESSAGE_RE.test(msg) };
   }
   if (typeof rec.forceRequired === "boolean" || isWt) {
@@ -186,23 +173,19 @@ const WORKTREE_TOOL_DEFINITIONS: ReadonlyArray<{ readonly name: string } & Recor
   },
 ];
 
-export class WorktreeBridgeHost {
-  private enabled: boolean;
-  private readonly server: LoopbackMcpHttpServer<WorktreeSessionCapability>;
+export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCapability> {
   private readonly activeRemovals = new Set<string>();
   private readonly refreshInFlight = new Map<string, Promise<void>>();
+  private get server() { return this.httpServer; }
 
   constructor(
     private readonly openCodeCtx: OpenCodeWorktreeHostContext,
     private readonly getSessionAgent: (sessionID: string) => string | undefined,
     options?: { readonly enabled?: boolean },
   ) {
-    this.enabled = options?.enabled !== false;
-    this.server = new LoopbackMcpHttpServer<WorktreeSessionCapability>({
-      label: WORKTREE_MCP_SERVER_NAME,
-      maxBodyBytes: 1024 * 1024,
-      formatError: (err) => scrubSecrets(err instanceof Error ? err.message : String(err)),
-      onRpc: (cap, message) =>
+    super(
+      WORKTREE_MCP_SERVER_NAME,
+      (cap, message) =>
         dispatchMcpRpc({
           serverName: WORKTREE_MCP_SERVER_NAME,
           message,
@@ -215,7 +198,8 @@ export class WorktreeBridgeHost {
             return this.callTool(cap, toolName, args);
           },
         }),
-    });
+      options?.enabled !== false,
+    );
   }
 
   private projectID(): string {
@@ -237,24 +221,14 @@ export class WorktreeBridgeHost {
   }
 
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
-    if (!this.enabled || this.getAvailableToolNames().length === 0) return undefined;
-    return this.server.issueCwdServer({ sessionID, cwd, serverName: WORKTREE_MCP_SERVER_NAME, returnUndefinedOnDisposed: true });
-  }
-
-  async revokeSession(sessionID: string): Promise<void> { this.server.revokeSession(sessionID); }
-
-  private assertCapabilityActive(cap: WorktreeSessionCapability): void {
-    assertCapabilityActive(this.server, cap, "opencode-worktree host has been shut down", "opencode-worktree session access was revoked");
+    return this.enabled && this.getAvailableToolNames().length > 0 ? this.issueBridgeServer(sessionID, cwd) : undefined;
   }
 
   getStatusInfo(): { readonly enabled: boolean; readonly tools: readonly string[]; readonly activeSessions: number } {
-    return { enabled: this.enabled, tools: this.getAvailableToolNames(), activeSessions: this.server.capabilities.size };
+    return { ...this.getBaseStatusInfo(), tools: this.getAvailableToolNames() };
   }
 
-  async dispose(): Promise<void> {
-    this.enabled = false;
-    await this.server.dispose();
-  }
+  async dispose(): Promise<void> { await this.disposeBridge(); }
 
   private listTools(): ReadonlyArray<Record<string, unknown>> {
     const available = new Set(this.getAvailableToolNames());

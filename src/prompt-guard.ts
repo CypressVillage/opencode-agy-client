@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AcpContentBlock } from "./acp-client.js";
-import { scrubSecrets, utf8SafePrefixEnd, utf8SafeSuffixStart } from "./security.mjs";
+import { scrubSecrets, trimUtf8, trimUtf8Tail, truncateMiddleUtf8 } from "./security.mjs";
 
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
@@ -217,35 +217,8 @@ const STILL_RUNNING_MARKER = "\n\nBackground work still running:\n";
 const BACKGROUND_RESULT_RE = /<background-result\b([^>]*)>([\s\S]*?)<\/background-result>/g;
 const BACKGROUND_RESULT_OPEN_TAG_RE = /<background-result\b([^>]*)>/g;
 
-function trimUtf8(str: string, maxBytes: number): string {
-  if (maxBytes <= 0 || !str) return "";
-  let end = str.length > maxBytes ? maxBytes : str.length;
-  if (end > 0 && end < str.length && str.charCodeAt(end - 1) >= 0xd800 && str.charCodeAt(end - 1) <= 0xdbff && str.charCodeAt(end) >= 0xdc00 && str.charCodeAt(end) <= 0xdfff) end -= 1;
-  const capped = end < str.length ? str.slice(0, end) : str;
-  const buf = Buffer.from(capped, "utf8");
-  return buf.byteLength <= maxBytes ? capped : buf.subarray(0, utf8SafePrefixEnd(buf, maxBytes)).toString("utf8");
-}
-
-function trimUtf8Tail(str: string, maxBytes: number): string {
-  if (maxBytes <= 0 || !str) return "";
-  let start = str.length > maxBytes ? str.length - maxBytes : 0;
-  if (start > 0 && start < str.length && str.charCodeAt(start - 1) >= 0xd800 && str.charCodeAt(start - 1) <= 0xdbff && str.charCodeAt(start) >= 0xdc00 && str.charCodeAt(start) <= 0xdfff) start += 1;
-  const capped = start > 0 ? str.slice(start) : str;
-  const buf = Buffer.from(capped, "utf8");
-  return buf.byteLength <= maxBytes ? capped : buf.subarray(utf8SafeSuffixStart(buf, maxBytes)).toString("utf8");
-}
-
-function truncateMiddleUtf8(body: string, maxBytes: number, marker: string): string {
-  const markerBytes = Buffer.byteLength(marker, "utf8");
-  const avail = Math.max(0, maxBytes - markerBytes);
-  if (avail === 0) return trimUtf8(marker, maxBytes);
-  const headBudget = Math.floor(avail / 2);
-  const tailBudget = avail - headBudget;
-  return `${trimUtf8(body, headBudget)}${marker}${trimUtf8Tail(body, tailBudget)}`;
-}
-
 const backgroundAttrRes = new Map<string, RegExp>();
-export function readBackgroundAttr(attrs: string, name: string): string {
+function readBackgroundAttr(attrs: string, name: string): string {
   let re = backgroundAttrRes.get(name);
   if (!re) {
     re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);

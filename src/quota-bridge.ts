@@ -1,21 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { fetchAgyQuotaStructured, formatAgyQuotaBuckets, normalizeQuotaWindow, shortenQuotaGroup, type AgyQuotaBucket } from "./binary.js";
+import { scrubSecrets } from "./security.mjs";
 import {
-  fetchAgyQuotaStructured,
-  formatAgyQuotaBuckets,
-  normalizeQuotaWindow,
-  scrubSecrets,
-  shortenQuotaGroup,
-  type AgyQuotaBucket,
-} from "./binary.js";
-import {
-  closeNodeHttpServer,
-  isAllowedLoopbackOrigin,
-  isLoopbackHostHeader,
-  listenLoopback,
-  sha256,
-  verifyBearerAuthorization,
-  writeJsonHttpResponse,
+  closeNodeHttpServer, isAllowedLoopbackOrigin, isLoopbackHostHeader, listenLoopback,
+  sha256, verifyBearerAuthorization, writeJsonHttpResponse,
 } from "./mcp-http.js";
 import { QUOTA_BRIDGE_TOKEN_MIN_LENGTH } from "./rpc-events.js";
 

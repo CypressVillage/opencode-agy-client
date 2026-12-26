@@ -14,9 +14,16 @@ const SENSITIVE_QUERY_NAME_CACHE_LIMIT = 2048;
 const sensitiveQueryNameCache = new Map();
 const isSensitiveQueryName = (name) => {
   const cached = sensitiveQueryNameCache.get(name);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    sensitiveQueryNameCache.delete(name);
+    sensitiveQueryNameCache.set(name, cached);
+    return cached;
+  }
   const result = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => SENSITIVE_QUERY_WORDS.has(w));
-  if (sensitiveQueryNameCache.size >= SENSITIVE_QUERY_NAME_CACHE_LIMIT) sensitiveQueryNameCache.clear();
+  if (sensitiveQueryNameCache.size >= SENSITIVE_QUERY_NAME_CACHE_LIMIT) {
+    const oldest = sensitiveQueryNameCache.keys().next();
+    if (!oldest.done) sensitiveQueryNameCache.delete(oldest.value);
+  }
   sensitiveQueryNameCache.set(name, result);
   return result;
 };
@@ -131,6 +138,50 @@ export function utf8SafeSuffixStart(buffer, maxBytes) {
   let start = Math.max(0, buffer.byteLength - Math.max(0, maxBytes));
   while (start < buffer.byteLength && (buffer[start] & 0xc0) === 0x80) start += 1;
   return start;
+}
+
+/** Returns the longest prefix of `str` fitting within `maxBytes` UTF-8 bytes without splitting code points. */
+export function trimUtf8(str, maxBytes) {
+  if (maxBytes <= 0 || !str) return "";
+  let end = str.length > maxBytes ? maxBytes : str.length;
+  if (end > 0 && end < str.length && str.charCodeAt(end - 1) >= 0xd800 && str.charCodeAt(end - 1) <= 0xdbff && str.charCodeAt(end) >= 0xdc00 && str.charCodeAt(end) <= 0xdfff) end -= 1;
+  const capped = end < str.length ? str.slice(0, end) : str;
+  if (capped.length * 3 <= maxBytes) return capped;
+  const buf = Buffer.from(capped, "utf8");
+  return buf.byteLength <= maxBytes ? capped : buf.subarray(0, utf8SafePrefixEnd(buf, maxBytes)).toString("utf8");
+}
+
+/** Returns the longest suffix of `str` fitting within `maxBytes` UTF-8 bytes without splitting code points. */
+export function trimUtf8Tail(str, maxBytes) {
+  if (maxBytes <= 0 || !str) return "";
+  let start = str.length > maxBytes ? str.length - maxBytes : 0;
+  if (start > 0 && start < str.length && str.charCodeAt(start - 1) >= 0xd800 && str.charCodeAt(start - 1) <= 0xdbff && str.charCodeAt(start) >= 0xdc00 && str.charCodeAt(start) <= 0xdfff) start += 1;
+  const capped = start > 0 ? str.slice(start) : str;
+  if (capped.length * 3 <= maxBytes) return capped;
+  const buf = Buffer.from(capped, "utf8");
+  return buf.byteLength <= maxBytes ? capped : buf.subarray(utf8SafeSuffixStart(buf, maxBytes)).toString("utf8");
+}
+
+/** Truncates `body` in the middle around `marker` within `maxBytes` UTF-8 bytes; returns `trimUtf8(marker, maxBytes)` when `marker` leaves no room. */
+export function truncateMiddleUtf8(body, maxBytes, marker) {
+  const markerBytes = Buffer.byteLength(marker, "utf8");
+  const avail = Math.max(0, maxBytes - markerBytes);
+  if (avail === 0) return trimUtf8(marker, maxBytes);
+  const headBudget = Math.floor(avail / 2);
+  const tailBudget = avail - headBudget;
+  return `${trimUtf8(body, headBudget)}${marker}${trimUtf8Tail(body, tailBudget)}`;
+}
+
+/** Returns `text` unchanged if it fits within `maxBytes` UTF-8 bytes, or truncates the middle around `marker` (or truncates `text` when `maxBytes <= markerBytes`). */
+export function truncateUtf8(text, maxBytes, marker = "\n...[truncated middle]...\n") {
+  const limit = Math.max(0, maxBytes);
+  if (text.length * 3 <= limit || Buffer.byteLength(text, "utf8") <= limit) return text;
+  const markerBytes = Buffer.byteLength(marker, "utf8");
+  if (limit <= markerBytes) return trimUtf8(text, limit);
+  const contentBudget = limit - markerBytes;
+  const headBudget = Math.ceil(contentBudget / 2);
+  const tailBudget = contentBudget - headBudget;
+  return `${trimUtf8(text, headBudget)}${marker}${trimUtf8Tail(text, tailBudget)}`;
 }
 
 function redactSensitiveQueryParams(text) {

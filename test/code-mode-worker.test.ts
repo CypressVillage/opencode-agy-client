@@ -23,6 +23,7 @@ import {
   readLimitedResponseBytes,
   requestPinnedTarget,
   resolvePinnedTarget,
+  scanReadLineWindow,
   scrubJsonValue,
   webfetchTool,
 } from "../src/code-mode-mcp.mjs";
@@ -5182,5 +5183,44 @@ describe("code-mode-mcp Round 1 regressions", () => {
       expect(matches[0]!.text).toContain("NEEDLE_END");
       expect(matches[1]!.text).toContain("NEEDLE_CRLF");
     });
+  });
+
+  test("scanReadLineWindow matches reference newline slicing across head, middle, out-of-range, and negative tail CRLF reads", () => {
+    const refScan = (text: string, offset: number, limit: number) => {
+      const newlines: number[] = [];
+      for (let pos = text.indexOf("\n"); pos !== -1; pos = text.indexOf("\n", pos + 1)) newlines.push(pos);
+      const totalLines = newlines.length + 1;
+      let startOffset = offset, tail = false;
+      if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
+      else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
+      const startIdx = startOffset - 1, endIdx = Math.min(totalLines, startIdx + limit);
+      const windowed = totalLines > limit + 128;
+      const winStart = windowed ? Math.max(0, startIdx - 64) : 0;
+      const winEnd = windowed ? Math.min(totalLines, endIdx + 64) : totalLines;
+      let rangeStart = 0, rangeEnd = text.length;
+      if (windowed && winStart > 0) rangeStart = newlines[winStart - 1]! + 1;
+      if (windowed && winEnd < totalLines) { const nl = newlines[winEnd - 1]!; rangeEnd = nl > rangeStart && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl; }
+      const rawSlice = windowed ? text.slice(rangeStart, rangeEnd) : text;
+      const rawText = rawSlice.includes("\r") ? rawSlice.replaceAll("\r\n", "\n") : rawSlice;
+      return { totalLines, startOffset, tail, startIdx, endIdx, winStart, winEnd, windowed, rawText };
+    };
+    const crlfLarge = Array.from({ length: 1_500 }, (_, i) => `line-${i + 1}`).join("\r\n");
+    const crlfSmall = Array.from({ length: 120 }, (_, i) => `small-${i + 1}`).join("\r\n");
+    const cases: Array<[string, number, number]> = [
+      [crlfLarge, 1, 20],
+      [crlfLarge, 750, 25],
+      [crlfLarge, 1_490, 20],
+      [crlfLarge, 5_000, 20],
+      [crlfLarge, -15, 20],
+      [crlfLarge, -500, 10],
+      [crlfLarge, -2_000, 10],
+      [crlfLarge, 0, 10],
+      [crlfSmall, 1, 20],
+      [crlfSmall, 500, 20],
+      [crlfSmall, -10, 20],
+    ];
+    for (const [text, offset, limit] of cases) {
+      expect(scanReadLineWindow(text, offset, limit)).toEqual(refScan(text, offset, limit));
+    }
   });
 });

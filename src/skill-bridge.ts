@@ -5,20 +5,10 @@ import path from "node:path";
 import type { Plugin } from "@opencode/plugin";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
-  LoopbackMcpHttpServer,
-  RpcError,
-  assertCapabilityActive,
-  dispatchMcpRpc,
-  mcpErrorResult,
-  mcpObjectSchema,
-  mcpTextResult,
-  normalizePathKey,
-  readToolArguments,
-  setBoundedMapEntry,
-  validateMcpStringArg,
-  type McpSessionCapability,
+  LoopbackMcpBridgeHost, RpcError, dispatchMcpRpc, mcpErrorResult, mcpObjectSchema, mcpTextResult,
+  normalizePathKey, readToolArguments, setBoundedMapEntry, validateMcpStringArg, type McpSessionCapability,
 } from "./mcp-http.js";
-import { isPathInsideRoot, isSensitiveRelativePath, scrubSecrets, utf8SafePrefixEnd } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, scrubSecrets, trimUtf8 } from "./security.mjs";
 
 const SKILL_MCP_SERVER_NAME = "opencode-skill";
 const SKILL_TOOL_LOAD = "load";
@@ -611,13 +601,10 @@ export async function buildOpenCodeSkillsInstructionBlockAsync(
 const escapeXml = (value: string) => value.replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]!));
 
 function capUtf8Output(text: string, maxBytes = MAX_SKILL_CONTENT_BYTES): string {
-  if (text.length * 3 <= maxBytes) return text;
-  const full = Buffer.from(text, "utf8");
-  if (full.byteLength <= maxBytes) return text;
+  if (text.length * 3 <= maxBytes || Buffer.byteLength(text, "utf8") <= maxBytes) return text;
   const marker = "\n... [truncated]";
   const markerBytes = Buffer.byteLength(marker, "utf8");
-  const sliceUtf8 = (limit: number) => full.subarray(0, utf8SafePrefixEnd(full, limit)).toString("utf8");
-  return maxBytes <= markerBytes ? sliceUtf8(maxBytes) : `${sliceUtf8(maxBytes - markerBytes)}${marker}`;
+  return maxBytes <= markerBytes ? trimUtf8(text, maxBytes) : `${trimUtf8(text, maxBytes - markerBytes)}${marker}`;
 }
 
 async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill, options?: { readonly allowCachedStat?: boolean; readonly knownStat?: fs.Stats }): Promise<string | undefined> {
@@ -660,7 +647,7 @@ async function listCompanionFiles(realDir: string): Promise<{ readonly files: st
   const walk = async (dir: string, relPrefix: string, depth: number): Promise<void> => {
     if (scanCapped || depth > MAX_COMPANION_DEPTH) return;
     let entries: fs.Dirent[];
-    try { entries = (await fs.promises.readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       if (scanCapped) return;
       const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
@@ -776,9 +763,7 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
 
 interface SkillSessionCapability extends McpSessionCapability { cwd: string; }
 
-export class SkillBridgeHost {
-  private enabled = true;
-  private readonly httpServer: LoopbackMcpHttpServer<SkillSessionCapability>;
+export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapability> {
   private readonly skillApi?: OpenCodeSkillApi;
   private readonly permission?: OpenCodeSkillPermissionApi;
   private readonly getSessionAgent?: (sessionID: string) => string | undefined;
@@ -794,33 +779,17 @@ export class SkillBridgeHost {
       readonly getSessionAgent?: (sessionID: string) => string | undefined;
     },
   ) {
-    this.httpServer = new LoopbackMcpHttpServer<SkillSessionCapability>({
-      label: "opencode-skill",
-      maxBodyBytes: 1024 * 1024,
-      formatError: (error) => scrubSecrets(error instanceof Error ? error.message : String(error)),
-      onRpc: (cap, message, signal) => this.handleRpc(cap, message, signal),
-    });
+    super(SKILL_MCP_SERVER_NAME, (cap, message, signal) => this.handleRpc(cap, message, signal));
     this.skillApi = options?.skillApi;
     this.permission = options?.permission;
     this.getSessionAgent = options?.getSessionAgent;
   }
 
-  get isEnabled(): boolean { return this.enabled; }
-
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
-    if (!this.enabled) return undefined;
-    return this.httpServer.issueCwdServer({ sessionID, cwd, serverName: SKILL_MCP_SERVER_NAME, returnUndefinedOnDisposed: true });
+    return this.enabled ? this.issueBridgeServer(sessionID, cwd) : undefined;
   }
 
-  async revokeSession(sessionID: string): Promise<void> { this.httpServer.revokeSession(sessionID); }
-
-  private assertCapabilityActive(cap: SkillSessionCapability): void {
-    assertCapabilityActive(this.httpServer, cap, "opencode-skill host has been shut down", "opencode-skill session access was revoked");
-  }
-
-  getStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } {
-    return { enabled: this.enabled, activeSessions: this.httpServer.capabilities.size };
-  }
+  getStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } { return this.getBaseStatusInfo(); }
 
   invalidateSkillCache(): void {
     this.skillListGeneration += 1;
@@ -859,9 +828,8 @@ export class SkillBridgeHost {
   }
 
   async dispose(): Promise<void> {
-    this.enabled = false;
     this.invalidateSkillCache();
-    await this.httpServer.dispose();
+    await this.disposeBridge();
   }
 
   private async resolveExplicitManualSkill(
@@ -969,7 +937,6 @@ export class SkillBridgeHost {
           ].join("\n");
           return mcpTextResult(`${meta}\n\n${fileBlock ? `${loaded.content}\n\n${fileBlock}` : loaded.content}\n</skill_content>`);
         }
-        throw new RpcError(-32601, `Unknown tool: ${toolName}`);
       },
     });
   }

@@ -22,6 +22,8 @@ export function getRootMcpNamespace(name: string): string {
   return dot > 0 ? trimmed.slice(0, dot) : trimmed;
 }
 
+export const normalizeMcpNamespace = (serverName: string): string => serverName.replace(/[^a-zA-Z0-9_-]+/g, "_");
+
 export function isReservedOrBuiltinMcpName(name: string): boolean {
   const lower = name.trim().toLowerCase();
   if (!lower) return true;
@@ -557,7 +559,6 @@ export function resolveCodeModeMcpTargets(
     allowAll,
   }).filter((t) => !CODE_MODE_BUILTIN_NAMES.has(t.name.toLowerCase()));
 
-  const normalizeKey = (value: string) => value.replace(/[^a-zA-Z0-9_-]+/g, "_");
   const configuredNames = new Set<string>();
   for (const [rawName] of entries) {
     if (typeof rawName !== "string") continue;
@@ -565,7 +566,7 @@ export function resolveCodeModeMcpTargets(
     if (!trimmed) continue;
     configuredNames.add(trimmed);
     configuredNames.add(trimmed.toLowerCase());
-    const normalized = normalizeKey(trimmed);
+    const normalized = normalizeMcpNamespace(trimmed);
     configuredNames.add(normalized);
     configuredNames.add(normalized.toLowerCase());
   }
@@ -578,8 +579,8 @@ export function resolveCodeModeMcpTargets(
     if (!rootNs) continue;
     if (denySet.has(rootNs) || denySet.has(ns)) continue;
     if (!allowAll && !allowSet.has(rootNs) && !allowSet.has(ns)) continue;
-    const rootNorm = normalizeKey(rootNs);
-    const nsNorm = normalizeKey(ns);
+    const rootNorm = normalizeMcpNamespace(rootNs);
+    const nsNorm = normalizeMcpNamespace(ns);
     if (
       configuredNames.has(rootNs) || configuredNames.has(rootNs.toLowerCase()) ||
       configuredNames.has(rootNorm) || configuredNames.has(rootNorm.toLowerCase()) ||

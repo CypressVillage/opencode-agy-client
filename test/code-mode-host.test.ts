@@ -7545,4 +7545,63 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
       await host.dispose().catch(() => {});
     }
   });
+
+  test("handleProxiedSearch matches 3- and 4-segment dotted exact tool paths", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "cm-dotted-search-"));
+    try {
+      const mkTool = (namespace: string, name: string) => ({
+        name,
+        description: `desc ${namespace}.${name}`,
+        options: { namespace, annotations: { readOnlyHint: true } },
+        input: { type: "object", properties: { id: { type: "string" } } },
+        execute: async () => ({ output: {} }),
+      });
+      const host = new CodeModeHost(
+        cwd,
+        { enabled: true, mcpAllow: ["browser"] },
+        () => [],
+        {
+          tool: {
+            list: async () => [
+              mkTool("browser.tabs", "list"),
+              mkTool("browser.tabs", "list_all"),
+              mkTool("browser.net.req", "get"),
+              mkTool("browser.net.req", "get_headers"),
+            ],
+          },
+        } as any,
+        () => "build",
+      );
+      try {
+        await host.refreshProxiedMcpNames();
+        for (const query of ["tools.browser.tabs.list", "browser.tabs.list"]) {
+          const hits = await (host as any).handleProxiedSearch({ query }, Date.now() + 5_000) as Array<{ server: string; tool: string }>;
+          expect(hits.map((h) => `${h.server}.${h.tool}`)).toEqual(["browser.tabs.list"]);
+        }
+        for (const query of ["tools.browser.net.req.get", "browser.net.req.get"]) {
+          const hits = await (host as any).handleProxiedSearch({ query, includeSchema: true }, Date.now() + 5_000) as Array<{ server: string; tool: string; inputSchema?: unknown }>;
+          expect(hits.map((h) => `${h.server}.${h.tool}`)).toEqual(["browser.net.req.get"]);
+          expect(hits[0]?.inputSchema).toBeDefined();
+        }
+      } finally {
+        await host.dispose().catch(() => {});
+      }
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test("summarizeProcessStderr strips ANSI sequences before redacting secrets", () => {
+    const extraSecret = "custom_ansi_secret_987654";
+    const splitSecret = "sk-\u001b[31mabcdefghijklmnop\u001b[0m";
+    const stderr = [
+      "\u001b[31mError:\u001b[0m failed with " + splitSecret + " and \u001b[33m" + extraSecret + "\u001b[0m",
+      "\u001b[90m    at run (worker.js:1:1)\u001b[0m",
+    ].join("\n");
+    const out = summarizeProcessStderr(stderr, [extraSecret]);
+    expect(out).not.toContain("\u001b");
+    expect(out).not.toContain("abcdefghijklmnop");
+    expect(out).not.toContain(extraSecret);
+    expect(out).toBe("Error: failed with [REDACTED] and [REDACTED]");
+  });
 });

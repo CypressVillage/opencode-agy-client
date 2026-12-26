@@ -3,7 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
-import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, mightContainSecret, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, utf8SafePrefixEnd, utf8SafeSuffixStart } from "../src/security.mjs";
+import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, mightContainSecret, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, trimUtf8, trimUtf8Tail, truncateMiddleUtf8, truncateUtf8, utf8SafePrefixEnd, utf8SafeSuffixStart } from "../src/security.mjs";
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
 import { requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 
@@ -1603,4 +1603,18 @@ test("isSensitiveExternalPath matches combined relative and resource verdicts", 
   expect(isSensitiveExternalPath("C:\\Users\\demo\\notes.txt")).toBe(false);
   expect(isSensitiveExternalPath("folder/.env.local")).toBe(true);
   expect(isSensitiveExternalPath("folder/colon:name.txt")).toBe(true);
+});
+
+test("UTF-8 truncation helpers preserve code point boundaries and marker budgets", () => {
+  const emoji = "\u{1F600}";
+  expect(trimUtf8(`ab${emoji}cd`, 5)).toBe("ab");
+  expect(trimUtf8(`ab${emoji}cd`, 6)).toBe(`ab${emoji}`);
+  expect(trimUtf8Tail(`ab${emoji}cd`, 5)).toBe("cd");
+  expect(trimUtf8Tail(`ab${emoji}cd`, 6)).toBe(`${emoji}cd`);
+  expect(truncateMiddleUtf8("abcdef", 4, "...[x]...")).toBe("...[");
+  expect(truncateMiddleUtf8("abcdefghij", 9, "...")).toBe("abc...hij");
+  expect(truncateUtf8("hello", 10, "...")).toBe("hello");
+  expect(truncateUtf8("abcdefghij", 9, "...")).toBe("abc...hij");
+  expect(truncateUtf8("abcdefghij", 3, "....")).toBe("abc");
+  expect(truncateUtf8("abcdefgh", 7, "...")).toBe("ab...gh");
 });

@@ -2,15 +2,14 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { Plugin } from "@opencode/plugin";
-import { scrubSecrets } from "./binary.js";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer, RpcError, assertCapabilityActive, canonicalizePath, canonicalizePathAsync, dispatchMcpRpc,
-  mcpErrorResult, mcpObjectSchema, mcpTextResult, normalizePathKey, readToolArguments, setBoundedMapEntry,
+  isPlainRecord as isRecord, mcpErrorResult, mcpObjectSchema, mcpTextResult, nonEmpty, normalizePathKey, readToolArguments, setBoundedMapEntry,
   type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, isOrchestratorModel, parseBackgroundResultTags } from "./prompt-guard.js";
-import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubSecrets } from "./security.mjs";
 
 const SUBAGENT_SERVER_NAME = "opencode-subagent";
 const SUBAGENT_TOOL_NAME = "run";
@@ -460,28 +459,22 @@ const ALLOWED_STEP_OUTPUT_PLACEHOLDER = "__ALLOWED_STEP_OUTPUT__";
 const RESUME_START_GRACE_MS = 15_000;
 const RELOAD_INTERRUPT_ECHO_GRACE_MS = 10_000;
 
+const QUOTED_SHELL_PATH_RE = /(['"])((?:(?!\1)[^\r\n;&|<>`])+)\1/g;
+const UNQUOTED_SHELL_PATH_RE = /(?:file:\/\/[^\s"'`()[\]{},;<>|&]+|(?:[A-Za-z]:|~|[^\s"'`()[\]{},;<>|&=]*\.gemini)?(?:\\{1,2}|\/)[^\s"'`()[\]{},;<>|&]*)/g;
+
 function redactAllowedStepOutputPaths(text: string, isAllowedPath: (candidate: string) => boolean): string {
-  const check = (candidate: string): boolean => {
-    if (!candidate || candidate.includes("$(")) return false;
-    if (isAllowedPath(candidate)) return true;
-    if (candidate.includes("\\\\") && isAllowedPath(candidate.replace(/\\\\/g, "\\"))) return true;
-    return false;
-  };
-  let out = text.replace(/(['"])((?:(?!\1)[^\r\n;&|<>`])+)\1/g, (full, quote: string, inner: string) => {
-    const candidate = inner.endsWith("\\") && !inner.endsWith("\\\\") && quote === '"' ? inner.slice(0, -1) : inner;
-    if (!check(candidate)) return full;
-    return `${quote}${ALLOWED_STEP_OUTPUT_PLACEHOLDER}${candidate.length < inner.length ? "\\" : ""}${quote}`;
-  });
-  out = out.replace(/(?:file:\/\/[^\s"'`()[\]{},;<>|&]+|(?:[A-Za-z]:|~|[^\s"'`()[\]{},;<>|&=]*\.gemini)?(?:\\{1,2}|\/)[^\s"'`()[\]{},;<>|&]*)/g, (match, offset: number, source: string) => {
-    if (match === ALLOWED_STEP_OUTPUT_PLACEHOLDER) return match;
-    const nextChar = source[offset + match.length];
-    const trimmed = match.endsWith("\\") && !match.endsWith("\\\\") && (nextChar === '"' || nextChar === "'")
-      ? match.slice(0, -1)
-      : match;
-    if (!check(trimmed)) return match;
-    return trimmed.length < match.length ? `${ALLOWED_STEP_OUTPUT_PLACEHOLDER}\\` : ALLOWED_STEP_OUTPUT_PLACEHOLDER;
-  });
-  return out;
+  const check = (c: string): boolean => Boolean(c && !c.includes("$(") && (isAllowedPath(c) || (c.includes("\\\\") && isAllowedPath(c.replace(/\\\\/g, "\\")))));
+  return text
+    .replace(QUOTED_SHELL_PATH_RE, (full, quote: string, inner: string) => {
+      const cand = inner.endsWith("\\") && !inner.endsWith("\\\\") && quote === '"' ? inner.slice(0, -1) : inner;
+      return check(cand) ? `${quote}${ALLOWED_STEP_OUTPUT_PLACEHOLDER}${cand.length < inner.length ? "\\" : ""}${quote}` : full;
+    })
+    .replace(UNQUOTED_SHELL_PATH_RE, (match, offset: number, source: string) => {
+      if (match === ALLOWED_STEP_OUTPUT_PLACEHOLDER) return match;
+      const next = source[offset + match.length];
+      const trimmed = match.endsWith("\\") && !match.endsWith("\\\\") && (next === '"' || next === "'") ? match.slice(0, -1) : match;
+      return check(trimmed) ? (trimmed.length < match.length ? `${ALLOWED_STEP_OUTPUT_PLACEHOLDER}\\` : ALLOWED_STEP_OUTPUT_PLACEHOLDER) : match;
+    });
 }
 
 function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string) => boolean): boolean {
@@ -658,8 +651,6 @@ export function hasSensitiveShellToken(command: string, isAllowedPath?: (candida
   return scanShellSegments(String(command ?? ""), "sensitive", isAllowedPath, 0) !== undefined;
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const nonEmpty = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const shouldDetachWithoutInterrupt = (r: SubagentRun, reason: "reload" | "shutdown"): boolean =>
   r.awaitingBackground || (reason === "reload" && r.model.providerID.toLowerCase() !== ACP_PROVIDER_ID);
 function isChildSessionBusy(child: any): boolean {
@@ -707,6 +698,11 @@ function parseSubagentModel(raw: string): SubagentModel {
   const variant = rawVariant && rawVariant.toLowerCase() !== "default" ? rawVariant : undefined;
   return variant ? { providerID, id, variant } : { providerID, id };
 }
+
+const tryParseSubagentModel = (raw: unknown): SubagentModel | undefined => {
+  if (typeof raw !== "string") return undefined;
+  try { return parseSubagentModel(raw); } catch { return undefined; }
+};
 
 function parseModelObject(raw: unknown): SubagentModel | undefined {
   if (!isRecord(raw)) return undefined;
@@ -1183,6 +1179,9 @@ export class SubagentBroker {
     };
     if (!this.disposed) applyInterruptedRuns(workspaceRec, false);
     if (!this.disposed) applyInterruptedRuns(legacyRec, true);
+    if (!this.disposed && this.persistedInterruptedRunsPayload === undefined && this.pendingReloadRuns.size === 0 && (workspaceRec?.status === "missing" || workspaceRec?.status === "invalid") && (legacyRec?.status === "missing" || legacyRec?.status === "invalid")) {
+      this.persistedInterruptedRunsPayload = "[]";
+    }
     if (this.reloadCancelledChildren.size > 0) await this.persistReloadCancelledChildren();
   }
 
@@ -1232,17 +1231,25 @@ export class SubagentBroker {
     return out;
   }
 
-  private async canonicalizeDirectories(sessions: readonly any[]): Promise<Map<string, string>> {
-    const unique = new Map<string, string>();
+  private async filterWorkspaceChildCandidates(
+    sessions: readonly any[],
+    parentSessionID: string,
+    include: (child: any) => boolean,
+  ): Promise<Array<{ readonly child: any; readonly subMeta: Record<string, unknown> }>> {
+    const candidates: Array<{ readonly child: any; readonly subMeta: Record<string, unknown> }> = [];
+    const uniqueDirs = new Map<string, string>();
     for (const child of sessions) {
-      const dir = child?.location?.directory;
-      if (typeof dir === "string") unique.set(normalizePathKey(dir), dir);
+      if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived || !include(child)) continue;
+      const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
+      if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) continue;
+      candidates.push({ child, subMeta });
+      const dir = child.location?.directory;
+      if (typeof dir === "string") uniqueDirs.set(normalizePathKey(dir), dir);
     }
-    const resolved = new Map<string, string>();
-    await Promise.all([...unique.entries()].map(async ([key, dir]) => {
-      resolved.set(key, await canonicalizePathAsync(dir));
-    }));
-    return resolved;
+    if (candidates.length === 0) return [];
+    const canonicalDirs = new Map<string, string>();
+    await Promise.all([...uniqueDirs.entries()].map(async ([key, dir]) => { canonicalDirs.set(key, await canonicalizePathAsync(dir)); }));
+    return candidates.filter(({ child }) => typeof child.location?.directory !== "string" || isPathInsideRoot(this.workspaceRoot, canonicalDirs.get(normalizePathKey(child.location.directory))!));
   }
 
   private async reconcileActiveRunsWithListed(parentSessionID: string): Promise<{ readonly listed: any[]; readonly listAttempted: boolean }> {
@@ -1256,21 +1263,13 @@ export class SubagentBroker {
       await this.hydrationPromise?.catch(() => {});
       const listed = await this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined);
       const sessions = Array.isArray(listed) ? listed : Array.isArray((listed as any)?.data) ? (listed as any).data : [];
-      const candidates = sessions.flatMap((child: any) => {
-        if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived) return [];
-        if (!isChildSessionBusy(child) || this.childRuns.has(child.id)) return [];
-        const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
-        if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) return [];
-        return [{ child, subMeta }];
-      });
-      const canonicalDirs = await this.canonicalizeDirectories(candidates.map((c: { child: any }) => c.child));
+      const candidates = await this.filterWorkspaceChildCandidates(sessions, parentSessionID, (child) => isChildSessionBusy(child) && !this.childRuns.has(child.id));
       let parentInfoPromise: Promise<unknown> | undefined;
       for (const { child, subMeta } of candidates) {
-        if (typeof child.location?.directory === "string" && !isPathInsideRoot(this.workspaceRoot, canonicalDirs.get(normalizePathKey(child.location.directory))!)) continue;
-        const agent = nonEmpty(subMeta?.agent) || nonEmpty(child.agent);
-        const model = (typeof subMeta?.model === "string" ? parseSubagentModel(subMeta.model) : undefined) ?? parseModelObject(child.model);
-        const description = nonEmpty(subMeta?.description) || nonEmpty(child.title) || "Resumed subagent task";
-        const promptHash = nonEmpty(subMeta?.promptHash) || undefined;
+        const agent = nonEmpty(subMeta.agent) || nonEmpty(child.agent);
+        const model = tryParseSubagentModel(subMeta.model) ?? parseModelObject(child.model);
+        const description = nonEmpty(subMeta.description) || nonEmpty(child.title) || "Resumed subagent task";
+        const promptHash = nonEmpty(subMeta.promptHash) || undefined;
         if (!agent || !model || !isAllowedSubagentModel(model)) continue;
         await this.start();
         if (this.disposed) return { listed: sessions, listAttempted: true };
@@ -1280,7 +1279,7 @@ export class SubagentBroker {
         const parentAgent = nonEmpty((parentInfo as any)?.agent) || "build";
         const parentCwd = nonEmpty((parentInfo as any)?.location?.directory) || this.workspaceRoot;
         if (this.disposed || this.childRuns.has(child.id)) continue;
-        const run = this.beginRun({ parentSessionID, parentAgent, cwd: parentCwd }, description, { id: agent, model, readOnly: Boolean(subMeta?.readOnly), description: "" }, { runID: nonEmpty(subMeta?.runID) || undefined, continueSessionID: child.id, childSessionID: child.id, detached: true, promptHash });
+        const run = this.beginRun({ parentSessionID, parentAgent, cwd: parentCwd }, description, { id: agent, model, readOnly: Boolean(subMeta.readOnly), description: "" }, { runID: nonEmpty(subMeta.runID) || undefined, continueSessionID: child.id, childSessionID: child.id, detached: true, promptHash });
         run.promptDispatched = true;
         this.pendingReloadRuns.delete(child.id);
         run.completionPromise = this.completeBackgroundRun(run, child.id, 0);
@@ -1303,28 +1302,21 @@ export class SubagentBroker {
   ): Promise<ReadonlyArray<{ readonly sessionID: string; readonly agent: string; readonly description: string }>> {
     if (this.disposed || !parentSessionID) return [];
     await this.hydrationPromise?.catch(() => {});
-    const reconciled = await this.reconcileActiveRunsWithListed(parentSessionID).catch(() => ({ listed: [] as any[], listAttempted: false }));
+    const sessionApi = this.ctx.session as any;
+    if (typeof sessionApi.list !== "function") return [...this.listActiveRuns(parentSessionID)];
+    const [reconciled, contextRaw] = await Promise.all([
+      this.reconcileActiveRunsWithListed(parentSessionID).catch(() => ({ listed: [] as any[], listAttempted: false })),
+      typeof sessionApi.context === "function"
+        ? this.withTimeout(Promise.resolve(sessionApi.context({ sessionID: parentSessionID })), 2_000).catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
     const out: Array<{ readonly sessionID: string; readonly agent: string; readonly description: string }> = [...this.listActiveRuns(parentSessionID)];
     const seen = new Set(out.map((r) => r.sessionID));
-    const sessionApi = this.ctx.session as any;
-    let sessions: any[];
-    let contextRaw: any;
-    if (reconciled.listAttempted) {
-      sessions = reconciled.listed;
-      contextRaw = typeof sessionApi.context === "function"
-        ? await this.withTimeout(Promise.resolve(sessionApi.context({ sessionID: parentSessionID })), 2_000).catch(() => undefined)
-        : undefined;
-    } else {
-      if (typeof sessionApi.list !== "function") return out;
-      const [listedRaw, contextRawRes] = await Promise.all([
-        this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined),
-        typeof sessionApi.context === "function"
-          ? this.withTimeout(Promise.resolve(sessionApi.context({ sessionID: parentSessionID })), 2_000).catch(() => undefined)
-          : Promise.resolve(undefined),
-      ]);
-      sessions = Array.isArray(listedRaw) ? listedRaw : Array.isArray((listedRaw as any)?.data) ? (listedRaw as any).data : [];
-      contextRaw = contextRawRes;
-    }
+    const sessions: any[] = reconciled.listAttempted
+      ? reconciled.listed
+      : await this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000)
+          .then((r: any) => (Array.isArray(r) ? r : Array.isArray(r?.data) ? r.data : []))
+          .catch(() => []);
     const contextMsgs: any[] = Array.isArray(contextRaw) ? contextRaw : Array.isArray((contextRaw as any)?.data) ? (contextRaw as any).data : [];
     const isLocalStatusMsg = (m: any) => m?.native?.[ACP_PROVIDER_ID]?.localStatus === true || m?.native?.localStatus === true || m?.providerMetadata?.[ACP_PROVIDER_ID]?.localStatus === true;
     const extractText = (m: any): string => {
@@ -1360,15 +1352,8 @@ export class SubagentBroker {
     const sinceMs = typeof options?.sinceMs === "number" && Number.isFinite(options.sinceMs) ? options.sinceMs : undefined;
     const cutoffMs = lastAssistantTs !== undefined && sinceMs !== undefined ? Math.min(lastAssistantTs, sinceMs) : (lastAssistantTs ?? sinceMs);
     const now = Date.now();
-    const candidates = sessions.flatMap((child: any) => {
-      if (typeof child?.id !== "string" || !child.id || child.parentID !== parentSessionID || child.time?.archived || seen.has(child.id)) return [];
-      const subMeta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
-      if (!subMeta || (subMeta.parentSessionID && subMeta.parentSessionID !== parentSessionID)) return [];
-      return [{ child, subMeta }];
-    });
-    const canonicalDirs = await this.canonicalizeDirectories(candidates.map((c: { child: any }) => c.child));
+    const candidates = await this.filterWorkspaceChildCandidates(sessions, parentSessionID, (child) => !seen.has(child.id));
     for (const { child, subMeta } of candidates) {
-      if (typeof child.location?.directory === "string" && !isPathInsideRoot(this.workspaceRoot, canonicalDirs.get(normalizePathKey(child.location.directory))!)) continue;
       if (isChildSessionBusy(child)) {
         const busyAgent = nonEmpty(subMeta.agent) || nonEmpty(child.agent) || "subagent";
         const busyDescription = nonEmpty(subMeta.description) || nonEmpty(child.title) || "Background task";
@@ -1625,7 +1610,9 @@ export class SubagentBroker {
       if (reloadCancelledAt !== undefined && Date.now() - reloadCancelledAt <= RELOAD_INTERRUPT_ECHO_GRACE_MS && (!childRun || childRun.detached)) {
         return;
       }
-      await this.dropPersistedInterruptedRuns((item) => nonEmpty(item.childSessionID) === sessionID || nonEmpty(item.parentSessionID) === sessionID);
+      if (this.pendingReloadRuns.size > 0 || (Boolean(this.ctx.storage) && this.persistedInterruptedRunsPayload !== "[]")) {
+        await this.dropPersistedInterruptedRuns((item) => nonEmpty(item.childSessionID) === sessionID || nonEmpty(item.parentSessionID) === sessionID);
+      }
     }
 
     if (childRun) {
@@ -1838,9 +1825,9 @@ export class SubagentBroker {
         const seen = new Set<string>();
         for (const item of candidates) {
           if (this.disposed) return;
-          if (!isRecord(item)) { await dropItem(item); continue; }
+          if (!isRecord(item)) { dropItem(item); continue; }
           const parentSessionID = nonEmpty(item.parentSessionID), childSessionID = nonEmpty(item.childSessionID), parentCwd = nonEmpty(item.parentCwd), agent = nonEmpty(item.agent), model = parseModelObject(item.model);
-          if (!parentSessionID || !childSessionID || !parentCwd || !agent || !model || !isAllowedSubagentModel(model) || seen.has(childSessionID) || this.childRuns.has(childSessionID)) { await dropItem(item); continue; }
+          if (!parentSessionID || !childSessionID || !parentCwd || !agent || !model || !isAllowedSubagentModel(model) || seen.has(childSessionID) || this.childRuns.has(childSessionID)) { dropItem(item); continue; }
           seen.add(childSessionID);
 
           const resolvedProv = this.resolveSessionProviderID ? await this.resolveSessionProviderID(parentSessionID).catch(() => undefined) : undefined;
@@ -1850,14 +1837,14 @@ export class SubagentBroker {
           const childDir = child?.location?.directory;
           const childInWorkspace = typeof childDir === "string" && isPathInsideRoot(this.workspaceRoot, await canonicalizePathAsync(childDir));
           const recordedAgent = nonEmpty(isRecord(child?.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent.agent : undefined);
-          if (!parent || !child || !childInWorkspace || child.time?.archived || child.parentID !== parentSessionID || this.detectChildDrift({ agent, model }, child) || (recordedAgent !== "" && recordedAgent !== agent)) { await dropItem(item); continue; }
-          if (model.providerID.toLowerCase() === ACP_PROVIDER_ID && this.checkAgyModelBlocked?.(model.id)) { await dropItem(item); continue; }
+          if (!parent || !child || !childInWorkspace || child.time?.archived || child.parentID !== parentSessionID || this.detectChildDrift({ agent, model }, child) || (recordedAgent !== "" && recordedAgent !== agent)) { dropItem(item); continue; }
+          if (model.providerID.toLowerCase() === ACP_PROVIDER_ID && this.checkAgyModelBlocked?.(model.id)) { dropItem(item); continue; }
 
           if (!isChildSessionBusy(child)) {
             await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), CHILD_SETTLE_MS).catch(() => {});
           }
           if (this.disposed) return;
-          if (this.childRuns.has(childSessionID)) { await dropItem(item); continue; }
+          if (this.childRuns.has(childSessionID)) { dropItem(item); continue; }
           const awaitingBackground = item.awaitingBackground === true;
           const existingMessages = (await this.ctx.session.context({ sessionID: childSessionID }).catch(() => [])) as any[];
           const assistantMessages = Array.isArray(existingMessages) ? existingMessages.filter((m) => m?.type === "assistant") : [];
@@ -1892,19 +1879,19 @@ export class SubagentBroker {
             } else {
               run.awaitingBackground = false;
             }
-            await dropItem(item);
+            dropItem(item);
             run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, priorLastText);
             continue;
           }
           const latestChild = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => child);
           if (isChildSessionBusy(latestChild)) {
-            await dropItem(item);
+            dropItem(item);
             run.completionPromise = this.completeBackgroundRun(run, childSessionID, 0);
             continue;
           }
           if (typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > rec.savedAt && (latestChild as any)?.outcome === "succeeded") {
             this.finishRun(run);
-            await dropItem(item);
+            dropItem(item);
             continue;
           }
           const prevIdleAt = typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) ? latestChild.time.idle : undefined;
@@ -1917,8 +1904,8 @@ export class SubagentBroker {
           try {
             if (typeof this.ctx.session.synthetic === "function") await this.ctx.session.synthetic({ sessionID: childSessionID, text: resumeText, description: "opencode-agy-client subagent reload resume", delivery: "queue", resume: true });
             else await this.ctx.session.prompt({ sessionID: childSessionID, text: resumeText, delivery: "steer" });
-          } catch { this.reloadCancelledChildren.delete(childSessionID); this.finishRun(run); await this.persistReloadCancelledChildren(); await dropItem(item); continue; }
-          await dropItem(item);
+          } catch { this.reloadCancelledChildren.delete(childSessionID); this.finishRun(run); await this.persistReloadCancelledChildren(); dropItem(item); continue; }
+          dropItem(item);
           run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, "", resumeBaseline);
         }
       } finally {
@@ -2445,8 +2432,8 @@ export class SubagentBroker {
     for (const src of sources) {
       for (const text of src.includes("\\") ? [src, src.replace(/\\"/g, '"')] : [src]) {
         for (const tok of text.split(/[\s"'`()[\]{},;<>|&=]+/)) addCandidate(tok);
-        for (const m of text.match(/(['"])((?:(?!\1)[^\r\n;&|<>`])+)\1/g) ?? []) addCandidate(m.slice(1, -1));
-        for (const m of text.match(/(?:file:\/\/[^\s"'`()[\]{},;<>|&]+|(?:[A-Za-z]:|~|[^\s"'`()[\]{},;<>|&=]*\.gemini)?(?:\\{1,2}|\/)[^\s"'`()[\]{},;<>|&]*)/g) ?? []) addCandidate(m);
+        for (const m of text.match(QUOTED_SHELL_PATH_RE) ?? []) addCandidate(m.slice(1, -1));
+        for (const m of text.match(UNQUOTED_SHELL_PATH_RE) ?? []) addCandidate(m);
       }
     }
     await Promise.all([...candidates].map((candidate) => resolveResourcePathAsync(run.parentCwd, candidate, this.homeDir).catch(() => undefined)));

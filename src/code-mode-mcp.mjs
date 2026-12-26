@@ -425,14 +425,14 @@ async function* iterateSafeFiles(root, start, pattern, options) {
     if (isSensitiveEntry(path.relative(root, prefixReal), prefixReal)) return;
     walkStart = cumulative;
   }
-  const queue = [walkStart];
+  const queue = [{ dir: walkStart, knownReal: undefined }];
   let queueHead = 0;
   while (queueHead < queue.length) {
     const batchDirs = queue.slice(queueHead, queueHead + WALK_CONCURRENCY);
     queueHead += batchDirs.length;
     if (queueHead >= 4_096) { queue.splice(0, queueHead); queueHead = 0; }
-    const batchResults = await Promise.all(batchDirs.map(async (dir) => {
-      const dirReal = await resolveDirReal(dir);
+    const batchResults = await Promise.all(batchDirs.map(async ({ dir, knownReal }) => {
+      const dirReal = knownReal !== undefined ? knownReal : await resolveDirReal(dir);
       if (dirReal === undefined || !isPathInsideRoot(root, dirReal)) return undefined;
       const dirRealRel = relativeFromRoot(dirReal);
       if (isSensitiveEntry(dirRealRel, dirReal)) return undefined;
@@ -462,7 +462,7 @@ async function* iterateSafeFiles(root, start, pattern, options) {
           : isSensitiveEntry(dirIsCanonical ? entry.name : relative, full));
         if (entry.isDirectory()) {
           if (isEntrySensitive()) continue;
-          queue.push(full);
+          queue.push({ dir: full, knownReal: dirIsCanonical ? path.join(dirReal, entry.name) : undefined });
           continue;
         }
         if (!entry.isFile()) continue;
@@ -656,10 +656,26 @@ async function buildMissingReadError(root, requested, absoluteLexical, options) 
   return new Error(message);
 }
 
-function scanReadLineWindow(text, offset, limit) {
-  const newlines = [];
-  for (let pos = text.indexOf("\n"); pos !== -1; pos = text.indexOf("\n", pos + 1)) newlines.push(pos);
-  const totalLines = newlines.length + 1;
+export function scanReadLineWindow(text, offset, limit) {
+  const reqStartIdx = offset - 1;
+  const reqWinStart = Math.max(0, reqStartIdx - 64);
+  const reqWinEnd = reqStartIdx + limit + 64;
+  const needBeforeIdx = offset >= 0 && reqWinStart > 0 ? reqWinStart - 1 : -1;
+  const needAfterIdx = offset >= 0 ? reqWinEnd - 1 : -1;
+  const ringCap = offset > 0 ? Math.max(0, limit + 64) : offset < 0 ? Math.min(65_536, Math.max(0, -offset + 64)) : 0;
+  const ring = [];
+  const stopRingAt = offset < 0 ? Infinity : offset;
+  let nlCount = 0, posBefore = -1, posAfter = -1;
+  for (let pos = text.indexOf("\n"); pos !== -1; pos = text.indexOf("\n", pos + 1)) {
+    if (nlCount === needBeforeIdx) posBefore = pos;
+    if (nlCount === needAfterIdx) posAfter = pos;
+    if (ringCap > 0 && nlCount < stopRingAt) {
+      if (nlCount < ringCap) ring.push(pos);
+      else ring[nlCount % ringCap] = pos;
+    }
+    nlCount += 1;
+  }
+  const totalLines = nlCount + 1;
   let startOffset = offset, tail = false;
   if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
   else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
@@ -667,9 +683,17 @@ function scanReadLineWindow(text, offset, limit) {
   const windowed = totalLines > limit + 128;
   const winStart = windowed ? Math.max(0, startIdx - 64) : 0;
   const winEnd = windowed ? Math.min(totalLines, endIdx + 64) : totalLines;
+  const lookupNewline = (idx) => {
+    if (idx === needBeforeIdx && posBefore !== -1) return posBefore;
+    if (idx === needAfterIdx && posAfter !== -1) return posAfter;
+    if (ringCap > 0 && nlCount - 1 - idx < ringCap) return ring[idx % ringCap];
+    let p = -1;
+    for (let k = 0; k <= idx; k += 1) p = text.indexOf("\n", p + 1);
+    return p;
+  };
   let rangeStart = 0, rangeEnd = text.length;
-  if (windowed && winStart > 0) rangeStart = newlines[winStart - 1] + 1;
-  if (windowed && winEnd < totalLines) { const nl = newlines[winEnd - 1]; rangeEnd = nl > rangeStart && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl; }
+  if (windowed && winStart > 0) rangeStart = lookupNewline(winStart - 1) + 1;
+  if (windowed && winEnd < totalLines) { const nl = lookupNewline(winEnd - 1); rangeEnd = nl > rangeStart && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl; }
   const rawSlice = windowed ? text.slice(rangeStart, rangeEnd) : text;
   const rawText = rawSlice.includes("\r") ? rawSlice.replaceAll("\r\n", "\n") : rawSlice;
   return { totalLines, startOffset, tail, startIdx, endIdx, winStart, winEnd, windowed, rawText };
@@ -1799,7 +1823,7 @@ function startCodeModeWorker() {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("close", () => { stdinClosed = true; if (!running) process.exit(0); failPending("Host closed worker stdin"); });
   rl.on("line", (rawLine) => {
-    if (Buffer.byteLength(rawLine, "utf8") > MAX_INPUT_BYTES + 65_536) return writeNdjson({ type: "done", ok: false, error: "Code Mode worker input exceeded limit" }, () => process.exit(1));
+    if (rawLine.length * 3 > MAX_INPUT_BYTES + 65_536 && Buffer.byteLength(rawLine, "utf8") > MAX_INPUT_BYTES + 65_536) return writeNdjson({ type: "done", ok: false, error: "Code Mode worker input exceeded limit" }, () => process.exit(1));
     if (!rawLine) return;
     let msg;
     try { msg = JSON.parse(rawLine); } catch { return; }

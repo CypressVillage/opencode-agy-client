@@ -9,7 +9,7 @@ import { terminateProcessTree } from "./binary.js";
 import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_SERVER_NAME,
-  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, getSafeRootMcpNamespace, isSafeMcpIdentifier, normalizeCodeModeOptions, parseClampedTimeoutMs,
+  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, getSafeRootMcpNamespace, isSafeMcpIdentifier, normalizeCodeModeOptions, normalizeMcpNamespace, parseClampedTimeoutMs,
   resolveCodeModeMcpTargets, resolveNodeBinaryAsync, resolveValidatedProxiedMcpCwd,
   type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
@@ -18,7 +18,7 @@ import {
   dispatchMcpRpc, mcpObjectSchema, mcpTextResult, normalizePathKey, revokeSessionCapability, setBoundedMapEntry, type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID } from "./prompt-guard.js";
-import { SECRET_ENV_KEY_RE, buildSanitizedEnv, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, utf8SafePrefixEnd, utf8SafeSuffixStart } from "./security.mjs";
+import { SECRET_ENV_KEY_RE, buildSanitizedEnv, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, truncateUtf8 } from "./security.mjs";
 import { isVirtualSkillPath } from "./skill-bridge.js";
 import { buildCodeModeInstructionBlock } from "./session-tools.js";
 import { normalizeRecordedWorktrees } from "./worktree-bridge.js";
@@ -31,6 +31,8 @@ const BUILTIN_NAMESPACE = "builtin";
 const MCP_IDLE_TIMEOUT_MS = 15 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 30_000;
 const STDIO_ANNOTATION_PROBE_FAILURE_TTL_MS = 10_000;
 const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
+const MAX_OPENCODE_LIST_CACHE_ENTRIES = 64;
+const MAX_HOST_MCP_CACHE_ENTRIES = 128;
 const CODE_MODE_PRETTY_THRESHOLD_BYTES = 16_000;
 const realpathNativeInitial = typeof fs.realpath?.native === "function" ? fs.realpath.native : undefined;
 const realpathNativePromisified = realpathNativeInitial ? promisify(realpathNativeInitial) : undefined;
@@ -79,7 +81,6 @@ const CODE_MODE_MAX_WAIT_MS = 270_000;
 const CODE_MODE_DEFAULT_WAIT_MS = 120_000;
 const CODE_MODE_COMPLETED_JOB_TTL_MS = 5 * 60_000;
 const CODE_MODE_MAX_COMPLETED_JOBS = 128;
-const normalizeMcpNamespace = (serverName: string) => serverName.replace(/[^a-zA-Z0-9_-]+/g, "_");
 function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): string[] {
   const seen = new Set<string>();
   for (const tool of tools) {
@@ -175,22 +176,6 @@ function copyCompactSearchItem(item: Record<string, unknown>): Record<string, un
   return isPlainObject(params) ? { ...item, params: { ...params } } : { ...item };
 }
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
-
-function truncateUtf8(text: string, maxBytes: number, marker = "\n...[truncated middle]...\n"): string {
-  const buffer = Buffer.from(text, "utf8");
-  const limit = Math.max(0, maxBytes);
-  if (buffer.byteLength <= limit) return text;
-  const markerBytes = Buffer.byteLength(marker, "utf8");
-  if (limit <= markerBytes) return buffer.subarray(0, utf8SafePrefixEnd(buffer, limit)).toString("utf8");
-  const contentBudget = limit - markerBytes;
-  const headBudget = Math.ceil(contentBudget / 2);
-  const tailBudget = contentBudget - headBudget;
-  const headEnd = utf8SafePrefixEnd(buffer, headBudget);
-  const tailStart = Math.max(headEnd, utf8SafeSuffixStart(buffer, tailBudget));
-  const head = buffer.subarray(0, headEnd).toString("utf8");
-  const tail = buffer.subarray(tailStart).toString("utf8");
-  return `${head}${marker}${tail}`;
-}
 const unwrapOpenCodeApiData = (raw: unknown): unknown => (isPlainObject(raw) && "data" in raw ? raw.data : raw);
 
 function optIntArg(raw: unknown, label: string, def: number, min: number, max: number, requireInteger = false): number {
@@ -433,7 +418,11 @@ const stemToolWordCache = new Map<string, string>();
 
 function splitToolWords(text: string): readonly string[] {
   const cached = splitToolWordsCache.get(text);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    splitToolWordsCache.delete(text);
+    splitToolWordsCache.set(text, cached);
+    return cached;
+  }
   let words: string[];
   if (ASCII_ONLY_RE.test(text)) {
     const spaced = text.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").replace(/([a-z0-9])([A-Z])/g, "$1 $2");
@@ -457,15 +446,18 @@ function splitToolWords(text: string): readonly string[] {
       for (const word of spaced.toLowerCase().split(/[^\p{L}\p{N}]+/u)) if (word) words.push(word);
     }
   }
-  if (splitToolWordsCache.size >= MAX_TOOL_WORD_CACHE_ENTRIES) splitToolWordsCache.clear();
   const frozen = Object.freeze(words);
-  splitToolWordsCache.set(text, frozen);
+  setBoundedMapEntry(splitToolWordsCache, text, frozen, MAX_TOOL_WORD_CACHE_ENTRIES);
   return frozen;
 }
 
 function stemToolWord(word: string): string {
   const cached = stemToolWordCache.get(word);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    stemToolWordCache.delete(word);
+    stemToolWordCache.set(word, cached);
+    return cached;
+  }
   let stem = word.toLowerCase();
   if (stem.length > 4 && stem.endsWith("ies")) stem = `${stem.slice(0, -3)}y`;
   else if (stem.length > 5 && stem.endsWith("ing")) {
@@ -476,8 +468,7 @@ function stemToolWord(word: string): string {
     stem = base.length > 3 && base[base.length - 1] === base[base.length - 2] ? base.slice(0, -1) : base;
   } else if (stem.length > 3 && /(?:ch|sh|ss|x|z)es$/.test(stem)) stem = stem.slice(0, -2);
   else if (stem.length > 3 && stem.endsWith("s") && !/(?:ss|us|is)$/.test(stem)) stem = stem.slice(0, -1);
-  if (stemToolWordCache.size >= MAX_TOOL_WORD_CACHE_ENTRIES) stemToolWordCache.clear();
-  stemToolWordCache.set(word, stem);
+  setBoundedMapEntry(stemToolWordCache, word, stem, MAX_TOOL_WORD_CACHE_ENTRIES);
   return stem;
 }
 
@@ -619,9 +610,12 @@ function registeredToolListSignature(tools: readonly RegisteredOpenCodeTool[]): 
 const PROCESS_STDERR_ERROR_LINE_RE = /^(?:[A-Z][A-Za-z0-9_]*Error|Error|DOMException|AggregateError|AssertionError)\b(?:\s*\[[^\]]+\])?:/;
 const PROCESS_STDERR_NOISE_LINE_RE = /^(?:Node\.js v\d+|at\s+|\^+$|[{}]+$)/;
 const PROCESS_STDERR_MAX_CHARS = 500;
+const PROCESS_STDERR_ANSI_RE = /\u001b\][^\u0007]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-_]/g;
+const PROCESS_STDERR_CTRL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
 
 export function summarizeProcessStderr(stderrTail: string, extraSecrets?: readonly string[]): string {
-  const lines = stderrTail.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const cleaned = stderrTail.replace(PROCESS_STDERR_ANSI_RE, "").replace(PROCESS_STDERR_CTRL_RE, "");
+  const lines = cleaned.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (lines.length === 0) return "";
   let picked = "";
   for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -1070,7 +1064,7 @@ export class CodeModeHost {
       if (cache.get(key) === entry) cache.delete(key);
       throw error;
     });
-    cache.set(key, entry);
+    setBoundedMapEntry(cache, key, entry, MAX_OPENCODE_LIST_CACHE_ENTRIES);
     return entry.promise;
   }
 
@@ -1478,13 +1472,13 @@ export class CodeModeHost {
       try {
         client = await StdioMcpProxyClient.connect(probeTarget, MAX_HTTP_BODY_BYTES, () => {}, this.defaultCwd, controller.signal, this.lastResolvedNodeBinary);
         if (lock.stale || this.server.disposed) return false;
-        this.stdioAnnotationCache.set(sig, { annotations: new Map(client.allAnnotations) });
+        setBoundedMapEntry(this.stdioAnnotationCache, sig, { annotations: new Map(client.allAnnotations) }, MAX_HOST_MCP_CACHE_ENTRIES);
         this.registeredMcpToolsCache.delete(target.name);
         this.clearSearchCaches();
         return true;
       } catch {
         if (!lock.stale && !this.server.disposed) {
-          this.stdioAnnotationCache.set(sig, { expiresAt: Date.now() + STDIO_ANNOTATION_PROBE_FAILURE_TTL_MS });
+          setBoundedMapEntry(this.stdioAnnotationCache, sig, { expiresAt: Date.now() + STDIO_ANNOTATION_PROBE_FAILURE_TTL_MS }, MAX_HOST_MCP_CACHE_ENTRIES);
         }
         return false;
       } finally {
@@ -1550,7 +1544,7 @@ export class CodeModeHost {
     }
     const match = this.findOpenCodeMcpTools(target, registeredTools, secrets);
     if (isCurrentCache && this.openCodeToolListVersion === version) {
-      this.registeredMcpToolsCache.set(target.name, { version, match });
+      setBoundedMapEntry(this.registeredMcpToolsCache, target.name, { version, match }, MAX_HOST_MCP_CACHE_ENTRIES);
     }
     return match;
   }
@@ -1572,7 +1566,7 @@ export class CodeModeHost {
     const connectPromise = (async () => {
       const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd, lock.controller.signal, this.lastResolvedNodeBinary);
       if (this.server.disposed || lock.stale) { await client.close(); throw new Error(this.server.disposed ? "CodeModeHost disposed" : `MCP server "${target.name}" was reconfigured or removed during connect`); }
-      this.proxiedClients.set(target.name, client); this.proxiedCatalogCache.set(target.name, client.tools); return client;
+      this.proxiedClients.set(target.name, client); setBoundedMapEntry(this.proxiedCatalogCache, target.name, client.tools, MAX_HOST_MCP_CACHE_ENTRIES); return client;
     })().finally(() => { if (this.proxiedConnectLocks.get(target.name) === lock) this.proxiedConnectLocks.delete(target.name); });
     lock.promise = connectPromise; this.proxiedConnectLocks.set(target.name, lock);
     return connectPromise;
@@ -1710,11 +1704,10 @@ export class CodeModeHost {
       const base = typeof args.base === "string" ? args.base.trim() : "", rawContext = args.context;
       if (rawContext !== undefined && (typeof rawContext !== "number" || !Number.isInteger(rawContext) || rawContext < 0 || rawContext > 20)) throw new TypeError("context must be an integer between 0 and 20");
       if (args.untracked !== undefined && args.untracked !== "files" && args.untracked !== "folders") throw new TypeError('untracked must be "files" or "folders"');
-      const context = rawContext as number | undefined, untracked = args.untracked as "files" | "folders" | undefined;
+      const context = rawContext !== undefined ? optIntArg(rawContext, "context", 0, 0, 20, true) : undefined, untracked = args.untracked as "files" | "folders" | undefined;
       const data = unwrapOpenCodeApiData(await vcs.diff({ location: { directory: cwd }, mode, ...(base ? { base } : {}), ...(context !== undefined ? { context } : {}), ...(untracked ? { untracked } : {}) }));
       return { mode, diffs: scrubDeepValue(Array.isArray(data) ? data : [], secrets) };
     }
-    throw new TypeError(`Unsupported vcs action: ${action}`);
   }
 
   private async executeOpenCodeReferences(cwd: string, rawArgs: unknown): Promise<Record<string, unknown>> {
@@ -1853,7 +1846,7 @@ export class CodeModeHost {
         if (!existing && !serverFilter && cachedCatalog && cachedCatalog.length > 0) return { server: t.name, tools: cachedCatalog, identity: cachedCatalog };
         const c = existing ?? (await this.proxiedSearchConnectLimit(() => this.getOrConnectProxiedClient(t)));
         await c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
-        this.proxiedCatalogCache.set(t.name, c.tools);
+        setBoundedMapEntry(this.proxiedCatalogCache, t.name, c.tools, MAX_HOST_MCP_CACHE_ENTRIES);
         return { server: t.name, tools: c.tools, identity: c.tools };
       } catch (error) {
         const cached = this.proxiedCatalogCache.get(t.name);
@@ -1921,9 +1914,10 @@ export class CodeModeHost {
         for (const entry of indexedCatalog) {
           if (entry.nameLc === pathSegments[0] && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)];
         }
-      } else if (pathSegments.length === 2) {
+      } else if (pathSegments.length >= 2 && pathSegments.length <= 4) {
+        const targetTool = pathSegments.slice(1).join(".");
         for (const entry of indexedCatalog) {
-          if (entry.serverLc === pathSegments[0] && entry.nameLc === pathSegments[1] && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)];
+          if (entry.serverLc === pathSegments[0] && entry.nameLc === targetTool && (!toolFilter || entry.nameLc.includes(toolFilter))) return [wantFullSchema ? entry.fullItem : copyCompactSearchItem(entry.compactItem)];
         }
       }
     }
@@ -2149,7 +2143,7 @@ export class CodeModeHost {
     }
     const client = await this.getOrConnectProxiedClient(target);
     await client.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
-    this.proxiedCatalogCache.set(target.name, client.tools);
+    setBoundedMapEntry(this.proxiedCatalogCache, target.name, client.tools, MAX_HOST_MCP_CACHE_ENTRIES);
     if (!client.allowedNames.has(toolName)) throw unavailableErr("server", serverName, [...client.allowedNames]);
     const stdioTool = client.tools.find((t) => t.name === toolName);
     const callArgs = validateAndCheckProxiedArgs(toolName, normalizeToolInputSchema(stdioTool?.inputSchema), input.args);
@@ -2642,7 +2636,7 @@ export class CodeModeHost {
       const sendMcpValue = (id: number, value: unknown) => {
         try {
           const line = JSON.stringify({ type: "mcp_response", id, ok: true, value });
-          if (Buffer.byteLength(line, "utf8") > CODE_MODE_MAX_FILE_BYTES) writeLine({ type: "mcp_response", id, ok: false, error: "Proxied MCP tool result exceeded " + CODE_MODE_MAX_FILE_BYTES + "-byte intermediate limit" });
+          if (line.length * 3 > CODE_MODE_MAX_FILE_BYTES && Buffer.byteLength(line, "utf8") > CODE_MODE_MAX_FILE_BYTES) writeLine({ type: "mcp_response", id, ok: false, error: "Proxied MCP tool result exceeded " + CODE_MODE_MAX_FILE_BYTES + "-byte intermediate limit" });
           else if (!workerSettled && child.stdin.writable) child.stdin.write(line + "\n");
         } catch (err) { writeLine({ type: "mcp_response", id, ok: false, error: formatError(err, getRunTargetsAndSecrets().secrets) }); }
       };

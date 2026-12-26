@@ -140,9 +140,12 @@ export async function canonicalizePathAsync(value: string): Promise<string> {
   return resolved;
 }
 
+export const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+export const nonEmpty = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+
 export function readToolArguments(raw: unknown): Record<string, unknown> | undefined {
   if (raw === undefined || raw === null) return {};
-  return typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
+  return isPlainRecord(raw) ? raw : undefined;
 }
 
 export function validateMcpStringArg(raw: unknown, field: string): ValidatedMcpInput<string> {
@@ -541,6 +544,36 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     } catch {
       jsonErr(500, "Internal server error");
     }
+  }
+}
+
+export abstract class LoopbackMcpBridgeHost<TCap extends McpSessionCapability & { cwd: string }> {
+  protected readonly httpServer: LoopbackMcpHttpServer<TCap>;
+  constructor(
+    protected readonly serverName: string,
+    onRpc: (cap: TCap, message: any, signal: AbortSignal) => Promise<unknown>,
+    protected enabled = true,
+  ) {
+    this.httpServer = new LoopbackMcpHttpServer<TCap>({
+      label: serverName, maxBodyBytes: 1024 * 1024,
+      formatError: (err) => scrubSecrets(err instanceof Error ? err.message : String(err)),
+      onRpc,
+    });
+  }
+  get isEnabled(): boolean { return this.enabled; }
+  protected issueBridgeServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
+    return this.httpServer.issueCwdServer({ sessionID, cwd, serverName: this.serverName, returnUndefinedOnDisposed: true });
+  }
+  async revokeSession(sessionID: string): Promise<void> { this.httpServer.revokeSession(sessionID); }
+  protected assertCapabilityActive(cap: TCap): void {
+    assertCapabilityActive(this.httpServer, cap, `${this.serverName} host has been shut down`, `${this.serverName} session access was revoked`);
+  }
+  protected getBaseStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } {
+    return { enabled: this.enabled, activeSessions: this.httpServer.capabilities.size };
+  }
+  protected async disposeBridge(): Promise<void> {
+    this.enabled = false;
+    await this.httpServer.dispose();
   }
 }
 

@@ -5933,6 +5933,44 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
     }
   });
 
+  test("reconcileActiveRuns skips malformed and Orchestrator subMeta.model without aborting subsequent children", async () => {
+    const harness = createHarness();
+    const now = Date.now();
+    const makeChild = (id: string, metaModel: string, childModel?: { providerID: string; id: string }) => ({
+      id,
+      parentID: "p1",
+      agent: "explore",
+      title: `Task ${id}`,
+      model: childModel,
+      location: { directory: process.cwd() },
+      metadata: {
+        opencodeAgyClientSubagent: { runID: `${id}-run`, parentSessionID: "p1", agent: "explore", description: `Task ${id}`, model: metaModel },
+      },
+      permissions: [],
+      time: { busy: now - 1_000 },
+      inFlightPrompts: 1,
+      messages: [],
+      waiters: [],
+    }) as ChildState;
+    const malformed = makeChild("reconcile-malformed", "not-a-valid-model");
+    const orchestrator = makeChild("reconcile-orch", "agy-client/orchestrator-neon");
+    const valid = makeChild("reconcile-valid-after-bad", "openai/gpt-5.4", { providerID: "openai", id: "gpt-5.4" });
+    for (const child of [malformed, orchestrator, valid]) harness.sessions.set(child.id, child);
+    (harness.broker as any).ctx.session.list = async () => ({ data: [malformed, orchestrator, valid] });
+    try {
+      await harness.broker.start();
+      await harness.broker.reconcileActiveRuns("p1");
+      expect(harness.broker.listActiveRuns("p1")).toEqual([{ sessionID: "reconcile-valid-after-bad", agent: "explore", description: "Task reconcile-valid-after-bad" }]);
+      valid.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] });
+      valid.inFlightPrompts = 0;
+      flushWaiters(valid);
+      const deadline = Date.now() + 2_000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline) await yieldTick();
+    } finally {
+      await harness.broker.dispose();
+    }
+  });
+
   test("shell sensitive token scan handles commands with and without backslashes consistently", () => {
     expect(hasSensitiveShellToken("cat README.md")).toBe(false);
     expect(hasSensitiveShellToken("cat .env")).toBe(true);
