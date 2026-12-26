@@ -5,7 +5,8 @@ import type { RpcCallContext, RpcRegistration } from "@opencode/plugin/promise/r
 import type { AcpDiscoveredModel } from "./acp-client.js";
 import { SubagentBroker } from "./subagent-broker.js";
 import { abortError, clearAgyQuotaCache, fetchAgyQuotaStructured, formatAgyQuotaBuckets, getLastSeenAgyQuotaAsync, isAbortError, resolveAgyBinaryDiagnosticAsync, scrubSecrets } from "./binary.js";
-import { isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
+import { isGeneratedQuotaBridgeToken, isValidQuotaBridgeToken, parseEnvQuotaBridgePort, QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "./quota-bridge.js";
+import { setBoundedMapEntry } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, defaultContextLimitForModel, flagAcpToolErrors, PLUGIN_ID, sanitizeForAcpModel, sanitizeForNonAcpModel, summarizeTitleFromMessages } from "./prompt-guard.js";
 import { AgySessionBridge, clearReloadHandoverForLocation, extractOpenCodeDate, extractOpenCodeInstructionsAsync, isTempDirectory, resolveAgentSystem, writeAcpTurnContext } from "./session-bridge.js";
 import { extractOpenCodeSkillEntries } from "./skill-bridge.js";
@@ -13,7 +14,7 @@ import { AgyRpc, type AgyBlockState, type AgyResetSettingsInput, type AgySetting
 import {
   applyPatchToOverrides, applyResetToOverrides, areStoredOverridesEqual, buildAvailableMcpServers, createSettingsMutationQueue,
   diffEffectiveSettings, hasLegacyPluginOptions, importLegacyPluginOptions, mergeEffectiveSettings, mergeImportedOverrides,
-  pruneEmptyOverrides, REFRESH_REQUIRED_SETTING_KEYS, resolveQuotaBridgePortState, resolveQuotaBridgeTokenState, sanitizeStoredOverrides,
+  REFRESH_REQUIRED_SETTING_KEYS, resolveQuotaBridgePortState, resolveQuotaBridgeTokenState, sanitizeStoredOverrides,
   SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY, toBridgeCodeModeOptions, toBridgeMcpForwardOptions, toPublicOverrides,
   type OverridesMutationResult, type StoredSettingsOverrides,
 } from "./settings-store.js";
@@ -80,6 +81,7 @@ const extractCommandArgs = (input: any): string =>
 const errStr = (err: unknown) => scrubSecrets(err instanceof Error ? err.message : String(err));
 
 const QUOTA_RPC_SWR_MS = 300_000;
+const SUBAGENT_REFRESH_EVENT_TYPES = new Set(["agent.updated", "model.updated", "provider.updated", "config.updated"]);
 
 export default Plugin.define({
   id: PLUGIN_ID,
@@ -180,7 +182,7 @@ export default Plugin.define({
     let quotaBridgeHandle: AgyQuotaBridgeHandle | undefined, appliedQbToken: string | undefined, appliedQbPort: number | undefined;
     const externalEnvQuotaToken = () => {
       const raw = process.env[QUOTA_BRIDGE_TOKEN_ENV];
-      return !isValidQuotaBridgeToken(raw) || (quotaBridgeHandle?.wroteEnvToken && raw === quotaBridgeHandle.token) ? undefined : raw;
+      return !isValidQuotaBridgeToken(raw) || isGeneratedQuotaBridgeToken(raw) ? undefined : raw;
     };
     const closeQuotaBridge = async () => {
       if (!quotaBridgeHandle) return;
@@ -331,7 +333,7 @@ export default Plugin.define({
         try {
           const extTok = externalEnvQuotaToken(), extPort = envQuotaPort();
           const prevTok = resolveQuotaBridgeTokenState(storedOverrides, extTok).effectiveToken;
-          const nextOv = pruneEmptyOverrides(applied.next), nextEff = mergeEffectiveSettings(nextOv, extPort);
+          const nextOv = applied.next, nextEff = mergeEffectiveSettings(nextOv, extPort);
           const nextTok = resolveQuotaBridgeTokenState(nextOv, extTok).effectiveToken;
           const changedKeys = diffEffectiveSettings(effectiveSettings, nextEff, prevTok, nextTok);
           const snapshotChanged = changedKeys.length > 0 || !areStoredOverridesEqual(storedOverrides, nextOv);
@@ -359,16 +361,8 @@ export default Plugin.define({
 
     const FORK_SESSION_ID_CACHE_MAX = 256;
     const forkSessionIdCache = new Map<string, string | null>();
-    const setCachedForkSessionId = (sid: string, forkID: string | null) => {
-      if (forkSessionIdCache.has(sid)) forkSessionIdCache.delete(sid);
-      else if (forkSessionIdCache.size >= FORK_SESSION_ID_CACHE_MAX) {
-        const oldest = forkSessionIdCache.keys().next().value;
-        if (oldest !== undefined) forkSessionIdCache.delete(oldest);
-      }
-      forkSessionIdCache.set(sid, forkID);
-    };
-
-    await (subagentBroker ? subagentBroker.hydrateReloadCancelledChildren().catch(() => {}) : Promise.resolve());
+    const setCachedForkSessionId = (sid: string, forkID: string | null) =>
+      setBoundedMapEntry(forkSessionIdCache, sid, forkID, FORK_SESSION_ID_CACHE_MAX);
 
     const [
       mcpReg, websearchReg, toolReg,
@@ -388,19 +382,21 @@ export default Plugin.define({
         todoToolEnabled = ed.list().some((t) => t.id === "todowrite" || t.name === "todowrite");
         if (bridgeReady && bridgeRef && !stopped) bridgeRef.invalidateCodeModeMcpTools();
       }),
-      bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err))),
+      Promise.all([
+        bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err))),
+        subagentBroker ? subagentBroker.hydrateReloadCancelledChildren().catch(() => {}) : Promise.resolve(),
+      ]),
       (async () => {
         try {
           return await ctx.shell?.hook?.("create.before", async (invocation) => {
             if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
             const quotaBridge = quotaBridgeHandle;
-            if (quotaBridge?.wroteEnvToken !== true || !quotaBridge.token) return;
             const env = invocation?.env;
             if (!env || typeof env !== "object") return;
             const caseInsensitive = process.platform === "win32";
             for (const key of Object.keys(env)) {
               const matches = caseInsensitive ? key.toLowerCase() === QUOTA_BRIDGE_TOKEN_ENV.toLowerCase() : key === QUOTA_BRIDGE_TOKEN_ENV;
-              if (matches && env[key] === quotaBridge.token) delete env[key];
+              if (matches && ((quotaBridge?.wroteEnvToken === true && env[key] === quotaBridge.token) || isGeneratedQuotaBridgeToken(env[key]))) delete env[key];
             }
           });
         } catch { return undefined; }
@@ -623,27 +619,38 @@ export default Plugin.define({
     void bridge.syncConnectionHealth(postMigrationConnOpt).catch(() => {});
 
     const lifecycleAbort = new AbortController();
-    let resumeTimer: ReturnType<typeof setTimeout> | undefined, disposePromise: Promise<void> | undefined;
+    let resumeTimer: ReturnType<typeof setTimeout> | undefined, disposePromise: Promise<void> | undefined, escalatePromise: Promise<void> | undefined;
+    let disposeMode: { allowHandover: boolean; reason: "reload" | "shutdown" } | undefined;
     const normLocDir = (d: unknown) => typeof d === "string" && d.trim() ? (process.platform === "win32" ? path.resolve(d.trim()).toLowerCase() : path.resolve(d.trim())) : undefined;
     const normWsId = (loc: any) => typeof (loc?.workspaceID ?? loc?.workspace) === "string" && (loc?.workspaceID ?? loc?.workspace).trim() ? (loc.workspaceID ?? loc.workspace).trim() : undefined;
     const curDir = normLocDir(ctx.location?.directory), curWs = normWsId(ctx.location);
     const disposePlugin = (opts?: { readonly allowHandover?: boolean; readonly reason?: "reload" | "shutdown" }): Promise<void> => {
       const allowHandover = opts?.allowHandover === true && !isTempDirectory(ctx.location?.directory);
       const reason = opts?.reason ?? (allowHandover ? "reload" : "shutdown");
-      if (disposePromise) {
-        const extra: Promise<unknown>[] = [];
-        if (reason === "shutdown") extra.push(bridge.persistInterruptedTurns({ reason: "shutdown" }).catch(() => {}));
-        if (opts?.allowHandover === false && typeof ctx.location?.directory === "string") extra.push(clearReloadHandoverForLocation(ctx.location.directory).catch(() => {}));
-        return extra.length > 0 ? disposePromise.then(() => Promise.allSettled(extra)).then(() => undefined) : disposePromise;
+      if (disposePromise && disposeMode) {
+        const mode = disposeMode;
+        if (allowHandover && reason !== "shutdown") return disposePromise;
+        mode.allowHandover = false;
+        if (reason === "shutdown") mode.reason = "shutdown";
+        escalatePromise ??= disposePromise.then(() => Promise.allSettled([
+          bridge.persistInterruptedTurns({ reason: mode.reason }).catch(() => {}),
+          subagentBroker?.persistInterruptedRuns({ reason: mode.reason }).catch(() => {}),
+          bridge.disposeAll({ allowHandover: false, reason: mode.reason }).catch(() => {}),
+        ])).then(() => {
+          if (typeof ctx.location?.directory === "string") return clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
+        });
+        return escalatePromise;
       }
       stopped = true;
       clearTimeout(resumeTimer);
       lifecycleAbort.abort();
       forkSessionIdCache.clear();
+      const mode = { allowHandover, reason };
+      disposeMode = mode;
       disposePromise = (async () => {
         await Promise.allSettled([
-          bridge.persistInterruptedTurns({ reason }).catch(() => {}),
-          subagentBroker?.persistInterruptedRuns({ reason }).catch(() => {}),
+          bridge.persistInterruptedTurns({ reason: mode.reason }).catch(() => {}),
+          subagentBroker?.persistInterruptedRuns({ reason: mode.reason }).catch(() => {}),
         ]);
         try {
           let drainTimer: ReturnType<typeof setTimeout> | undefined;
@@ -662,9 +669,9 @@ export default Plugin.define({
           ...registrations.map((reg) => reg.dispose()),
           ...(rpcRegistration ? [rpcRegistration.dispose()] : []),
         ]);
-        await subagentBroker?.dispose({ reason }).catch(() => {});
-        await bridge.disposeAll({ allowHandover, reason }).catch(() => {});
-        if (!allowHandover && typeof ctx.location?.directory === "string") await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
+        await subagentBroker?.dispose({ reason: mode.reason }).catch(() => {});
+        await bridge.disposeAll({ allowHandover: mode.allowHandover, reason: mode.reason }).catch(() => {});
+        if (!mode.allowHandover && typeof ctx.location?.directory === "string") await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
       })();
       return disposePromise;
     };
@@ -692,6 +699,14 @@ export default Plugin.define({
       eventChains.set(second, next);
       return next;
     };
+    const coalescedEventDirty = new Set<string>();
+    const runCoalescedEvent = (key: string, task: () => Promise<void> | void): void => {
+      if (coalescedEventDirty.has(key)) return;
+      coalescedEventDirty.add(key);
+      void enqueueEvent(key, async () => { coalescedEventDirty.delete(key); await task(); });
+    };
+    const mcpServersDirty = new Set<string>();
+    let mcpAllServersDirty = false;
     void (async () => {
       for (let attempt = 0; !stopped && !lifecycleAbort.signal.aborted;) {
         let received = false;
@@ -706,21 +721,26 @@ export default Plugin.define({
               "form.replied", "form.cancelled", "mcp.status.changed", "experimental.job.updated", "location.shutdown",
             ],
             signal: lifecycleAbort.signal,
+            onActivity: () => { received = true; attempt = 0; },
           });
           for await (const evt of events) {
             if (stopped || lifecycleAbort.signal.aborted) break;
             received = true;
             if (evt.type === "location.shutdown") {
               if (normLocDir(evt?.location?.directory) === curDir && curDir && normWsId(evt?.location) === curWs) {
-                await Promise.allSettled([...eventChains.values()]).catch(() => {});
+                let drainTimer: ReturnType<typeof setTimeout> | undefined;
+                await Promise.race([
+                  Promise.allSettled([...eventChains.values()]).then(() => undefined),
+                  new Promise<void>((resolve) => { drainTimer = setTimeout(resolve, 2_000); drainTimer.unref?.(); }),
+                ]).finally(() => clearTimeout(drainTimer));
                 void disposePlugin({ allowHandover: false, reason: "shutdown" }).catch(() => {});
                 break;
               }
             } else if (evt.type === "websearch.updated") {
-              void enqueueEvent("websearch", async () => { await bridge.refreshCodeModeWebsearchState().catch(() => {}); });
+              runCoalescedEvent("websearch", async () => { await bridge.refreshCodeModeWebsearchState().catch(() => {}); });
             } else if (evt.type === "experimental.job.updated") {
               void enqueueEvent("subagent", async () => { await subagentBroker?.handleEvent(evt).catch(() => {}); });
-            } else if (["agent.updated", "model.updated", "provider.updated", "config.updated"].includes(evt.type)) {
+            } else if (SUBAGENT_REFRESH_EVENT_TYPES.has(evt.type)) {
               void enqueueEvent("subagent", async () => {
                 await subagentBroker?.handleEvent(evt).catch(() => {});
                 if (evt.type === "agent.updated" || evt.type === "config.updated") {
@@ -736,9 +756,14 @@ export default Plugin.define({
               });
             } else if (evt.type === "mcp.status.changed") {
               const mcpServer = (typeof evt?.data?.server === "string" && evt.data.server.trim()) || undefined;
-              void enqueueEvent("mcp", async () => {
+              if (mcpServer) mcpServersDirty.add(mcpServer); else mcpAllServersDirty = true;
+              runCoalescedEvent("mcp", async () => {
+                const servers = mcpAllServersDirty ? undefined : [...mcpServersDirty];
+                mcpAllServersDirty = false;
+                mcpServersDirty.clear();
                 await bridge.reconcileCodeModeMcpClients().catch(() => {});
-                bridge.invalidateCodeModeMcpTools(mcpServer);
+                if (servers) for (const server of servers) bridge.invalidateCodeModeMcpTools(server);
+                else bridge.invalidateCodeModeMcpTools();
               });
             } else if (evt.type === "form.replied" || evt.type === "form.cancelled") {
               try { bridge.handleFormEvent(evt); } catch {}
@@ -809,11 +834,11 @@ export default Plugin.define({
       })();
     }, 300);
     resumeTimer.unref?.();
-    await binaryDiagnosticPromise;
-    if (bridge.canStartEmptyCatalogProbe()) {
+    void binaryDiagnosticPromise.then(() => {
+      if (stopped || !bridge.canStartEmptyCatalogProbe()) return;
       if (bridge.hasHydratedCatalog()) bridge.scheduleStaleCatalogProbe();
       else queueMicrotask(() => { if (!stopped) void bridge.maybeStartEmptyCatalogProbe().catch(() => {}); });
-    }
+    }).catch(() => {});
     return () => disposePlugin({ allowHandover: !isTempDirectory(ctx.location?.directory), reason: "reload" });
   },
 });

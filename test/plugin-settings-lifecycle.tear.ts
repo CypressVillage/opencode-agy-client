@@ -1,6 +1,7 @@
 import net from "node:net";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import plugin from "../src/index.js";
+import { isGeneratedQuotaBridgeToken, isValidQuotaBridgeToken } from "../src/quota-bridge.js";
 import { DEFAULT_EFFECTIVE_SETTINGS, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
 
 const TOKEN_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN";
@@ -8,6 +9,8 @@ const PORT_ENV = "OPENCODE_AGY_QUOTA_BRIDGE_PORT";
 const ENV_TOKEN = "v".repeat(32) + "2222";
 const STORED_TOKEN = "t".repeat(32) + "0000";
 const SECOND_TOKEN = "u".repeat(32) + "1111";
+const SIBLING_TOKEN = "s".repeat(32) + "7777";
+const EXTERNAL_ENV_TOKEN_MASK = "••••••••2222";
 const ENV_PORT = 43777;
 const PORT_A = 44101;
 const PORT_B = 44102;
@@ -101,6 +104,9 @@ type Action =
   | { readonly op: "reapplyMcpTransform" }
   | { readonly op: "reapplyWebsearchTransform" }
   | { readonly op: "emitEvent"; readonly eventType: EventKind }
+  | { readonly op: "emitBurst" }
+  | { readonly op: "siblingTokenCheck" }
+  | { readonly op: "reloadThenShutdown" }
   | { readonly op: "toggleStorageFault" }
   | { readonly op: "dispose" };
 
@@ -186,6 +192,7 @@ interface Snap {
   readonly quotaBridgeStatus: "active" | "disabled" | "inactive" | "unknown";
   readonly envTokenLock: boolean;
   readonly envPortLock: boolean;
+  readonly generatedTokenTreatedAsExternal: boolean;
   readonly storageFault: boolean;
   readonly websearchDefault: boolean;
   readonly providerActivation: "auto" | "enabled" | "unknown";
@@ -254,6 +261,7 @@ interface App {
     disposeDidNotAwaitQueuedMutations: boolean;
     disposeCleanupRejected: boolean;
     postDisposeMutationRace: boolean;
+    generatedTokenTreatedAsExternal: boolean;
   };
   bridgeStatus: { codeModeEnabled: boolean; skillsEnabled: boolean; worktreesEnabled: boolean };
   quotaBridgeStatus: "active" | "disabled" | "inactive" | "unknown";
@@ -677,6 +685,7 @@ const buildSnapshot = (app: App, raw: any, statusParsed: boolean): Snap => {
     quotaBridgeStatus: app.quotaBridgeStatus,
     envTokenLock: app.envTokenLock,
     envPortLock: app.envPortLock,
+    generatedTokenTreatedAsExternal: app.flags.generatedTokenTreatedAsExternal,
     storageFault: app.storageFault,
     websearchDefault: app.websearchDefault,
     providerActivation: app.providerActivation,
@@ -740,6 +749,9 @@ const invokeGetSettings = async (app: App): Promise<{ raw: any; reply: Reply }> 
   try {
     const raw = await handler({}, rpcContext);
     if (!raw || raw.__rpcError === true) return { raw: null, reply: { op: "getSettings", threw: true, ok: false } };
+    if (raw.quotaBridgeToken?.source === "env" && raw.quotaBridgeToken?.masked !== EXTERNAL_ENV_TOKEN_MASK) {
+      app.flags.generatedTokenTreatedAsExternal = true;
+    }
     const consistent = snapshotSelfConsistent(raw);
     if (!consistent) app.flags.snapshotInconsistency = true;
     return {
@@ -751,7 +763,7 @@ const invokeGetSettings = async (app: App): Promise<{ raw: any; reply: Reply }> 
         effectiveSkills: raw.effective?.skills,
         tokenSource: raw.quotaBridgeToken?.source,
         tokenConfigured: raw.quotaBridgeToken?.configured,
-        envTokenLock: app.envTokenLock,
+        envTokenLock: raw.quotaBridgeToken?.source === "env",
         portSource: raw.quotaBridgePort?.source,
         snapshotConsistent: consistent,
       },
@@ -961,6 +973,7 @@ const pluginHost = host<App, Action, Reply, Snap>({
         disposeDidNotAwaitQueuedMutations: false,
         disposeCleanupRejected: false,
         postDisposeMutationRace: false,
+        generatedTokenTreatedAsExternal: false,
       },
       bridgeStatus: { codeModeEnabled: true, skillsEnabled: true, worktreesEnabled: true },
       quotaBridgeStatus: "unknown",
@@ -1266,6 +1279,133 @@ const pluginHost = host<App, Action, Reply, Snap>({
         };
       }
 
+      if (action.op === "emitBurst") {
+        for (let index = 0; index < 8; index += 1) {
+          pushEvent(app, index % 2 === 0
+            ? { type: "websearch.updated" }
+            : { type: "mcp.status.changed", data: { server: index % 4 === 1 ? "alpha" : "beta" } });
+        }
+        const target = app.pushedEvents;
+        const processed = await waitForCondition(
+          () => app.processedEvents >= target || app.disposed || app.rpcDisposed,
+          300,
+        );
+        return {
+          op: action.op,
+          processed: processed && app.processedEvents >= target,
+          skippedByDispose: app.disposed || app.rpcDisposed,
+          disposed: app.disposed,
+          threw: false,
+        };
+      }
+
+      if (action.op === "reloadThenShutdown") {
+        app.disposeCalls += 1;
+        if (app.disposePhase === "none") app.disposePhase = "started";
+        const pendingAtStart = app.mutationRecords.filter((record) => !record.resolved).map((record) => record.id);
+        if (!app.cleanup) {
+          app.flags.disposeCleanupRejected = true;
+          return { op: action.op, disposed: false, cleanupRejected: true, cleanupSettled: true, quotaBridgeClosedAfterDispose: false, threw: true };
+        }
+        let cleanupRejected = false;
+        const cleanupPromise = Promise.resolve().then(() => app.cleanup!()).catch(() => {
+          cleanupRejected = true;
+          app.flags.disposeCleanupRejected = true;
+        });
+        app.shutdownRequested = true;
+        pushEvent(app, {
+          type: "location.shutdown",
+          location: { directory: app.location.directory, workspaceID: app.location.workspaceID },
+        });
+        await cleanupPromise;
+        const disposed = await waitForCondition(() => app.rpcDisposed || app.disposed, 400);
+        if (disposed) {
+          for (let index = 0; index < 60; index += 1) await nextTick();
+        }
+        if (pendingAtStart.some((id) => !app.mutationRecords.find((record) => record.id === id)?.resolved)) {
+          app.flags.disposeDidNotAwaitQueuedMutations = true;
+        }
+        app.disposed = true;
+        app.disposePhase = "done";
+        app.quotaBridgeClosedAfterDispose = await probeAllUrlsClosed(app);
+        return {
+          op: action.op,
+          disposed: app.disposed,
+          cleanupRejected,
+          cleanupSettled: true,
+          quotaBridgeClosedAfterDispose: app.quotaBridgeClosedAfterDispose,
+          threw: false,
+        };
+      }
+
+      if (action.op === "siblingTokenCheck") {
+        const sibStorage = new Map<string, any>();
+        let sibHandlers: Record<string, (input: any, ctx: any) => Promise<any>> = {};
+        const sibDisposer = () => ({ dispose: async () => {} });
+        const sibCtx: any = {
+          location: { directory: `${app.dir}-sibling-ws`, workspaceID: "ws-tear-sibling-quota", project: { id: "proj-sibling-quota" } },
+          options: {},
+          storage: {
+            get: async (key: string) => (sibStorage.has(key) ? cloneJson(sibStorage.get(key)) : undefined),
+            set: async (key: string, value: any) => { sibStorage.set(key, cloneJson(value)); },
+            remove: async (key: string) => { sibStorage.delete(key); },
+          },
+          mcp: { transform: async () => sibDisposer(), list: async () => ({ data: [] }) },
+          websearch: { transform: async () => sibDisposer() },
+          tool: { transform: async () => sibDisposer(), list: async () => [], hook: async () => sibDisposer() },
+          integration: {
+            transform: async () => sibDisposer(),
+            connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
+            connect: { external: async () => undefined },
+          },
+          provider: { transform: async () => sibDisposer(), reload: async () => {} },
+          aisdk: { hook: async () => sibDisposer() },
+          session: { hook: async () => sibDisposer(), get: async () => undefined, move: async () => {}, synthetic: async () => {}, prompt: async () => {}, wait: async () => {}, form: { cancel: async () => {} } },
+          permission: { assert: async () => {}, hook: async () => sibDisposer(), list: async () => [], reply: async () => {} },
+          command: { transform: async () => sibDisposer() },
+          event: {
+            subscribe: (opts: any) => ({
+              async *[Symbol.asyncIterator]() {
+                await new Promise<void>((resolve) => {
+                  if (opts?.signal?.aborted) { resolve(); return; }
+                  opts?.signal?.addEventListener("abort", () => resolve(), { once: true });
+                });
+              },
+            }),
+          },
+          rpc: {
+            register: async (_def: any, handlers: any) => {
+              sibHandlers = handlers;
+              return { events: { emit: async () => {} }, dispose: async () => {} };
+            },
+          },
+        };
+        let sibCleanup: (() => Promise<void>) | undefined;
+        let ok = true;
+        try {
+          const result = await plugin.setup(sibCtx);
+          sibCleanup = typeof result === "function" ? (result as () => Promise<void>) : undefined;
+          const sibSnap = await sibHandlers.getSettings({}, rpcContext);
+          if (!sibSnap || sibSnap.__rpcError === true || !snapshotSelfConsistent(sibSnap)) ok = false;
+          else if (sibSnap.quotaBridgeToken?.source === "env" && sibSnap.quotaBridgeToken?.masked !== EXTERNAL_ENV_TOKEN_MASK) ok = false;
+          const sibPatch = await sibHandlers.updateSettings({ quotaBridge: { token: SIBLING_TOKEN } }, rpcContext);
+          if (sibPatch?.__rpcError === true) {
+            if (sibPatch.data?.code !== "token_env_locked") ok = false;
+          } else if (!snapshotSelfConsistent(sibPatch) || (sibPatch.quotaBridgeToken?.source === "env" && sibPatch.quotaBridgeToken?.masked !== EXTERNAL_ENV_TOKEN_MASK)) {
+            ok = false;
+          }
+          await invokeGetSettings(app);
+          if (sibCleanup) await sibCleanup();
+          sibCleanup = undefined;
+        } catch {
+          ok = false;
+        } finally {
+          if (sibCleanup) await sibCleanup().catch(() => {});
+        }
+        if (!ok) app.flags.generatedTokenTreatedAsExternal = true;
+        return { op: action.op, ok, threw: false };
+      }
+
       if (action.op === "toggleStorageFault") {
         const previous = app.storageFault;
         app.storageFault = !previous;
@@ -1432,6 +1572,9 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
     add({ op: "emitEvent", eventType: "websearch.updated" }, 3);
     add({ op: "emitEvent", eventType: "mcp.status.changed" }, 3);
     add({ op: "emitEvent", eventType: "location.shutdown" }, w.step >= 10 ? 3 : 1);
+    add({ op: "emitBurst" }, 3);
+    add({ op: "siblingTokenCheck" }, 2);
+    add({ op: "reloadThenShutdown" }, w.step >= 10 ? 3 : 1);
     add({ op: "toggleStorageFault" }, 3);
     add({ op: "dispose" }, w.step >= 9 ? 8 : 2);
     return options;
@@ -1599,6 +1742,28 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
       return;
     }
 
+    if (action.op === "emitBurst") {
+      if (r.disposed === true || r.skippedByDispose === true) {
+        assert(r.skippedByDispose === true, "burst-event-processed-or-disposed", "disposed burst was not marked skippedByDispose");
+      } else {
+        assert(r.processed === true, "burst-event-coalesced-and-consumed", "coalesced burst events were not consumed by plugin loop");
+      }
+      return;
+    }
+
+    if (action.op === "siblingTokenCheck") {
+      assert(r.ok === true, "sibling-workspace-token-isolated", "sibling workspace treated generated token as external env lock or clobbered env");
+      return;
+    }
+
+    if (action.op === "reloadThenShutdown") {
+      assert(r.cleanupSettled === true, "reload-shutdown-cleanup-settled", "reload-then-shutdown cleanup did not settle");
+      assert(r.cleanupRejected === false, "reload-shutdown-cleanup-no-reject", "reload-then-shutdown cleanup rejected");
+      assert(r.disposed === true, "reload-shutdown-sets-disposed", "reload-then-shutdown remained undisposed");
+      assert(r.quotaBridgeClosedAfterDispose === true, "reload-shutdown-closes-quota-bridge", "quota bridge server still listening after reload-shutdown");
+      return;
+    }
+
     if (action.op === "toggleStorageFault") {
       assert(r.previousStorageFault !== r.storageFault, "storage-fault-toggled", "storage fault did not toggle");
       return;
@@ -1620,6 +1785,7 @@ export default test<Action, Record<string, never>, { plugin: typeof pluginHost }
     if (snap.storageFault) w.collect("storage-fault-hit");
     if (snap.envTokenLock || snap.envPortLock) w.collect("env-lock-hit");
     if (snap.disposed && snap.rpcDisposeCalls === 1 && snap.transformDisposeCounts.mcp === 1 && snap.quotaBridgeClosedAfterDispose) w.collect("disposed-once");
+    assert(!snap.generatedTokenTreatedAsExternal, "generated-env-token-never-treated-as-external-lock", "plugin-generated quota token was reported or locked as external env token");
     assert(!snap.settingsChangedMismatch, "settings-changed-matches-snapshot-change", "settings_changed event sequence diverged from snapshot changes");
     assert(!snap.failedMutationMutated, "failed-mutations-leave-storage-and-state-unchanged", "a failed settings mutation changed storage, state, or emitted events");
     assert(!snap.fifoViolation, "mutations-complete-in-fifo-order", "settings mutation completion order violated FIFO ordering");

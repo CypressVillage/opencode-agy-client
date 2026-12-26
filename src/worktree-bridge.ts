@@ -8,18 +8,18 @@ import {
   assertCapabilityActive,
   canonicalizePathAsync,
   dispatchMcpRpc,
+  mcpErrorResult,
+  mcpJsonResult,
   mcpObjectSchema,
-  mcpTextResult,
   normalizePathKey,
   readToolArguments,
-  revokeSessionCapability,
   validateMcpArgumentKeys,
   validateMcpStringArg,
   validateOptionalBooleanArg,
   type McpSessionCapability,
   type McpTextToolResult,
 } from "./mcp-http.js";
-import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubDeepValue, scrubSecrets } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubSecrets } from "./security.mjs";
 
 export const WORKTREE_TOOL_LIST = "worktree_list";
 export const WORKTREE_TOOL_CREATE = "worktree_create";
@@ -118,8 +118,8 @@ function describeWorktreeRemoveFailure(message: string): string {
   return "removal failed. Call worktree_list to list recorded worktrees and verify the directory before retrying";
 }
 
-const fail = (error: string): McpTextToolResult => mcpTextResult(scrubSecrets(error), true);
-const ok = (value: unknown): McpTextToolResult => mcpTextResult(JSON.stringify(scrubDeepValue(value), null, 2));
+const fail = (error: string): McpTextToolResult => mcpErrorResult(error);
+const ok = (value: unknown): McpTextToolResult => mcpJsonResult(value);
 const createCanonicalizeCache = () => {
   const cache = new Map<string, Promise<string>>();
   return (value: string): Promise<string> => {
@@ -143,6 +143,48 @@ async function findLexicalFirst<T extends RecordedWorktree>(
 }
 const expandDir = (raw: string, cwd: string) =>
   raw === "~" ? os.homedir() : raw.startsWith("~/") || raw.startsWith("~\\") ? path.join(os.homedir(), raw.slice(2)) : path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
+
+const WORKTREE_TOOL_DEFINITIONS: ReadonlyArray<{ readonly name: string } & Record<string, unknown>> = [
+  {
+    name: WORKTREE_TOOL_LIST,
+    description: "List recorded OpenCode Git worktrees for this project. Set refresh: true after manual git worktree changes.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: mcpObjectSchema({
+      refresh: {
+        type: "boolean",
+        description: "When true, reconcile OpenCode's recorded worktree inventory from Git before listing.",
+      },
+    }),
+  },
+  {
+    name: WORKTREE_TOOL_CREATE,
+    description: "Create an OpenCode Git worktree for this project and return its directory. Leave directory omitted so OpenCode's worktree.directory setting applies.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: mcpObjectSchema({
+      name: { type: "string", description: "Optional leaf directory name created under the worktree parent." },
+      branch: { type: "string", description: "Optional existing Git starting ref (branch, tag, or commit). This selects the base commit and does not create a new branch name." },
+      from: { type: "string", description: "Optional existing source checkout directory path (must already exist on disk; pass branch for a starting ref)." },
+      directory: { type: "string", description: "Optional parent directory override for new worktrees. Omit it to use OpenCode's configured worktree.directory." },
+    }),
+  },
+  {
+    name: WORKTREE_TOOL_REMOVE,
+    description: "Remove a recorded OpenCode worktree after an edit permission decision. Refuses unrecorded directories and the current session directory.",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    inputSchema: mcpObjectSchema({
+      directory: { type: "string", description: "Directory of a recorded worktree to remove." },
+      force: { type: "boolean", description: "Remove even when the worktree has local changes." },
+    }, ["directory"]),
+  },
+  {
+    name: WORKTREE_TOOL_SESSION_MOVE,
+    description: "Move this session to another directory. The move is queued and takes effect after the current turn completes.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: mcpObjectSchema({
+      directory: { type: "string", description: "Destination directory. Relative paths and ~ resolve against the current session directory." },
+    }, ["directory"]),
+  },
+];
 
 export class WorktreeBridgeHost {
   private enabled: boolean;
@@ -196,20 +238,13 @@ export class WorktreeBridgeHost {
 
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.enabled || this.getAvailableToolNames().length === 0) return undefined;
-    const normalizedCwd = path.resolve(cwd);
-    return this.server.issueSessionServer({
-      sessionID,
-      serverName: WORKTREE_MCP_SERVER_NAME,
-      canReuse: (existing) => normalizePathKey(existing.cwd) === normalizePathKey(normalizedCwd),
-      create: (base) => ({ ...base, cwd: normalizedCwd }),
-      returnUndefinedOnDisposed: true,
-    });
+    return this.server.issueCwdServer({ sessionID, cwd, serverName: WORKTREE_MCP_SERVER_NAME, returnUndefinedOnDisposed: true });
   }
 
-  async revokeSession(sessionID: string): Promise<void> { revokeSessionCapability(this.server, sessionID); }
+  async revokeSession(sessionID: string): Promise<void> { this.server.revokeSession(sessionID); }
 
   private assertCapabilityActive(cap: WorktreeSessionCapability): void {
-    assertCapabilityActive(this.server, cap, () => new Error("opencode-worktree host has been shut down"), () => new Error("opencode-worktree session access was revoked"));
+    assertCapabilityActive(this.server, cap, "opencode-worktree host has been shut down", "opencode-worktree session access was revoked");
   }
 
   getStatusInfo(): { readonly enabled: boolean; readonly tools: readonly string[]; readonly activeSessions: number } {
@@ -222,44 +257,8 @@ export class WorktreeBridgeHost {
   }
 
   private listTools(): ReadonlyArray<Record<string, unknown>> {
-    const schemas: Record<string, { readonly description: string; readonly inputSchema: Record<string, unknown>; readonly annotations: { readonly readOnlyHint: boolean; readonly destructiveHint: boolean; readonly idempotentHint: boolean; readonly openWorldHint: boolean } }> = {
-      [WORKTREE_TOOL_LIST]: {
-        description: "List recorded OpenCode Git worktrees for this project. Set refresh: true after manual git worktree changes.",
-        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        inputSchema: mcpObjectSchema({
-          refresh: {
-            type: "boolean",
-            description: "When true, reconcile OpenCode's recorded worktree inventory from Git before listing.",
-          },
-        }),
-      },
-      [WORKTREE_TOOL_CREATE]: {
-        description: "Create an OpenCode Git worktree for this project and return its directory. Leave directory omitted so OpenCode's worktree.directory setting applies.",
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-        inputSchema: mcpObjectSchema({
-          name: { type: "string", description: "Optional leaf directory name created under the worktree parent." },
-          branch: { type: "string", description: "Optional existing Git starting ref (branch, tag, or commit). This selects the base commit and does not create a new branch name." },
-          from: { type: "string", description: "Optional existing source checkout directory path (must already exist on disk; pass branch for a starting ref)." },
-          directory: { type: "string", description: "Optional parent directory override for new worktrees. Omit it to use OpenCode's configured worktree.directory." },
-        }),
-      },
-      [WORKTREE_TOOL_REMOVE]: {
-        description: "Remove a recorded OpenCode worktree after an edit permission decision. Refuses unrecorded directories and the current session directory.",
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-        inputSchema: mcpObjectSchema({
-          directory: { type: "string", description: "Directory of a recorded worktree to remove." },
-          force: { type: "boolean", description: "Remove even when the worktree has local changes." },
-        }, ["directory"]),
-      },
-      [WORKTREE_TOOL_SESSION_MOVE]: {
-        description: "Move this session to another directory. The move is queued and takes effect after the current turn completes.",
-        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        inputSchema: mcpObjectSchema({
-          directory: { type: "string", description: "Destination directory. Relative paths and ~ resolve against the current session directory." },
-        }, ["directory"]),
-      },
-    };
-    return this.getAvailableToolNames().map((name) => ({ name, ...schemas[name] }));
+    const available = new Set(this.getAvailableToolNames());
+    return WORKTREE_TOOL_DEFINITIONS.filter((tool) => available.has(tool.name));
   }
 
   private async callTool(cap: WorktreeSessionCapability, toolName: string, args: Record<string, unknown>): Promise<McpTextToolResult> {

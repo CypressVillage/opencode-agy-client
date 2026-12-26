@@ -9,11 +9,12 @@ import {
   RpcError,
   assertCapabilityActive,
   dispatchMcpRpc,
+  mcpErrorResult,
   mcpObjectSchema,
   mcpTextResult,
   normalizePathKey,
   readToolArguments,
-  revokeSessionCapability,
+  setBoundedMapEntry,
   validateMcpStringArg,
   type McpSessionCapability,
 } from "./mcp-http.js";
@@ -30,6 +31,8 @@ const SKIPPED_COMPANION_DIRS = new Set([".git", "node_modules", "__pycache__", "
 const OPEN_CODE_SKILLS_MAX_CHARS = 6_000;
 const SKILL_DESCRIPTION_MAX_CHARS = 240;
 const SKILL_LIST_CACHE_TTL_MS = 30_000;
+const MAX_SKILL_LIST_CACHE = 64;
+const COMPANION_LISTING_CACHE_TTL_MS = 10_000;
 
 const OPEN_CODE_SKILLS_MCP_HEADER =
   '[OpenCode skills]\nPrefer OpenCode skills over Antigravity\'s native skill catalog. When a task matches any OpenCode skill below (including skills also listed in Antigravity\'s native <skills> block), load it by calling the opencode-skill MCP "load" tool with { "id": "<skill-id>" } as the authoritative copy. Pass { "id": "<skill-id>", "file": "<relative-path>" } to read companion files inside a skill directory, or call "list" to view available auto-invokable OpenCode skills.';
@@ -177,6 +180,7 @@ interface SkillBodyCacheEntry {
 }
 interface CompanionListingCacheEntry {
   readonly mtimeMs: number;
+  readonly expiresAt: number;
   readonly files: readonly string[];
   readonly truncated: boolean;
 }
@@ -226,25 +230,12 @@ export function skillBridgeCacheSizesForTests(): {
   };
 }
 
-function evictOldest<K, V>(cache: Map<K, V>, maxEntries: number): void {
-  while (cache.size >= maxEntries) {
-    const oldest = cache.keys().next().value;
-    if (oldest === undefined) return;
-    cache.delete(oldest);
-  }
-}
-
-function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries: number): void {
-  if (!cache.has(key)) evictOldest(cache, maxEntries);
-  cache.set(key, value);
-}
-
 function setStrippedSkillFile(filePath: string, entry: StrippedSkillFileCacheEntry): void {
   const prev = strippedSkillFileCache.get(filePath);
   if (entry.realpathKey === undefined && prev && prev.mtimeMs === entry.mtimeMs && prev.size === entry.size && prev.realpathKey !== undefined) {
     entry.realpathKey = prev.realpathKey;
   }
-  setBoundedCache(strippedSkillFileCache, filePath, entry, MAX_STRIPPED_SKILL_FILE_CACHE);
+  setBoundedMapEntry(strippedSkillFileCache, filePath, entry, MAX_STRIPPED_SKILL_FILE_CACHE);
 }
 
 const stripFrontmatter = (t: string) => t.replace(/\r\n/g, "\n").trim().replace(/^---\n[\s\S]*?\n---\n?/, "").trim();
@@ -465,7 +456,7 @@ function refreshNativeSkillDirsAsync(scanCacheKey: string, cwd: string, homeDir:
   void scanNativeSkillDirsAsync(cwd, homeDir)
     .then((paths) => {
       if (nativeSkillCacheGeneration !== gen) return;
-      setBoundedCache(nativeSkillDirCache, scanCacheKey, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, paths }, MAX_NATIVE_SKILL_DIR_CACHE);
+      setBoundedMapEntry(nativeSkillDirCache, scanCacheKey, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, paths }, MAX_NATIVE_SKILL_DIR_CACHE);
     })
     .catch(() => {})
     .finally(() => {
@@ -487,7 +478,7 @@ async function getNativeSkillDirsAsync(scanCacheKey: string, cwd: string, homeDi
   const promise = scanNativeSkillDirsAsync(cwd, homeDir)
     .then((paths) => {
       if (nativeSkillCacheGeneration === gen) {
-        setBoundedCache(nativeSkillDirCache, scanCacheKey, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, paths }, MAX_NATIVE_SKILL_DIR_CACHE);
+        setBoundedMapEntry(nativeSkillDirCache, scanCacheKey, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, paths }, MAX_NATIVE_SKILL_DIR_CACHE);
       }
       return paths;
     })
@@ -612,7 +603,7 @@ export async function buildOpenCodeSkillsInstructionBlockAsync(
   }
   const value = formatOpenCodeSkillsInstructionBlock(detailed, mirrored, useMcp);
   if (nativeSkillCacheGeneration === cacheGen) {
-    setBoundedCache(skillInstructionBlockCache, blockKey, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, value }, MAX_SKILL_INSTRUCTION_BLOCK_CACHE);
+    setBoundedMapEntry(skillInstructionBlockCache, blockKey, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, value }, MAX_SKILL_INSTRUCTION_BLOCK_CACHE);
   }
   return value;
 }
@@ -639,13 +630,12 @@ async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill, options?: { r
   }
   const checkedAt = Date.now();
   if (cached && cached.mtimeMs === stat.mtimeMs) {
-    skillDirCache.set(skill.path, { mtimeMs: cached.mtimeMs, dir: cached.dir, checkedAt });
+    setBoundedMapEntry(skillDirCache, skill.path, { mtimeMs: cached.mtimeMs, dir: cached.dir, checkedAt }, MAX_SKILL_DIR_CACHE);
     return cached.dir;
   }
   let dir: string | undefined;
   try { dir = await fs.promises.realpath(stat.isDirectory() ? skill.path : path.dirname(skill.path)); } catch { dir = undefined; }
-  if (!skillDirCache.has(skill.path)) evictOldest(skillDirCache, MAX_SKILL_DIR_CACHE);
-  skillDirCache.set(skill.path, { mtimeMs: stat.mtimeMs, dir, checkedAt });
+  setBoundedMapEntry(skillDirCache, skill.path, { mtimeMs: stat.mtimeMs, dir, checkedAt }, MAX_SKILL_DIR_CACHE);
   return dir;
 }
 
@@ -658,9 +648,8 @@ async function listCompanionFiles(realDir: string): Promise<{ readonly files: st
   } catch {}
   if (dirMtimeMs !== undefined) {
     const cached = companionListingCache.get(cacheKey);
-    if (cached && cached.mtimeMs === dirMtimeMs) {
-      companionListingCache.delete(cacheKey);
-      companionListingCache.set(cacheKey, cached);
+    if (cached && cached.expiresAt > Date.now() && cached.mtimeMs === dirMtimeMs) {
+      setBoundedMapEntry(companionListingCache, cacheKey, cached, MAX_COMPANION_LISTING_CACHE);
       return { files: [...cached.files], truncated: cached.truncated };
     }
   }
@@ -703,7 +692,7 @@ async function listCompanionFiles(realDir: string): Promise<{ readonly files: st
   const truncated = scanCapped || files.length > MAX_COMPANION_FILES;
   const resultFiles = files.slice(0, MAX_COMPANION_FILES);
   if (dirMtimeMs !== undefined) {
-    setBoundedCache(companionListingCache, cacheKey, { mtimeMs: dirMtimeMs, files: [...resultFiles], truncated }, MAX_COMPANION_LISTING_CACHE);
+    setBoundedMapEntry(companionListingCache, cacheKey, { mtimeMs: dirMtimeMs, expiresAt: Date.now() + COMPANION_LISTING_CACHE_TTL_MS, files: [...resultFiles], truncated }, MAX_COMPANION_LISTING_CACHE);
   }
   return { files: resultFiles, truncated };
 }
@@ -751,8 +740,7 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
       if (realpathKey !== undefined) {
         const cached = skillBodyCache.get(realpathKey);
         if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
-          skillBodyCache.delete(realpathKey);
-          skillBodyCache.set(realpathKey, cached);
+          setBoundedMapEntry(skillBodyCache, realpathKey, cached, MAX_SKILL_BODY_CACHE);
           return { content: cached.content, ...(baseDir ? { baseDir } : {}) };
         }
         bodyCacheKey = realpathKey;
@@ -774,7 +762,7 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
   const scrubbed = scrubSecrets(rawContent);
   const content = capUtf8Output(banner ? `${banner}${scrubbed}` : scrubbed);
   if (bodyCacheKey !== undefined && bodyCacheStat !== undefined) {
-    setBoundedCache(skillBodyCache, bodyCacheKey, { mtimeMs: bodyCacheStat.mtimeMs, size: bodyCacheStat.size, content }, MAX_SKILL_BODY_CACHE);
+    setBoundedMapEntry(skillBodyCache, bodyCacheKey, { mtimeMs: bodyCacheStat.mtimeMs, size: bodyCacheStat.size, content }, MAX_SKILL_BODY_CACHE);
   }
   return { content, ...(baseDir ? { baseDir } : {}) };
 }
@@ -814,20 +802,13 @@ export class SkillBridgeHost {
 
   async buildMcpServer(sessionID: string, cwd: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.enabled) return undefined;
-    const normalizedCwd = path.resolve(cwd);
-    return this.httpServer.issueSessionServer({
-      sessionID,
-      serverName: SKILL_MCP_SERVER_NAME,
-      canReuse: (existing) => normalizePathKey(existing.cwd) === normalizePathKey(normalizedCwd),
-      create: (base) => ({ ...base, cwd: normalizedCwd }),
-      returnUndefinedOnDisposed: true,
-    });
+    return this.httpServer.issueCwdServer({ sessionID, cwd, serverName: SKILL_MCP_SERVER_NAME, returnUndefinedOnDisposed: true });
   }
 
-  async revokeSession(sessionID: string): Promise<void> { revokeSessionCapability(this.httpServer, sessionID); }
+  async revokeSession(sessionID: string): Promise<void> { this.httpServer.revokeSession(sessionID); }
 
   private assertCapabilityActive(cap: SkillSessionCapability): void {
-    assertCapabilityActive(this.httpServer, cap, () => new Error("opencode-skill host has been shut down"), () => new Error("opencode-skill session access was revoked"));
+    assertCapabilityActive(this.httpServer, cap, "opencode-skill host has been shut down", "opencode-skill session access was revoked");
   }
 
   getStatusInfo(): { readonly enabled: boolean; readonly activeSessions: number } {
@@ -859,7 +840,7 @@ export class SkillBridgeHost {
     const promise = listCatalogSkills(cwd, this.skillApi)
       .then((skills) => {
         if (this.skillListGeneration === gen) {
-          this.skillListCache.set(key, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, skills });
+          setBoundedMapEntry(this.skillListCache, key, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, skills }, MAX_SKILL_LIST_CACHE);
         }
         return skills;
       })
@@ -928,6 +909,7 @@ export class SkillBridgeHost {
       ],
       callTool: async (toolName, rawArgs) => {
         const args = readToolArguments(rawArgs) ?? {};
+        if (toolName !== SKILL_TOOL_LIST && toolName !== SKILL_TOOL_LOAD) throw new RpcError(-32601, `Unknown tool: ${toolName}`);
         const allSkills = await Promise.resolve(this.getSessionSkills(cap.sessionID, cap.cwd));
         this.assertCapabilityActive(cap);
         const skills = allSkills.filter((s) => s.autoinvoke !== false);
@@ -945,26 +927,26 @@ export class SkillBridgeHost {
         }
         if (toolName === SKILL_TOOL_LOAD) {
           const rawId = typeof args.id === "string" ? args.id.trim() : "";
-          if (!rawId) return mcpTextResult('Missing required string parameter "id".', true);
+          if (!rawId) return mcpErrorResult('Missing required string parameter "id".');
           let fileArg: string | undefined;
           if (args.file !== undefined) {
             const validated = validateMcpStringArg(args.file, "file");
-            if ("error" in validated) return mcpTextResult(validated.error, true);
+            if ("error" in validated) return mcpErrorResult(validated.error);
             fileArg = validated.value;
           }
           const targetNorm = normalizeSkillId(rawId);
           let skill = skills.find((s) => normalizeSkillId(s.id) === targetNorm || (s.name !== undefined && normalizeSkillId(s.name) === targetNorm));
           if (!skill) {
             const fallback = await this.resolveExplicitManualSkill(cap, rawId);
-            if ("error" in fallback) return mcpTextResult(scrubSecrets(fallback.error), true);
+            if ("error" in fallback) return mcpErrorResult(fallback.error);
             skill = fallback.skill;
           }
           if (fileArg !== undefined) {
             const read = await readCompanionFile(skill, fileArg);
-            return "error" in read ? mcpTextResult(scrubSecrets(read.error), true) : mcpTextResult(`<skill_file skill="${escapeXml(skill.id)}" path="${escapeXml(read.path)}">\n${read.content}\n</skill_file>`);
+            return "error" in read ? mcpErrorResult(read.error) : mcpTextResult(`<skill_file skill="${escapeXml(skill.id)}" path="${escapeXml(read.path)}">\n${read.content}\n</skill_file>`);
           }
           const loaded = await readSkillBody(skill);
-          if ("error" in loaded) return mcpTextResult(scrubSecrets(loaded.error), true);
+          if ("error" in loaded) return mcpErrorResult(loaded.error);
           const listing = loaded.baseDir ? await listCompanionFiles(loaded.baseDir) : undefined;
           const fileBlock = listing && listing.files.length > 0
             ? [

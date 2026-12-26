@@ -9,6 +9,7 @@ import { propTest } from "@anomaly/tear/pbt/bun";
 import plugin from "../src/index.js";
 import { clearAgyQuotaCache, fetchAgyQuotaStructured } from "../src/binary.js";
 import {
+  isGeneratedQuotaBridgeToken,
   isValidQuotaBridgeToken,
   QUOTA_BRIDGE_PORT_ENV,
   QUOTA_BRIDGE_TOKEN_ENV,
@@ -2728,4 +2729,121 @@ test("buildAvailableMcpServers excludes reserved dotted namespaces and collapses
       forwardEligible: false,
     },
   ]);
+});
+
+describe("multi-workspace quota bridge token isolation and lifecycle escalation", () => {
+  test("two plugin workspaces in one process never treat a generated token as an external env override", async () => {
+    const prevToken = process.env[QUOTA_BRIDGE_TOKEN_ENV], prevPort = process.env[QUOTA_BRIDGE_PORT_ENV];
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
+    let ws1: Awaited<ReturnType<typeof setupMockPlugin>> | undefined;
+    let ws2: Awaited<ReturnType<typeof setupMockPlugin>> | undefined;
+    try {
+      ws1 = await setupMockPlugin({ initialStorage: {} });
+      ws2 = await setupMockPlugin({ initialStorage: {} });
+      const snap1 = await ws1.callRpc("getSettings");
+      expect(snap1.quotaBridgeToken).toEqual({ configured: false, source: "none", readOnly: false });
+
+      const generated = process.env[QUOTA_BRIDGE_TOKEN_ENV];
+      expect(isGeneratedQuotaBridgeToken(generated)).toBe(true);
+
+      const snap2 = await ws2.callRpc("getSettings");
+      expect(snap2.quotaBridgeToken).toEqual({ configured: false, source: "none", readOnly: false });
+
+      const secondStored = "m".repeat(32) + "9876";
+      const patched2 = await ws2.callRpc("updateSettings", { quotaBridge: { token: secondStored } });
+      expect(isRpcError(patched2)).toBe(false);
+      expect(patched2.quotaBridgeToken.source).toBe("storage");
+      expect(process.env[QUOTA_BRIDGE_TOKEN_ENV]).toBe(generated);
+
+      await ws1.cleanup();
+      ws1 = undefined;
+      expect(process.env[QUOTA_BRIDGE_TOKEN_ENV]).toBeUndefined();
+      expect(isGeneratedQuotaBridgeToken(generated)).toBe(false);
+
+      const afterWs1Close = await ws2.callRpc("getSettings");
+      expect(afterWs1Close.quotaBridgeToken).toMatchObject({ configured: true, source: "storage", readOnly: false, masked: "••••••••9876" });
+    } finally {
+      await ws2?.cleanup().catch(() => {});
+      await ws1?.cleanup().catch(() => {});
+      if (prevToken === undefined) delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+      else process.env[QUOTA_BRIDGE_TOKEN_ENV] = prevToken;
+      if (prevPort === undefined) delete process.env[QUOTA_BRIDGE_PORT_ENV];
+      else process.env[QUOTA_BRIDGE_PORT_ENV] = prevPort;
+    }
+  });
+
+  test("refcounted generated env token survives one bridge closing and never deletes an external env override", async () => {
+    const prevToken = process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const handles: Awaited<ReturnType<typeof startAgyQuotaBridge>>[] = [];
+    try {
+      const b1 = await startAgyQuotaBridge({ getAgyVersion: () => undefined });
+      handles.push(b1);
+      const generated = b1.token;
+      expect(b1.wroteEnvToken).toBe(true);
+      expect(process.env[QUOTA_BRIDGE_TOKEN_ENV]).toBe(generated);
+      expect(isGeneratedQuotaBridgeToken(generated)).toBe(true);
+
+      // Second workspace reuses the active generated env token without treating it as external.
+      const b2 = await startAgyQuotaBridge({ getAgyVersion: () => undefined });
+      handles.push(b2);
+      expect(b2.token).toBe(generated);
+      expect(b2.wroteEnvToken).toBe(true);
+
+      // An explicit external env override takes precedence over the generated token.
+      const externalToken = "e".repeat(32) + "4242";
+      process.env[QUOTA_BRIDGE_TOKEN_ENV] = externalToken;
+      const b3 = await startAgyQuotaBridge({ getAgyVersion: () => undefined });
+      handles.push(b3);
+      expect(b3.token).toBe(externalToken);
+      expect(b3.wroteEnvToken).toBe(false);
+      expect(isGeneratedQuotaBridgeToken(externalToken)).toBe(false);
+
+      // Closing workspace 1 leaves workspace 2's active generated token and env value intact.
+      await b1.close();
+      expect(b2.active).toBe(true);
+      expect(isGeneratedQuotaBridgeToken(generated)).toBe(true);
+
+      // Closing workspace 2 drops its generated token refcount without deleting the external env override.
+      await b2.close();
+      expect(isGeneratedQuotaBridgeToken(generated)).toBe(false);
+      expect(process.env[QUOTA_BRIDGE_TOKEN_ENV]).toBe(externalToken);
+
+      await b3.close();
+      expect(process.env[QUOTA_BRIDGE_TOKEN_ENV]).toBe(externalToken);
+
+      const unauth = await fetch(b2.url).catch(() => null);
+      expect(unauth).toBeNull();
+    } finally {
+      for (const h of handles) await h.close().catch(() => {});
+      if (prevToken === undefined) delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+      else process.env[QUOTA_BRIDGE_TOKEN_ENV] = prevToken;
+    }
+  });
+
+  test("location.shutdown during reload cleanup drains bounded chains and disposes once", async () => {
+    const prevToken = process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const harness = await setupMockPlugin({ initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } } });
+    try {
+      for (let i = 0; i < 12; i++) {
+        harness.pushEvent({ type: "mcp.status.changed", data: { server: `srv-${i % 3}` } });
+        harness.pushEvent({ type: "websearch.updated" });
+      }
+      const startedAt = Date.now();
+      const results = await Promise.allSettled([
+        harness.cleanup(),
+        (async () => {
+          harness.pushEvent({ type: "location.shutdown", location: { directory: harness.dir } });
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        })(),
+      ]);
+      expect(results.every((r) => r.status === "fulfilled")).toBe(true);
+      expect(Date.now() - startedAt).toBeLessThan(3_500);
+    } finally {
+      if (prevToken === undefined) delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+      else process.env[QUOTA_BRIDGE_TOKEN_ENV] = prevToken;
+    }
+  });
 });

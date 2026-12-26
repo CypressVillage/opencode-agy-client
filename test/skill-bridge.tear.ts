@@ -25,6 +25,7 @@ type Action =
   | { readonly op: "loadSessionSkill"; readonly sid: SessionID }
   | { readonly op: "loadManualSkill"; readonly sid: SessionID; readonly skill: ManualSkillKind }
   | { readonly op: "loadCompanion"; readonly sid: SessionID; readonly kind: CompanionKind }
+  | { readonly op: "companionTtlCycle"; readonly sid: SessionID }
   | { readonly op: "revokeSession"; readonly sid: SessionID }
   | { readonly op: "dispose" };
 
@@ -51,6 +52,7 @@ type Reply =
       readonly rotated: boolean;
     }
   | ToolReply
+  | { readonly op: "companionTtlCycle"; readonly sid: SessionID; readonly ok: boolean; readonly detail: string }
   | { readonly op: "revokeSession"; readonly sid: SessionID; readonly activeAfter: boolean }
   | {
       readonly op: "dispose";
@@ -89,6 +91,8 @@ interface App {
   manualDelaySuccesses: number;
   deniedManualSuccesses: number;
   invalidCompanionViolations: number;
+  companionTtlChecks: number;
+  companionClockOffsetMs: number;
   interruptedCalls: number;
   stageGate: StageGate | null;
   unexpectedErrors: string[];
@@ -113,6 +117,7 @@ interface Snap {
   readonly manualDelaySuccesses: number;
   readonly deniedManualSuccesses: number;
   readonly invalidCompanionViolations: number;
+  readonly companionTtlChecks: number;
   readonly interruptedCalls: number;
   readonly unexpectedErrors: string;
 }
@@ -220,6 +225,8 @@ const skillHost = host<App, Action, Reply, Snap>({
       manualDelaySuccesses: 0,
       deniedManualSuccesses: 0,
       invalidCompanionViolations: 0,
+      companionTtlChecks: 0,
+      companionClockOffsetMs: 0,
       interruptedCalls: 0,
       stageGate: null,
       unexpectedErrors: [],
@@ -309,7 +316,7 @@ const skillHost = host<App, Action, Reply, Snap>({
     if (actions.length <= 1) {
       return Promise.all(actions.map((action) => runAction(app, action)));
     }
-    if (actions.some((action) => action.op === "buildServer")) {
+    if (actions.some((action) => action.op === "buildServer" || action.op === "companionTtlCycle")) {
       const replies: Reply[] = [];
       for (const action of actions) {
         replies.push(await runAction(app, action));
@@ -405,6 +412,7 @@ const skillHost = host<App, Action, Reply, Snap>({
       manualDelaySuccesses: app.manualDelaySuccesses,
       deniedManualSuccesses: app.deniedManualSuccesses,
       invalidCompanionViolations: app.invalidCompanionViolations,
+      companionTtlChecks: app.companionTtlChecks,
       interruptedCalls: app.interruptedCalls,
       unexpectedErrors: app.unexpectedErrors.join("; "),
     };
@@ -487,6 +495,39 @@ async function runAction(app: App, action: Action): Promise<Reply> {
     return { op: "dispose", ...app.disposeResult };
   }
 
+  if (action.op === "companionTtlCycle") {
+    if (app.disposed || !sessionActive(app, action.sid)) {
+      return { op: action.op, sid: action.sid, ok: true, detail: "skipped-inactive" };
+    }
+    const nestedDir = path.join(app.visibleSkillDir, "references", "nested");
+    const seq = app.companionTtlChecks + 1;
+    const marker = `references/nested/ttl-extra-${seq}.txt`;
+    const listedTag = `<file>${marker}</file>`;
+    const extraFile = path.join(nestedDir, `ttl-extra-${seq}.txt`);
+    const fixedTime = new Date("2024-02-03T04:05:06.000Z");
+    const realNow = Date.now;
+    Date.now = () => realNow() + app.companionClockOffsetMs;
+    try {
+      fs.utimesSync(app.visibleSkillDir, fixedTime, fixedTime);
+      const prime = await rawToolCall(app, action.sid, "load", { id: "visible-skill" });
+      fs.writeFileSync(extraFile, "ttl companion body\n", "utf8");
+      fs.utimesSync(app.visibleSkillDir, fixedTime, fixedTime);
+      const withinTtl = await rawToolCall(app, action.sid, "load", { id: "visible-skill" });
+      app.companionClockOffsetMs += 11_000;
+      const afterTtl = await rawToolCall(app, action.sid, "load", { id: "visible-skill" });
+      const primeOk = prime.resultKind === "ok" && prime.text.includes("<file>references/guide.md</file>");
+      const cachedHit = withinTtl.resultKind === "ok" && !withinTtl.text.includes(listedTag);
+      const refreshed = afterTtl.resultKind === "ok" && afterTtl.text.includes(listedTag);
+      const rootMtimeKept = fs.statSync(app.visibleSkillDir).mtimeMs === fixedTime.getTime();
+      if (primeOk && cachedHit && refreshed && rootMtimeKept) app.companionTtlChecks += 1;
+      const detail = `primeOk=${primeOk} cachedHit=${cachedHit} refreshed=${refreshed} rootMtimeKept=${rootMtimeKept}`;
+      return { op: action.op, sid: action.sid, ok: primeOk && cachedHit && refreshed && rootMtimeKept, detail };
+    } finally {
+      Date.now = realNow;
+      fs.rmSync(extraFile, { force: true });
+    }
+  }
+
   const sessionActiveAtStart = sessionActive(app, action.sid);
   let toolName: string;
   let args: Record<string, unknown>;
@@ -562,6 +603,7 @@ export default test<Action, Record<string, never>, { skill: typeof skillHost }>(
     for (const sid of sessions) {
       opts.push(choice({ op: "listSkills", sid }, sid === "s1" ? 2 : 1));
       opts.push(choice({ op: "loadSessionSkill", sid }, sid === "s1" ? 2 : 1));
+      opts.push(choice({ op: "companionTtlCycle", sid }, 2));
       opts.push(choice({ op: "loadManualSkill", sid, skill: "allow" }, 2));
       opts.push(choice({ op: "loadManualSkill", sid, skill: "deny" }, 3));
       opts.push(choice({ op: "loadManualSkill", sid, skill: "delay" }, 3));
@@ -606,6 +648,9 @@ export default test<Action, Record<string, never>, { skill: typeof skillHost }>(
     }
     if (action.op === "revokeSession" && reply.op === "revokeSession") {
       assert(!reply.activeAfter, "skill-revoke-removes-capability", `session ${action.sid} still active after revoke`);
+    }
+    if (action.op === "companionTtlCycle" && reply.op === "companionTtlCycle") {
+      assert(reply.ok, "companion-listing-ttl-refreshes-nested-edits", reply.detail);
     }
     if (
       (action.op === "listSkills" ||
@@ -798,6 +843,7 @@ export default test<Action, Record<string, never>, { skill: typeof skillHost }>(
     if (snap.manualAllowSuccesses > 0) w.collect("manual-allow");
     if (snap.manualDenyPermissionCalls > 0) w.collect("manual-deny");
     if (snap.interruptedCalls > 0) w.collect("revoked-disposed-interrupt");
+    if (snap.companionTtlChecks > 0) w.collect("companion-listing-ttl-verified");
     assert(snap.unexpectedErrors === "", "skill-host-coordination-no-unexpected-errors", snap.unexpectedErrors);
     assert(
       snap.deniedManualSuccesses === 0,

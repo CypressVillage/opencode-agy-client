@@ -23,6 +23,8 @@ interface App {
   sawBadHost403: boolean;
   sawBadOrigin403: boolean;
   wentThroughRotation: boolean;
+  readonly activeRotations: Map<SessionID, number>;
+  rotationOverlap: boolean;
 }
 
 interface Snap {
@@ -48,10 +50,12 @@ interface Snap {
   readonly sawBadHost403: boolean;
   readonly sawBadOrigin403: boolean;
   readonly wentThroughRotation: boolean;
+  readonly rotationOverlap: boolean;
 }
 
 type Act =
   | { readonly op: "register"; readonly sid: SessionID; readonly rotate: boolean }
+  | { readonly op: "concurrentRotate"; readonly sid: SessionID }
   | { readonly op: "callActive"; readonly sid: SessionID }
   | { readonly op: "callStaleToken"; readonly sid: SessionID }
   | { readonly op: "callWrongToken"; readonly sid: SessionID }
@@ -81,6 +85,7 @@ type Reply =
       readonly oldTokenStatus: number | "err" | null;
       readonly disposedDuringOldTokenCheck: boolean;
     }
+  | { readonly op: "concurrentRotate"; readonly sid: SessionID; readonly allOk: boolean; readonly distinctTokens: boolean; readonly disposedDuringCall: boolean }
   | ({ readonly op: CallOp; readonly sid: SessionID } & CallReplyFields)
   | { readonly op: "revoke"; readonly sid: SessionID; readonly activeAfter: boolean }
   | { readonly op: "dispose" };
@@ -175,6 +180,17 @@ async function postWithBadHost(app: App, sid: SessionID, token: string): Promise
   });
 }
 
+async function runTrackedRotation(app: App, sid: SessionID, fn: () => Promise<void>): Promise<void> {
+  const active = app.activeRotations.get(sid) ?? 0;
+  if (active > 0) app.rotationOverlap = true;
+  app.activeRotations.set(sid, active + 1);
+  try {
+    await fn();
+  } finally {
+    app.activeRotations.set(sid, Math.max(0, (app.activeRotations.get(sid) ?? 1) - 1));
+  }
+}
+
 async function runCall(app: App, action: Extract<Act, { readonly op: CallOp }>): Promise<Reply> {
   const target = app.lastIssued.get(action.sid)!;
   const sentToken =
@@ -239,9 +255,40 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
       sawBadHost403: false,
       sawBadOrigin403: false,
       wentThroughRotation: false,
+      activeRotations: new Map(),
+      rotationOverlap: false,
     };
   },
   async act(app, a): Promise<Reply> {
+    if (a.op === "concurrentRotate") {
+      if (app.server.disposed) {
+        return { op: "concurrentRotate", sid: a.sid, allOk: false, distinctTokens: true, disposedDuringCall: true };
+      }
+      try { await app.server.ensureStarted(); } catch {}
+      const results = await Promise.all(
+        Array.from({ length: 3 }, () =>
+          app.server.issueCapability({
+            sessionID: a.sid,
+            canReuse: () => false,
+            onBeforeRotate: async () => {
+              await runTrackedRotation(app, a.sid, () => new Promise<void>((resolve) => setTimeout(resolve, 2)));
+            },
+            create: (base) => base,
+          }).then((cap) => cap.token, () => null),
+        ),
+      );
+      const tokens = results.filter((t): t is string => typeof t === "string" && t.length > 0);
+      const distinctTokens = tokens.length === results.length && new Set(tokens).size === tokens.length;
+      const disposedNow = app.server.disposed;
+      if (!disposedNow) {
+        const current = app.server.capabilities.get(a.sid);
+        if (current) {
+          try { app.lastIssued.set(a.sid, { url: app.server.urlForSession(a.sid), token: current.token }); } catch {}
+        }
+        app.revokedSessions.delete(a.sid);
+      }
+      return { op: "concurrentRotate", sid: a.sid, allOk: tokens.length === results.length, distinctTokens, disposedDuringCall: disposedNow };
+    }
     if (a.op === "register") {
       const disposedBefore = app.server.disposed;
       const previous = app.lastIssued.get(a.sid);
@@ -252,7 +299,7 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
           canReuse: a.rotate ? () => false : undefined,
           onBeforeRotate: a.rotate
             ? async () => {
-                await new Promise<void>((resolve) => setImmediate(resolve));
+                await runTrackedRotation(app, a.sid, () => new Promise<void>((resolve) => setImmediate(resolve)));
               }
             : undefined,
           create: (base) => base,
@@ -359,6 +406,7 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
       sawBadHost403: app.sawBadHost403,
       sawBadOrigin403: app.sawBadOrigin403,
       wentThroughRotation: app.wentThroughRotation,
+      rotationOverlap: app.rotationOverlap,
     };
   },
   async close(app) {
@@ -386,6 +434,8 @@ export default test<Act, Record<string, never>, { mcpHttp: typeof mcpHttpHost }>
       choice({ op: "register", sid: "s1", rotate: true }, 2),
       choice({ op: "register", sid: "s2", rotate: false }, 2),
       choice({ op: "register", sid: "s2", rotate: true }, 1),
+      choice({ op: "concurrentRotate", sid: "s1" }, 3),
+      choice({ op: "concurrentRotate", sid: "s2" }, 2),
       choice({ op: "revoke", sid: "s1" }, 2),
       choice({ op: "revoke", sid: "s2" }, 1),
       choice({ op: "dispose" }, 2),
@@ -425,6 +475,15 @@ export default test<Act, Record<string, never>, { mcpHttp: typeof mcpHttpHost }>
             `superseded token for ${reply.sid} returned ${reply.oldTokenStatus}, expected 401`,
           );
         }
+      }
+    }
+    if (reply.op === "concurrentRotate") {
+      if (!reply.disposedDuringCall) {
+        assert(
+          reply.allOk && reply.distinctTokens,
+          "concurrent-rotate-returns-distinct-tokens",
+          `concurrent issueCapability rotation for ${reply.sid} failed or returned duplicate tokens (allOk=${reply.allOk}, distinct=${reply.distinctTokens})`,
+        );
       }
     }
     if (reply.op === "revoke") {
@@ -477,6 +536,7 @@ export default test<Act, Record<string, never>, { mcpHttp: typeof mcpHttpHost }>
     if (snap.sawBadOrigin403) w.collect("bad-origin-403");
     if (snap.disposeFinished && snap.disposed && !snap.serverListening && !snap.portBound) w.collect("disposed-closed");
     assert(!snap.earlyDisposeReturn, "dispose-waits-for-close", "dispose() returned while the HTTP server was still listening");
+    assert(!snap.rotationOverlap, "on-before-rotate-never-overlaps-per-session", "onBeforeRotate ran concurrently for the same session");
     if (snap.everRegisteredS1 && !snap.disposed) {
       assert(snap.hasValidLoopbackUrlS1, "s1-url-is-valid-loopback", "stored s1 URL was not a valid loopback URL");
     }

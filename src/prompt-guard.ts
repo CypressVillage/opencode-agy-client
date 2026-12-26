@@ -884,7 +884,6 @@ export function capHistoryWindowAtToolBoundary(prompt: readonly any[], window: P
   if (groups.length === 0) return window;
   const safe = findSafeSyncBoundary(prompt, groups, { includeFinalUserGroup: true, groups });
   if (!safe || safe.matchedGroups >= groups.length) return window;
-  if (safe.matchedGroups === 0) return { checkpoints: [], prefixCount: 0, prefixDigest: "", prefixMessages: 0 };
   return buildHistoryCheckpointWindow(prompt.slice(0, safe.start), { savedPrefix, groups: groups.slice(0, safe.matchedGroups) });
 }
 

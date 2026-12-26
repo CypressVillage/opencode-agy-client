@@ -1,9 +1,11 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { SubagentBroker, clearResolveResourcePathCache, hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName, isChildStepOutputPath, resolveResourcePath, resolveResourcePathAsync, resolveResourcePathCacheSize, type SubagentCapability } from "../src/subagent-broker.js";
+import { LoopbackMcpHttpServer, assertCapabilityActive, mcpErrorResult, mcpJsonResult, setBoundedMapEntry, type McpSessionCapability } from "../src/mcp-http.js";
 import plugin from "../src/index.js";
 import { createReloadTestStorage, withPluginServices } from "./helpers/bridge-harness.js";
 
@@ -5856,5 +5858,285 @@ describe("SubagentBroker parent drain notifications", () => {
         await harness.broker.dispose();
       }
     });
+  });
+});
+
+describe("SubagentBroker Round 1 reliability and helper regressions", () => {
+  test("bounded map, MCP result helpers, assertCapabilityActive labels, 413 close, and serialized issueCapability", async () => {
+    const map = new Map<string, number>();
+    setBoundedMapEntry(map, "a", 1, 2);
+    setBoundedMapEntry(map, "b", 2, 2);
+    setBoundedMapEntry(map, "a", 3, 2);
+    setBoundedMapEntry(map, "c", 4, 2);
+    expect([...map.keys()]).toEqual(["a", "c"]);
+
+    const errRes = mcpErrorResult("failed with s3cr3t-value inside", ["s3cr3t-value"]);
+    expect(errRes.isError).toBe(true);
+    expect(errRes.content[0]!.text).not.toContain("s3cr3t-value");
+    const jsonRes = mcpJsonResult({ apiKey: "s3cr3t-value", ok: true }, ["s3cr3t-value"]);
+    expect(jsonRes.isError).toBeUndefined();
+    expect(jsonRes.content[0]!.text).not.toContain("s3cr3t-value");
+    expect(JSON.parse(jsonRes.content[0]!.text)).toMatchObject({ ok: true });
+
+    const server = new LoopbackMcpHttpServer<McpSessionCapability>({
+      label: "unit-mcp-http",
+      maxBodyBytes: 64,
+      formatError: (e) => String(e),
+      onRpc: async () => ({ ok: true }),
+    });
+    try {
+      const first = await server.issueCapability({ sessionID: "s1", create: (base) => base });
+      expect(server.revokeSession("s1")).toBe(true);
+      expect(server.revokeSession("s1")).toBe(false);
+      expect(() => assertCapabilityActive(server, first, "unit disposed", "unit revoked")).toThrow("unit revoked");
+      await expect(server.issueCapability({ sessionID: "s1", create: (base) => base })).resolves.toBeDefined();
+      server.revokeSession("s1");
+
+      let activeRotations = 0;
+      let maxRotations = 0;
+      const rotated = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          server.issueCapability({
+            sessionID: "s1",
+            canReuse: () => false,
+            onBeforeRotate: async () => {
+              activeRotations += 1;
+              maxRotations = Math.max(maxRotations, activeRotations);
+              await new Promise<void>((resolve) => setTimeout(resolve, 3));
+              activeRotations -= 1;
+            },
+            create: (base) => base,
+          }),
+        ),
+      );
+      expect(maxRotations).toBe(1);
+      expect(new Set(rotated.map((c) => c.token)).size).toBe(5);
+      expect(server.capabilities.get("s1")?.token).toBe(rotated.at(-1)!.token);
+
+      const cwdServer = await server.issueCwdServer({ sessionID: "cwd1", cwd: process.cwd(), serverName: "unit" });
+      const cwdServerReuse = await server.issueCwdServer({ sessionID: "cwd1", cwd: process.cwd(), serverName: "unit" });
+      expect(cwdServer?.headers?.[0]?.value).toBe(cwdServerReuse?.headers?.[0]?.value);
+
+      await server.ensureStarted();
+      const cap = await server.issueCapability({ sessionID: "body-test", create: (base) => base });
+      const url = new URL(server.urlForSession("body-test"));
+      const response = await new Promise<{ status?: number; connection?: string | string[] }>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: url.hostname,
+            port: url.port,
+            path: url.pathname,
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${cap.token}`, Connection: "keep-alive" },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve({ status: res.statusCode, connection: res.headers.connection }));
+          },
+        );
+        req.on("error", reject);
+        req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "x".repeat(200) }));
+      });
+      expect(response.status).toBe(413);
+      expect(response.connection).toBe("close");
+    } finally {
+      await server.dispose();
+    }
+  });
+
+  test("buildMcpServer discovery error returns undefined without revoking capability or active child runs", async () => {
+    const harness = createHarness();
+    await harness.broker.start();
+    harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+    const ctxAgentList = ((harness.broker as any).ctx.agent.list as () => Promise<unknown>).bind((harness.broker as any).ctx.agent);
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      harness.childPromptGate = new Promise<void>((resolve) => { releaseGate = resolve; });
+      activeRun = callTool(harness, "run", { description: "healthy active subagent", prompt: "work", agent: "explore" });
+      const childID = await activeChildID(harness);
+      const runRecord = (harness.broker as any).childRuns.get(childID);
+
+      (harness.broker as any).ctx.agent.list = async () => { throw new Error("transient agent registry outage"); };
+      await harness.broker.handleEvent({ type: "agent.updated" });
+      const failedServer = await harness.broker.buildMcpServer("p1", process.cwd(), "build");
+      expect(failedServer).toBeUndefined();
+      expect((harness.broker as any).mcpServer.capabilities.get("p1")?.token).toBe(harness.cap.token);
+      expect(runRecord.controller.signal.aborted).toBe(false);
+      expect((harness.broker as any).childRuns.get(childID)).toBe(runRecord);
+
+      (harness.broker as any).ctx.agent.list = ctxAgentList;
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await activeRun;
+
+      (harness.broker as any).ctx.agent.list = async () => ({
+        data: [
+          { id: "explore", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" } },
+          { id: "build", mode: "primary", permissions: [{ action: "subagent", resource: "*", effect: "deny" }] },
+        ],
+      });
+      await harness.broker.handleEvent({ type: "agent.updated" });
+      const emptyServer = await harness.broker.buildMcpServer("p1", process.cwd(), "build");
+      expect(emptyServer).toBeUndefined();
+      expect((harness.broker as any).mcpServer.capabilities.has("p1")).toBe(false);
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+    }
+  });
+
+  test("discoverSubagentsForParent memoizes filtered map per catalog entry and parentAgent", async () => {
+    const harness = createHarness({
+      agents: [
+        { id: "explore", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" } },
+        { id: "general", mode: "subagent", model: { providerID: "openai", id: "gpt-5.4" } },
+        { id: "custom", mode: "primary", permissions: [{ action: "subagent", resource: "general", effect: "deny" }] },
+      ],
+    });
+    const ctxAgent = (harness.broker as any).ctx.agent;
+    let listCalls = 0;
+    const orig = ctxAgent.list.bind(ctxAgent);
+    ctxAgent.list = async (args: unknown) => { listCalls += 1; return orig(args); };
+    try {
+      const r1 = await (harness.broker as any).discoverSubagentsForParent(process.cwd(), "custom");
+      const r2 = await (harness.broker as any).discoverSubagentsForParent(process.cwd(), "custom");
+      expect(r1.subagents).toBe(r2.subagents);
+      expect(r1.subagents.has("general")).toBe(false);
+      expect(r1.subagents.has("explore")).toBe(true);
+      expect(listCalls).toBe(1);
+
+      await harness.broker.handleEvent({ type: "agent.updated" });
+      const r3 = await (harness.broker as any).discoverSubagentsForParent(process.cwd(), "custom");
+      expect(r3.subagents).not.toBe(r1.subagents);
+      expect(listCalls).toBe(2);
+    } finally {
+      await harness.broker.dispose();
+    }
+  });
+
+  test("waitForChild fetches context unconditionally on final attempt and aborts retry sleep immediately", async () => {
+    const harness = createHarness();
+    const ctx: any = (harness.broker as any).ctx;
+    const childID = "plateau-child";
+    harness.sessions.set(childID, {
+      id: childID,
+      parentID: "p1",
+      agent: "explore",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      location: { directory: process.cwd() },
+      metadata: {},
+      permissions: [],
+      time: { updated: 1000 },
+    });
+    const baseRun = () => ({
+      agent: "explore",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      controller: new AbortController(),
+      backgroundJobs: new Map(),
+      activeJobs: new Map(),
+      persistentShellIds: new Set(),
+      awaitingBackground: false,
+    });
+    try {
+      ctx.session.wait = async () => {};
+      let getCalls = 0;
+      let contextCalls = 0;
+      ctx.session.get = async () => {
+        getCalls += 1;
+        return { ...harness.sessions.get(childID), time: { updated: 1000 } };
+      };
+      ctx.session.context = async () => {
+        contextCalls += 1;
+        return contextCalls === 1
+          ? [{ type: "assistant", finish: "tool-calls", content: [{ type: "text", text: "partial" }] }]
+          : [{ type: "assistant", finish: "stop", content: [{ type: "text", text: "late-final-text" }] }];
+      };
+      const text = await (harness.broker as any).waitForChild(baseRun(), childID, 0);
+      expect(text).toBe("late-final-text");
+      expect(getCalls).toBe(12);
+      expect(contextCalls).toBe(2);
+
+      let abortContextCalls = 0;
+      ctx.session.context = async () => { abortContextCalls += 1; return []; };
+      const abortRun = baseRun();
+      const outcome = (harness.broker as any).waitForChild(abortRun, childID, 0).then(
+        () => "resolved",
+        (e: unknown) => (e as { code?: string })?.code ?? "error",
+      );
+      const trigger = delay(25).then(() => { abortRun.abortCode = "CANCELLED"; abortRun.controller.abort(); });
+      const result = await Promise.race([outcome, delay(120).then(() => "timeout")]);
+      await trigger;
+      expect(result).toBe("CANCELLED");
+      expect(abortContextCalls).toBe(1);
+    } finally {
+      await harness.broker.dispose();
+    }
+  });
+
+  test("interrupted-run persistence compares full JSON payload and serializes concurrent storage RMW", async () => {
+    const harness = createHarness();
+    const broker: any = harness.broker;
+    const storageKey = broker.interruptedRunsStorageKey() as string;
+    const ctxStorage = (broker as any).ctx.storage as { get(k: string): Promise<unknown>; set(k: string, v: unknown): Promise<void>; remove(k: string): Promise<void> };
+    let interruptedWrites = 0;
+    const origSet = ctxStorage.set.bind(ctxStorage);
+    ctxStorage.set = async (key: string, value: unknown) => {
+      if (key === storageKey) interruptedWrites += 1;
+      return origSet(key, value);
+    };
+    try {
+      const run = broker.beginRun(
+        { parentSessionID: "p1", parentAgent: "build", cwd: process.cwd() },
+        "persist payload task",
+        { id: "explore", model: { providerID: "openai", id: "gpt-5.4" }, readOnly: true, description: "" },
+        { childSessionID: "persist-child-json" },
+      );
+      run.promptDispatched = true;
+      await broker.persistInterruptedRuns({ reason: "reload" });
+      const writesAfterFirst = interruptedWrites;
+      await broker.persistInterruptedRuns({ reason: "reload" });
+      expect(interruptedWrites).toBe(writesAfterFirst);
+
+      run.awaitingBackground = true;
+      run.backgroundJobs.set("shell:bg1", { kind: "shell", label: "sleep 1", shellID: "bg1" });
+      run.lastAssistantCount = 2;
+      await broker.persistInterruptedRuns({ reason: "reload" });
+      expect(interruptedWrites).toBe(writesAfterFirst + 1);
+      const stored = harness.store.get(storageKey) as { runs: Array<Record<string, any>> };
+      expect(stored.runs).toHaveLength(1);
+      expect(stored.runs[0]!.awaitingBackground).toBe(true);
+      expect(stored.runs[0]!.priorAssistantCount).toBe(2);
+      expect(stored.runs[0]!.backgroundJobs).toHaveLength(1);
+
+      let activeOps = 0;
+      let maxActiveOps = 0;
+      const track = async <T>(fn: () => Promise<T> | T): Promise<T> => {
+        activeOps += 1;
+        maxActiveOps = Math.max(maxActiveOps, activeOps);
+        try {
+          await yieldTick();
+          return await fn();
+        } finally {
+          activeOps -= 1;
+        }
+      };
+      const origGet = ctxStorage.get.bind(ctxStorage);
+      const origRemove = ctxStorage.remove.bind(ctxStorage);
+      ctxStorage.get = (key: string) => key === storageKey ? track(() => origGet(key)) : origGet(key);
+      ctxStorage.set = (key: string, value: unknown) => key === storageKey ? track(async () => { await origSet(key, value); }) : origSet(key, value);
+      ctxStorage.remove = (key: string) => key === storageKey ? track(() => origRemove(key)) : origRemove(key);
+
+      await Promise.all([
+        broker.persistInterruptedRuns({ reason: "reload" }),
+        broker.dropPersistedInterruptedRuns((item: Record<string, unknown>) => item.childSessionID === "other-child"),
+        broker.persistInterruptedRuns({ reason: "shutdown" }),
+      ]);
+      expect(maxActiveOps).toBe(1);
+    } finally {
+      await harness.broker.dispose();
+    }
   });
 });

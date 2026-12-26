@@ -79,6 +79,13 @@ export function isValidQuotaBridgeToken(value: unknown): value is string {
   return typeof value === "string" && value.length >= QUOTA_BRIDGE_TOKEN_MIN_LENGTH && value === value.trim();
 }
 
+const generatedQuotaBridgeTokens = new Map<string, number>();
+
+/** Returns true while `token` is a plugin-generated env token held by at least one live quota bridge. */
+export function isGeneratedQuotaBridgeToken(token: unknown): token is string {
+  return typeof token === "string" && generatedQuotaBridgeTokens.has(token);
+}
+
 export function toQuotaV1Payload(buckets: readonly AgyQuotaBucket[]): QuotaV1Response {
   const counts = new Map<string, number>();
   const used = new Set<string>();
@@ -111,13 +118,26 @@ function listenOnce(server: Server, port: number): Promise<void> {
   });
 }
 
-function resolveToken(optionsToken: string | undefined): { readonly token: string; readonly wroteEnvToken: boolean } {
-  if (isValidQuotaBridgeToken(optionsToken)) return { token: optionsToken, wroteEnvToken: false };
+function resolveToken(optionsToken: string | undefined): { readonly token: string; readonly wroteEnvToken: boolean; readonly release: () => void } {
+  if (isValidQuotaBridgeToken(optionsToken)) return { token: optionsToken, wroteEnvToken: false, release: () => {} };
   const fromEnv = process.env[QUOTA_BRIDGE_TOKEN_ENV];
-  if (isValidQuotaBridgeToken(fromEnv)) return { token: fromEnv, wroteEnvToken: false };
-  const token = randomBytes(32).toString("hex");
+  if (isValidQuotaBridgeToken(fromEnv) && !isGeneratedQuotaBridgeToken(fromEnv)) return { token: fromEnv, wroteEnvToken: false, release: () => {} };
+  const token = isValidQuotaBridgeToken(fromEnv) ? fromEnv : randomBytes(32).toString("hex");
   process.env[QUOTA_BRIDGE_TOKEN_ENV] = token;
-  return { token, wroteEnvToken: true };
+  generatedQuotaBridgeTokens.set(token, (generatedQuotaBridgeTokens.get(token) ?? 0) + 1);
+  let released = false;
+  return {
+    token,
+    wroteEnvToken: true,
+    release: () => {
+      if (released) return;
+      released = true;
+      const nextCount = (generatedQuotaBridgeTokens.get(token) ?? 1) - 1;
+      if (nextCount > 0) { generatedQuotaBridgeTokens.set(token, nextCount); return; }
+      generatedQuotaBridgeTokens.delete(token);
+      if (process.env[QUOTA_BRIDGE_TOKEN_ENV] === token) delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    },
+  };
 }
 
 export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promise<AgyQuotaBridgeHandle> {
@@ -125,11 +145,8 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
     isValidQuotaBridgePort(options.port) && options.port >= 1
       ? options.port
       : parseEnvQuotaBridgePort(process.env[QUOTA_BRIDGE_PORT_ENV]) ?? 0;
-  const { token, wroteEnvToken } = resolveToken(options.token);
+  const { token, wroteEnvToken, release } = resolveToken(options.token);
   const tokenHash = sha256(token);
-  const clearGeneratedEnvToken = () => {
-    if (wroteEnvToken && process.env[QUOTA_BRIDGE_TOKEN_ENV] === token) delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-  };
 
   let closed = false;
   let lastEmittedSnapshot: unknown;
@@ -218,11 +235,11 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
       try {
         await listenOnce(server, 0);
       } catch (fallbackErr) {
-        clearGeneratedEnvToken();
+        release();
         throw fallbackErr;
       }
     } else {
-      clearGeneratedEnvToken();
+      release();
       throw err;
     }
   }
@@ -239,6 +256,6 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
     token,
     wroteEnvToken,
     get active(): boolean { return !closed; },
-    close: () => (closePromise ??= ((closed = true), clearGeneratedEnvToken(), closeNodeHttpServer(server, 1_000))),
+    close: () => (closePromise ??= ((closed = true), release(), closeNodeHttpServer(server, 1_000))),
   };
 }

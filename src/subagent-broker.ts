@@ -6,7 +6,7 @@ import { scrubSecrets } from "./binary.js";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
   LoopbackMcpHttpServer, RpcError, assertCapabilityActive, canonicalizePath, canonicalizePathAsync, dispatchMcpRpc,
-  mcpObjectSchema, mcpTextResult, normalizePathKey, readToolArguments, revokeSessionCapability,
+  mcpErrorResult, mcpObjectSchema, mcpTextResult, normalizePathKey, readToolArguments, setBoundedMapEntry,
   type McpSessionCapability,
 } from "./mcp-http.js";
 import { ACP_PROVIDER_ID, isOrchestratorModel } from "./prompt-guard.js";
@@ -33,6 +33,13 @@ type SubagentContext = Pick<Plugin.Context, "session" | "permission" | "tool" | 
 };
 interface AgentPermissionRule { readonly action?: string; readonly resource?: string; readonly effect?: string; }
 interface PrimaryAgentPolicy { readonly permissions: ReadonlyArray<AgentPermissionRule>; readonly hasExplicitSubagentPolicy: boolean; }
+interface AgentCatalogData {
+  readonly subagents: ReadonlyMap<string, SubagentTarget>;
+  readonly primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>;
+  readonly chatModels: readonly ChatModelInfo[] | undefined;
+  readonly failed?: boolean;
+  readonly filteredByParent: Map<string, ReadonlyMap<string, SubagentTarget>>;
+}
 interface SubagentTarget { readonly id: string; readonly model?: SubagentModel; readonly readOnly: boolean; readonly description: string; }
 interface ResolvedSubagentTarget extends SubagentTarget { readonly model: SubagentModel; }
 interface BackgroundJobEntry { readonly kind: string; readonly label: string; readonly shellID?: string; }
@@ -436,34 +443,6 @@ function nestedShellCommandStrings(words: readonly ShellWord[], execIndex: numbe
   return [];
 }
 
-function isAgyCommandInternal(command: string, depth: number): boolean {
-  for (const segment of parseShell(command)) {
-    const words = segment.words;
-    for (const word of words) {
-      if (depth < MAX_SHELL_RECURSION_DEPTH) {
-        for (const substitution of word.substitutions) {
-          if (isAgyCommandInternal(substitution, depth + 1)) return true;
-        }
-      }
-    }
-    const wrapperScan = scanShellWrappers(words);
-    if (wrapperScan.startProcessAgy) return true;
-    const execIndex = wrapperScan.index;
-    if (execIndex >= words.length) continue;
-    if (isAgyExecutableToken(words[execIndex]!.value)) return true;
-    if (depth < MAX_SHELL_RECURSION_DEPTH) {
-      for (const nested of nestedShellCommandStrings(words, execIndex)) {
-        if (isAgyCommandInternal(nested, depth + 1)) return true;
-      }
-    }
-  }
-  return false;
-}
-
-export function isAgyCommand(command: string): boolean {
-  return isAgyCommandInternal(String(command ?? ""), 0);
-}
-
 function isSensitiveGlobToken(token: string): boolean {
   if (!/[*?\[]/.test(token)) return false;
   for (const segment of token.replaceAll("\\", "/").split("/")) {
@@ -613,49 +592,70 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
   return exempt;
 }
 
-function hasSensitiveShellTokenInternal(command: string, isAllowedPath: ((candidate: string) => boolean) | undefined, depth: number): boolean {
+function scanShellSegments(
+  command: string,
+  target: "agy" | "sensitive" | "either",
+  isAllowedPath?: (candidate: string) => boolean,
+  depth = 0,
+): { readonly kind: "agy" | "sensitive" } | undefined {
+  const checkAgy = target !== "sensitive";
+  const checkSensitive = target !== "agy";
   for (const segment of parseShell(command)) {
     const words = segment.words;
-    for (const word of words) {
-      if (depth < MAX_SHELL_RECURSION_DEPTH) {
+    if (depth < MAX_SHELL_RECURSION_DEPTH) {
+      for (const word of words) {
         for (const substitution of word.substitutions) {
-          if (hasSensitiveShellTokenInternal(substitution, isAllowedPath, depth + 1)) return true;
+          const hit = scanShellSegments(substitution, target, isAllowedPath, depth + 1);
+          if (hit) return hit;
         }
       }
     }
-    const execIndex = scanShellWrappers(words).index;
-    const scanStart = execIndex < words.length ? searchScanStart(words, execIndex) : undefined;
-    const exempt = searchPatternExemptIndices(words, scanStart ?? (execIndex + 1), scanStart !== undefined);
-    for (let i = 0; i < words.length; i += 1) {
-      if (exempt.has(i)) continue;
-      const word = words[i]!;
-      const value = word.value;
-      if (!value) continue;
-      if (isAllowedPath?.(value)) continue;
-      const effectiveValue = isAllowedPath ? redactAllowedStepOutputPaths(value, isAllowedPath) : value;
-      if (isSensitiveShellToken(effectiveValue, isAllowedPath)) return true;
-      const eq = effectiveValue.indexOf("=");
-      if (eq > 0 && eq < effectiveValue.length - 1) {
-        const key = effectiveValue.slice(0, eq);
-        const val = effectiveValue.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
-        if (val && isAllowedPath?.(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key)) continue;
-      }
-      for (const fragment of effectiveValue.split(/[\s"'`()[\]{},;]+/)) {
-        if (!fragment) continue;
-        if (isSensitiveShellToken(fragment, isAllowedPath)) return true;
+    const wrapperScan = scanShellWrappers(words);
+    const execIndex = wrapperScan.index;
+    if (checkAgy && (wrapperScan.startProcessAgy || (execIndex < words.length && isAgyExecutableToken(words[execIndex]!.value)))) {
+      return { kind: "agy" };
+    }
+    if (checkSensitive) {
+      const scanStart = execIndex < words.length ? searchScanStart(words, execIndex) : undefined;
+      const exempt = searchPatternExemptIndices(words, scanStart ?? (execIndex + 1), scanStart !== undefined);
+      for (let i = 0; i < words.length; i += 1) {
+        if (exempt.has(i)) continue;
+        const value = words[i]!.value;
+        if (!value) continue;
+        if (isAllowedPath?.(value)) continue;
+        const effectiveValue = isAllowedPath ? redactAllowedStepOutputPaths(value, isAllowedPath) : value;
+        if (isSensitiveShellToken(effectiveValue, isAllowedPath)) return { kind: "sensitive" };
+        const eq = effectiveValue.indexOf("=");
+        if (eq > 0 && eq < effectiveValue.length - 1) {
+          const key = effectiveValue.slice(0, eq);
+          const val = effectiveValue.slice(eq + 1).replace(/^["'`]+|["'`]+$/g, "");
+          if (val && isAllowedPath?.(val) && !isSensitiveResource(key) && !isSensitiveGlobToken(key)) continue;
+        }
+        for (const fragment of effectiveValue.split(/[\s"'`()[\]{},;]+/)) {
+          if (fragment && isSensitiveShellToken(fragment, isAllowedPath)) return { kind: "sensitive" };
+        }
       }
     }
     if (depth < MAX_SHELL_RECURSION_DEPTH && execIndex < words.length) {
       for (const nested of nestedShellCommandStrings(words, execIndex)) {
-        if (hasSensitiveShellTokenInternal(nested, isAllowedPath, depth + 1)) return true;
+        const hit = scanShellSegments(nested, target, isAllowedPath, depth + 1);
+        if (hit) return hit;
       }
     }
   }
-  return false;
+  return undefined;
+}
+
+function checkChildShellCommand(command: string, isAllowedStepOutput?: (candidate: string) => boolean): { readonly kind: "agy" | "sensitive" } | undefined {
+  return scanShellSegments(String(command ?? ""), "either", isAllowedStepOutput, 0);
+}
+
+export function isAgyCommand(command: string): boolean {
+  return scanShellSegments(String(command ?? ""), "agy", undefined, 0) !== undefined;
 }
 
 export function hasSensitiveShellToken(command: string, isAllowedPath?: (candidate: string) => boolean): boolean {
-  return hasSensitiveShellTokenInternal(String(command ?? ""), isAllowedPath, 0);
+  return scanShellSegments(String(command ?? ""), "sensitive", isAllowedPath, 0) !== undefined;
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -722,15 +722,6 @@ function extractModelVariants(raw: unknown): string[] {
   return [];
 }
 
-function setBoundedEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
-  while (map.size >= maxSize && !map.has(key)) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
-  map.set(key, value);
-}
-
 function normalizeResourceTarget(cwd: string, resource: string, homeDir: string): { readonly direct: string } | { readonly candidate: string } | undefined {
   let value = resource.trim();
   if (!value || /^(?:https?|data|media):/i.test(value)) return undefined;
@@ -769,7 +760,7 @@ export function resolveResourcePath(cwd: string, resource: string, homeDir = os.
   if (cached.hit) return cached.value;
   const target = normalizeResourceTarget(cwd, resource, homeDir);
   const value = !target ? undefined : "direct" in target ? target.direct : canonicalizePath(target.candidate);
-  setBoundedEntry(resourcePathCache, key, { expiresAt: Date.now() + RESOURCE_PATH_CACHE_TTL_MS, value }, MAX_RESOURCE_PATH_CACHE);
+  setBoundedMapEntry(resourcePathCache, key, { expiresAt: Date.now() + RESOURCE_PATH_CACHE_TTL_MS, value }, MAX_RESOURCE_PATH_CACHE);
   return value;
 }
 
@@ -780,7 +771,7 @@ export async function resolveResourcePathAsync(cwd: string, resource: string, ho
   const target = normalizeResourceTarget(cwd, resource, homeDir);
   const value = !target ? undefined : "direct" in target ? target.direct : await canonicalizePathAsync(target.candidate);
   if (!resourcePathCache.has(key)) {
-    setBoundedEntry(resourcePathCache, key, { expiresAt: Date.now() + RESOURCE_PATH_CACHE_TTL_MS, value }, MAX_RESOURCE_PATH_CACHE);
+    setBoundedMapEntry(resourcePathCache, key, { expiresAt: Date.now() + RESOURCE_PATH_CACHE_TTL_MS, value }, MAX_RESOURCE_PATH_CACHE);
   }
   return value;
 }
@@ -796,7 +787,7 @@ function getChildStepRoots(acpSessionId: string, homeDir: string): readonly [str
     canonicalizePath(path.join(homeDir, ".gemini", "antigravity-cli", "brain", acpSessionId, ".system_generated", "steps")),
     canonicalizePath(path.join(homeDir, ".gemini", "antigravity", "brain", acpSessionId, ".system_generated", "steps")),
   ];
-  setBoundedEntry(childStepRootsCache, key, roots, MAX_STEP_ROOT_CACHE);
+  setBoundedMapEntry(childStepRootsCache, key, roots, MAX_STEP_ROOT_CACHE);
   return roots;
 }
 
@@ -854,7 +845,7 @@ function compilePermissionPattern(pat: string): RegExp {
   const cached = permissionPatternCache.get(pat);
   if (cached) return cached;
   const compiled = new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
-  setBoundedEntry(permissionPatternCache, pat, compiled, MAX_PERMISSION_PATTERN_CACHE);
+  setBoundedMapEntry(permissionPatternCache, pat, compiled, MAX_PERMISSION_PATTERN_CACHE);
   return compiled;
 }
 
@@ -940,10 +931,11 @@ export class SubagentBroker {
   private readonly reconcileInFlight = new Map<string, Promise<{ readonly listed: any[]; readonly listAttempted: boolean }>>();
   private hydrationPromise?: Promise<void>;
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
-  private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: { subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined } }>();
-  private readonly agentCatalogInFlight = new Map<string, Promise<{ subagents: ReadonlyMap<string, SubagentTarget>; primaryAgents: ReadonlyMap<string, PrimaryAgentPolicy>; chatModels: readonly ChatModelInfo[] | undefined }>>();
+  private readonly agentCatalogCache = new Map<string, { expiresAt: number; data: AgentCatalogData }>();
+  private readonly agentCatalogInFlight = new Map<string, Promise<AgentCatalogData>>();
   private readonly registrations: { dispose(): Promise<void> | void }[] = [];
-  private persistedInterruptedRunChildIds = new Set<string>();
+  private interruptedStorageChain: Promise<void> = Promise.resolve();
+  private persistedInterruptedRunsPayload?: string;
   private persistedInterruptedRunsReason: "reload" | "shutdown" = "reload";
   private startPromise?: Promise<void>;
   private disposePromise?: Promise<void>;
@@ -1057,7 +1049,8 @@ export class SubagentBroker {
   async buildMcpServer(parentSessionID: string, cwd: string, parentAgent?: string): Promise<AcpHttpMcpServer | undefined> {
     if (!this.isEnabled) return undefined;
     const { resolvedAgent, boundCwd } = await this.resolveValidatedParent(parentSessionID, cwd, parentAgent);
-    const { subagents } = await this.discoverSubagentsForParent(boundCwd, resolvedAgent);
+    const { subagents, failed } = await this.discoverSubagentsForParent(boundCwd, resolvedAgent);
+    if (failed) return undefined;
     if (subagents.size === 0) { await this.revokeSession(parentSessionID).catch(() => {}); return undefined; }
     await this.start();
     if (!this.isEnabled) return undefined;
@@ -1290,7 +1283,7 @@ export class SubagentBroker {
         const run = this.beginRun({ parentSessionID, parentAgent, cwd: parentCwd }, description, { id: agent, model, readOnly: Boolean(subMeta?.readOnly), description: "" }, { runID: nonEmpty(subMeta?.runID) || undefined, continueSessionID: child.id, childSessionID: child.id, detached: true, promptHash });
         run.promptDispatched = true;
         this.pendingReloadRuns.delete(child.id);
-        run.completionPromise = this.completeBackgroundRun(run, child.id, 0, "");
+        run.completionPromise = this.completeBackgroundRun(run, child.id, 0);
       }
       return { listed: sessions, listAttempted: true };
     })().finally(() => {
@@ -1467,7 +1460,7 @@ export class SubagentBroker {
     return { defaultModel, hasChatModels, chatModels };
   }
 
-  private discoverAgentCatalog(cwd: string) {
+  private discoverAgentCatalog(cwd: string): Promise<AgentCatalogData> {
     const key = normalizePathKey(path.resolve(cwd)), cached = this.agentCatalogCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.data);
     if (cached) this.agentCatalogCache.delete(key);
@@ -1494,11 +1487,11 @@ export class SubagentBroker {
           if (!model && !hasChatModels) continue;
           subagents.set(id, { id, ...(model ? { model } : {}), readOnly: id === "explore" || evaluateExplicitPermission(permissions, "edit", "*") === "deny", description: sanitizeText(String(entry?.description ?? "").replace(/\s+/g, " "), [], 160) });
         }
-        const data = { subagents, primaryAgents, chatModels };
-        setBoundedEntry(this.agentCatalogCache, key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data }, MAX_TRACKED_RECORDS);
+        const data: AgentCatalogData = { subagents, primaryAgents, chatModels, filteredByParent: new Map() };
+        setBoundedMapEntry(this.agentCatalogCache, key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data }, MAX_TRACKED_RECORDS);
         return data;
       } catch {
-        return { subagents: new Map<string, SubagentTarget>(), primaryAgents: new Map<string, PrimaryAgentPolicy>(), chatModels: undefined };
+        return { subagents: new Map<string, SubagentTarget>(), primaryAgents: new Map<string, PrimaryAgentPolicy>(), chatModels: undefined, failed: true, filteredByParent: new Map() };
       }
     })().finally(() => {
       if (this.agentCatalogInFlight.get(key) === promise) this.agentCatalogInFlight.delete(key);
@@ -1508,15 +1501,20 @@ export class SubagentBroker {
   }
 
   private async discoverSubagentsForParent(cwd: string, parentAgent: string) {
-    const catalog = await this.discoverAgentCatalog(cwd), primary = catalog.primaryAgents.get(parentAgent);
-    if (!primary?.hasExplicitSubagentPolicy) return { subagents: catalog.subagents, primary, chatModels: catalog.chatModels };
-    return { subagents: new Map([...catalog.subagents].filter(([id]) => evaluateExplicitPermission(primary.permissions, "subagent", id) !== "deny")), primary, chatModels: catalog.chatModels };
+    const catalog = await this.discoverAgentCatalog(cwd), primary = catalog.primaryAgents.get(parentAgent), failed = catalog.failed === true;
+    if (failed || !primary?.hasExplicitSubagentPolicy) return { subagents: catalog.subagents, primary, chatModels: catalog.chatModels, failed };
+    let filtered = catalog.filteredByParent.get(parentAgent);
+    if (!filtered) {
+      filtered = new Map([...catalog.subagents].filter(([id]) => evaluateExplicitPermission(primary.permissions, "subagent", id) !== "deny"));
+      catalog.filteredByParent.set(parentAgent, filtered);
+    }
+    return { subagents: filtered, primary, chatModels: catalog.chatModels, failed };
   }
 
   private activeParentRuns = (parentID: string) => [...(this.parentRuns.get(parentID) ?? [])].map((id) => this.runs.get(id)).filter((r): r is SubagentRun => Boolean(r));
 
   async revokeSession(parentSessionID: string): Promise<void> {
-    revokeSessionCapability(this.mcpServer, parentSessionID);
+    this.mcpServer.revokeSession(parentSessionID);
     const runs = this.activeParentRuns(parentSessionID);
     if (runs.length > 0) await Promise.allSettled(runs.map((r) => this.cancelRun(r, "REVOKED", "Subagent session access was revoked")));
   }
@@ -1675,25 +1673,40 @@ export class SubagentBroker {
     };
   }
 
-  private async dropPersistedInterruptedRuns(matches: (item: Record<string, unknown>) => boolean): Promise<void> {
-    for (const [childID, entry] of this.pendingReloadRuns.entries()) {
-      if (matches({ childSessionID: entry.sessionID, parentSessionID: entry.parentSessionID, agent: entry.agent, description: entry.description })) {
-        this.pendingReloadRuns.delete(childID);
-        this.reloadCancelledChildren.delete(childID);
-      }
-    }
-    if (!this.ctx.storage) return;
-    const storageKey = this.interruptedRunsStorageKey();
-    const rec = await this.readStoredInterruptedRuns(storageKey);
-    if (rec.status !== "ok") return;
-    const remaining = rec.runs.filter((item) => !isRecord(item) || !matches(item));
-    if (remaining.length === rec.runs.length) return;
-    if (remaining.length === 0) await this.ctx.storage.remove(storageKey).catch(() => {});
-    else await this.ctx.storage.set(storageKey, { savedAt: rec.savedAt, ...(rec.updatedAt !== undefined ? { updatedAt: rec.updatedAt } : {}), ...(rec.reason ? { reason: rec.reason } : {}), runs: remaining }).catch(() => {});
+  private serializeInterruptedStorage<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.interruptedStorageChain.then(fn);
+    this.interruptedStorageChain = next.then(() => undefined, () => undefined);
+    return next;
   }
 
-  async persistInterruptedRuns(options?: { readonly reason?: "reload" | "shutdown" }): Promise<void> {
-    if (!this.ctx.storage) return;
+  private dropPersistedInterruptedRuns(matches: (item: Record<string, unknown>) => boolean): Promise<void> {
+    return this.serializeInterruptedStorage(async () => {
+      for (const [childID, entry] of this.pendingReloadRuns.entries()) {
+        if (matches({ childSessionID: entry.sessionID, parentSessionID: entry.parentSessionID, agent: entry.agent, description: entry.description })) {
+          this.pendingReloadRuns.delete(childID);
+          this.reloadCancelledChildren.delete(childID);
+        }
+      }
+      if (!this.ctx.storage) return;
+      const storageKey = this.interruptedRunsStorageKey();
+      const rec = await this.readStoredInterruptedRuns(storageKey);
+      if (rec.status !== "ok") return;
+      const remaining = rec.runs.filter((item) => !isRecord(item) || !matches(item));
+      if (remaining.length === rec.runs.length) return;
+      this.persistedInterruptedRunsPayload = undefined;
+      if (remaining.length === 0) await this.ctx.storage.remove(storageKey).catch(() => {});
+      else await this.ctx.storage.set(storageKey, { savedAt: rec.savedAt, ...(rec.updatedAt !== undefined ? { updatedAt: rec.updatedAt } : {}), ...(rec.reason ? { reason: rec.reason } : {}), runs: remaining }).catch(() => {});
+    });
+  }
+
+  persistInterruptedRuns(options?: { readonly reason?: "reload" | "shutdown" }): Promise<void> {
+    if (!this.ctx.storage) return Promise.resolve();
+    return this.serializeInterruptedStorage(() => this.persistInterruptedRunsLocked(options));
+  }
+
+  private async persistInterruptedRunsLocked(options?: { readonly reason?: "reload" | "shutdown" }): Promise<void> {
+    const storage = this.ctx.storage;
+    if (!storage) return;
     const now = Date.now();
     const reason: "reload" | "shutdown" = options?.reason === "shutdown" || this.persistedInterruptedRunsReason === "shutdown" ? "shutdown" : "reload";
     const activeRuns = [...this.runs.values()].filter((r) => r.childSessionID && r.promptDispatched === true && !r.childSettled && !r.controller.signal.aborted);
@@ -1745,23 +1758,24 @@ export class SubagentBroker {
       });
     }
     const mergedRuns = [...mergedByChild.values()];
+    const payload = JSON.stringify(mergedRuns);
     if (mergedRuns.length === 0) {
-      if (!existing && this.persistedInterruptedRunChildIds.size > 0) {
-        this.persistedInterruptedRunChildIds.clear();
-        this.persistedInterruptedRunsReason = mergedReason;
-        await this.ctx.storage.remove(storageKey).catch(() => {});
-        return;
-      }
+      const hadPersistedRuns = Boolean(this.persistedInterruptedRunsPayload && this.persistedInterruptedRunsPayload !== "[]");
       this.persistedInterruptedRunsReason = mergedReason;
+      if (!existing && hadPersistedRuns) {
+        this.persistedInterruptedRunsPayload = "[]";
+        await storage.remove(storageKey).catch(() => {});
+      } else {
+        this.persistedInterruptedRunsPayload = payload;
+      }
       return;
     }
-    const nextIds = new Set(mergedByChild.keys());
-    if (mergedReason === this.persistedInterruptedRunsReason && nextIds.size === this.persistedInterruptedRunChildIds.size && [...nextIds].every((id) => this.persistedInterruptedRunChildIds.has(id))) return;
+    if (payload === this.persistedInterruptedRunsPayload && mergedReason === this.persistedInterruptedRunsReason) return;
     const savedAt = existing ? Math.min(existing.savedAt, now) : now;
     const updatedAt = existing && existing.savedAt < now ? now : undefined;
-    this.persistedInterruptedRunChildIds = nextIds;
+    this.persistedInterruptedRunsPayload = payload;
     this.persistedInterruptedRunsReason = mergedReason;
-    await this.ctx.storage.set(storageKey, { savedAt, ...(updatedAt !== undefined ? { updatedAt } : {}), reason: mergedReason, runs: mergedRuns }).catch(() => {});
+    await storage.set(storageKey, { savedAt, ...(updatedAt !== undefined ? { updatedAt } : {}), reason: mergedReason, runs: mergedRuns }).catch(() => {});
   }
 
   dispose(options?: { readonly reason?: "reload" | "shutdown" }): Promise<void> {
@@ -1803,112 +1817,128 @@ export class SubagentBroker {
         if (rec.status === "invalid") await this.ctx.storage?.remove(storageKey).catch(() => {});
         return;
       }
-      const remaining = rec.runs.slice(), candidates = workspaceOnly ? remaining.filter((item) => this.runMatchesWorkspace(item)) : remaining.slice();
+      const candidates = workspaceOnly ? rec.runs.filter((item) => this.runMatchesWorkspace(item)) : rec.runs.slice();
       if (candidates.length === 0) return;
-      const dropItem = async (item: unknown) => {
-        const i = remaining.indexOf(item);
-        if (i >= 0) remaining.splice(i, 1);
+      const droppedTokens = new Set<string>();
+      const itemToken = (item: unknown): string =>
+        isRecord(item) && nonEmpty(item.childSessionID) ? `id:${nonEmpty(item.childSessionID)}` : `raw:${JSON.stringify(item)}`;
+      const dropItem = (item: unknown): void => {
+        droppedTokens.add(itemToken(item));
         if (isRecord(item)) {
           const droppedChildID = nonEmpty(item.childSessionID);
           if (droppedChildID) this.pendingReloadRuns.delete(droppedChildID);
         }
-        if (this.disposed || !this.ctx.storage) return;
-        if (remaining.length === 0) await this.ctx.storage.remove(storageKey).catch(() => {});
-        else await this.ctx.storage.set(storageKey, { savedAt: rec.savedAt, ...(rec.updatedAt !== undefined ? { updatedAt: rec.updatedAt } : {}), ...(rec.reason ? { reason: rec.reason } : {}), runs: remaining }).catch(() => {});
+      };
+      const flushDropped = async (): Promise<void> => {
+        if (droppedTokens.size === 0 || this.disposed || !this.ctx.storage) return;
+        await this.serializeInterruptedStorage(async () => {
+          if (this.disposed || !this.ctx.storage) return;
+          const current = await this.readStoredInterruptedRuns(storageKey);
+          if (current.status !== "ok") return;
+          const remainingNow = current.runs.filter((entry) => !droppedTokens.has(itemToken(entry)));
+          if (remainingNow.length === current.runs.length) return;
+          this.persistedInterruptedRunsPayload = undefined;
+          if (remainingNow.length === 0) await this.ctx.storage.remove(storageKey).catch(() => {});
+          else await this.ctx.storage.set(storageKey, { savedAt: current.savedAt, ...(current.updatedAt !== undefined ? { updatedAt: current.updatedAt } : {}), ...(current.reason ? { reason: current.reason } : {}), runs: remainingNow }).catch(() => {});
+        });
       };
 
-      await this.start();
-      const seen = new Set<string>();
-      for (const item of candidates) {
-        if (this.disposed) return;
-        if (!isRecord(item)) { await dropItem(item); continue; }
-        const parentSessionID = nonEmpty(item.parentSessionID), childSessionID = nonEmpty(item.childSessionID), parentCwd = nonEmpty(item.parentCwd), agent = nonEmpty(item.agent), model = parseModelObject(item.model);
-        if (!parentSessionID || !childSessionID || !parentCwd || !agent || !model || !isAllowedSubagentModel(model) || seen.has(childSessionID) || this.childRuns.has(childSessionID)) { await dropItem(item); continue; }
-        seen.add(childSessionID);
+      try {
+        await this.start();
+        const seen = new Set<string>();
+        for (const item of candidates) {
+          if (this.disposed) return;
+          if (!isRecord(item)) { await dropItem(item); continue; }
+          const parentSessionID = nonEmpty(item.parentSessionID), childSessionID = nonEmpty(item.childSessionID), parentCwd = nonEmpty(item.parentCwd), agent = nonEmpty(item.agent), model = parseModelObject(item.model);
+          if (!parentSessionID || !childSessionID || !parentCwd || !agent || !model || !isAllowedSubagentModel(model) || seen.has(childSessionID) || this.childRuns.has(childSessionID)) { await dropItem(item); continue; }
+          seen.add(childSessionID);
 
-        const resolvedProv = this.resolveSessionProviderID ? await this.resolveSessionProviderID(parentSessionID).catch(() => undefined) : undefined;
-        const parentResult = await this.revalidateParent({ parentSessionID, parentCwd }, { resolvedProviderID: resolvedProv, revokeOnFailure: false }).catch(() => undefined);
-        const parent = parentResult?.info;
-        const child = parent ? await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined) : undefined;
-        const childDir = child?.location?.directory;
-        const childInWorkspace = typeof childDir === "string" && isPathInsideRoot(this.workspaceRoot, await canonicalizePathAsync(childDir));
-        const recordedAgent = nonEmpty(isRecord(child?.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent.agent : undefined);
-        if (!parent || !child || !childInWorkspace || child.time?.archived || child.parentID !== parentSessionID || this.detectChildDrift({ agent, model }, child) || (recordedAgent !== "" && recordedAgent !== agent)) { await dropItem(item); continue; }
-        if (model.providerID.toLowerCase() === ACP_PROVIDER_ID && this.checkAgyModelBlocked?.(model.id)) { await dropItem(item); continue; }
+          const resolvedProv = this.resolveSessionProviderID ? await this.resolveSessionProviderID(parentSessionID).catch(() => undefined) : undefined;
+          const parentResult = await this.revalidateParent({ parentSessionID, parentCwd }, { resolvedProviderID: resolvedProv, revokeOnFailure: false }).catch(() => undefined);
+          const parent = parentResult?.info;
+          const child = parent ? await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined) : undefined;
+          const childDir = child?.location?.directory;
+          const childInWorkspace = typeof childDir === "string" && isPathInsideRoot(this.workspaceRoot, await canonicalizePathAsync(childDir));
+          const recordedAgent = nonEmpty(isRecord(child?.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent.agent : undefined);
+          if (!parent || !child || !childInWorkspace || child.time?.archived || child.parentID !== parentSessionID || this.detectChildDrift({ agent, model }, child) || (recordedAgent !== "" && recordedAgent !== agent)) { await dropItem(item); continue; }
+          if (model.providerID.toLowerCase() === ACP_PROVIDER_ID && this.checkAgyModelBlocked?.(model.id)) { await dropItem(item); continue; }
 
-        if (!isChildSessionBusy(child)) {
-          await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), CHILD_SETTLE_MS).catch(() => {});
-        }
-        if (this.disposed) return;
-        if (this.childRuns.has(childSessionID)) { await dropItem(item); continue; }
-        const awaitingBackground = item.awaitingBackground === true;
-        const existingMessages = (await this.ctx.session.context({ sessionID: childSessionID }).catch(() => [])) as any[];
-        const assistantMessages = Array.isArray(existingMessages) ? existingMessages.filter((m) => m?.type === "assistant") : [];
-        const priorCount = assistantMessages.length;
-        const run = this.beginRun({ parentSessionID, parentAgent: nonEmpty(parent.agent) || "build", cwd: parentCwd }, nonEmpty(item.description) || "Resumed subagent task", { id: agent, model, readOnly: Boolean(item.readOnly), description: "" }, { runID: nonEmpty(item.runID) || undefined, continueSessionID: childSessionID, childSessionID, detached: true, awaitingBackground, promptHash: nonEmpty(item.promptHash) || undefined });
-        run.promptDispatched = true;
-        if (awaitingBackground) {
-          const restoredJobs: Array<readonly [string, BackgroundJobEntry]> = [];
-          if (Array.isArray(item.backgroundJobs)) {
-            for (const pair of item.backgroundJobs) {
-              if (!Array.isArray(pair) || pair.length < 2) continue;
-              const [k, rawEntry] = pair;
-              if (typeof k !== "string" || !k.trim() || !isRecord(rawEntry)) continue;
-              const kind = nonEmpty(rawEntry.kind), label = nonEmpty(rawEntry.label), shellID = nonEmpty(rawEntry.shellID);
-              if (!kind || !label) continue;
-              restoredJobs.push([k.trim(), { kind, label, ...(shellID ? { shellID } : {}) }]);
+          if (!isChildSessionBusy(child)) {
+            await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childSessionID })), CHILD_SETTLE_MS).catch(() => {});
+          }
+          if (this.disposed) return;
+          if (this.childRuns.has(childSessionID)) { await dropItem(item); continue; }
+          const awaitingBackground = item.awaitingBackground === true;
+          const existingMessages = (await this.ctx.session.context({ sessionID: childSessionID }).catch(() => [])) as any[];
+          const assistantMessages = Array.isArray(existingMessages) ? existingMessages.filter((m) => m?.type === "assistant") : [];
+          const priorCount = assistantMessages.length;
+          const run = this.beginRun({ parentSessionID, parentAgent: nonEmpty(parent.agent) || "build", cwd: parentCwd }, nonEmpty(item.description) || "Resumed subagent task", { id: agent, model, readOnly: Boolean(item.readOnly), description: "" }, { runID: nonEmpty(item.runID) || undefined, continueSessionID: childSessionID, childSessionID, detached: true, awaitingBackground, promptHash: nonEmpty(item.promptHash) || undefined });
+          run.promptDispatched = true;
+          if (awaitingBackground) {
+            const restoredJobs: Array<readonly [string, BackgroundJobEntry]> = [];
+            if (Array.isArray(item.backgroundJobs)) {
+              for (const pair of item.backgroundJobs) {
+                if (!Array.isArray(pair) || pair.length < 2) continue;
+                const [k, rawEntry] = pair;
+                if (typeof k !== "string" || !k.trim() || !isRecord(rawEntry)) continue;
+                const kind = nonEmpty(rawEntry.kind), label = nonEmpty(rawEntry.label), shellID = nonEmpty(rawEntry.shellID);
+                if (!kind || !label) continue;
+                restoredJobs.push([k.trim(), { kind, label, ...(shellID ? { shellID } : {}) }]);
+              }
             }
+            const savedPriorCount = typeof item.priorAssistantCount === "number" && Number.isFinite(item.priorAssistantCount) ? item.priorAssistantCount : undefined;
+            const lastAssistant = assistantMessages.at(-1);
+            const priorText = (Array.isArray(lastAssistant?.content) ? lastAssistant.content : [])
+              .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text)
+              .map((p: any) => p.text)
+              .join("\n")
+              .trim();
+            const priorLastText = priorText || "Resumed subagent completed.";
+            if (restoredJobs.length > 0 && (savedPriorCount === undefined || priorCount <= savedPriorCount)) {
+              for (const [k, entry] of restoredJobs) run.backgroundJobs.set(k, entry);
+              run.idleHasBackground = true;
+              run.awaitingBackground = true;
+              run.lastAssistantCount = priorCount;
+            } else {
+              run.awaitingBackground = false;
+            }
+            await dropItem(item);
+            run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, priorLastText);
+            continue;
           }
-          const savedPriorCount = typeof item.priorAssistantCount === "number" && Number.isFinite(item.priorAssistantCount) ? item.priorAssistantCount : undefined;
-          const lastAssistant = assistantMessages.at(-1);
-          const priorText = (Array.isArray(lastAssistant?.content) ? lastAssistant.content : [])
-            .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text)
-            .map((p: any) => p.text)
-            .join("\n")
-            .trim();
-          const priorLastText = priorText || "Resumed subagent completed.";
-          if (restoredJobs.length > 0 && (savedPriorCount === undefined || priorCount <= savedPriorCount)) {
-            for (const [k, entry] of restoredJobs) run.backgroundJobs.set(k, entry);
-            run.idleHasBackground = true;
-            run.awaitingBackground = true;
-            run.lastAssistantCount = priorCount;
-          } else {
-            run.awaitingBackground = false;
+          const latestChild = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => child);
+          if (isChildSessionBusy(latestChild)) {
+            await dropItem(item);
+            run.completionPromise = this.completeBackgroundRun(run, childSessionID, 0);
+            continue;
           }
+          if (typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > rec.savedAt && (latestChild as any)?.outcome === "succeeded") {
+            this.finishRun(run);
+            await dropItem(item);
+            continue;
+          }
+          const prevIdleAt = typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) ? latestChild.time.idle : undefined;
+          const resumeBaseline = latestChild && (latestChild.outcome === "interrupted" || latestChild.outcome === "failed")
+            ? { prevIdleAt, prevContextStamp: sessionContextStamp(latestChild) }
+            : undefined;
+          this.reloadCancelledChildren.set(childSessionID, Date.now());
+          await this.persistReloadCancelledChildren();
+          const resumeText = "[OpenCode plugin reloaded; continue your subagent task from where you left off.]";
+          try {
+            if (typeof this.ctx.session.synthetic === "function") await this.ctx.session.synthetic({ sessionID: childSessionID, text: resumeText, description: "opencode-agy-client subagent reload resume", delivery: "queue", resume: true });
+            else await this.ctx.session.prompt({ sessionID: childSessionID, text: resumeText, delivery: "steer" });
+          } catch { this.reloadCancelledChildren.delete(childSessionID); this.finishRun(run); await this.persistReloadCancelledChildren(); await dropItem(item); continue; }
           await dropItem(item);
-          run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, "", priorLastText);
-          continue;
+          run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, "", resumeBaseline);
         }
-        const latestChild = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => child);
-        if (isChildSessionBusy(latestChild)) {
-          await dropItem(item);
-          run.completionPromise = this.completeBackgroundRun(run, childSessionID, 0, "");
-          continue;
-        }
-        if (typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) && latestChild.time.idle > rec.savedAt && (latestChild as any)?.outcome === "succeeded") {
-          this.finishRun(run);
-          await dropItem(item);
-          continue;
-        }
-        const prevIdleAt = typeof latestChild?.time?.idle === "number" && Number.isFinite(latestChild.time.idle) ? latestChild.time.idle : undefined;
-        const resumeBaseline = latestChild && (latestChild.outcome === "interrupted" || latestChild.outcome === "failed")
-          ? { prevIdleAt, prevContextStamp: sessionContextStamp(latestChild) }
-          : undefined;
-        this.reloadCancelledChildren.set(childSessionID, Date.now());
-        await this.persistReloadCancelledChildren();
-        const resumeText = "[OpenCode plugin reloaded; continue your subagent task from where you left off.]";
-        try {
-          if (typeof this.ctx.session.synthetic === "function") await this.ctx.session.synthetic({ sessionID: childSessionID, text: resumeText, description: "opencode-agy-client subagent reload resume", delivery: "queue", resume: true });
-          else await this.ctx.session.prompt({ sessionID: childSessionID, text: resumeText, delivery: "steer" });
-        } catch { this.reloadCancelledChildren.delete(childSessionID); this.finishRun(run); await this.persistReloadCancelledChildren(); await dropItem(item); continue; }
-        await dropItem(item);
-        run.completionPromise = this.completeBackgroundRun(run, childSessionID, priorCount, "", "", resumeBaseline);
+      } finally {
+        await flushDropped();
       }
     });
   }
 
   private formatMcpErrorResult = (code: string, message: string, secret?: string) =>
-    mcpTextResult(JSON.stringify({ error: { code, message: sanitizeText(message, secret ? [secret] : []) || "SubagentRun failed" } }, null, 2), true);
+    mcpErrorResult(JSON.stringify({ error: { code, message: sanitizeText(message, secret ? [secret] : []) || "SubagentRun failed" } }, null, 2), secret ? [secret] : undefined);
 
   private formatMcpSuccessResult = (text: string, summary?: { readonly childSessionID: string; readonly agent: string; readonly status: string }) =>
     mcpTextResult(summary?.childSessionID ? `${text}\n\n[subagent session: ${summary.childSessionID} | agent: ${summary.agent || "unknown"} | status: ${summary.status || "completed"}]` : text, false);
@@ -1945,7 +1975,7 @@ export class SubagentBroker {
           try {
             const started = await this.startChildPrompt(run, validated.prompt);
             run.detached = launched = true;
-            run.completionPromise = this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount, capability.token);
+            run.completionPromise = this.completeBackgroundRun(run, started.childSessionID, started.priorAssistantCount);
             return this.formatMcpSuccessResult(
               `The subagent (${run.agent}) is working in the background (sessionID: ${started.childSessionID}). You will receive a <background-result kind="subagent"> message when it goes idle, and again after each later round of work.\nDO NOT sleep, poll, proactively check on its progress, or duplicate this subagent's work.\nWork on non-overlapping tasks, or briefly tell the user what you launched and end your response.\nTo send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.\nIf a <background-result> arrives with state="running", background work inside the subagent is still active; wait for state="completed" or call cancel with this sessionID.`,
               { childSessionID: started.childSessionID, agent: run.agent, status: "running" },
@@ -2140,7 +2170,6 @@ export class SubagentBroker {
     run: SubagentRun,
     childSessionID: string,
     priorAssistantCount: number,
-    _token: string,
     initialLastText = "",
     resumeBaseline?: { readonly prevIdleAt?: number; readonly prevContextStamp: string },
   ): Promise<void> {
@@ -2200,9 +2229,11 @@ export class SubagentBroker {
       if (providerID !== ACP_PROVIDER_ID) throw new SubagentFailure("PROVIDER_MISMATCH", `Parent session must use the ${ACP_PROVIDER_ID} provider`);
       if (isOrchestratorModel(model?.id ?? model?.modelID)) throw new SubagentFailure("MODEL_UNSUPPORTED", "OpenCode subagent is disabled for Antigravity Orchestrator models");
       const dir = info.location?.directory;
-      const canonicalDir = typeof dir === "string" ? await canonicalizePathAsync(dir) : "";
+      const [canonicalDir, canonicalParentCwd] = await Promise.all([
+        typeof dir === "string" ? canonicalizePathAsync(dir) : Promise.resolve(""),
+        options?.parentCwdCanonical ? Promise.resolve(ref.parentCwd) : canonicalizePathAsync(ref.parentCwd),
+      ]);
       if (!canonicalDir || !isPathInsideRoot(this.workspaceRoot, canonicalDir)) throw new SubagentFailure("WORKSPACE_MISMATCH", "Parent session is outside this plugin workspace");
-      const canonicalParentCwd = options?.parentCwdCanonical ? ref.parentCwd : await canonicalizePathAsync(ref.parentCwd);
       if (!isPathInsideRoot(canonicalDir, canonicalParentCwd)) throw new SubagentFailure("WORKSPACE_MISMATCH", "SubagentRun directory is outside the parent session directory");
       return { info, canonicalDir };
     } catch (err) {
@@ -2273,9 +2304,6 @@ export class SubagentBroker {
       let roundEmpty = false;
       const hadPriorResult = lastText.trim().length > 0;
       const maxAttempts = hadPriorResult ? 3 : 12;
-      const maxWaitBudgetMs = (maxAttempts - 1) * 150;
-      let elapsedWaitMs = 0;
-      let nextDelayMs = 150;
       let lastContextStamp: string | undefined;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         this.throwIfAborted(run);
@@ -2356,13 +2384,7 @@ export class SubagentBroker {
             }
           }
         }
-        if (attempt < maxAttempts - 1) {
-          if (elapsedWaitMs >= maxWaitBudgetMs) break;
-          const waitMs = Math.min(nextDelayMs, maxWaitBudgetMs - elapsedWaitMs);
-          await delay(waitMs);
-          elapsedWaitMs += waitMs;
-          nextDelayMs = Math.min(600, nextDelayMs * 2);
-        }
+        if (attempt < maxAttempts - 1) await this.waitWithAbort(delay(150), run);
       }
       if (!roundText && !roundEmpty && !this.hasRunningBackgroundWork(run)) {
         if (lastText.trim()) return lastText;
@@ -2419,6 +2441,35 @@ export class SubagentBroker {
     return false;
   }
 
+  private async buildShellStepOutputMatcher(run: SubagentRun, commands: readonly string[]): Promise<(candidate: string) => boolean> {
+    const sources = commands.filter((c) => c.toLowerCase().includes(".system_generated"));
+    if (sources.length === 0) return () => false;
+    const baseMatcher = this.childStepOutputMatcher(run);
+    if (!baseMatcher) return () => false;
+    const candidates = new Set<string>();
+    const addCandidate = (raw: string) => {
+      for (const v of [raw.trim(), raw.replace(/^["'`]+|["'`,;]+$/g, ""), raw.replace(/\\\\/g, "\\"), raw.replace(/\\(.)/g, "$1")]) {
+        if (v && v.length <= 1024 && v.toLowerCase().includes(".system_generated")) candidates.add(v);
+      }
+    };
+    for (const src of sources) {
+      for (const text of src.includes("\\") ? [src, src.replace(/\\"/g, '"')] : [src]) {
+        for (const tok of text.split(/[\s"'`()[\]{},;<>|&=]+/)) addCandidate(tok);
+        for (const m of text.match(/(['"])((?:(?!\1)[^\r\n;&|<>`])+)\1/g) ?? []) addCandidate(m.slice(1, -1));
+        for (const m of text.match(/(?:file:\/\/[^\s"'`()[\]{},;<>|&]+|(?:[A-Za-z]:|~|[^\s"'`()[\]{},;<>|&=]*\.gemini)?(?:\\{1,2}|\/)[^\s"'`()[\]{},;<>|&]*)/g) ?? []) addCandidate(m);
+      }
+    }
+    await Promise.all([...candidates].map((candidate) => resolveResourcePathAsync(run.parentCwd, candidate, this.homeDir).catch(() => undefined)));
+    const memo = new Map<string, boolean>();
+    return (candidate: string): boolean => {
+      const cached = memo.get(candidate);
+      if (cached !== undefined) return cached;
+      const allowed = baseMatcher(candidate);
+      memo.set(candidate, allowed);
+      return allowed;
+    };
+  }
+
   private async evaluatePermission(event: any): Promise<void> {
     try {
       const run = this.childRuns.get(event.sessionID);
@@ -2453,14 +2504,19 @@ export class SubagentBroker {
           ? event.metadata.include.filter((v: unknown): v is string => typeof v === "string" && Boolean(v.trim()))
           : [];
       const checked = [...new Set([...resources, ...(typeof event.metadata?.path === "string" ? [event.metadata.path] : [])].filter((r): r is string => typeof r === "string"))];
-      const isAllowedStepOutput = this.childStepOutputMatcher(run);
       if (action === "shell" || action === "bash") {
-        if (checked.some((r) => isAgyCommand(r))) {
-          event.effect = "deny";
-          event.message = "OpenCode subagent sessions cannot invoke agy.";
-          return;
+        const isAllowedStepOutput = await this.buildShellStepOutputMatcher(run, checked);
+        let sensitiveHit = false;
+        for (const r of checked) {
+          const hit = checkChildShellCommand(r, isAllowedStepOutput);
+          if (hit?.kind === "agy") {
+            event.effect = "deny";
+            event.message = "OpenCode subagent sessions cannot invoke agy.";
+            return;
+          }
+          if (hit?.kind === "sensitive") sensitiveHit = true;
         }
-        if (checked.some((r) => hasSensitiveShellToken(r, isAllowedStepOutput))) {
+        if (sensitiveHit) {
           event.effect = "deny";
           event.message = "OpenCode subagent sessions cannot access credential or secret paths.";
           return;
@@ -2513,12 +2569,12 @@ export class SubagentBroker {
       ?? (run.readOnly ? this.isDeniedAction(nonEmpty(event.info?.options?.permission).toLowerCase(), "", run) : undefined);
     if (denied) throw new Error(denied === "blocked" ? `Tool ${toolName} is disabled for OpenCode subagent sessions` : `Tool ${toolName} is disabled for read-only OpenCode subagent sessions`);
     const args = isRecord(event?.args) ? event.args : isRecord(event?.input) ? event.input : {};
-    const isAllowedStepOutput = this.childStepOutputMatcher(run);
     const isReadOnlyTool = READ_SEARCH_ACTIONS.has(lower) || lower === "read_file" || lower === "view_file";
     if (lower === "shell" || lower === "bash") {
       const cmd = typeof args.command === "string" ? args.command : typeof args.CommandLine === "string" ? args.CommandLine : "";
-      if (isAgyCommand(cmd)) throw new Error("OpenCode subagent sessions cannot invoke agy");
-      if (hasSensitiveShellToken(cmd, isAllowedStepOutput)) throw new Error("OpenCode subagent sessions cannot access credential or secret paths");
+      const hit = checkChildShellCommand(cmd, await this.buildShellStepOutputMatcher(run, [cmd]));
+      if (hit?.kind === "agy") throw new Error("OpenCode subagent sessions cannot invoke agy");
+      if (hit?.kind === "sensitive") throw new Error("OpenCode subagent sessions cannot access credential or secret paths");
     }
     if (lower === "grep" && typeof args.include === "string" && args.include.trim() && (isSensitiveResource(args.include) || isSensitiveGlobToken(args.include))) {
       throw new Error("Accessing credential or secret paths is blocked inside OpenCode subagent runs");

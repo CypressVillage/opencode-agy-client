@@ -25,13 +25,14 @@ export const SETTINGS_MIGRATED_STORAGE_KEY = "opencode-agy-client:settings-migra
 const INTERNAL_MCP_SERVER_NAMES: ReadonlySet<string> = RESERVED_MCP_NAMES;
 const MCP_STATUS_VALUES = new Set<AgyAvailableMcpServerStatus>(["connected", "pending", "disabled", "failed", "needs_auth"]);
 
-type SettingFieldKind = "boolean" | "quotaIndicator" | "guiQuotaPill" | "stringList" | "authMethod" | "port";
+type SettingFieldKind = "boolean" | "quotaIndicator" | "guiQuotaPill" | "stringList" | "authMethod" | "port" | "token";
 interface SettingFieldSpec {
   readonly key: string;
   readonly section: AgySettingsSection;
   readonly field?: string;
   readonly kind: SettingFieldKind;
   readonly requiresRefresh?: boolean;
+  readonly secret?: boolean;
 }
 
 const SETTING_FIELDS: readonly SettingFieldSpec[] = [
@@ -48,6 +49,7 @@ const SETTING_FIELDS: readonly SettingFieldSpec[] = [
   { key: "worktrees", section: "worktrees", kind: "boolean", requiresRefresh: true },
   { key: "quotaBridge.enabled", section: "quotaBridge", field: "enabled", kind: "boolean" },
   { key: "quotaBridge.port", section: "quotaBridge", field: "port", kind: "port" },
+  { key: "quotaBridge.token", section: "quotaBridge", field: "token", kind: "token", secret: true },
   { key: "authMethod", section: "authMethod", kind: "authMethod", requiresRefresh: true },
   { key: "mcpForward.enabled", section: "mcpForward", field: "enabled", kind: "boolean", requiresRefresh: true },
   { key: "mcpForward.allow", section: "mcpForward", field: "allow", kind: "stringList", requiresRefresh: true },
@@ -125,6 +127,7 @@ const SPEC_HANDLERS: Record<SettingFieldKind, { sanitize: (v: unknown) => unknow
   stringList: { sanitize: (v) => (Array.isArray(v) ? normalizeStringList(v) : undefined), error: (k) => ["invalid_input", `${k} must be an array of server names.`] },
   authMethod: { sanitize: normalizeAuthMethodValue, error: () => ["invalid_auth_method", `authMethod must be ${AUTH_METHODS.slice(0, -1).map((method) => `"${method}"`).join(", ")}, or "${AUTH_METHODS[AUTH_METHODS.length - 1]}".`] },
   port: { sanitize: normalizeStoredPort, error: () => ["invalid_port", "Enter a whole number from 1 to 65535, or leave empty for automatic."] },
+  token: { sanitize: (v) => (typeof v === "string" && isValidQuotaBridgeToken(v) ? v : undefined), error: () => ["invalid_token", `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters with no spaces at the start or end, or empty to clear.`] },
 };
 
 const readSpec = (obj: Record<string, any>, spec: SettingFieldSpec): unknown =>
@@ -146,10 +149,11 @@ function validatePatchSpec(spec: SettingFieldSpec, raw: unknown): ValidationResu
   return value !== undefined ? { ok: true, value } : err(...h.error(spec.key));
 }
 
-function copyOverrides(raw: unknown, sanitize: boolean): Record<string, any> {
+function copyOverrides(raw: unknown, sanitize: boolean, publicOnly = false): Record<string, any> {
   if (!isPlainRecord(raw)) return {};
   const out: Record<string, any> = {};
   for (const spec of SETTING_FIELDS) {
+    if (publicOnly && spec.secret) continue;
     const val = readSpec(raw, spec);
     const next = sanitize ? SPEC_HANDLERS[spec.kind].sanitize(val) : val;
     if (next !== undefined) writeSpec(out, spec, cloneSpec(spec, next));
@@ -158,24 +162,18 @@ function copyOverrides(raw: unknown, sanitize: boolean): Record<string, any> {
 }
 
 export function sanitizeStoredOverrides(raw: unknown): StoredSettingsOverrides {
-  const out = copyOverrides(raw, true);
-  if (isPlainRecord(raw) && isPlainRecord(raw.quotaBridge) && isValidQuotaBridgeToken(raw.quotaBridge.token)) {
-    (out.quotaBridge ??= {}).token = raw.quotaBridge.token;
-  }
-  return out as StoredSettingsOverrides;
+  return copyOverrides(raw, true) as StoredSettingsOverrides;
 }
 
 export function pruneEmptyOverrides(overrides: StoredSettingsOverrides): StoredSettingsOverrides {
-  const next = copyOverrides(overrides, false);
-  if (overrides.quotaBridge?.token !== undefined) (next.quotaBridge ??= {}).token = overrides.quotaBridge.token;
-  return next as StoredSettingsOverrides;
+  return copyOverrides(overrides, false) as StoredSettingsOverrides;
 }
 
 export const areStoredOverridesEqual = (a: StoredSettingsOverrides, b: StoredSettingsOverrides): boolean =>
-  JSON.stringify(pruneEmptyOverrides(a)) === JSON.stringify(pruneEmptyOverrides(b));
+  JSON.stringify(copyOverrides(a, false)) === JSON.stringify(copyOverrides(b, false));
 
 export function toPublicOverrides(overrides: StoredSettingsOverrides): AgySettingsOverrides {
-  const out = copyOverrides(overrides, false);
+  const out = copyOverrides(overrides, false, true);
   if (isValidQuotaBridgeToken(overrides.quotaBridge?.token)) (out.quotaBridge ??= {}).hasTokenOverride = true;
   return out as AgySettingsOverrides;
 }
@@ -183,6 +181,7 @@ export function toPublicOverrides(overrides: StoredSettingsOverrides): AgySettin
 export function mergeEffectiveSettings(overrides: StoredSettingsOverrides, externalEnvPort?: number): AgyEffectiveSettings {
   const merged: Record<string, any> = {};
   for (const spec of SETTING_FIELDS) {
+    if (spec.secret) continue;
     const val = readSpec(overrides as Record<string, any>, spec);
     writeSpec(merged, spec, cloneSpec(spec, val !== undefined ? val : readSpec(DEFAULT_EFFECTIVE_SETTINGS as unknown as Record<string, any>, spec)));
   }
@@ -285,6 +284,7 @@ export function diffEffectiveSettings(
 ): string[] {
   const changed: string[] = [];
   for (const spec of SETTING_FIELDS) {
+    if (spec.secret) continue;
     const a = readSpec(prev as unknown as Record<string, any>, spec);
     const b = readSpec(next as unknown as Record<string, any>, spec);
     const same = spec.kind === "stringList" ? Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]) : a === b;
@@ -321,28 +321,6 @@ export function resolveQuotaBridgePortState(
   return stored !== undefined ? { info: { port: stored, source: "storage", readOnly: false }, effectivePort: stored } : { info: { port: 0, source: "default", readOnly: false }, effectivePort: 0 };
 }
 
-function patchQuotaBridgeSecret(
-  next: Record<string, any>,
-  raw: unknown,
-  locked: boolean,
-  lockErr: [AgySettingsErrorCode, string],
-  clearCheck: (v: unknown) => boolean,
-  validate: (v: unknown) => unknown,
-  invalidErr: [AgySettingsErrorCode, string],
-  field: "port" | "token",
-): Err | undefined {
-  if (raw === undefined) return undefined;
-  if (locked) return err(...lockErr);
-  if (clearCheck(raw)) {
-    if (isPlainRecord(next.quotaBridge)) delete next.quotaBridge[field];
-    return undefined;
-  }
-  const valid = validate(raw);
-  if (valid === undefined) return err(...invalidErr);
-  (next.quotaBridge ??= {})[field] = valid;
-  return undefined;
-}
-
 export function applyPatchToOverrides(
   current: StoredSettingsOverrides,
   patch: AgyUpdateSettingsInput,
@@ -368,24 +346,27 @@ export function applyPatchToOverrides(
     if (!isPlainRecord(sectionPatch)) return err("invalid_input", `${section} settings must be an object.`);
 
     if (section === "quotaBridge") {
-      const portErr = patchQuotaBridgeSecret(
-        next, sectionPatch.port, getExternalEnvQuotaPort?.() !== undefined,
-        ["port_env_locked", `Quota bridge port is read-only while ${QUOTA_BRIDGE_PORT_ENV} is set.`],
-        (v) => v === null || v === 0, normalizeStoredPort,
-        ["invalid_port", "Enter a whole number from 1 to 65535, or leave empty for automatic."], "port",
-      );
-      if (portErr) return portErr;
-      const tokenErr = patchQuotaBridgeSecret(
-        next, sectionPatch.token, Boolean(getExternalEnvQuotaToken()),
-        ["token_env_locked", `Quota bridge token is read-only while ${QUOTA_BRIDGE_TOKEN_ENV} is set.`],
-        (v) => v === null || v === "", (v) => (typeof v === "string" && isValidQuotaBridgeToken(v) ? v : undefined),
-        ["invalid_token", `Quota bridge token must be at least ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH} characters with no spaces at the start or end, or empty to clear.`], "token",
-      );
-      if (tokenErr) return tokenErr;
+      const extPort = getExternalEnvQuotaPort?.(), extToken = getExternalEnvQuotaToken();
+      for (const spec of specs) {
+        if (!spec.field || (spec.kind !== "port" && !spec.secret)) continue;
+        const rawField = sectionPatch[spec.field];
+        if (rawField === undefined) continue;
+        const isPort = spec.kind === "port", label = isPort ? "port" : "token";
+        if (isPort ? extPort !== undefined : Boolean(extToken)) {
+          return err(isPort ? "port_env_locked" : "token_env_locked", `Quota bridge ${label} is read-only while ${isPort ? QUOTA_BRIDGE_PORT_ENV : QUOTA_BRIDGE_TOKEN_ENV} is set.`);
+        }
+        if (rawField === null || (isPort ? rawField === 0 : rawField === "")) {
+          if (isPlainRecord(next.quotaBridge)) delete next.quotaBridge[spec.field];
+          continue;
+        }
+        const validated = validatePatchSpec(spec, rawField);
+        if (validated.ok === false) return validated;
+        writeSpec(next, spec, validated.value);
+      }
     }
 
     for (const spec of specs) {
-      if (!spec.field || (section === "quotaBridge" && spec.field === "port")) continue;
+      if (!spec.field || (section === "quotaBridge" && (spec.kind === "port" || spec.secret))) continue;
       const rawField = sectionPatch[spec.field];
       if (rawField === undefined) continue;
       const validated = validatePatchSpec(spec, rawField);
@@ -414,7 +395,6 @@ export function applyResetToOverrides(current: StoredSettingsOverrides, input: A
     const key = typeof rawKey === "string" ? rawKey.trim() : "";
     if (!key) continue;
     if (VALID_SECTIONS.has(key as AgySettingsSection)) { delete next[key]; continue; }
-    if (key === "quotaBridge.token") { if (isPlainRecord(next.quotaBridge)) delete next.quotaBridge.token; continue; }
     const spec = FIELD_BY_KEY.get(key);
     if (!spec?.field) return err("invalid_input", `Unknown settings key "${key}".`);
     if (isPlainRecord(next[spec.section])) delete next[spec.section][spec.field];

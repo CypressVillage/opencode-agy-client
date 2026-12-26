@@ -2669,7 +2669,7 @@ describe("resolveAgyBinary memoization and Windows early exit", () => {
     }
   });
 
-  test("caches negative lookup results for 5s and clears immediately via clearAgyBinaryCache", () => {
+  test("caches negative lookup results for 30s and clears immediately via clearAgyBinaryCache", () => {
     clearAgyBinaryCache();
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-neg-"));
     const realNow = Date.now;
@@ -2689,23 +2689,69 @@ describe("resolveAgyBinary memoization and Windows early exit", () => {
 
       const exe = path.join(binDir, "agy.exe");
       fs.writeFileSync(exe, "");
-      // Still cached as missing inside the 5s negative TTL.
+      // Still cached as missing inside the 30s negative TTL, well past the old 5s window.
       now += 4_999;
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+      now += 20_000;
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
 
       // Explicit cache clear immediately drops negative cache.
       clearAgyBinaryCache();
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
 
-      // Re-populate negative cache and confirm expiry after 5s.
+      // Re-populate negative cache and confirm expiry after 30s.
       fs.unlinkSync(exe);
       clearAgyBinaryCache();
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
       fs.writeFileSync(exe, "");
-      now += 5_000;
+      now += 29_999;
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+      now += 1;
       expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
     } finally {
       Date.now = realNow;
+      clearAgyBinaryCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("short-circuits Windows native tiers before shims, extensionless fallback, and shim diagnostic", async () => {
+    clearAgyBinaryCache();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-tiers-"));
+    try {
+      const dir1 = path.join(root, "shim-first"), dir2 = path.join(root, "other-native");
+      fs.mkdirSync(dir1, { recursive: true });
+      fs.mkdirSync(dir2, { recursive: true });
+      const cmdPath = path.join(dir1, "agy.cmd"), barePath = path.join(dir1, "agy"), comPath = path.join(dir2, "agy.com");
+      fs.writeFileSync(cmdPath, "@echo off\r\n");
+      fs.writeFileSync(barePath, "");
+      fs.writeFileSync(comPath, "");
+      const env: NodeJS.ProcessEnv = {
+        PATH: `${dir1}${path.delimiter}${dir2}`,
+        PATHEXT: ".CMD;.EXE;.COM",
+        LOCALAPPDATA: path.join(root, "empty-local"),
+        USERPROFILE: path.join(root, "empty-home"),
+        HOME: path.join(root, "empty-home"),
+      };
+
+      // .com native wins over an earlier .cmd shim and bare extensionless agy regardless of PATHEXT order.
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: comPath, error: null });
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: comPath, error: null });
+
+      // Extensionless native beats the .cmd shim once .com is gone.
+      fs.unlinkSync(comPath);
+      clearAgyBinaryCache();
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: barePath, error: null });
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: barePath, error: null });
+
+      // Only a shim remains: both pipelines return the native-required shim diagnostic.
+      fs.unlinkSync(barePath);
+      clearAgyBinaryCache();
+      const shimOnly = resolveAgyBinaryDiagnostic(env, "win32");
+      expect(shimOnly.path).toBeNull();
+      expect(shimOnly.error).toContain("Found an agy shim");
+      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual(shimOnly);
+    } finally {
       clearAgyBinaryCache();
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -2800,6 +2846,8 @@ describe("resolveAgyBinaryDiagnosticAsync memoization, in-flight dedupe, and Win
       await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: null, error: null });
       fs.writeFileSync(exe, "");
       now += 4_999;
+      await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: null, error: null });
+      now += 25_000;
       await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: null, error: null });
       now += 1;
       await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: exe, error: null });

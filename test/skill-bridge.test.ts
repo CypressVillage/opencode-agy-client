@@ -2306,4 +2306,75 @@ describe("skill bridge perf caches and async companion walk", () => {
       }
     });
   });
+
+  test("companion listing cache refreshes nested subdirectory edits after 10s TTL even when root dir mtime is unchanged", async () => {
+    await withTempDir("agy-skill-listing-ttl-", async (root) => {
+      clearNativeSkillCaches();
+      const skillDir = path.join(root, "ttl-skill");
+      const nestedDir = path.join(skillDir, "references", "nested");
+      fs.mkdirSync(nestedDir, { recursive: true });
+      const skillMd = path.join(skillDir, "SKILL.md");
+      fs.writeFileSync(skillMd, "# TTL Skill\n", "utf8");
+      fs.writeFileSync(path.join(nestedDir, "initial.txt"), "initial\n", "utf8");
+      const t0 = new Date("2024-01-01T00:00:00Z");
+      fs.utimesSync(skillDir, t0, t0);
+
+      const host = new SkillBridgeHost(() => [{ id: "ttl-skill", description: "TTL skill", path: skillMd }]);
+      try {
+        const server = await host.buildMcpServer("ses_listing_ttl", root);
+        const token = server!.headers[0].value.replace(/^Bearer /, "");
+        const load = async () => {
+          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "ttl-skill" } });
+          expect(res.status).toBe(200);
+          return res.body.result.content[0].text as string;
+        };
+
+        const first = await load();
+        expect(first).toContain("<file>references/nested/initial.txt</file>");
+
+        // Edit inside a nested subdirectory without changing the root skill directory mtime.
+        fs.writeFileSync(path.join(nestedDir, "added-later.txt"), "later\n", "utf8");
+        fs.utimesSync(skillDir, t0, t0);
+
+        const withinTtl = await load();
+        expect(withinTtl).not.toContain("added-later.txt");
+
+        const realNow = Date.now;
+        const baseNow = realNow();
+        Date.now = () => baseNow + 10_001;
+        try {
+          const afterTtl = await load();
+          expect(afterTtl).toContain("<file>references/nested/added-later.txt</file>");
+        } finally {
+          Date.now = realNow;
+        }
+      } finally {
+        await host.dispose();
+        clearNativeSkillCaches();
+      }
+    });
+  });
+
+  test("rejects unknown tool names before invoking session skill lookup", async () => {
+    let lookups = 0;
+    const host = new SkillBridgeHost(() => {
+      lookups += 1;
+      return [{ id: "demo", description: "Demo" }];
+    });
+    try {
+      const server = await host.buildMcpServer("ses_unknown_tool", process.cwd());
+      const token = server!.headers[0].value.replace(/^Bearer /, "");
+      const res = await callMcpRpc(server!.url, token, "tools/call", { name: "bogus-tool", arguments: {} });
+      expect(res.status).toBe(200);
+      expect(res.body.error?.code).toBe(-32601);
+      expect(String(res.body.error?.message ?? "")).toContain("Unknown tool");
+      expect(lookups).toBe(0);
+
+      const listRes = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
+      expect(listRes.body.error).toBeUndefined();
+      expect(lookups).toBe(1);
+    } finally {
+      await host.dispose();
+    }
+  });
 });

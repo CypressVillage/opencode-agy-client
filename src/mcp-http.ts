@@ -5,6 +5,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
+import { scrubDeepValue, scrubSecrets } from "./security.mjs";
 
 export const MCP_SERVER_VERSION = "0.12.3";
 const MCP_MAX_STRING_ARG_CHARS = 512;
@@ -51,6 +52,24 @@ export const sha256 = (value: string): Buffer => crypto.createHash("sha256").upd
 
 export function mcpTextResult(text: string, isError?: boolean): McpTextToolResult {
   return isError === undefined ? { content: [{ type: "text", text }] } : { content: [{ type: "text", text }], isError };
+}
+
+export function mcpErrorResult(text: string, secrets?: readonly string[]): McpTextToolResult {
+  return mcpTextResult(scrubSecrets(text, secrets ? [...secrets] : undefined), true);
+}
+
+export function mcpJsonResult(value: unknown, secrets?: readonly string[]): McpTextToolResult {
+  return mcpTextResult(JSON.stringify(scrubDeepValue(value, secrets ? [...secrets] : undefined), null, 2));
+}
+
+export function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  map.delete(key);
+  while (map.size >= maxSize && !map.has(key)) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
+  }
+  map.set(key, value);
 }
 
 export function mcpObjectSchema(
@@ -180,7 +199,24 @@ export function assertCapabilityActive<TCap extends McpSessionCapability>(
   capability: TCap,
   onDisposed: () => Error,
   onRevoked: () => Error,
+): void;
+export function assertCapabilityActive<TCap extends McpSessionCapability>(
+  registry: McpCapabilityRegistry<TCap>,
+  capability: TCap,
+  disposedLabel: string,
+  revokedLabel?: string,
+): void;
+export function assertCapabilityActive<TCap extends McpSessionCapability>(
+  registry: McpCapabilityRegistry<TCap>,
+  capability: TCap,
+  onDisposedOrLabel: (() => Error) | string,
+  onRevokedOrLabel?: (() => Error) | string,
 ): void {
+  const onDisposed = () => (typeof onDisposedOrLabel === "string" ? new Error(onDisposedOrLabel) : onDisposedOrLabel());
+  const onRevoked = () =>
+    typeof onRevokedOrLabel === "function"
+      ? onRevokedOrLabel()
+      : new Error(typeof onRevokedOrLabel === "string" ? onRevokedOrLabel : String(onDisposedOrLabel));
   if (registry.disposed) throw onDisposed();
   const current = registry.capabilities.get(capability.sessionID);
   if (!current || current.token !== capability.token) throw onRevoked();
@@ -273,6 +309,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
   private isDisposed = false;
   private readonly maxBodyBytes: number;
   private readonly inFlightRequests = new Map<string, AbortController>();
+  private readonly issueLocks = new Map<string, Promise<unknown>>();
 
   constructor(
     private readonly options: {
@@ -295,7 +332,18 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     return `http://127.0.0.1:${this.boundPort}/mcp/${encodeURIComponent(sessionID)}`;
   }
 
-  async issueCapability(options: IssueCapabilityOptions<TCap>): Promise<TCap> {
+  issueCapability(options: IssueCapabilityOptions<TCap>): Promise<TCap> {
+    if (this.isDisposed) return Promise.reject(new Error(`${this.options.label} has been disposed`));
+    const next = (this.issueLocks.get(options.sessionID) ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => this.issueCapabilityLocked(options));
+    this.issueLocks.set(options.sessionID, next);
+    const cleanup = () => { if (this.issueLocks.get(options.sessionID) === next) this.issueLocks.delete(options.sessionID); };
+    void next.then(cleanup, cleanup);
+    return next;
+  }
+
+  private async issueCapabilityLocked(options: IssueCapabilityOptions<TCap>): Promise<TCap> {
     if (this.isDisposed) throw new Error(`${this.options.label} has been disposed`);
     const existing = this.capabilities.get(options.sessionID);
     if (existing && (options.canReuse ? options.canReuse(existing) : true)) {
@@ -311,6 +359,37 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     const created = options.create({ sessionID: options.sessionID, token, tokenHash: sha256(token) });
     this.capabilities.set(options.sessionID, created);
     return created;
+  }
+
+  revokeSession(sessionID: string): boolean {
+    return this.capabilities.delete(sessionID);
+  }
+
+  async issueCwdServer(
+    options: {
+      readonly sessionID: string;
+      readonly cwd: string;
+      readonly serverName: string;
+      readonly returnUndefinedOnDisposed?: boolean;
+      readonly canReuse?: (existing: TCap) => boolean;
+      readonly onBeforeRotate?: (existing: TCap) => Promise<void> | void;
+      readonly tokenEncoding?: "hex" | "base64url";
+      readonly create?: (base: McpSessionCapability & { readonly cwd: string }) => TCap;
+    },
+  ): Promise<AcpHttpMcpServer | undefined> {
+    const cwd = path.resolve(options.cwd);
+    return this.issueSessionServer({
+      sessionID: options.sessionID,
+      serverName: options.serverName,
+      ...(options.returnUndefinedOnDisposed !== undefined ? { returnUndefinedOnDisposed: options.returnUndefinedOnDisposed } : {}),
+      ...(options.tokenEncoding ? { tokenEncoding: options.tokenEncoding } : {}),
+      ...(options.onBeforeRotate ? { onBeforeRotate: options.onBeforeRotate } : {}),
+      canReuse: options.canReuse ?? ((existing) => {
+        const existingCwd = (existing as { readonly cwd?: unknown }).cwd;
+        return typeof existingCwd === "string" && normalizePathKey(existingCwd) === normalizePathKey(cwd);
+      }),
+      create: options.create ? (base) => options.create!({ ...base, cwd }) : (base) => ({ ...base, cwd }) as unknown as TCap,
+    });
   }
 
   async issueSessionServer(
@@ -389,6 +468,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
   dispose(): Promise<void> {
     this.isDisposed = true;
     this.capabilities.clear();
+    this.issueLocks.clear();
     this.abortInFlightRequests();
     return (this.disposePromise ??= (async () => {
       if (this.startPromise) await this.startPromise.catch(() => {});
@@ -425,7 +505,10 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
       try {
         for await (const chunk of req) {
           const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-          if ((totalBytes += buf.byteLength) > this.maxBodyBytes) return jsonErr(413, "Payload too large");
+          if ((totalBytes += buf.byteLength) > this.maxBodyBytes) {
+            res.setHeader("Connection", "close");
+            return jsonErr(413, "Payload too large");
+          }
           chunks.push(buf);
         }
       } catch {

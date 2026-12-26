@@ -60,6 +60,10 @@ interface BrokerApp {
   disposeReasonIssue: string | null;
   restoreBusyChildOk: boolean;
   restoreBusyChildIssue: string | null;
+  activeInterruptedWrites: number;
+  maxConcurrentInterruptedWrites: number;
+  discoveryFaultIssue: string | null;
+  discoveryFaultProbes: number;
 }
 
 interface BrokerSnapshot {
@@ -88,6 +92,8 @@ interface BrokerSnapshot {
   readonly disposeReasonIssue: string | null;
   readonly restoreBusyChildOk: boolean;
   readonly restoreBusyChildIssue: string | null;
+  readonly maxConcurrentInterruptedWrites: number;
+  readonly discoveryFaultIssue: string | null;
 }
 
 type Action =
@@ -111,6 +117,8 @@ type Action =
   | { readonly op: "parentInterrupt" }
   | { readonly op: "toggleAgentListFault" }
   | { readonly op: "probeRestrictedServer" }
+  | { readonly op: "probeDiscoveryFaultServer" }
+  | { readonly op: "persistInterrupted" }
   | { readonly op: "dispose" }
   | { readonly op: "reloadAfterDispose" };
 
@@ -155,6 +163,8 @@ type Reply =
   | { readonly op: "parentInterrupt" }
   | { readonly op: "toggleAgentListFault" }
   | { readonly op: "probeRestrictedServer"; readonly gotServer: boolean }
+  | { readonly op: "probeDiscoveryFaultServer"; readonly ok: boolean }
+  | { readonly op: "persistInterrupted"; readonly ok: boolean }
   | { readonly op: "dispose" }
   | { readonly op: "reloadAfterDispose"; readonly restoredCount: number; readonly expectedCount: number };
 
@@ -219,6 +229,13 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
     location: { directory: process.cwd() },
     permissions: [],
   });
+  app.sessions.set("p3", {
+    id: "p3",
+    agent: "build",
+    model: { providerID: "agy-client", id: "gemini-4-neon" },
+    location: { directory: process.cwd() },
+    permissions: [],
+  });
 
   const registerHook = async () => {
     app.hooksRegistered += 1;
@@ -269,10 +286,32 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
         return app.store.get(key);
       },
       async set(key: string, value: unknown): Promise<void> {
-        app.store.set(key, value);
+        if (!key.startsWith("opencode-agy-client:interrupted-subagents")) {
+          app.store.set(key, value);
+          return;
+        }
+        app.activeInterruptedWrites += 1;
+        app.maxConcurrentInterruptedWrites = Math.max(app.maxConcurrentInterruptedWrites, app.activeInterruptedWrites);
+        try {
+          await yieldTick();
+          app.store.set(key, value);
+        } finally {
+          app.activeInterruptedWrites -= 1;
+        }
       },
       async remove(key: string): Promise<void> {
-        app.store.delete(key);
+        if (!key.startsWith("opencode-agy-client:interrupted-subagents")) {
+          app.store.delete(key);
+          return;
+        }
+        app.activeInterruptedWrites += 1;
+        app.maxConcurrentInterruptedWrites = Math.max(app.maxConcurrentInterruptedWrites, app.activeInterruptedWrites);
+        try {
+          await yieldTick();
+          app.store.delete(key);
+        } finally {
+          app.activeInterruptedWrites -= 1;
+        }
       },
     },
     session: {
@@ -399,7 +438,7 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
     agent: {
       async list(): Promise<{ data: any[] }> {
         await yieldTick();
-        if (app.agentListFailing) {
+        if (app.agentListFailing || app.discoveryFaultProbes > 0) {
           throw new Error("agent registry unavailable");
         }
         if (app.revokeDuringDiscover) {
@@ -485,6 +524,10 @@ function createBrokerApp(): BrokerApp {
     disposeReasonIssue: null,
     restoreBusyChildOk: false,
     restoreBusyChildIssue: null,
+    activeInterruptedWrites: 0,
+    maxConcurrentInterruptedWrites: 0,
+    discoveryFaultIssue: null,
+    discoveryFaultProbes: 0,
   };
   app.broker = new SubagentBroker(makeBrokerContext(app), process.cwd());
   app.broker.setOnParentRunsDrained((parentID) => {
@@ -935,6 +978,37 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       return { op: "probeRestrictedServer", gotServer: server !== undefined };
     }
 
+    if (action.op === "probeDiscoveryFaultServer") {
+      const broker = app.broker;
+      if (app.disposed || !broker.isEnabled) return { op: "probeDiscoveryFaultServer", ok: true };
+      const mcp = (broker as any).mcpServer as { capabilities: Map<string, unknown> };
+      let ok = false;
+      app.discoveryFaultProbes += 1;
+      try {
+        await broker.issueCapability("p3", process.cwd(), "build");
+        await broker.handleEvent({ type: "agent.updated" });
+        const server = await broker.buildMcpServer("p3", process.cwd(), "build");
+        const hasCapAfter = mcp.capabilities.has("p3");
+        ok = app.disposed || !broker.isEnabled || broker !== app.broker || (server === undefined && hasCapAfter);
+      } catch {
+        ok = app.disposed || !broker.isEnabled;
+      } finally {
+        app.discoveryFaultProbes -= 1;
+        await broker.handleEvent({ type: "agent.updated" }).catch(() => {});
+      }
+      if (!ok && !app.discoveryFaultIssue) app.discoveryFaultIssue = "discovery fault revoked p3 capability or returned a server";
+      return { op: "probeDiscoveryFaultServer", ok };
+    }
+
+    if (action.op === "persistInterrupted") {
+      try {
+        await app.broker.persistInterruptedRuns({ reason: app.nextChildId % 2 === 0 ? "reload" : "shutdown" });
+        return { op: "persistInterrupted", ok: true };
+      } catch {
+        return { op: "persistInterrupted", ok: false };
+      }
+    }
+
     if (action.op === "reloadAfterDispose") {
       let restoredCount = 0;
       let expectedCount = 0;
@@ -1026,6 +1100,8 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       disposeReasonIssue: app.disposeReasonIssue,
       restoreBusyChildOk: app.restoreBusyChildOk,
       restoreBusyChildIssue: app.restoreBusyChildIssue,
+      maxConcurrentInterruptedWrites: app.maxConcurrentInterruptedWrites,
+      discoveryFaultIssue: app.discoveryFaultIssue,
     };
   },
   async close(app): Promise<void> {
@@ -1072,6 +1148,10 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     options.push(choice({ op: "parentInterrupt" }, 2));
     options.push(choice({ op: "toggleAgentListFault" }, 2));
     options.push(choice({ op: "probeRestrictedServer" }, 2));
+    if (!snap.disposed) {
+      options.push(choice({ op: "probeDiscoveryFaultServer" }, 2));
+      options.push(choice({ op: "persistInterrupted" }, 3));
+    }
     if (!snap.disposed) options.push(choice({ op: "dispose" }, 1));
     if (snap.disposed) options.push(choice({ op: "reloadAfterDispose" }, 3));
     return options;
@@ -1155,6 +1235,12 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     }
     if (sent.action.op === "probeRestrictedServer" && reply.op === "probeRestrictedServer") {
       assert(!reply.gotServer, "restricted-agent-probe-gets-no-server", "buildMcpServer returned a server for the restricted primary agent");
+    }
+    if (sent.action.op === "probeDiscoveryFaultServer" && reply.op === "probeDiscoveryFaultServer") {
+      assert(reply.ok, "discovery-fault-does-not-revoke", "discovery failure during buildMcpServer revoked an active capability or running subagent");
+    }
+    if (sent.action.op === "persistInterrupted" && reply.op === "persistInterrupted") {
+      assert(reply.ok, "persist-interrupted-runs-resolves", "persistInterruptedRuns rejected during concurrent execution");
     }
     if (sent.action.op === "restoreInterrupted" && reply.op === "restoreInterrupted") {
       assert(
@@ -1276,6 +1362,16 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
       snap.disposeReasonIssue === null,
       "dispose-reload-detaches-non-agy-shutdown-interrupts",
       `disposeReloadVsShutdown failed: ${snap.disposeReasonIssue ?? ""}`,
+    );
+    assert(
+      snap.maxConcurrentInterruptedWrites <= 1,
+      "interrupted-storage-writes-serialized",
+      `interrupted storage writes overlapped: maxConcurrentInterruptedWrites=${snap.maxConcurrentInterruptedWrites}`,
+    );
+    assert(
+      snap.discoveryFaultIssue === null,
+      "discovery-fault-never-revokes-healthy-runs",
+      `discovery fault non-revocation failed: ${snap.discoveryFaultIssue ?? ""}`,
     );
     assert(
       snap.restoreBusyChildIssue === null,
