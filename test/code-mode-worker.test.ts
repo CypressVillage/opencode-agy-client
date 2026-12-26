@@ -21,6 +21,7 @@ import {
   normalizeGlobPattern,
   readLimitedResponseBody,
   readLimitedResponseBytes,
+  requestPinnedTarget,
   resolvePinnedTarget,
   scrubJsonValue,
   webfetchTool,
@@ -4994,4 +4995,163 @@ describe("Code Mode worker hot-path optimizations", () => {
     },
     WORKER_TEST_TIMEOUT_MS,
   );
+});
+
+describe("code-mode-mcp Round 1 regressions", () => {
+  test("streaming grep scans >64 KB files in one pass with CRLF, context, and NUL handling", async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-grep-stream-"));
+    try {
+      const lines: string[] = [];
+      for (let i = 1; i <= 700; i += 1) lines.push(`L${i}-` + "x".repeat(205));
+      lines[299] = "L300-needle-first";
+      lines[649] = "L650-needle-mid-é中";
+      const text = lines.join("\r\n");
+      expect(Buffer.byteLength(text, "utf8")).toBeGreaterThan(64 * 1024);
+      fs.writeFileSync(path.join(ws, "big.log"), text, "utf8");
+      const binary = Buffer.alloc(80 * 1024, 0x61);
+      binary[5_000] = 0;
+      binary.write("needle-first", 70_000);
+      fs.writeFileSync(path.join(ws, "nul.log"), binary);
+
+      const res = await executeCodeModeScript(
+        {
+          code: 'return await tools.grep({ pattern: "needle-(?:first|mid)", include: "*.log", contextLines: 2, limit: 20 });',
+          workspaceRoot: ws, timeoutMs: 10_000, maxOutputBytes: 65_536, maxFileBytes: 4 * 1024 * 1024, mcpServerNames: [],
+        },
+        { search: async () => [], call: async () => null },
+      );
+      const result = res.output.result as any;
+      expect(result.skippedFiles).toBe(1);
+      expect(result.truncated).toBe(false);
+      expect(result.matches.length).toBe(2);
+      expect(result.matches[0]).toMatchObject({ path: "big.log", line: 300, text: "L300-needle-first" });
+      expect(result.matches[0].before).toEqual([lines[297], lines[298]]);
+      expect(result.matches[0].after).toEqual([lines[300], lines[301]]);
+      expect(result.matches[1]).toMatchObject({ path: "big.log", line: 650, text: "L650-needle-mid-é中" });
+      expect(result.matches[1].after).toEqual([lines[650], lines[651]]);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test("requestPinnedTarget reuses keep-alive connections to the pinned address", async () => {
+    const sockets: any[] = [];
+    const seenUrls: string[] = [];
+    const server = http.createServer((req, res) => {
+      seenUrls.push(req.url ?? "");
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("reuse-ok");
+    });
+    server.on("connection", (socket) => { sockets.push(socket); });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected TCP server address");
+      const target = { url: new URL(`http://reuse.test:${address.port}/first`), hostname: "reuse.test", address: "127.0.0.1", family: 4 as const };
+      const r1 = await requestPinnedTarget(target, { "User-Agent": "reuse-test" }, new AbortController().signal);
+      for await (const _chunk of r1) { /* drain body */ }
+      const r2 = await requestPinnedTarget({ ...target, url: new URL(`http://reuse.test:${address.port}/second`) }, { "User-Agent": "reuse-test" }, new AbortController().signal);
+      for await (const _chunk of r2) { /* drain body */ }
+      expect(seenUrls).toEqual(["/first", "/second"]);
+      expect(sockets.length).toBe(1);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("fetchTool strips custom headers on cross-origin redirects while keeping safe standard headers", async () => {
+    const seen: Record<string, Record<string, any>> = {};
+    const server = http.createServer((req, res) => {
+      const url = req.url ?? "/";
+      seen[url] = req.headers;
+      if (url === "/start") {
+        res.writeHead(302, { Location: "http://origin-b.test/dest" });
+        res.end();
+        return;
+      }
+      if (url === "/start-same") {
+        res.writeHead(302, { Location: "http://origin-a.test/dest-same" });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("done");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("expected TCP server address");
+    const origLookup = dns.lookup;
+    const origRequest = http.request;
+    dns.lookup = (async () => [{ address: "93.184.216.34", family: 4 }]) as any;
+    http.request = ((options: any, callback?: any) =>
+      origRequest.call(http, { ...options, host: "127.0.0.1", port: address.port, family: 4 }, callback)) as any;
+    try {
+      const limits = { maxFileBytes: 4096, maxOutputBytes: 4096, maxToolCalls: 10, timeoutMs: 5_000 };
+      const headers = { "X-Custom-Auth": "secret-token-value", "Accept": "application/json", "User-Agent": "custom-agent", "Cache-Control": "no-cache", "Accept-Language": "en-US" };
+      const cross = await fetchTool("http://origin-a.test/start", { headers }, limits);
+      expect(cross.redirected).toBe(true);
+      expect(cross.url).toBe("http://origin-b.test/dest");
+      expect(seen["/start"]["x-custom-auth"]).toBe("secret-token-value");
+      expect(seen["/dest"]["x-custom-auth"]).toBeUndefined();
+      expect(seen["/dest"]["accept"]).toBe("application/json");
+      expect(seen["/dest"]["user-agent"]).toBe("custom-agent");
+      expect(seen["/dest"]["cache-control"]).toBe("no-cache");
+      expect(seen["/dest"]["accept-language"]).toBe("en-US");
+
+      await fetchTool("http://origin-a.test/start-same", { headers }, limits);
+      expect(seen["/dest-same"]["x-custom-auth"]).toBe("secret-token-value");
+    } finally {
+      dns.lookup = origLookup;
+      http.request = origRequest;
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("psychoscript run abort threads call.signal into in-flight fetch and aborts worker IPC non-reusably", async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-abort-"));
+    try {
+      let responseClosed = false;
+      await withCountingFetchFixture(
+        (_req, res) => { res.on("close", () => { responseClosed = true; }); },
+        async (url, _limits, hits) => {
+          const controller = new AbortController();
+          const pending = executeCodeModeScript(
+            {
+              code: `return await fetch(${JSON.stringify(url)});`,
+              workspaceRoot: ws, timeoutMs: 15_000, maxOutputBytes: 65_536, maxFileBytes: 65_536, maxToolCalls: 10, mcpServerNames: [],
+              signal: controller.signal,
+            },
+            { search: async () => [], call: async () => null },
+          );
+          for (let i = 0; i < 300 && hits() < 1; i += 1) await new Promise((r) => setTimeout(r, 10));
+          expect(hits()).toBe(1);
+          controller.abort("test abort");
+          await expect(pending).rejects.toBeInstanceOf(DiagnosticError);
+          for (let i = 0; i < 100 && !responseClosed; i += 1) await new Promise((r) => setTimeout(r, 10));
+          expect(responseClosed).toBe(true);
+        },
+      );
+
+      await withWorkerFixture(async (worker) => {
+        worker.send({
+          type: "run",
+          mcpServerNames: ["mcp"],
+          code: "return await tools.mcp.echo({ value: 1 });",
+          keepAlive: true,
+        });
+        await worker.next((message) => message.type === "mcp_call");
+        worker.send({ type: "abort" });
+        const done = await worker.next((message) => message.type === "done");
+        expect(done.ok).toBe(false);
+        expect(done.reusable).toBe(false);
+        const exit = await worker.exited;
+        expect(exit.timedOut).toBe(false);
+        expect(exit.code).toBe(0);
+      });
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });

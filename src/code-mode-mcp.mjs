@@ -35,11 +35,13 @@ const MAX_GLOB_SCAN = 20_000;
 const MAX_GREP_MATCHES = 1_000;
 const MAX_RECORDED_CALLS = 64;
 const FORBIDDEN_FETCH_HEADERS = new Set(["host", "authorization", "proxy-authorization", "cookie", "connection", "content-length", "transfer-encoding", "upgrade", "te"]);
+const SAFE_CROSS_ORIGIN_HEADERS = new Set(["accept", "accept-language", "user-agent", "cache-control"]);
 const FETCH_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const GREP_CONCURRENCY = 12;
-const IGNORED_NAMES = [".git", ".cache", ".next", ".nuxt", ".turbo", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "build", "coverage", "dist", "node_modules", "target", "venv"];
-const IGNORED_BASENAMES = new Set(IGNORED_NAMES);
+const IGNORED_BASENAMES = new Set([".git", ".cache", ".next", ".nuxt", ".turbo", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "build", "coverage", "dist", "node_modules", "target", "venv"]);
 const WALK_CONCURRENCY = 16;
+const SENSITIVE_PATH_OPTIONS = Object.freeze({ blockGitDir: true, blockColonSegments: true });
+const IS_WIN32 = process.platform === "win32";
 
 async function mapWithBoundedConcurrency(items, limit, fn) {
   const results = new Array(items.length);
@@ -109,13 +111,13 @@ export function scrubJsonValue(rawText) {
   return scrubDeepValue(JSON.parse(rawText));
 }
 
-function assertReadablePath(root, absolute) {
-  const relative = path.relative(root, absolute);
-  if (isSensitiveRelativePath(relative, { blockGitDir: true, blockColonSegments: true })) throw new Error(`Refusing to read a sensitive file: ${relative}`);
-}
-
-function assertExternalReadablePath(absolute, display) {
-  if (isSensitiveExternalPath(absolute)) throw new Error(`Refusing to read a sensitive file: ${display ?? absolute}`);
+function assertReadablePath(absolute, rootOrDisplay, isExternal = false) {
+  if (isExternal) {
+    if (isSensitiveExternalPath(absolute)) throw new Error(`Refusing to read a sensitive file: ${rootOrDisplay ?? absolute}`);
+    return;
+  }
+  const relative = path.relative(rootOrDisplay, absolute);
+  if (isSensitiveRelativePath(relative, SENSITIVE_PATH_OPTIONS)) throw new Error(`Refusing to read a sensitive file: ${relative}`);
 }
 
 function formatDisplayPath(root, absolute, isExternal) {
@@ -129,20 +131,20 @@ async function resolveAccessiblePath(root, candidate, context) {
   const tool = context?.tool ?? "read";
   const pattern = context?.pattern;
   const requestExternalApproval = async (targetPath, boundaryDir) => {
-    assertExternalReadablePath(boundaryDir, toPosixPath(boundaryDir));
-    assertExternalReadablePath(targetPath, toPosixPath(targetPath));
+    assertReadablePath(boundaryDir, toPosixPath(boundaryDir), true);
+    assertReadablePath(targetPath, toPosixPath(targetPath), true);
     const approved = await checkExternalPath({ tool, targetPath, boundaryDir, ...(pattern !== undefined ? { pattern } : {}) });
     if (!approved || typeof approved.boundary !== "string" || !path.isAbsolute(approved.boundary)) {
       throw new Error(`External path permission returned an invalid boundary for: ${candidate}`);
     }
-    const approvedBoundary = await fs.realpath(approved.boundary);
-    assertExternalReadablePath(approvedBoundary, toPosixPath(approvedBoundary));
+    const approvedBoundary = path.resolve(approved.boundary);
+    assertReadablePath(approvedBoundary, toPosixPath(approvedBoundary), true);
     return approvedBoundary;
   };
   const lexical = path.resolve(root, candidate);
+  let real;
   if (isPathInsideRoot(root, lexical)) {
-    assertReadablePath(root, lexical);
-    let real;
+    assertReadablePath(lexical, root);
     try {
       real = await fs.realpath(lexical);
     } catch (error) {
@@ -153,71 +155,58 @@ async function resolveAccessiblePath(root, candidate, context) {
       } else throw error;
     }
     if (isPathInsideRoot(root, real)) {
-      assertReadablePath(root, real);
+      assertReadablePath(real, root);
       return { real, boundary: root, isExternal: false, stat: undefined };
     }
-    assertExternalReadablePath(real, toPosixPath(real));
-    if (typeof checkExternalPath !== "function") throw new Error(`Path resolves outside the workspace: ${candidate}`);
-    const stat = await fs.stat(real);
-    const boundaryDir = stat.isDirectory() ? real : path.dirname(real);
-    const approvedBoundary = await requestExternalApproval(real, boundaryDir);
-    const finalReal = await fs.realpath(real);
-    if (!isPathInsideRoot(approvedBoundary, finalReal)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
-    assertExternalReadablePath(finalReal, toPosixPath(finalReal));
-    return { real: finalReal, boundary: approvedBoundary, isExternal: true, stat };
-  }
-  assertExternalReadablePath(lexical, toPosixPath(lexical));
-  if (typeof checkExternalPath !== "function") throw new Error(`Path is outside the workspace: ${candidate}`);
-  let real;
-  try {
-    real = await fs.realpath(lexical);
-  } catch (error) {
-    if (!(error && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR"))) throw error;
-    let cursor = lexical;
-    const suffixSegments = [];
-    let ancestorReal;
-    for (;;) {
-      const parent = path.dirname(cursor);
-      if (parent === cursor) break;
-      suffixSegments.unshift(path.basename(cursor));
-      cursor = parent;
-      try {
-        const candidateReal = await fs.realpath(cursor);
-        if ((await fs.stat(candidateReal)).isDirectory()) { ancestorReal = candidateReal; break; }
-      } catch {}
+  } else {
+    assertReadablePath(lexical, toPosixPath(lexical), true);
+    if (typeof checkExternalPath !== "function") throw new Error(`Path is outside the workspace: ${candidate}`);
+    try {
+      real = await fs.realpath(lexical);
+    } catch (error) {
+      if (!(error && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR"))) throw error;
+      let cursor = lexical;
+      const suffixSegments = [];
+      let ancestorReal;
+      for (;;) {
+        const parent = path.dirname(cursor);
+        if (parent === cursor) break;
+        suffixSegments.unshift(path.basename(cursor));
+        cursor = parent;
+        try {
+          const candidateReal = await fs.realpath(cursor);
+          if ((await fs.stat(candidateReal)).isDirectory()) { ancestorReal = candidateReal; break; }
+        } catch {}
+      }
+      if (!ancestorReal) throw new Error(`Path not found: ${toPosixPath(lexical)}`);
+      const syntheticTarget = suffixSegments.length > 0 ? path.join(ancestorReal, ...suffixSegments) : ancestorReal;
+      if (isPathInsideRoot(root, syntheticTarget)) {
+        assertReadablePath(syntheticTarget, root);
+        const recovered = await recoverCanonicalPath(root, syntheticTarget);
+        if (recovered) return { real: recovered, boundary: root, isExternal: false, stat: undefined };
+        throw await buildMissingReadError(root, candidate, syntheticTarget);
+      }
+      assertReadablePath(ancestorReal, toPosixPath(ancestorReal), true);
+      assertReadablePath(syntheticTarget, toPosixPath(syntheticTarget), true);
+      const approvedBoundary = await requestExternalApproval(syntheticTarget, ancestorReal);
+      if (!isPathInsideRoot(approvedBoundary, syntheticTarget)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
+      const recovered = await recoverCanonicalPath(approvedBoundary, syntheticTarget, { external: true });
+      if (recovered) {
+        if (!isPathInsideRoot(approvedBoundary, recovered)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
+        assertReadablePath(recovered, toPosixPath(recovered), true);
+        return { real: recovered, boundary: approvedBoundary, isExternal: true, stat: undefined };
+      }
+      throw await buildMissingReadError(approvedBoundary, candidate, syntheticTarget, { external: true });
     }
-    if (!ancestorReal) throw new Error(`Path not found: ${toPosixPath(lexical)}`);
-    const syntheticTarget = suffixSegments.length > 0 ? path.join(ancestorReal, ...suffixSegments) : ancestorReal;
-    if (isPathInsideRoot(root, syntheticTarget)) {
-      assertReadablePath(root, syntheticTarget);
-      const recovered = await recoverCanonicalPath(root, syntheticTarget);
-      if (recovered) return { real: recovered, boundary: root, isExternal: false, stat: undefined };
-      throw await buildMissingReadError(root, candidate, syntheticTarget);
-    }
-    assertExternalReadablePath(ancestorReal, toPosixPath(ancestorReal));
-    assertExternalReadablePath(syntheticTarget, toPosixPath(syntheticTarget));
-    const approvedBoundary = await requestExternalApproval(syntheticTarget, ancestorReal);
-    if (!isPathInsideRoot(approvedBoundary, syntheticTarget)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
-    const recovered = await recoverCanonicalPath(approvedBoundary, syntheticTarget, { external: true });
-    if (recovered) {
-      if (!isPathInsideRoot(approvedBoundary, recovered)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
-      assertExternalReadablePath(recovered, toPosixPath(recovered));
-      return { real: recovered, boundary: approvedBoundary, isExternal: true, stat: undefined };
-    }
-    throw await buildMissingReadError(approvedBoundary, candidate, syntheticTarget, { external: true });
   }
-  if (isPathInsideRoot(root, real)) {
-    assertReadablePath(root, real);
-    return { real, boundary: root, isExternal: false, stat: undefined };
-  }
-  assertExternalReadablePath(real, toPosixPath(real));
+  assertReadablePath(real, toPosixPath(real), true);
+  if (typeof checkExternalPath !== "function") throw new Error(`Path resolves outside the workspace: ${candidate}`);
   const stat = await fs.stat(real);
   const boundaryDir = stat.isDirectory() ? real : path.dirname(real);
   const approvedBoundary = await requestExternalApproval(real, boundaryDir);
-  const finalReal = await fs.realpath(real);
-  if (!isPathInsideRoot(approvedBoundary, finalReal)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
-  assertExternalReadablePath(finalReal, toPosixPath(finalReal));
-  return { real: finalReal, boundary: approvedBoundary, isExternal: true, stat };
+  if (!isPathInsideRoot(approvedBoundary, real)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
+  assertReadablePath(real, toPosixPath(real), true);
+  return { real, boundary: approvedBoundary, isExternal: true, stat };
 }
 
 // Path.matchesGlob dot-segment behavior differs between Node and Bun, so calibrate it once at module load.
@@ -382,7 +371,7 @@ async function* iterateSafeFiles(root, start, pattern, options) {
   const onSkipped = options?.onSkipped;
   const isSensitiveEntry = (relative, absolute) => external
     ? isSensitiveExternalPath(absolute)
-    : isSensitiveRelativePath(relative, { blockGitDir: true, blockColonSegments: true });
+    : isSensitiveRelativePath(relative, SENSITIVE_PATH_OPTIONS);
   const globPrecheck = createGlobPrecheck(pattern);
   const dirRealCache = new Map();
   const resolveDirReal = async (dir) => {
@@ -437,8 +426,11 @@ async function* iterateSafeFiles(root, start, pattern, options) {
     walkStart = cumulative;
   }
   const queue = [walkStart];
-  while (queue.length > 0) {
-    const batchDirs = queue.splice(0, WALK_CONCURRENCY);
+  let queueHead = 0;
+  while (queueHead < queue.length) {
+    const batchDirs = queue.slice(queueHead, queueHead + WALK_CONCURRENCY);
+    queueHead += batchDirs.length;
+    if (queueHead >= 4_096) { queue.splice(0, queueHead); queueHead = 0; }
     const batchResults = await Promise.all(batchDirs.map(async (dir) => {
       const dirReal = await resolveDirReal(dir);
       if (dirReal === undefined || !isPathInsideRoot(root, dirReal)) return undefined;
@@ -452,7 +444,7 @@ async function* iterateSafeFiles(root, start, pattern, options) {
     for (const result of batchResults) {
       if (!result) continue;
       const { dir, dirReal, dirRealRel, entries } = result;
-      const dirIsCanonical = dirReal === dir;
+      const dirIsCanonical = dirReal === dir || (IS_WIN32 && dirReal.toLowerCase() === dir.toLowerCase());
       const dirRealPosix = external ? toPosixPath(dirReal) : "";
       const dirNeedsSystemCheck = external && (/^\/etc(?:\/|$)/i.test(dirRealPosix) || /^\/proc\/[^/]+(?:\/|$)/i.test(dirRealPosix));
       const dirRel = dirIsCanonical ? dirRealRel : relativeFromRoot(dir);
@@ -466,7 +458,7 @@ async function* iterateSafeFiles(root, start, pattern, options) {
         const relative = dirIsCanonical ? undefined : (dirRel ? `${dirRel}${path.sep}${entry.name}` : entry.name);
         const relPosix = dirRelPosix ? `${dirRelPosix}/${entry.name}` : entry.name;
         const isEntrySensitive = () => (dirIsCanonical && !dirNeedsSystemCheck
-          ? isSensitiveRelativePath(entry.name, { blockGitDir: true, blockColonSegments: true })
+          ? isSensitiveRelativePath(entry.name, SENSITIVE_PATH_OPTIONS)
           : isSensitiveEntry(dirIsCanonical ? entry.name : relative, full));
         if (entry.isDirectory()) {
           if (isEntrySensitive()) continue;
@@ -516,12 +508,12 @@ async function* iterateSafeFiles(root, start, pattern, options) {
 }
 
 async function readTextFile(boundary, absolute, maxFileBytes, knownStat, isExternal) {
-  if (isExternal) assertExternalReadablePath(absolute, toPosixPath(absolute));
-  else assertReadablePath(boundary, absolute);
+  assertReadablePath(absolute, isExternal ? toPosixPath(absolute) : boundary, isExternal);
   const stat = knownStat ?? await fs.stat(absolute), display = formatDisplayPath(boundary, absolute, isExternal);
   if (!stat.isFile()) throw new Error(`Path is not a file: ${display}`);
   if (stat.size > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${display}`);
   const buffer = await fs.readFile(absolute);
+  if (buffer.byteLength > maxFileBytes) throw new Error(`File exceeds the ${maxFileBytes}-byte read limit: ${display}`);
   if (buffer.subarray(0, 8_192).includes(0)) throw new Error(`File appears to be binary: ${display}`);
   const text = buffer.toString("utf8");
   return text.startsWith("\uFEFF") ? text.slice(1) : text;
@@ -598,15 +590,31 @@ async function recoverCanonicalPath(root, absoluteLexical, options) {
   for (const dirent of dirents) {
     if (canonicalName(dirent.name) !== canonicalBase) continue;
     const entryAbsolute = path.join(parentReal, dirent.name);
-    if (external ? isSensitiveExternalPath(entryAbsolute) : isSensitiveRelativePath(path.relative(root, entryAbsolute), { blockGitDir: true, blockColonSegments: true })) continue;
+    if (external ? isSensitiveExternalPath(entryAbsolute) : isSensitiveRelativePath(path.relative(root, entryAbsolute), SENSITIVE_PATH_OPTIONS)) continue;
     matches.push(entryAbsolute);
   }
   if (matches.length !== 1) return undefined;
   const real = await fs.realpath(matches[0]);
   if (!isPathInsideRoot(root, real)) throw new Error(`Path resolves outside the ${external ? "approved directory" : "workspace"}: ${external ? toPosixPath(matches[0]) : path.relative(root, matches[0])}`);
-  if (external) assertExternalReadablePath(real, toPosixPath(real));
-  else assertReadablePath(root, real);
+  assertReadablePath(real, external ? toPosixPath(real) : root, external);
   return real;
+}
+
+async function listSafeEntryNames(dirAbsolute, boundary, external) {
+  const dirents = await fs.readdir(dirAbsolute, { withFileTypes: true });
+  const kept = await Promise.all(dirents.map(async (dirent) => {
+    const entryAbsolute = path.join(dirAbsolute, dirent.name);
+    const isSensitive = (target) => external ? isSensitiveExternalPath(target) : isSensitiveRelativePath(path.relative(boundary, target), SENSITIVE_PATH_OPTIONS);
+    if (isSensitive(entryAbsolute)) return undefined;
+    if (dirent.isSymbolicLink()) {
+      try {
+        const real = await fs.realpath(entryAbsolute);
+        if (!isPathInsideRoot(boundary, real) || isSensitive(real)) return undefined;
+      } catch { return undefined; }
+    }
+    return dirent.name;
+  }));
+  return kept.filter((name) => typeof name === "string").sort((a, b) => a.localeCompare(b));
 }
 
 async function buildMissingReadError(root, requested, absoluteLexical, options) {
@@ -632,20 +640,7 @@ async function buildMissingReadError(root, requested, absoluteLexical, options) 
   const nearestRel = toPosixPath(path.relative(root, nearestReal));
   let entryNames = [];
   try {
-    const dirents = await fs.readdir(nearestReal, { withFileTypes: true });
-    const kept = await Promise.all(dirents.map(async (dirent) => {
-      const name = dirent.name;
-      const entryAbsolute = path.join(nearestReal, name);
-      if (external ? isSensitiveExternalPath(entryAbsolute) : isSensitiveRelativePath(path.relative(root, entryAbsolute), { blockGitDir: true, blockColonSegments: true })) return undefined;
-      if (dirent.isSymbolicLink()) {
-        try {
-          const real = await fs.realpath(entryAbsolute);
-          if (!isPathInsideRoot(root, real) || (external ? isSensitiveExternalPath(real) : isSensitiveRelativePath(path.relative(root, real), { blockGitDir: true, blockColonSegments: true }))) return undefined;
-        } catch { return undefined; }
-      }
-      return name;
-    }));
-    entryNames = kept.filter((name) => typeof name === "string").sort((a, b) => a.localeCompare(b));
+    entryNames = await listSafeEntryNames(nearestReal, root, external);
   } catch {}
   const base = path.basename(absoluteLexical);
   const suggestions = parentExists ? rankFileSuggestionNames(base, entryNames) : [];
@@ -662,13 +657,9 @@ async function buildMissingReadError(root, requested, absoluteLexical, options) 
 }
 
 function scanReadLineWindow(text, offset, limit) {
-  let totalLines = 1, pos = 0;
-  for (;;) {
-    const nl = text.indexOf("\n", pos);
-    if (nl === -1) break;
-    totalLines += 1;
-    pos = nl + 1;
-  }
+  const newlines = [];
+  for (let pos = text.indexOf("\n"); pos !== -1; pos = text.indexOf("\n", pos + 1)) newlines.push(pos);
+  const totalLines = newlines.length + 1;
   let startOffset = offset, tail = false;
   if (offset < 0) { startOffset = Math.max(1, totalLines + offset + 1); tail = true; }
   else if (offset > totalLines && totalLines > 0) { startOffset = Math.max(1, totalLines - limit + 1); tail = true; }
@@ -676,22 +667,9 @@ function scanReadLineWindow(text, offset, limit) {
   const windowed = totalLines > limit + 128;
   const winStart = windowed ? Math.max(0, startIdx - 64) : 0;
   const winEnd = windowed ? Math.min(totalLines, endIdx + 64) : totalLines;
-  const from = Math.max(0, winStart), to = Math.min(totalLines, winEnd);
   let rangeStart = 0, rangeEnd = text.length;
-  if (windowed) {
-    let line = 0, scanPos = 0;
-    while (line < to) {
-      const nl = text.indexOf("\n", scanPos);
-      if (nl === -1) break;
-      line += 1;
-      if (line === from) rangeStart = nl + 1;
-      if (line === to) {
-        rangeEnd = nl > rangeStart && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
-        break;
-      }
-      scanPos = nl + 1;
-    }
-  }
+  if (windowed && winStart > 0) rangeStart = newlines[winStart - 1] + 1;
+  if (windowed && winEnd < totalLines) { const nl = newlines[winEnd - 1]; rangeEnd = nl > rangeStart && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl; }
   const rawSlice = windowed ? text.slice(rangeStart, rangeEnd) : text;
   const rawText = rawSlice.includes("\r") ? rawSlice.replaceAll("\r\n", "\n") : rawSlice;
   return { totalLines, startOffset, tail, startIdx, endIdx, winStart, winEnd, windowed, rawText };
@@ -705,20 +683,7 @@ async function readTool(input, root, limits, checkExternalPath) {
   const offset = boundedNumber(input.offset, 1, -1_000_000, 1_000_000), limit = boundedNumber(input.limit, 2_000, 1, 20_000);
   const displayPath = formatDisplayPath(root, absolute, isExternal);
   if (stat.isDirectory()) {
-    const dirents = await fs.readdir(absolute, { withFileTypes: true });
-    const kept = await Promise.all(dirents.map(async (dirent) => {
-      const name = dirent.name;
-      const entryAbsolute = path.join(absolute, name);
-      if (isExternal ? isSensitiveExternalPath(entryAbsolute) : isSensitiveRelativePath(path.relative(boundary, entryAbsolute), { blockGitDir: true, blockColonSegments: true })) return undefined;
-      if (dirent.isSymbolicLink()) {
-        try {
-          const real = await fs.realpath(entryAbsolute);
-          if (!isPathInsideRoot(boundary, real) || (isExternal ? isSensitiveExternalPath(real) : isSensitiveRelativePath(path.relative(boundary, real), { blockGitDir: true, blockColonSegments: true }))) return undefined;
-        } catch { return undefined; }
-      }
-      return name;
-    }));
-    const names = kept.filter((name) => typeof name === "string").sort((a, b) => a.localeCompare(b));
+    const names = await listSafeEntryNames(absolute, boundary, isExternal);
     let startOffset = offset, tail = false;
     if (offset < 0) { startOffset = Math.max(1, names.length + offset + 1); tail = true; }
     else if (offset > names.length && names.length > 0) { startOffset = Math.max(1, names.length - limit + 1); tail = true; }
@@ -754,14 +719,19 @@ async function globTool(input, root, checkExternalPath) {
   const entries = [];
   let hitScanLimit = false;
   for await (const { rel, stat } of iterateSafeFiles(boundary, start, pattern, { needStats, external: isExternal, startStat })) {
-    entries.push(needStats ? { path: rel, size: stat?.size ?? 0, mtimeMs: Math.round(stat?.mtimeMs ?? 0) } : { path: rel });
+    entries.push(needStats ? { path: rel, size: stat?.size ?? 0, mtimeMs: Math.round(stat?.mtimeMs ?? 0) } : rel);
     if (sortBy === "none" && entries.length > resultLimit) { hitScanLimit = true; break; }
     if (entries.length >= MAX_GLOB_SCAN) { hitScanLimit = true; break; }
   }
-  if (sortBy !== "none" && entries.length > 1) entries.sort(sortBy === "mtime" ? (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path) : (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  if (sortBy !== "none" && entries.length > 1) {
+    const compare = needStats
+      ? (sortBy === "mtime" ? (a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path) : (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+      : (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+    entries.sort(compare);
+  }
   const truncated = entries.length > resultLimit || hitScanLimit;
   const files = entries.slice(0, resultLimit);
-  return { files: includeStats ? files : files.map((e) => e.path), truncated };
+  return { files: includeStats || !needStats ? files : files.map((e) => e.path), truncated };
 }
 
 const GREP_LONG_LINE_LIMIT = 1_000;
@@ -873,7 +843,6 @@ async function grepTool(input, root, limits, checkExternalPath) {
 
   const scanFileStreaming = async (full, rel) => {
     let handle;
-    let streamCreated = false;
     try {
       handle = await fs.open(full, "r");
       const stat = await handle.stat();
@@ -890,31 +859,38 @@ async function grepTool(input, root, limits, checkExternalPath) {
         }
         return scanner.result();
       }
-      const probeLength = Math.min(8_192, stat.size);
-      if (probeLength > 0) {
-        const probe = Buffer.alloc(probeLength);
-        const { bytesRead } = await handle.read(probe, 0, probeLength, 0);
-        if (probe.subarray(0, bytesRead).includes(0)) return { ok: false };
+      const scanner = createLineScanner(rel), decoder = new TextDecoder(), buf = Buffer.allocUnsafe(64 * 1024);
+      let pending = "", position = 0, firstChunk = true;
+      const drainLines = (chunkText, flush) => {
+        pending += chunkText;
+        let start = 0, nl;
+        while ((nl = pending.indexOf("\n", start)) !== -1) {
+          const end = nl > start && pending.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+          if (scanner.feed(pending.slice(start, end))) return true;
+          start = nl + 1;
+        }
+        pending = pending.slice(start);
+        if (!flush || pending.length === 0) return false;
+        const last = pending.charCodeAt(pending.length - 1) === 13 ? pending.slice(0, -1) : pending;
+        pending = "";
+        return scanner.feed(last);
+      };
+      for (;;) {
+        const { bytesRead } = await handle.read(buf, 0, buf.length, position);
+        if (bytesRead === 0) break;
+        position += bytesRead;
+        if (firstChunk) {
+          firstChunk = false;
+          if (buf.subarray(0, Math.min(8_192, bytesRead)).includes(0)) return { ok: false };
+        }
+        if (drainLines(decoder.decode(buf.subarray(0, bytesRead), { stream: true }), false)) return scanner.result();
       }
-      const stream = handle.createReadStream({ start: 0, autoClose: true, encoding: "utf8" });
-      streamCreated = true;
-      return await new Promise((resolve) => {
-        const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-        const scanner = createLineScanner(rel);
-        let settled = false;
-        const finish = (res) => { if (settled) return; settled = true; rl.close(); stream.destroy(); resolve(res); };
-        stream.on("error", () => finish({ ok: false }));
-        rl.on("error", () => finish({ ok: false }));
-        rl.on("line", (line) => {
-          if (settled) return;
-          if (scanner.feed(line)) finish(scanner.result());
-        });
-        rl.on("close", () => { if (!settled) { settled = true; resolve(scanner.result()); } });
-      });
+      drainLines(decoder.decode(), true);
+      return scanner.result();
     } catch {
       return { ok: false };
     } finally {
-      if (handle && !streamCreated) await handle.close().catch(() => {});
+      if (handle) await handle.close().catch(() => {});
     }
   };
 
@@ -1057,6 +1033,9 @@ const HTML_BLOCK_CLOSE_RE = /<\/(?:p|div|section|article|main|header|footer|nav|
 const HTML_BLOCK_OPEN_RE = /<(?:p|div|section|article|main|header|footer|nav|aside)\b[^>]*>/gi;
 const HTML_TWO_SPACE_RE = /[ \t]{2,}/g;
 const HTML_MULTI_NL3_RE = /\n{3,}/g;
+const HTML_TEXT_SCRIPT_STYLE_RE = /<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const HTML_TEXT_LI_OPEN_RE = /<li\b[^>]*>/gi;
+const HTML_TEXT_BLOCK_CLOSE_RE = /<\/(?:p|div|h[1-6]|li|tr|section|article)>/gi;
 const HTML_MD_RE = /\u0000MD(\d+)\u0000/g;
 
 function getHtmlAttr(attrs, name) {
@@ -1148,9 +1127,9 @@ export function htmlToMarkdown(html, baseUrl) {
 
 export function htmlToText(html) {
   return decodeHtmlEntities(html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<br\s*\/?>/gi, "\n").replace(/<li\b[^>]*>/gi, "- ")
-    .replace(/<\/(?:p|div|h[1-6]|li|tr|section|article)>/gi, "\n").replace(/<[^>]+>/g, ""))
-    .replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    .replace(HTML_TEXT_SCRIPT_STYLE_RE, "").replace(HTML_BR_RE, "\n").replace(HTML_TEXT_LI_OPEN_RE, "- ")
+    .replace(HTML_TEXT_BLOCK_CLOSE_RE, "\n").replace(HTML_TAG_RE, ""))
+    .replace(HTML_TRAILING_SPACE_NL_RE, "\n").replace(HTML_MULTI_NL3_RE, "\n\n").trim();
 }
 
 export function isPrivateIpv4(address) {
@@ -1236,14 +1215,40 @@ export async function resolvePinnedTarget(rawUrl) {
 
 const firstHeaderValue = (v) => (Array.isArray(v) ? (typeof v[0] === "string" ? v[0] : undefined) : typeof v === "string" ? v : undefined);
 
+const PINNED_AGENT_MAX_ENTRIES = 16;
+const pinnedAgents = new Map();
+
+function getPinnedAgent(isHttps, key) {
+  const existing = pinnedAgents.get(key);
+  if (existing) { pinnedAgents.delete(key); pinnedAgents.set(key, existing); return existing; }
+  const agent = new (isHttps ? https.Agent : http.Agent)({ keepAlive: true, maxSockets: 4 });
+  pinnedAgents.set(key, agent);
+  if (pinnedAgents.size > PINNED_AGENT_MAX_ENTRIES) {
+    const oldestKey = pinnedAgents.keys().next().value;
+    pinnedAgents.get(oldestKey)?.destroy();
+    pinnedAgents.delete(oldestKey);
+  }
+  return agent;
+}
+
+function destroyPinnedAgents() {
+  for (const agent of pinnedAgents.values()) agent.destroy();
+  pinnedAgents.clear();
+}
+
+process.once("exit", destroyPinnedAgents);
+
 export function requestPinnedTarget(target, headers, signal, method = "GET") {
   const isHttps = target.url.protocol === "https:";
+  const port = target.port ?? (target.url.port ? Number(target.url.port) : isHttps ? 443 : 80);
+  const servername = target.servername ?? (isHttps && net.isIP(target.hostname) === 0 ? target.hostname : undefined);
+  const agentKey = `${target.url.protocol}:${target.address}:${port}:${servername ?? ""}`;
   const options = {
-    method, agent: false, host: target.address, family: target.family,
-    port: target.url.port ? Number(target.url.port) : isHttps ? 443 : 80,
+    method, agent: getPinnedAgent(isHttps, agentKey), host: target.address, family: target.family,
+    port,
     path: `${target.url.pathname}${target.url.search}`,
     headers: { ...headers, Host: target.url.host }, signal,
-    ...(isHttps && net.isIP(target.hostname) === 0 ? { servername: target.hostname } : {}),
+    ...(servername !== undefined ? { servername } : {}),
   };
   return new Promise((resolve, reject) => {
     const req = (isHttps ? https : http).request(options, resolve);
@@ -1258,13 +1263,16 @@ async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, si
   if (callerSignal?.aborted) throw abortErrorFromSignal(callerSignal);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const requestSignal = callerSignal ? AbortSignal.any([controller.signal, callerSignal]) : controller.signal;
+  const requestSignal = controller.signal;
+  const onCallerAbort = () => controller.abort();
+  const detachCaller = () => callerSignal?.removeEventListener?.("abort", onCallerAbort);
+  if (callerSignal) callerSignal.addEventListener("abort", onCallerAbort, { once: true });
   try {
     if (requestSignal.aborted) throw abortErrorFromSignal(requestSignal);
-    let target = await resolvePinnedTarget(url), response, redirectCount = 0;
+    let target = await resolvePinnedTarget(url), response, redirectCount = 0, requestHeaders = headers;
     for (;;) {
       if (requestSignal.aborted) throw abortErrorFromSignal(requestSignal);
-      response = await requestPinnedTarget(target, headers, requestSignal, method);
+      response = await requestPinnedTarget(target, requestHeaders, requestSignal, method);
       const statusCode = response.statusCode ?? 0;
       if (![301, 302, 303, 307, 308].includes(statusCode)) break;
       if (redirect === "error") { response.destroy(); throw new Error(`${errorPrefix} failed: redirect response received in redirect 'error' mode`); }
@@ -1273,7 +1281,11 @@ async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, si
       response.destroy();
       if (redirectCount >= 5) throw new Error(`${errorPrefix} redirect limit exceeded`);
       if (requestSignal.aborted) throw abortErrorFromSignal(requestSignal);
-      target = await resolvePinnedTarget(new URL(loc, target.url));
+      const nextTarget = await resolvePinnedTarget(new URL(loc, target.url));
+      if (nextTarget.url.origin !== target.url.origin) {
+        requestHeaders = Object.fromEntries(Object.entries(requestHeaders ?? {}).filter(([name]) => SAFE_CROSS_ORIGIN_HEADERS.has(name.toLowerCase())));
+      }
+      target = nextTarget;
       redirectCount += 1;
     }
     const status = response.statusCode ?? 0, statusText = response.statusMessage ?? "", responseHeaders = response.headers;
@@ -1288,6 +1300,7 @@ async function fetchPinnedResponse({ url, method = "GET", headers, timeoutMs, si
     return { target, status, statusText, redirectCount, responseHeaders, ...result };
   } finally {
     clearTimeout(timer);
+    detachCaller();
   }
 }
 
@@ -1300,7 +1313,7 @@ function isTextualContentType(contentType) {
   return false;
 }
 
-export async function webfetchTool(input, limits) {
+export async function webfetchTool(input, limits, signal) {
   const rawUrl = requiredString(input, "url");
   const timeoutMs = boundedNumber(input.timeoutMs, 30_000, 1_000, 120_000);
   const format = optionalString(input, "format") ?? "markdown";
@@ -1308,7 +1321,7 @@ export async function webfetchTool(input, limits) {
   const maxChars = input.maxChars === undefined ? undefined : boundedNumber(input.maxChars, limits.maxOutputBytes, 100, limits.maxOutputBytes);
   const accept = format === "markdown" ? "text/markdown;q=1.0, text/html;q=0.9, application/xhtml+xml;q=0.8, application/json;q=0.7, text/plain;q=0.6, */*;q=0.1" : "text/html,application/xhtml+xml,application/json,text/plain,*/*";
   const { target, status, responseHeaders, body, truncated: initialTruncated } = await fetchPinnedResponse({
-    url: rawUrl, headers: { Accept: accept, "User-Agent": "code/0.12.3" }, timeoutMs, maxFileBytes: limits.maxFileBytes, errorPrefix: "webfetch",
+    url: rawUrl, headers: { Accept: accept, "User-Agent": "code/0.12.3" }, timeoutMs, signal, maxFileBytes: limits.maxFileBytes, errorPrefix: "webfetch",
     readBody: readLimitedResponseBody,
   });
   const contentType = firstHeaderValue(responseHeaders["content-type"]) ?? "";
@@ -1351,21 +1364,8 @@ function sanitizeFetchHeaders(raw) {
 }
 
 export async function readLimitedResponseBody(response, maxFileBytes) {
-  const chunks = [], decoder = new TextDecoder();
-  let received = 0, truncated = false;
-  for await (const chunk of response) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    if (received + buffer.byteLength > maxFileBytes) {
-      const remaining = maxFileBytes - received;
-      if (remaining > 0) { chunks.push(decoder.decode(buffer.subarray(0, remaining), { stream: true })); received += remaining; }
-      truncated = true;
-      break;
-    }
-    received += buffer.byteLength;
-    chunks.push(decoder.decode(buffer, { stream: true }));
-  }
-  if (!truncated) chunks.push(decoder.decode());
-  return { body: chunks.join(""), truncated };
+  const { bytes, truncated } = await readLimitedResponseBytes(response, maxFileBytes);
+  return { body: bytes.toString("utf8"), truncated };
 }
 
 export async function readLimitedResponseBytes(response, maxFileBytes) {
@@ -1385,12 +1385,28 @@ export async function readLimitedResponseBytes(response, maxFileBytes) {
   return { bytes: Buffer.concat(chunks, received), truncated };
 }
 
+const isAbortSignalLike = (value) => Boolean(value) && typeof value === "object" && typeof value.aborted === "boolean" && typeof value.addEventListener === "function" && typeof value.removeEventListener === "function";
+
+function mergeAbortSignals(first, second) {
+  const signals = [first, second].filter(isAbortSignalLike);
+  if (signals.length === 0) return { signal: undefined, dispose: () => {} };
+  if (signals.length === 1) return { signal: signals[0], dispose: () => {} };
+  const controller = new AbortController(), cleanups = [];
+  for (const s of signals) {
+    if (s.aborted) { controller.abort(); break; }
+    const onAbort = () => controller.abort();
+    s.addEventListener("abort", onAbort, { once: true });
+    cleanups.push(() => s.removeEventListener("abort", onAbort));
+  }
+  return { signal: controller.signal, dispose: () => cleanups.forEach((fn) => fn()) };
+}
+
 export async function fetchTool(rawUrl, init, limits) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) throw new TypeError("fetch url must be a non-empty string");
   if (init !== undefined && !isPlainRecord(init)) throw new TypeError("fetch init must be a plain object");
   const options = init ?? {};
   const signal = options.signal === undefined || options.signal === null ? undefined : options.signal;
-  if (signal !== undefined && !(signal instanceof AbortSignal)) {
+  if (signal !== undefined && !(signal instanceof AbortSignal) && !isAbortSignalLike(signal)) {
     throw new TypeError("fetch signal must be an AbortSignal");
   }
   const rawMethod = options.method === undefined ? "GET" : options.method;
@@ -1543,7 +1559,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     return total;
   };
 
-  const invoke = async (name, inputJson) => {
+  const invoke = async (name, inputJson, signal) => {
     let input, inputError;
     try {
       const parsedInput = inputJson === null ? {} : JSON.parse(inputJson);
@@ -1555,17 +1571,17 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
     if (name === "__mcp_search") {
       try {
-        const value = await hostBridge.search(input);
+        const value = await hostBridge.search(input, signal);
         endCall(tracked, "completed");
         return { ok: true, value };
       } catch (e) { return failResult(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
     }
     try {
-      const value = name === "__mcp_call" ? await hostBridge.call(input)
+      const value = name === "__mcp_call" ? await hostBridge.call(input, signal)
         : name === "read" ? await readTool(input, root, limits, hostBridge?.checkExternalPath)
         : name === "glob" ? await globTool(input, root, hostBridge?.checkExternalPath)
         : name === "grep" ? await grepTool(input, root, limits, hostBridge?.checkExternalPath)
-        : name === "webfetch" ? await webfetchTool(input, limits)
+        : name === "webfetch" ? await webfetchTool(input, limits, signal)
         : (() => { throw new Error("Unknown tool: " + name); })();
       if (20 + estimateMaxJsonBytes(value, limits.maxFileBytes - 20) > limits.maxFileBytes) {
         const serialized = JSON.stringify({ ok: true, value });
@@ -1578,31 +1594,36 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     } catch (e) { return failResult(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
   };
 
-  const invokeFetch = async (rawUrl, init) => {
+  const invokeFetch = async (rawUrl, init, callSignal) => {
     const methodForSummary = isPlainRecord(init) && typeof init.method === "string" ? init.method.toUpperCase() : undefined;
     const tracked = beginCall("fetch", compactSummary({ url: summaryString(rawUrl), method: methodForSummary }));
     if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
+    const rawInitSignal = isPlainRecord(init) ? init.signal : undefined;
+    const canMerge = rawInitSignal === undefined || rawInitSignal === null || isAbortSignalLike(rawInitSignal);
+    const merged = canMerge ? mergeAbortSignals(rawInitSignal, callSignal) : { signal: undefined, dispose: () => {} };
+    const nextInit = canMerge && merged.signal !== undefined ? { ...init, signal: merged.signal } : init;
     try {
-      const value = await fetchTool(rawUrl, init, limits);
+      const value = await fetchTool(rawUrl, nextInit, limits);
       endCall(tracked, "completed");
       return { ok: true, value };
     } catch (e) { return failResult(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
+    finally { merged.dispose(); }
   };
-  const fetchGlobal = Host.fn(async ([rawUrl, init]) => {
-    const result = await invokeFetch(rawUrl, init);
+  const fetchGlobal = Host.fn(async ([rawUrl, init], call) => {
+    const result = await invokeFetch(rawUrl, init, call?.signal);
     if (!result.ok) throw Host.fail(result.kind ?? "ToolFailure", result.error);
     return result.value;
   }, { type: "async" });
 
-  const runStep = async (name, input) => {
+  const runStep = async (name, input, signal) => {
     const raw = input === undefined ? null : JSON.stringify(input);
-    const payload = await invoke(name, raw ?? null);
+    const payload = await invoke(name, raw ?? null, signal);
     if (!payload.ok) throw Host.fail(payload.kind ?? "ToolFailure", payload.error);
     return payload.value;
   };
-  const makeTool = (name) => Host.fn(async ([input]) => runStep(name, input), { type: "async" });
+  const makeTool = (name) => Host.fn(async ([input], call) => runStep(name, input, call?.signal), { type: "async" });
   const normalizeSearchInput = (input) => (typeof input === "string" ? { query: input } : input ?? {});
-  const searchTool = Host.fn(async ([input]) => runStep("__mcp_search", normalizeSearchInput(input)), { type: "async" });
+  const searchTool = Host.fn(async ([input], call) => runStep("__mcp_search", normalizeSearchInput(input), call?.signal), { type: "async" });
   const logTool = Host.fn((args) => {
     if (logsTruncated) return;
     if (logs.length >= 100) { logsTruncated = true; return; }
@@ -1629,7 +1650,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
       if (p.length === 1 && mcpServerSet.has(p[0])) return Host.fail("UnknownTool", "tools." + p[0] + " is an MCP namespace; call tools." + p[0] + ".<tool>(args) or await search({ server: \"" + p[0] + "\" })", ["search({ server: \"" + p[0] + "\" })"]);
       if (p.length >= 2 && p.length <= 4 && mcpServerSet.has(p[0])) {
         const toolPath = p.slice(1).join(".");
-        return Host.fn(async ([args]) => runStep("__mcp_call", { server: p[0], tool: toolPath, args: args ?? {} }), { type: "async" });
+        return Host.fn(async ([args], call) => runStep("__mcp_call", { server: p[0], tool: toolPath, args: args ?? {} }, call?.signal), { type: "async" });
       }
       const full = p.length > 0 ? "tools." + p.join(".") : "tools";
       const ranked = suggestNames(p[0] ?? "", topLevelNames, 3);
@@ -1649,7 +1670,26 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   const compiled = runtime.compile(stripErasableTypeScript(options.code));
   if (!compiled.ok) throw new DiagnosticError(normalizeDiagnostic(compiled.error), logs, logsTruncated, snapshotRecordedCalls(true));
   options.onPrepared?.();
-  const outcome = await runtime.execute(compiled.value);
+  const runController = new AbortController();
+  const externalSignal = options.signal;
+  const onExternalAbort = () => runController.abort(externalSignal.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) runController.abort(externalSignal.reason);
+    else if (typeof externalSignal.addEventListener === "function") externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  let timedOutRun = false;
+  const timeoutTimer = limits.timeoutMs === undefined ? undefined : setTimeout(() => { timedOutRun = true; runController.abort(new Error("Code Mode execution timed out")); }, limits.timeoutMs);
+  let outcome;
+  try {
+    outcome = await runtime.execute(compiled.value, { signal: runController.signal });
+  } catch (error) {
+    const kind = timedOutRun ? "TimeoutExceeded" : "ExecutionFailure";
+    const message = timedOutRun ? `Execution timed out after ${limits.timeoutMs}ms.` : error?.name === "AbortError" ? "Code Mode execution aborted" : formatError(error);
+    throw new DiagnosticError(normalizeDiagnostic({ kind, message }), logs, logsTruncated, snapshotRecordedCalls(true));
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+    externalSignal?.removeEventListener?.("abort", onExternalAbort);
+  }
   if (!outcome.ok) throw new DiagnosticError(normalizeDiagnostic(outcome.error), logs, logsTruncated, snapshotRecordedCalls(true));
   const warnings = (Array.isArray(outcome.warnings) ? outcome.warnings : []).slice(0, 20).map((warning) => {
     const normalized = normalizeDiagnostic(warning);
@@ -1691,7 +1731,7 @@ function startCodeModeWorker() {
     return canonicalWorkspaceRootPromise;
   };
 
-  let nextHostId = 1, running = false, runsCompleted = 0, stdinClosed = false, runReceived = false, warmPromise = null;
+  let nextHostId = 1, running = false, runsCompleted = 0, stdinClosed = false, runReceived = false, warmPromise = null, activeRunAbort = null;
   const warmTimer = setImmediate(() => {
     if (runReceived || running || stdinClosed) return;
     warmPromise = (async () => {
@@ -1708,22 +1748,29 @@ function startCodeModeWorker() {
     })().catch(() => {});
   });
   const pendingHost = new Map();
-  const requestHost = (payload) => {
+  const requestHost = (payload, signal) => {
     if (stdinClosed) return Promise.reject(new Error("Host closed worker stdin"));
-    return new Promise((resolve, reject) => { pendingHost.set(nextHostId, { resolve, reject }); writeNdjson({ ...payload, id: nextHostId++ }); });
+    if (signal?.aborted) return Promise.reject(new Error("Code Mode request aborted"));
+    return new Promise((resolve, reject) => {
+      const id = nextHostId++;
+      const onAbort = () => { pendingHost.delete(id); reject(new Error("Code Mode request aborted")); };
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+      pendingHost.set(id, { resolve: (v) => { signal?.removeEventListener?.("abort", onAbort); resolve(v); }, reject: (e) => { signal?.removeEventListener?.("abort", onAbort); reject(e); } });
+      writeNdjson({ ...payload, id });
+    });
   };
   const failPending = (reason) => { for (const entry of pendingHost.values()) entry.reject(new Error(reason)); pendingHost.clear(); };
   const hostBridge = {
-    search: (rawInput) => {
+    search: (rawInput, signal) => {
       const input = typeof rawInput === "string" ? { query: rawInput } : (rawInput ?? {});
       return requestHost({
         type: "mcp_search",
         ...Object.fromEntries([["query", "string"], ["server", "string"], ["namespace", "string"], ["tool", "string"], ["includeSchema", "boolean"]].flatMap(([key, kind]) => typeof input[key] === kind ? [[key, input[key]]] : [])),
         ...(typeof input.limit === "number" && Number.isFinite(input.limit) ? { limit: Math.trunc(input.limit) } : {}),
         ...(typeof input.offset === "number" && Number.isFinite(input.offset) ? { offset: input.offset } : {}),
-      });
+      }, signal);
     },
-    call: (input) => requestHost({ type: "mcp_call", server: input.server, tool: input.tool, args: input.args ?? {} }),
+    call: (input, signal) => requestHost({ type: "mcp_call", server: input.server, tool: input.tool, args: input.args ?? {} }, signal),
   };
 
   process.stdout.on("error", (err) => { if (err.code === "EPIPE") process.exit(0); process.stderr.write(`Code Mode worker stdout error: ${formatError(err)}\n`); });
@@ -1733,11 +1780,11 @@ function startCodeModeWorker() {
   rl.on("close", () => { stdinClosed = true; if (!running) process.exit(0); failPending("Host closed worker stdin"); });
   rl.on("line", (rawLine) => {
     if (Buffer.byteLength(rawLine, "utf8") > MAX_INPUT_BYTES + 65_536) return writeNdjson({ type: "done", ok: false, error: "Code Mode worker input exceeded limit" }, () => process.exit(1));
-    const line = rawLine.trim();
-    if (!line) return;
+    if (!rawLine) return;
     let msg;
-    try { msg = JSON.parse(line); } catch { return; }
+    try { msg = JSON.parse(rawLine); } catch { return; }
     if (!msg || typeof msg !== "object") return;
+    if (msg.type === "abort") { activeRunAbort?.abort("host abort"); return; }
     if (msg.type === "mcp_response" && typeof msg.id === "number") {
       const pending = pendingHost.get(msg.id);
       if (!pending) return;
@@ -1761,8 +1808,11 @@ function startCodeModeWorker() {
         ? { ...hostBridge, checkExternalPath: (req) => requestHost({ type: "fs_permission", ...req }) }
         : hostBridge;
       const ready = warmPromise ?? Promise.resolve();
-      void ready.then(() => getCanonicalWorkspaceRoot()).then((canonicalRoot) => runCodeMode({ ...limits, canonicalWorkspaceRoot: canonicalRoot, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, runHostBridge, onToolEvent)).then(
+      const runAbort = new AbortController();
+      activeRunAbort = runAbort;
+      void ready.then(() => getCanonicalWorkspaceRoot()).then((canonicalRoot) => runCodeMode({ ...limits, canonicalWorkspaceRoot: canonicalRoot, code: msg.code, mcpServerNames, sessionID: typeof msg.sessionID === "string" && msg.sessionID ? msg.sessionID : undefined, signal: runAbort.signal, onPrepared: () => writeNdjson({ type: "prepared" }), onOutputJson: (json) => { outputJson = json; } }, runHostBridge, onToolEvent)).then(
         ({ output, toolCalls }) => {
+          if (activeRunAbort === runAbort) activeRunAbort = null;
           runsCompleted += 1;
           const reusable = msg.keepAlive === true && !stdinClosed && runsCompleted < MAX_WORKER_RUNS && process.memoryUsage().rss <= MAX_WORKER_RSS_BYTES;
           const settle = () => { if (reusable) running = false; else process.exit(0); };
@@ -1774,6 +1824,7 @@ function startCodeModeWorker() {
           }
         },
         (error) => {
+          if (activeRunAbort === runAbort) activeRunAbort = null;
           const diagError = error instanceof DiagnosticError ? error : undefined;
           const diagnostic = diagError ? diagError.diagnostic : normalizeDiagnostic({ kind: "ExecutionFailure", message: error });
           writeNdjson({ type: "done", ok: false, reusable: false, error: diagnostic.message, diagnostic,

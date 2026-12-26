@@ -84,11 +84,7 @@ const SECRET_PREFIX_RULES = [
   [["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"], /\bxox[baprs]-[A-Za-z0-9-]{4,}/g],
 ];
 const SECRET_PREFIXES_SOURCE = SECRET_PREFIX_RULES.flatMap(([tokens]) => tokens).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-const SECRET_PREFIX_RE = new RegExp(SECRET_PREFIXES_SOURCE);
 const NON_PUNCT_TRIGGER_RE = new RegExp(`-----[Bb][Ee][Gg][Ii][Nn]|\\b[Bb][Ee][Aa][Rr][Ee][Rr]\\s|${SECRET_PREFIXES_SOURCE}`);
-function hasSecretPrefix(text) {
-  return SECRET_PREFIX_RE.test(text);
-}
 
 const URL_USERINFO_PRECHECK_RE = /\/\/[^\s/@]+@/;
 const QUERY_PARAM_ASSIGN_RE = /[?&][A-Za-z0-9_.-]+=/;
@@ -186,21 +182,30 @@ function redactSensitiveQueryParams(text) {
   return out === null ? text : out + text.slice(last);
 }
 
-function scrubDeepWithSorted(value, sorted) {
+function scrubDeepWithSorted(value, sorted, seen = new WeakSet(), depth = 0) {
   if (typeof value === "string") return scrubSecretsWithSorted(value, sorted);
-  if (Array.isArray(value)) return value.map((item) => scrubDeepWithSorted(item, sorted));
-  if (typeof value !== "object" || value === null) return value;
-  const out = {};
-  for (const key of Object.keys(value)) {
-    const scrubbedKey = scrubSecretsWithSorted(key, sorted);
-    const scrubbedVal = scrubDeepWithSorted(value[key], sorted);
-    if (scrubbedKey === "__proto__") {
-      Object.defineProperty(out, scrubbedKey, { value: scrubbedVal, enumerable: true, writable: true, configurable: true });
-    } else {
-      out[scrubbedKey] = scrubbedVal;
-    }
+  if (typeof value !== "object" || value === null || value instanceof Date || ArrayBuffer.isView(value)) return value;
+  if (depth >= 64) return "[MaxDepth]";
+  if (seen.has(value)) return "[Circular]";
+  const isArray = Array.isArray(value);
+  if (!isArray) {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return value;
   }
-  return out;
+  seen.add(value);
+  try {
+    if (isArray) return value.map((item) => scrubDeepWithSorted(item, sorted, seen, depth + 1));
+    const out = {};
+    for (const key of Object.keys(value)) {
+      const scrubbedKey = scrubSecretsWithSorted(key, sorted);
+      const scrubbedVal = scrubDeepWithSorted(value[key], sorted, seen, depth + 1);
+      if (scrubbedKey === "__proto__") Object.defineProperty(out, scrubbedKey, { value: scrubbedVal, enumerable: true, writable: true, configurable: true });
+      else out[scrubbedKey] = scrubbedVal;
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
 }
 
 /** Recursively scrubs secrets from strings, arrays, and object keys and values. */
@@ -243,7 +248,7 @@ function scrubSecretsWithSorted(text, sorted) {
   if (hasColon && (scrubbed.length <= 256 || AUTH_HEADER_HINT_RE.test(scrubbed))) {
     scrubbed = scrubbed.replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`);
   }
-  if (hasNonPunctTrigger && hasSecretPrefix(scrubbed)) {
+  if (hasNonPunctTrigger) {
     for (let i = 0; i < SECRET_PREFIX_RULES.length; i += 1) {
       const [tokens, re] = SECRET_PREFIX_RULES[i];
       for (let j = 0; j < tokens.length; j += 1) {
@@ -318,21 +323,21 @@ function hasUppercaseOrNonAscii(text) {
   return false;
 }
 
+function nextPathSegment(text, length, from) {
+  const isSlash = (c) => c === 47 || c === 92;
+  let start = from;
+  while (start < length && isSlash(text.charCodeAt(start))) start += 1;
+  let end = start;
+  while (end < length && !isSlash(text.charCodeAt(end))) end += 1;
+  return [start, end];
+}
+
 function hasPathTraversalSegment(text, start, length) {
-  let i = start;
-  while (i < length) {
-    while (i < length) {
-      const c = text.charCodeAt(i);
-      if (c !== 47 && c !== 92) break;
-      i += 1;
-    }
-    const segmentStart = i;
-    while (i < length) {
-      const c = text.charCodeAt(i);
-      if (c === 47 || c === 92) break;
-      i += 1;
-    }
-    if (i - segmentStart === 2 && text.charCodeAt(segmentStart) === 46 && text.charCodeAt(segmentStart + 1) === 46) return true;
+  for (let pos = start; pos < length; ) {
+    const [s, e] = nextPathSegment(text, length, pos);
+    if (e === s) break;
+    if (e - s === 2 && text.charCodeAt(s) === 46 && text.charCodeAt(s + 1) === 46) return true;
+    pos = e;
   }
   return false;
 }
@@ -353,6 +358,20 @@ function segmentLowerEquals(text, start, end, expected) {
     if (ascii) return true;
   }
   return text.slice(start, end).toLowerCase() === expected;
+}
+
+function forEachColonPart(lowerSegment, visit) {
+  for (let partStart = 0; ; ) {
+    let partEnd = lowerSegment.indexOf(":", partStart);
+    if (partEnd === -1) partEnd = lowerSegment.length;
+    if (partEnd > partStart) {
+      let trimmedEnd = partEnd;
+      while (trimmedEnd > partStart && (lowerSegment.charCodeAt(trimmedEnd - 1) === 46 || lowerSegment.charCodeAt(trimmedEnd - 1) === 32)) trimmedEnd -= 1;
+      if (visit(partStart === 0 && trimmedEnd === lowerSegment.length ? lowerSegment : lowerSegment.slice(partStart, trimmedEnd))) return true;
+    }
+    if (partEnd === lowerSegment.length) return false;
+    partStart = partEnd + 1;
+  }
 }
 
 export function isSensitiveRelativePath(relativePath, options = {}) {
@@ -383,116 +402,49 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
   let traversal;
   let lastLowerSegment = "";
   while (true) {
-    while (pos < length) {
-      const c = raw.charCodeAt(pos);
-      if (c !== 47 && c !== 92) break;
-      pos += 1;
-    }
-    if (pos >= length) break;
-    const segmentStart = pos;
-    while (pos < length) {
-      const c = raw.charCodeAt(pos);
-      if (c === 47 || c === 92) break;
-      pos += 1;
-    }
-    const segmentEnd = pos;
+    const [segmentStart, segmentEnd] = nextPathSegment(raw, length, pos);
+    pos = segmentEnd;
+    if (pos <= segmentStart) break;
     const segment = raw.slice(segmentStart, segmentEnd);
     const lowerSegment = hasUppercaseOrNonAscii(segment) ? segment.toLowerCase() : segment;
     lastLowerSegment = lowerSegment;
     sawSegment = true;
     if (options.blockColonSegments === true && lowerSegment.includes(":")) return true;
-    for (let partStart = 0; ; ) {
-      let partEnd = lowerSegment.indexOf(":", partStart);
-      if (partEnd === -1) partEnd = lowerSegment.length;
-      if (partEnd > partStart) {
-        let trimmedEnd = partEnd;
-        while (trimmedEnd > partStart) {
-          const c = lowerSegment.charCodeAt(trimmedEnd - 1);
-          if (c !== 46 && c !== 32) break;
-          trimmedEnd -= 1;
-        }
-        const s = partStart === 0 && trimmedEnd === lowerSegment.length ? lowerSegment : lowerSegment.slice(partStart, trimmedEnd);
-        let skip = false;
-        if (s === ".gemini") {
-          if (traversal === undefined) traversal = hasPathTraversalSegment(raw, scanStart, length);
-          if (!traversal) {
-            let p = segmentEnd;
-            while (p < length) {
-              const c = raw.charCodeAt(p);
-              if (c !== 47 && c !== 92) break;
-              p += 1;
-            }
-            const firstStart = p;
-            while (p < length) {
-              const c = raw.charCodeAt(p);
-              if (c === 47 || c === 92) break;
-              p += 1;
-            }
-            const firstEnd = p;
-            while (p < length) {
-              const c = raw.charCodeAt(p);
-              if (c !== 47 && c !== 92) break;
-              p += 1;
-            }
-            const secondStart = p;
-            while (p < length) {
-              const c = raw.charCodeAt(p);
-              if (c === 47 || c === 92) break;
-              p += 1;
-            }
-            const secondEnd = p;
-            if (
-              firstEnd > firstStart &&
-              secondEnd > secondStart &&
-              segmentLowerEquals(raw, firstStart, firstEnd, "config") &&
-              segmentLowerEquals(raw, secondStart, secondEnd, "skills")
-            ) {
-              skip = true;
-            }
-          }
-        }
-        if (!skip) {
-          if (SENSITIVE_DIRECTORIES.has(s) || (options.blockGitDir && s === ".git")) return true;
-          if ((s === ".env" || s.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(s)) return true;
-          if (s.startsWith("id_") && /^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(s)) return true;
+    if (forEachColonPart(lowerSegment, (s) => {
+      let skip = false;
+      if (s === ".gemini") {
+        if (traversal === undefined) traversal = hasPathTraversalSegment(raw, scanStart, length);
+        if (!traversal) {
+          const [firstStart, firstEnd] = nextPathSegment(raw, length, segmentEnd);
+          const [secondStart, secondEnd] = nextPathSegment(raw, length, firstEnd);
+          skip = firstEnd > firstStart && secondEnd > secondStart &&
+            segmentLowerEquals(raw, firstStart, firstEnd, "config") && segmentLowerEquals(raw, secondStart, secondEnd, "skills");
         }
       }
-      if (partEnd === lowerSegment.length) break;
-      partStart = partEnd + 1;
-    }
+      return !skip && (
+        SENSITIVE_DIRECTORIES.has(s) || (options.blockGitDir && s === ".git") ||
+        ((s === ".env" || s.startsWith(".env.")) && !ENV_TEMPLATE_BASENAMES.has(s)) ||
+        (s.startsWith("id_") && /^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.|$)/i.test(s))
+      );
+    })) return true;
   }
-  if (!sawSegment) return false;
-  for (let partStart = 0; ; ) {
-    let partEnd = lastLowerSegment.indexOf(":", partStart);
-    if (partEnd === -1) partEnd = lastLowerSegment.length;
-    if (partEnd > partStart) {
-      let trimmedEnd = partEnd;
-      while (trimmedEnd > partStart) {
-        const c = lastLowerSegment.charCodeAt(trimmedEnd - 1);
-        if (c !== 46 && c !== 32) break;
-        trimmedEnd -= 1;
-      }
-      const base = partStart === 0 && trimmedEnd === lastLowerSegment.length ? lastLowerSegment : lastLowerSegment.slice(partStart, trimmedEnd);
-      const dot = base.lastIndexOf(".");
-      if (
-        SENSITIVE_BASENAMES.has(base) ||
-        (base.startsWith("terraform.tfstate") && (base.length === 17 || base.charCodeAt(17) === 46)) ||
-        ((base.startsWith("service") || base.startsWith("token")) && /^(?:service[-_]?account|token).+\.json$/i.test(base)) ||
-        base === "token.json" ||
-        (dot >= 0 && SENSITIVE_EXTENSIONS.has(base.slice(dot)))
-      ) {
-        return true;
-      }
-    }
-    if (partEnd === lastLowerSegment.length) break;
-    partStart = partEnd + 1;
-  }
+  if (sawSegment && forEachColonPart(lastLowerSegment, (base) => {
+    const dot = base.lastIndexOf(".");
+    return SENSITIVE_BASENAMES.has(base) ||
+      (base.startsWith("terraform.tfstate") && (base.length === 17 || base.charCodeAt(17) === 46)) ||
+      ((base.startsWith("service") || base.startsWith("token")) && /^(?:service[-_]?account|token).+\.json$/i.test(base)) ||
+      base === "token.json" ||
+      (dot >= 0 && SENSITIVE_EXTENSIONS.has(base.slice(dot)));
+  })) return true;
   return false;
 }
 
-export function isSensitiveResource(resource) {
+const RESOURCE_RELATIVE_OPTIONS = Object.freeze({ blockGitDir: true, allowDrivePrefix: true });
+const EXTERNAL_SENSITIVE_OPTIONS = Object.freeze({ allowDrivePrefix: true, blockGitDir: true, blockColonSegments: true });
+
+function inspectSensitiveResource(resource) {
   let value = String(resource ?? "").trim();
-  if (!value) return false;
+  if (!value) return { blocked: false, relative: undefined };
   if (/^https?:\/\//i.test(value)) {
     const portVarMatch = SHELL_PORT_VAR_URL_RE.exec(value);
     const portVarName = portVarMatch ? (portVarMatch[2] ?? portVarMatch[3] ?? portVarMatch[4] ?? "") : "";
@@ -501,25 +453,21 @@ export function isSensitiveResource(resource) {
       : value;
     try {
       const url = new URL(parseable);
-      if (url.username || url.password) return true;
-      for (const name of url.searchParams.keys()) {
-        if (isSensitiveQueryName(name)) {
-          return true;
-        }
-      }
+      if (url.username || url.password) return { blocked: true, relative: undefined };
+      if ([...url.searchParams.keys()].some(isSensitiveQueryName)) return { blocked: true, relative: undefined };
       try {
         value = decodeURIComponent(url.pathname);
       } catch {
         value = url.pathname;
       }
     } catch {
-      return true;
+      return { blocked: true, relative: undefined };
     }
   } else if (/^file:\/\//i.test(value)) {
     try {
       value = decodeURIComponent(new URL(value).pathname);
     } catch {
-      return true;
+      return { blocked: true, relative: undefined };
     }
   }
   const norm = value.replaceAll("\\", "/").toLowerCase();
@@ -528,14 +476,19 @@ export function isSensitiveResource(resource) {
     norm === "/etc/passwd" ||
     norm.includes("/appdata/local/microsoft/credentials") ||
     norm.includes("/appdata/roaming/microsoft/credentials") ||
-    /\/proc\/[^/]+\/environ$/i.test(norm)
+    /\/proc\/[^/]+\/environ$/.test(norm)
   ) {
-    return true;
+    return { blocked: true, relative: undefined };
   }
-  return isSensitiveRelativePath(norm, { blockGitDir: true, allowDrivePrefix: true });
+  return { blocked: false, relative: norm };
+}
+
+export function isSensitiveResource(resource) {
+  const { blocked, relative } = inspectSensitiveResource(resource);
+  return blocked || (relative !== undefined && isSensitiveRelativePath(relative, RESOURCE_RELATIVE_OPTIONS));
 }
 
 /** Returns true when an absolute external path matches sensitive path or resource rules. */
 export function isSensitiveExternalPath(absolute) {
-  return isSensitiveRelativePath(absolute, { allowDrivePrefix: true, blockGitDir: true, blockColonSegments: true }) || isSensitiveResource(absolute);
+  return isSensitiveRelativePath(absolute, EXTERNAL_SENSITIVE_OPTIONS) || inspectSensitiveResource(absolute).blocked;
 }

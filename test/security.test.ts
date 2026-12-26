@@ -1549,3 +1549,58 @@ describe("security.mjs shared helpers and scrubSecrets fast-path parity", () => 
     }
   });
 });
+
+test("scrubDeepValue handles cycles, depth caps, Date, and typed arrays safely", () => {
+  const secret = "cyc_secret_123456";
+  const date = new Date("2026-01-02T03:04:05.000Z");
+  const buf = Buffer.from("password=keepbinary");
+  const u8 = new Uint8Array([1, 2, 3]);
+  const input: Record<string, any> = { token: `tok ${secret}`, date, buf, u8, list: [`${secret}`] };
+  input.self = input;
+  input.list.push(input);
+  const shared = { v: secret };
+  input.a = shared;
+  input.b = shared;
+
+  const out = scrubDeepValue(input, [secret]) as Record<string, any>;
+  expect(out.token).toBe("tok [REDACTED]");
+  expect(out.self).toBe("[Circular]");
+  expect(out.list).toEqual(["[REDACTED]", "[Circular]"]);
+  expect(out.date).toBe(date);
+  expect(out.buf).toBe(buf);
+  expect(out.u8).toBe(u8);
+  expect(out.a).toEqual({ v: "[REDACTED]" });
+  expect(out.b).toEqual({ v: "[REDACTED]" });
+
+  let deep: Record<string, any> = { s: secret };
+  for (let i = 0; i < 80; i += 1) deep = { child: deep };
+  const serialized = JSON.stringify(scrubDeepValue(deep, [secret]));
+  expect(serialized).not.toContain(secret);
+  expect(serialized).toContain("[MaxDepth]");
+});
+
+test("isSensitiveExternalPath matches combined relative and resource verdicts", () => {
+  const candidates = [
+    "C:\\Users\\demo\\notes.txt",
+    "C:\\Users\\demo\\.ssh\\config",
+    "D:\\work\\src\\index.ts",
+    "/etc/hostname",
+    "/tmp/notes.md",
+    "https://example.com/docs/page",
+    "https://example.com/?page=1&token=abc",
+    "https://user:pass@example.com/",
+    "file:///tmp/notes.txt",
+    "https://example.com/docs/key.pem",
+    "folder/colon:name.txt",
+    "folder/.env.example",
+    "folder/.env.local",
+    "C:/work/.git/config",
+  ];
+  for (const value of candidates) {
+    const legacy = isSensitiveRelativePath(value, { allowDrivePrefix: true, blockGitDir: true, blockColonSegments: true }) || isSensitiveResource(value);
+    expect(isSensitiveExternalPath(value)).toBe(legacy);
+  }
+  expect(isSensitiveExternalPath("C:\\Users\\demo\\notes.txt")).toBe(false);
+  expect(isSensitiveExternalPath("folder/.env.local")).toBe(true);
+  expect(isSensitiveExternalPath("folder/colon:name.txt")).toBe(true);
+});

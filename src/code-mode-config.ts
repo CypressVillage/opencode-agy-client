@@ -170,47 +170,38 @@ function runtimeProbeResultFromVersion(binaryPath: string, stdout: string, ok: b
 
 const runtimeProbeCacheKey = (binaryPath: string, stat: fs.Stats): string => `${binaryPath}\0${stat.mtimeMs}\0${stat.size}`;
 
-/** Probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
-function probeCodeModeRuntime(binaryPath: string): CodeModeRuntimeProbeResult {
-  let cacheKey: string | undefined;
-  try {
-    cacheKey = runtimeProbeCacheKey(binaryPath, fs.statSync(binaryPath));
-    const cached = codeModeRuntimeCache.get(cacheKey);
-    if (cached) return cached;
-  } catch {
-    cacheKey = undefined;
-  }
+function lookupRuntimeProbe(binaryPath: string, stat: fs.Stats | undefined): { readonly key?: string; readonly cached?: CodeModeRuntimeProbeResult } {
+  if (!stat) return {};
+  const key = runtimeProbeCacheKey(binaryPath, stat);
+  return { key, cached: codeModeRuntimeCache.get(key) };
+}
 
-  const res = spawnSync(binaryPath, ["--version"], {
-    encoding: "utf8",
-    timeout: 3_000,
-    windowsHide: true,
-    shell: false,
-  });
-  const result = runtimeProbeResultFromVersion(binaryPath, typeof res.stdout === "string" ? res.stdout : "", res.status === 0);
+function finishRuntimeProbe(binaryPath: string, cacheKey: string | undefined, stdout: unknown, ok: boolean): CodeModeRuntimeProbeResult {
+  const result = runtimeProbeResultFromVersion(binaryPath, typeof stdout === "string" ? stdout : "", ok);
   if (cacheKey) codeModeRuntimeCache.set(cacheKey, result);
   return result;
 }
 
+/** Probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
+function probeCodeModeRuntime(binaryPath: string): CodeModeRuntimeProbeResult {
+  let stat: fs.Stats | undefined;
+  try { stat = fs.statSync(binaryPath); } catch {}
+  const { key, cached } = lookupRuntimeProbe(binaryPath, stat);
+  if (cached) return cached;
+  const res = spawnSync(binaryPath, ["--version"], { encoding: "utf8", timeout: 3_000, windowsHide: true, shell: false });
+  return finishRuntimeProbe(binaryPath, key, res.stdout, res.status === 0);
+}
+
 /** Asynchronously probes a Node.js or Bun executable for Code Mode minimum version compatibility. */
 async function probeCodeModeRuntimeAsync(binaryPath: string): Promise<CodeModeRuntimeProbeResult> {
-  let cacheKey: string | undefined;
-  try {
-    cacheKey = runtimeProbeCacheKey(binaryPath, await fs.promises.stat(binaryPath));
-    const cached = codeModeRuntimeCache.get(cacheKey);
-    if (cached) return cached;
-  } catch {
-    cacheKey = undefined;
-  }
-
-  const outcome = await new Promise<{ readonly stdout: string; readonly ok: boolean }>((resolve) => {
-    execFile(binaryPath, ["--version"], { encoding: "utf8", timeout: 3_000, windowsHide: true, shell: false, maxBuffer: 64 * 1024 }, (error, stdout) => {
-      resolve({ stdout: typeof stdout === "string" ? stdout : "", ok: !error });
-    });
+  let stat: fs.Stats | undefined;
+  try { stat = await fs.promises.stat(binaryPath); } catch {}
+  const { key, cached } = lookupRuntimeProbe(binaryPath, stat);
+  if (cached) return cached;
+  const outcome = await new Promise<{ readonly stdout: unknown; readonly ok: boolean }>((resolve) => {
+    execFile(binaryPath, ["--version"], { encoding: "utf8", timeout: 3_000, windowsHide: true, shell: false, maxBuffer: 64 * 1024 }, (error, stdout) => resolve({ stdout, ok: !error }));
   });
-  const result = runtimeProbeResultFromVersion(binaryPath, outcome.stdout, outcome.ok);
-  if (cacheKey) codeModeRuntimeCache.set(cacheKey, result);
-  return result;
+  return finishRuntimeProbe(binaryPath, key, outcome.stdout, outcome.ok);
 }
 
 function runtimeDiagnosticCacheKey(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
@@ -245,24 +236,16 @@ function validateDiagnosticStat(cache: Map<string, CachedCodeModeRuntimeDiagnost
   return { ...entry.diagnostic };
 }
 
-function getCachedRuntimeDiagnostic(probeFn: object, key: string): CodeModeRuntimeDiagnostic | undefined {
-  const live = getLiveDiagnosticEntry(probeFn, key);
-  if (!live) return undefined;
-  const foundPath = live.entry.diagnostic.path;
-  if (!foundPath) return { ...live.entry.diagnostic };
-  let stat: fs.Stats | undefined;
-  try { stat = fs.statSync(foundPath); } catch {}
-  return validateDiagnosticStat(live.cache, key, live.entry, stat);
-}
+type MaybeAsync<T> = T | Promise<T>;
+const bindMaybe = <A, B>(value: MaybeAsync<A>, fn: (v: A) => MaybeAsync<B>): MaybeAsync<B> => value instanceof Promise ? value.then(fn) : fn(value);
+const statOrUndefinedSync = (p: string): fs.Stats | undefined => { try { return fs.statSync(p); } catch { return undefined; } };
+const statOrUndefinedAsync = async (p: string): Promise<fs.Stats | undefined> => { try { return await fs.promises.stat(p); } catch { return undefined; } };
 
-async function getCachedRuntimeDiagnosticAsync(probeFn: object, key: string): Promise<CodeModeRuntimeDiagnostic | undefined> {
+function getCachedRuntimeDiagnosticWith(probeFn: object, key: string, statFn: (p: string) => MaybeAsync<fs.Stats | undefined>): MaybeAsync<CodeModeRuntimeDiagnostic | undefined> {
   const live = getLiveDiagnosticEntry(probeFn, key);
   if (!live) return undefined;
   const foundPath = live.entry.diagnostic.path;
-  if (!foundPath) return { ...live.entry.diagnostic };
-  let stat: fs.Stats | undefined;
-  try { stat = await fs.promises.stat(foundPath); } catch {}
-  return validateDiagnosticStat(live.cache, key, live.entry, stat);
+  return foundPath ? bindMaybe(statFn(foundPath), (stat) => validateDiagnosticStat(live.cache, key, live.entry, stat)) : { ...live.entry.diagnostic };
 }
 
 function rememberRuntimeDiagnostic(probeFn: object, key: string, diagnostic: CodeModeRuntimeDiagnostic, mtimeMs?: number, size?: number): void {
@@ -291,7 +274,7 @@ function collectRuntimeCandidatePaths(env: NodeJS.ProcessEnv, platform: NodeJS.P
     candidates.push(p);
   };
 
-  const names = isWin ? ["node.exe", "node", "bun.exe", "bun"] : ["node", "bun"];
+  const names = isWin ? ["node.exe", "bun.exe"] : ["node", "bun"];
   for (const dirEntry of (env.PATH ?? env.Path ?? "").split(path.delimiter)) {
     const dir = dirEntry.trim().replace(/^"(.*)"$/, "$1");
     if (!dir) continue;
@@ -310,11 +293,6 @@ function collectRuntimeCandidatePaths(env: NodeJS.ProcessEnv, platform: NodeJS.P
   }
 
   return candidates;
-}
-
-function collectRuntimeCandidates(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
-  const isWin = platform === "win32";
-  return collectRuntimeCandidatePaths(env, platform).filter((candidate) => isExecutableFile(candidate, isWin));
 }
 
 function overrideRuntimeDiagnostic(override: string, probe: CodeModeRuntimeProbeResult): CodeModeRuntimeDiagnostic {
@@ -355,42 +333,43 @@ const foundRuntimeDiagnostic = (candidate: string, probe: CodeModeRuntimeProbeRe
   ...(probe.version ? { version: probe.version } : {}),
 });
 
+function resolveRuntimeDiagnosticCore(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  probeFn: (binaryPath: string) => MaybeAsync<CodeModeRuntimeProbeResult>,
+  io: { readonly isExecutable: (p: string, isWin: boolean) => MaybeAsync<boolean>; readonly stat: (p: string) => MaybeAsync<fs.Stats | undefined> },
+): MaybeAsync<CodeModeRuntimeDiagnostic> {
+  const cacheKey = runtimeDiagnosticCacheKey(env, platform);
+  return bindMaybe(getCachedRuntimeDiagnosticWith(probeFn, cacheKey, io.stat), (cached): MaybeAsync<CodeModeRuntimeDiagnostic> => {
+    if (cached) return cached;
+    const isWin = platform === "win32", override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
+    const scan = (candidates: readonly string[], index: number, firstFailure?: CodeModeRuntimeProbeResult): MaybeAsync<CodeModeRuntimeDiagnostic> => {
+      if (index >= candidates.length) return firstFailure ? firstFailureDiagnostic(firstFailure) : { ...NO_RUNTIME_DIAGNOSTIC };
+      const candidate = candidates[index]!;
+      return bindMaybe(io.isExecutable(candidate, isWin), (ok): MaybeAsync<CodeModeRuntimeDiagnostic> => ok
+        ? bindMaybe(probeFn(candidate), (probe) => probe.ok ? foundRuntimeDiagnostic(candidate, probe) : scan(candidates, index + 1, firstFailure ?? probe))
+        : scan(candidates, index + 1, firstFailure));
+    };
+    const resolved: MaybeAsync<CodeModeRuntimeDiagnostic> = override
+      ? bindMaybe(io.isExecutable(path.resolve(override), isWin), (ok): MaybeAsync<CodeModeRuntimeDiagnostic> => {
+        const abs = path.resolve(override);
+        return ok ? bindMaybe(probeFn(abs), (p) => overrideRuntimeDiagnostic(override, p)) : missingOverrideDiagnostic(abs);
+      })
+      : scan(collectRuntimeCandidatePaths(env, platform), 0);
+    return bindMaybe(resolved, (diagnostic) => {
+      if (!diagnostic.path) { rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic); return diagnostic; }
+      return bindMaybe(io.stat(diagnostic.path), (stat) => { rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, stat?.mtimeMs, stat?.size); return diagnostic; });
+    });
+  });
+}
+
 /** Resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
 export function resolveCodeModeRuntimeDiagnostic(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   probeFn: (binaryPath: string) => CodeModeRuntimeProbeResult = probeCodeModeRuntime,
 ): CodeModeRuntimeDiagnostic {
-  const cacheKey = runtimeDiagnosticCacheKey(env, platform);
-  const cached = getCachedRuntimeDiagnostic(probeFn, cacheKey);
-  if (cached) return cached;
-
-  const isWin = platform === "win32";
-  const override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
-  let diagnostic: CodeModeRuntimeDiagnostic;
-  if (override) {
-    const resolved = path.resolve(override);
-    diagnostic = isExecutableFile(resolved, isWin)
-      ? overrideRuntimeDiagnostic(override, probeFn(resolved))
-      : missingOverrideDiagnostic(resolved);
-  } else {
-    let firstFailure: CodeModeRuntimeProbeResult | undefined;
-    diagnostic = { ...NO_RUNTIME_DIAGNOSTIC };
-    for (const candidate of collectRuntimeCandidates(env, platform)) {
-      const probe = probeFn(candidate);
-      if (probe.ok) {
-        diagnostic = foundRuntimeDiagnostic(candidate, probe);
-        break;
-      }
-      if (!firstFailure) firstFailure = probe;
-    }
-    if (!diagnostic.path && firstFailure) diagnostic = firstFailureDiagnostic(firstFailure);
-  }
-
-  let stat: fs.Stats | undefined;
-  if (diagnostic.path) try { stat = fs.statSync(diagnostic.path); } catch {}
-  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, stat?.mtimeMs, stat?.size);
-  return diagnostic;
+  return resolveRuntimeDiagnosticCore(env, platform, probeFn, { isExecutable: isExecutableFile, stat: statOrUndefinedSync }) as CodeModeRuntimeDiagnostic;
 }
 
 /** Asynchronously resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
@@ -399,37 +378,7 @@ export async function resolveCodeModeRuntimeDiagnosticAsync(
   platform: NodeJS.Platform = process.platform,
   probeFn: (binaryPath: string) => Promise<CodeModeRuntimeProbeResult> = probeCodeModeRuntimeAsync,
 ): Promise<CodeModeRuntimeDiagnostic> {
-  const cacheKey = runtimeDiagnosticCacheKey(env, platform);
-  const cached = await getCachedRuntimeDiagnosticAsync(probeFn, cacheKey);
-  if (cached) return cached;
-
-  const isWin = platform === "win32";
-  const override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
-  let diagnostic: CodeModeRuntimeDiagnostic;
-  if (override) {
-    const resolved = path.resolve(override);
-    diagnostic = (await isExecutableFileAsync(resolved, isWin))
-      ? overrideRuntimeDiagnostic(override, await probeFn(resolved))
-      : missingOverrideDiagnostic(resolved);
-  } else {
-    let firstFailure: CodeModeRuntimeProbeResult | undefined;
-    diagnostic = { ...NO_RUNTIME_DIAGNOSTIC };
-    for (const candidate of collectRuntimeCandidatePaths(env, platform)) {
-      if (!(await isExecutableFileAsync(candidate, isWin))) continue;
-      const probe = await probeFn(candidate);
-      if (probe.ok) {
-        diagnostic = foundRuntimeDiagnostic(candidate, probe);
-        break;
-      }
-      if (!firstFailure) firstFailure = probe;
-    }
-    if (!diagnostic.path && firstFailure) diagnostic = firstFailureDiagnostic(firstFailure);
-  }
-
-  let stat: fs.Stats | undefined;
-  if (diagnostic.path) try { stat = await fs.promises.stat(diagnostic.path); } catch {}
-  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, stat?.mtimeMs, stat?.size);
-  return diagnostic;
+  return Promise.resolve(resolveRuntimeDiagnosticCore(env, platform, probeFn, { isExecutable: isExecutableFileAsync, stat: statOrUndefinedAsync }));
 }
 
 /** Asynchronously resolves a compatible Node.js 24+ or Bun 1.4+ executable, without blocking the event loop on version probes. */
@@ -448,16 +397,13 @@ export function prewarmCodeModeRuntime(): Promise<CodeModeRuntimeDiagnostic> {
 }
 
 function filterNonEmptyStrings(values: unknown): string[] {
-  if (!Array.isArray(values)) return [];
-  const seen = new Set<string>();
-  for (const item of values) if (typeof item === "string" && item.trim()) seen.add(item.trim());
-  return [...seen];
+  return Array.isArray(values) ? [...new Set(values.filter((v): v is string => typeof v === "string" && Boolean(v.trim())).map((v) => v.trim()))] : [];
 }
 
 export function normalizeCodeModeOptions(options?: CodeModeOptions): NormalizedCodeModeOptions {
   return {
     enabled: options?.enabled !== false,
-    mcpAllow: Array.isArray(options?.mcpAllow) ? filterNonEmptyStrings(options.mcpAllow) : [],
+    mcpAllow: filterNonEmptyStrings(options?.mcpAllow),
     mcpDeny: filterNonEmptyStrings(options?.mcpDeny),
   };
 }
@@ -514,6 +460,14 @@ export function isSafeMcpIdentifier(name: string): boolean {
   if (/[\x00-\x1f\x7f/\\]/.test(name)) return false;
   if (name === "." || name === ".." || name.includes("..")) return false;
   return true;
+}
+
+export function getSafeRootMcpNamespace(rawNs: unknown): string | undefined {
+  if (typeof rawNs !== "string") return undefined;
+  const ns = rawNs.trim();
+  if (!ns || !isSafeMcpIdentifier(ns) || isReservedOrBuiltinMcpName(ns)) return undefined;
+  const rootNs = getRootMcpNamespace(ns);
+  return rootNs && isSafeMcpIdentifier(rootNs) && !isReservedOrBuiltinMcpName(rootNs) ? rootNs : undefined;
 }
 
 function collectEligibleMcpEntries(
@@ -574,11 +528,11 @@ function collectEligibleMcpEntries(
           type: "remote",
           name,
           url,
-          oauth: Boolean(config.oauth && config.oauth !== false),
+          oauth: Boolean(config.oauth),
           ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
         });
       } else {
-        if ((config.oauth && config.oauth !== false) || (typeof config.identity === "string" && config.identity.trim().length > 0)) continue;
+        if (config.oauth || (typeof config.identity === "string" && config.identity.trim().length > 0)) continue;
         targets.push({ type: "http", name, url, headers: recordFromConfigMap(config.headers) });
       }
     }
@@ -620,10 +574,8 @@ export function resolveCodeModeMcpTargets(
   const combined: CodeModeProxiedMcpTarget[] = [...staticTargets];
   for (const rawNs of registeredNamespaces ?? []) {
     if (typeof rawNs !== "string") continue;
-    const ns = rawNs.trim();
-    if (!ns || !isSafeMcpIdentifier(ns) || isReservedOrBuiltinMcpName(ns)) continue;
-    const rootNs = getRootMcpNamespace(ns);
-    if (!rootNs || !isSafeMcpIdentifier(rootNs) || isReservedOrBuiltinMcpName(rootNs)) continue;
+    const ns = rawNs.trim(), rootNs = getSafeRootMcpNamespace(rawNs);
+    if (!rootNs) continue;
     if (denySet.has(rootNs) || denySet.has(ns)) continue;
     if (!allowAll && !allowSet.has(rootNs) && !allowSet.has(ns)) continue;
     const rootNorm = normalizeKey(rootNs);

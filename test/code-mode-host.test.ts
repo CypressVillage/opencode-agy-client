@@ -1001,8 +1001,8 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const deadline = Date.now() + 5_000;
       let jobId = "";
       while (Date.now() < deadline) {
-        const job = [...hostAny.activeJobs.values()][0];
-        if (job && !job.backgrounded) { jobId = job.jobId as string; break; }
+        const [id, job] = [...hostAny.activeJobs.entries()][0] ?? [];
+        if (job && !job.backgrounded) { jobId = String(id); break; }
         await sleep(10);
       }
       expect(jobId).toMatch(/^cm-\d+$/);
@@ -2793,8 +2793,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const origTakeWarmWorker = hostAny.takeWarmWorker.bind(host);
       let claimedChild: any;
       hostAny.takeWarmWorker = (workspaceRoot: string, nodeBinary: string) => {
-        claimedChild = origTakeWarmWorker(workspaceRoot, nodeBinary);
-        return claimedChild;
+        const taken = origTakeWarmWorker(workspaceRoot, nodeBinary);
+        claimedChild = taken?.child;
+        return taken;
       };
 
       const res2 = await runExecute(target1, "return { leaked: typeof callOneLocal };");
@@ -2958,8 +2959,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const origTakeWarmWorker = hostAny.takeWarmWorker.bind(host);
       let claimedChild: any;
       hostAny.takeWarmWorker = (workspaceRoot: string, binary: string) => {
-        claimedChild = origTakeWarmWorker(workspaceRoot, binary);
-        return claimedChild;
+        const taken = origTakeWarmWorker(workspaceRoot, binary);
+        claimedChild = taken?.child;
+        return taken;
       };
 
       const res = await runExecute(target, "return 7;");
@@ -3014,21 +3016,21 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const earlierChild = earlierSlot.child;
       const laterChild = laterSlot.child;
 
-      expect(hostAny.takeWarmWorker(cwd, nodeBinary)).toBe(earlierChild);
+      expect(hostAny.takeWarmWorker(cwd, nodeBinary)?.child).toBe(earlierChild);
       expect(pool.slots.length).toBe(1);
       expect(pool.slots[0].child).toBe(laterChild);
 
-      expect(hostAny.returnWarmWorker(cwd, nodeBinary, earlierChild, tiedSpawnedAt)).toBe(true);
+      expect(hostAny.returnWarmWorker(cwd, nodeBinary, earlierChild, tiedSpawnedAt, earlierSlot.spawnSeq)).toBe(true);
       expect(pool.slots.length).toBe(2);
       expect(pool.slots[0].child).toBe(laterChild);
       expect(pool.slots[1].child).toBe(earlierChild);
       expect(pool.slots[1].spawnSeq).toBe(earlierSlot.spawnSeq);
 
-      expect(hostAny.takeWarmWorker(cwd, nodeBinary)).toBe(earlierChild);
+      expect(hostAny.takeWarmWorker(cwd, nodeBinary)?.child).toBe(earlierChild);
       expect(pool.slots.length).toBe(1);
       expect(pool.slots[0].child).toBe(laterChild);
 
-      hostAny.returnWarmWorker(cwd, nodeBinary, earlierChild, tiedSpawnedAt);
+      hostAny.returnWarmWorker(cwd, nodeBinary, earlierChild, tiedSpawnedAt, earlierSlot.spawnSeq);
       await host.dispose();
       expect(hostAny.warmWorkers.size).toBe(0);
       expect(await waitForProcessExit(earlierChild)).toBe(true);
@@ -7397,6 +7399,148 @@ describe("Code Mode warm worker burst decay", () => {
       hostAny.invalidateOpenCodeToolListCache();
       expect(hostAny.searchCatalogCache.size).toBe(0);
       expect(hostAny.searchServerIndexCache.size).toBe(0);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+});
+
+describe("CodeModeHost Round 2 perf and reliability invariants", () => {
+  test("ensureToolsFresh caps stale refresh passes at 3 and honors the deadline budget", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["fake"] }, () => [["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]], undefined, () => "build");
+    try {
+      const client: any = await (host as any).getOrConnectProxiedClient({ type: "stdio", name: "fake", command: process.execPath, args: ["-e", FAKE_MCP_INLINE] });
+      let listCalls = 0;
+      client.requestReadOnlyWithRetry = async () => { listCalls += 1; client.invalidateTools(); return { tools: [] }; };
+      client.invalidateTools();
+      await client.ensureToolsFresh(10_000);
+      expect(listCalls).toBe(3);
+
+      listCalls = 0;
+      client.requestReadOnlyWithRetry = async () => { listCalls += 1; await sleep(40); client.invalidateTools(); return { tools: [] }; };
+      client.invalidateTools();
+      const startedAt = Date.now();
+      await client.ensureToolsFresh(70);
+      expect(listCalls).toBeGreaterThanOrEqual(1);
+      expect(listCalls).toBeLessThan(3);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("per-run external realpath/stat cache memoizes boundary and target syscalls without bypassing permissions or boundary checks", async () => {
+    const cwd = process.cwd(), extDir = fs.mkdtempSync(path.join(os.tmpdir(), "cm-ext-cache-"));
+    const fileA = path.join(extDir, "a.txt"), fileB = path.join(extDir, "b.txt");
+    fs.writeFileSync(fileA, "alpha", "utf8"); fs.writeFileSync(fileB, "beta", "utf8");
+    const canonicalDir = fs.realpathSync(extDir);
+    const permInputs: Array<Record<string, any>> = [];
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], { permission: { assert: async (input: any) => { permInputs.push(input); } } } as any, () => "build");
+    (host as any).server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd });
+    const cap = (host as any).server.capabilities.get("s1");
+    const realStat = fs.promises.stat.bind(fs.promises);
+    let boundaryStatCalls = 0;
+    const statSpy = spyOn(fs.promises, "stat").mockImplementation(((p: fs.PathLike, opts?: any) => {
+      if (path.resolve(String(p)) === canonicalDir) boundaryStatCalls += 1;
+      return (realStat as any)(p, opts);
+    }) as typeof fs.promises.stat);
+    const useNative = typeof fs.realpath.native === "function", rpHolder: any = useNative ? fs.realpath : fs.promises, rpKey = useNative ? "native" : "realpath";
+    const origRp = rpHolder[rpKey];
+    let boundaryRpCalls = 0, targetRpCalls = 0;
+    rpHolder[rpKey] = (p: any, ...rest: any[]) => {
+      const resolved = path.resolve(String(p));
+      if (resolved === canonicalDir) boundaryRpCalls += 1;
+      if (resolved === fileA || resolved === fileB) targetRpCalls += 1;
+      return origRp(p, ...rest);
+    };
+    try {
+      const signal = new AbortController().signal, permCache = new Map(), fsMeta = { boundaries: new Map(), targets: new Map() };
+      const call = (targetPath: string, pc = permCache, mc = fsMeta) => (host as any).handleExternalPathPermission(cap, { tool: "read", targetPath, boundaryDir: extDir }, signal, pc, mc);
+      expect((await call(fileA)).boundary).toBe(canonicalDir);
+      expect((await call(fileA)).boundary).toBe(canonicalDir);
+      expect((await call(fileB)).boundary).toBe(canonicalDir);
+      expect(boundaryRpCalls).toBe(1);
+      expect(boundaryStatCalls).toBe(1);
+      expect(targetRpCalls).toBe(2);
+      expect(permInputs.filter((p) => p.action === "external_directory")).toHaveLength(1);
+      expect(permInputs.filter((p) => p.action === "read")).toHaveLength(2);
+      expect(permInputs.every((p) => !("save" in p))).toBe(true);
+
+      await call(fileA, new Map(), { boundaries: new Map(), targets: new Map() });
+      expect(boundaryRpCalls).toBe(2);
+      expect(boundaryStatCalls).toBe(2);
+
+      await expect(call(path.join(cwd, "package.json"))).rejects.toThrow("outside its boundary directory");
+      expect(permInputs.filter((p) => p.action === "read")).toHaveLength(3);
+    } finally {
+      rpHolder[rpKey] = origRp;
+      statSpy.mockRestore();
+      await host.dispose().catch(() => {});
+      fs.rmSync(extDir, { recursive: true, force: true });
+    }
+  });
+
+  test("search() bounds concurrent stdio connects to 3 and prefers connected clients and cached catalogs", async () => {
+    const cwd = process.cwd(), names = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "cached", "connected"];
+    const entries = names.map((name) => [name, { type: "local", enabled: true, command: [process.execPath, "-e", "0"] }]) as Array<readonly [string, any]>;
+    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: names }, () => entries, { tool: { list: async () => [] } } as any, () => "build");
+    const hostAny = host as any;
+    hostAny.proxiedCatalogCache.set("cached", [{ name: "cached_tool", description: "cached", inputSchema: { type: "object", properties: {} } }]);
+    hostAny.proxiedClients.set("connected", { tools: [{ name: "conn_tool", description: "connected", inputSchema: { type: "object", properties: {} } }], ensureToolsFresh: async () => {}, close: async () => {} });
+    let active = 0, maxActive = 0;
+    const connectNames: string[] = [];
+    hostAny.getOrConnectProxiedClient = async (t: { name: string }) => {
+      connectNames.push(t.name); active += 1; maxActive = Math.max(maxActive, active);
+      await sleep(30); active -= 1;
+      return { name: t.name, tools: [{ name: "ping_read", description: `ping ${t.name}`, inputSchema: { type: "object", properties: {} } }], ensureToolsFresh: async () => {} };
+    };
+    try {
+      const found = await hostAny.handleProxiedSearch({}, Date.now() + 15_000) as Array<{ server: string; tool: string }>;
+      expect(maxActive).toBe(3);
+      expect(connectNames.sort()).toEqual(["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"]);
+      expect(found.some((i) => i.server === "cached" && i.tool === "cached_tool")).toBe(true);
+      expect(found.some((i) => i.server === "connected" && i.tool === "conn_tool")).toBe(true);
+      for (let i = 0; i < 8; i += 1) expect(found.some((item) => item.server === `s${i}`)).toBe(true);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("registered namespaces with safe non-alphanumeric characters match raw tool namespace and sub-namespaces", async () => {
+    const cwd = process.cwd();
+    const tools = [
+      { name: "lookup", description: "Lookup things", options: { namespace: "my mcp", annotations: { readOnlyHint: true } }, input: { type: "object", properties: {} }, execute: async () => ({ output: { ok: true } }) },
+      { name: "inspect", description: "Inspect things", options: { namespace: "my mcp.v1", annotations: { readOnlyHint: true } }, input: { type: "object", properties: {} }, execute: async () => ({ output: { ok: true } }) },
+    ];
+    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["my mcp"] }, () => [], { tool: { list: async () => tools } } as any, () => "build");
+    (host as any).server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd });
+    const cap = (host as any).server.capabilities.get("s1");
+    try {
+      await (host as any).getOpenCodeRegisteredTools();
+      const found = await (host as any).handleProxiedSearch({ namespace: "my mcp" }, Date.now() + 5_000) as Array<{ tool: string }>;
+      expect(found.map((i) => i.tool).sort()).toEqual(["lookup", "v1.inspect"]);
+      const called = await (host as any).handleProxiedCall(cap, { server: "my mcp", tool: "lookup", args: {} }, Date.now() + 5_000);
+      expect(called).toEqual({ ok: true });
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("compact search descriptions cap at 240 chars while tool and includeSchema queries keep full text and schema", async () => {
+    const cwd = process.cwd(), longDesc = "D".repeat(400), fullSchema = { type: "object", properties: { q: { type: "string" } } };
+    const tool = { name: "long_desc_lookup", description: longDesc, options: { namespace: "reg", annotations: { readOnlyHint: true } }, input: fullSchema, execute: async () => ({ output: {} }) };
+    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["reg"] }, () => [["reg", { type: "remote", url: "https://mcp.example.com" }]], { tool: { list: async () => [tool] } } as any, () => "build");
+    try {
+      const compact = await (host as any).handleProxiedSearch({ server: "reg" }, Date.now() + 5_000);
+      expect(compact).toHaveLength(1);
+      expect(compact[0].description).toHaveLength(240);
+      expect(compact[0].inputSchema).toBeUndefined();
+      for (const query of [{ tool: "long_desc_lookup" }, { includeSchema: true }]) {
+        const full = await (host as any).handleProxiedSearch({ server: "reg", ...query }, Date.now() + 5_000);
+        expect(full[0].description).toHaveLength(400);
+        expect(full[0].inputSchema).toEqual(fullSchema);
+      }
     } finally {
       await host.dispose().catch(() => {});
     }

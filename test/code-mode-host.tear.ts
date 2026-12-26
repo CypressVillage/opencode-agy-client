@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
@@ -6,6 +6,12 @@ import { CodeModeHost } from "../src/code-mode-host.js";
 import { normalizePathKey } from "../src/mcp-http.js";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+let fsProbeChain: Promise<unknown> = Promise.resolve();
+function runFsProbeExclusive<T>(fn: () => Promise<T>): Promise<T> {
+  const next = fsProbeChain.then(fn, fn);
+  fsProbeChain = next.catch(() => {});
+  return next;
+}
 
 const FAKE_MCP_INLINE = `
 const readline = require("node:readline");
@@ -81,6 +87,10 @@ interface App {
   burstWarmViolations: number;
   burstPeakTargetDepth: number;
   burstWarmExercised: boolean;
+  catalogPerfViolations: number;
+  pathNsPerfViolations: number;
+  catalogPerfExercised: boolean;
+  pathNsPerfExercised: boolean;
   readonly state: {
     revokeOnWebsearchPermission: boolean;
     websearchQueries: number;
@@ -91,6 +101,7 @@ interface App {
     extGateBusy: boolean;
     swrBusy: boolean;
     burstBusy: boolean;
+    pathNsBusy: boolean;
   };
 }
 
@@ -125,6 +136,10 @@ interface Snap {
   readonly burstWarmViolations: number;
   readonly burstPeakTargetDepth: number;
   readonly burstWarmExercised: boolean;
+  readonly catalogPerfViolations: number;
+  readonly pathNsPerfViolations: number;
+  readonly catalogPerfExercised: boolean;
+  readonly pathNsPerfExercised: boolean;
 }
 
 type Act =
@@ -142,7 +157,9 @@ type Act =
   | { readonly op: "backgroundWaitTimeout" }
   | { readonly op: "externalPathGate" }
   | { readonly op: "toolListSwrRace" }
-  | { readonly op: "burstWarmDecay" };
+  | { readonly op: "burstWarmDecay" }
+  | { readonly op: "catalogPerfBounds" }
+  | { readonly op: "pathNsPerfBounds" };
 
 type Reply =
   | { readonly op: "build"; readonly ok: boolean; readonly error?: string }
@@ -159,7 +176,9 @@ type Reply =
   | { readonly op: "backgroundWaitTimeout"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
   | { readonly op: "externalPathGate"; readonly ok: boolean; readonly error: string | null }
   | { readonly op: "toolListSwrRace"; readonly ok: boolean; readonly error: string | null }
-  | { readonly op: "burstWarmDecay"; readonly ok: boolean; readonly error: string | null };
+  | { readonly op: "burstWarmDecay"; readonly ok: boolean; readonly error: string | null }
+  | { readonly op: "catalogPerfBounds"; readonly ok: boolean; readonly error: string | null }
+  | { readonly op: "pathNsPerfBounds"; readonly ok: boolean; readonly error: string | null };
 
 async function callExecute(target: { readonly url: string; readonly auth: string }, code: string): Promise<string> {
   try {
@@ -267,6 +286,7 @@ const cmHost = host<App, Act, Reply, Snap>({
       extGateBusy: false,
       swrBusy: false,
       burstBusy: false,
+      pathNsBusy: false,
     };
     const app: App = {
       host: null as unknown as CodeModeHost,
@@ -294,6 +314,10 @@ const cmHost = host<App, Act, Reply, Snap>({
       burstWarmViolations: 0,
       burstPeakTargetDepth: 0,
       burstWarmExercised: false,
+      catalogPerfViolations: 0,
+      pathNsPerfViolations: 0,
+      catalogPerfExercised: false,
+      pathNsPerfExercised: false,
       state,
     };
     const h = new CodeModeHost(
@@ -784,6 +808,102 @@ const cmHost = host<App, Act, Reply, Snap>({
       }
     }
 
+    if (a.op === "catalogPerfBounds") {
+      const names = ["cs0", "cs1", "cs2", "cs3", "cs4", "cs5", "cs6", "cs7"];
+      const entries = names.map((name) => [name, { type: "local", enabled: true, command: [process.execPath, "-e", "0"] }] as const);
+      const tempHost = new CodeModeHost(app.cwd, { enabled: true, mcpAllow: names }, () => entries, { tool: { list: async () => [] } } as any);
+      const th = tempHost as any;
+      try {
+        const client: any = await th.getOrConnectProxiedClient({ type: "stdio", name: "probe", command: process.execPath, args: ["-e", FAKE_MCP_INLINE] });
+        let listCalls = 0;
+        client.requestReadOnlyWithRetry = async () => { listCalls += 1; client.invalidateTools(); return { tools: [] }; };
+        client.invalidateTools();
+        await client.ensureToolsFresh(10_000);
+        delete client.requestReadOnlyWithRetry;
+        client.toolsStale = false;
+        if (listCalls !== 3) throw new Error(`expected 3 ensureToolsFresh passes, got ${listCalls}`);
+
+        let active = 0, maxActive = 0;
+        th.getOrConnectProxiedClient = async (t: { name: string }) => {
+          active += 1; maxActive = Math.max(maxActive, active);
+          try {
+            await sleep(25);
+            return { name: t.name, tools: [{ name: "ping_read", description: `ping ${t.name}`, inputSchema: { type: "object", properties: {} } }], ensureToolsFresh: async () => {} };
+          } finally { active -= 1; }
+        };
+        const found = await th.handleProxiedSearch({}, Date.now() + 15_000) as Array<{ server: string }>;
+        const missing = names.filter((name) => !found.some((item) => item.server === name));
+        if (maxActive !== 3 || missing.length > 0) throw new Error(`search connect bound failed: maxActive=${maxActive}, missing=${missing.join(",")}`);
+        app.catalogPerfExercised = true;
+        return { op: "catalogPerfBounds", ok: true, error: null };
+      } catch (err) {
+        app.catalogPerfViolations += 1;
+        return { op: "catalogPerfBounds", ok: false, error: err instanceof Error ? err.message : String(err) };
+      } finally {
+        await tempHost.dispose().catch(() => {});
+      }
+    }
+
+    if (a.op === "pathNsPerfBounds") {
+      if (app.state.pathNsBusy) return { op: "pathNsPerfBounds", ok: true, error: null };
+      app.state.pathNsBusy = true;
+      try {
+        return await runFsProbeExclusive(async () => {
+          const permInputs: Array<Record<string, any>> = [];
+          const nsTools = [
+            { name: "lookup", description: "Lookup", options: { namespace: "my mcp", annotations: { readOnlyHint: true } }, input: { type: "object", properties: {} }, execute: async () => ({ output: { ok: true } }) },
+            { name: "inspect", description: "Inspect", options: { namespace: "my mcp.v1", annotations: { readOnlyHint: true } }, input: { type: "object", properties: {} }, execute: async () => ({ output: { ok: true } }) },
+          ];
+          const tempHost = new CodeModeHost(app.cwd, { enabled: true, mcpAllow: ["my mcp"] }, () => [], { tool: { list: async () => nsTools }, permission: { assert: async (input: Record<string, any>) => { permInputs.push(input); } } } as any);
+          const th = tempHost as any;
+          const fileA = join(app.externalDir, "rt-a.txt"), fileB = join(app.externalDir, "rt-b.txt");
+          writeFileSync(fileA, "alpha", "utf8"); writeFileSync(fileB, "beta", "utf8");
+          const canonicalDir = realpathSync(app.externalDir);
+          const origStatRaw = fs.promises.stat, origStat = origStatRaw.bind(fs.promises);
+          let boundaryStatCalls = 0, boundaryRpCalls = 0, targetRpCalls = 0;
+          fs.promises.stat = ((p: fs.PathLike, opts?: any) => { if (resolve(String(p)) === canonicalDir) boundaryStatCalls += 1; return origStat(p, opts); }) as typeof fs.promises.stat;
+          const rpHolder: any = typeof fs.realpath.native === "function" ? fs.realpath : fs.promises, rpKey = typeof fs.realpath.native === "function" ? "native" : "realpath";
+          const origRpRaw = rpHolder[rpKey], origRp = origRpRaw.bind(rpHolder);
+          rpHolder[rpKey] = (p: any, ...rest: any[]) => {
+            const resolved = resolve(String(p));
+            if (resolved === canonicalDir) boundaryRpCalls += 1;
+            if (resolved === fileA || resolved === fileB) targetRpCalls += 1;
+            return origRp(p, ...rest);
+          };
+          try {
+            th.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd: app.cwd });
+            const cap = th.server.capabilities.get("s1"), signal = new AbortController().signal;
+            const permCache = new Map(), fsMeta = { boundaries: new Map(), targets: new Map() };
+            const call = (targetPath: string, pc = permCache, mc = fsMeta) => th.handleExternalPathPermission(cap, { tool: "read", targetPath, boundaryDir: app.externalDir }, signal, pc, mc);
+            await call(fileA); await call(fileA); await call(fileB);
+            if (boundaryRpCalls !== 1 || boundaryStatCalls !== 1 || targetRpCalls !== 2) throw new Error(`cache counts mismatch: rpB=${boundaryRpCalls}, statB=${boundaryStatCalls}, rpT=${targetRpCalls}`);
+            const readAsserts = permInputs.filter((p) => p.action === "read").length, dirAsserts = permInputs.filter((p) => p.action === "external_directory").length;
+            if (readAsserts !== 2 || dirAsserts !== 1 || permInputs.some((p) => "save" in p)) throw new Error(`permission asserts wrong: read=${readAsserts}, dir=${dirAsserts}`);
+            await call(fileA, new Map(), { boundaries: new Map(), targets: new Map() });
+            if (boundaryRpCalls !== 2 || boundaryStatCalls !== 2) throw new Error("fresh per-run cache did not re-resolve boundary");
+
+            await th.getOpenCodeRegisteredTools();
+            const found = await th.handleProxiedSearch({ namespace: "my mcp" }, Date.now() + 5_000) as Array<{ tool: string }>;
+            const names = found.map((item) => item.tool).sort();
+            if (JSON.stringify(names) !== JSON.stringify(["lookup", "v1.inspect"])) throw new Error(`namespace tools mismatch: ${JSON.stringify(names)}`);
+            const called = await th.handleProxiedCall(cap, { server: "my mcp", tool: "lookup", args: {} }, Date.now() + 5_000);
+            if (!called || called.ok !== true) throw new Error(`namespace call failed: ${JSON.stringify(called)}`);
+            app.pathNsPerfExercised = true;
+            return { op: "pathNsPerfBounds" as const, ok: true, error: null };
+          } catch (err) {
+            app.pathNsPerfViolations += 1;
+            return { op: "pathNsPerfBounds" as const, ok: false, error: err instanceof Error ? err.message : String(err) };
+          } finally {
+            rpHolder[rpKey] = origRpRaw;
+            fs.promises.stat = origStatRaw;
+            await tempHost.dispose().catch(() => {});
+          }
+        });
+      } finally {
+        app.state.pathNsBusy = false;
+      }
+    }
+
     // connectRacingDispose: an existing proxied client closes slowly while another stdio MCP connects
     if (h.server.disposed) return { op: "connectRacingDispose", leaked: h.proxiedClients.size };
     h.proxiedClients.set("existing", { close: () => sleep(150), invalidateTools: () => {} });
@@ -832,6 +952,10 @@ const cmHost = host<App, Act, Reply, Snap>({
       burstWarmViolations: app.burstWarmViolations,
       burstPeakTargetDepth: app.burstPeakTargetDepth,
       burstWarmExercised: app.burstWarmExercised,
+      catalogPerfViolations: app.catalogPerfViolations,
+      pathNsPerfViolations: app.pathNsPerfViolations,
+      catalogPerfExercised: app.catalogPerfExercised,
+      pathNsPerfExercised: app.pathNsPerfExercised,
       disposedFinished: app.disposedFinished,
       capCount: h.server.capabilities.size,
       activeWorkerCount,
@@ -878,6 +1002,8 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
     "external-path-gated": 5,
     "tool-list-swr-raced": 5,
     "burst-warm-decayed": 5,
+    "catalog-perf-bounded": 5,
+    "path-ns-cache-verified": 5,
   },
   hosts: { cmHost },
   state: () => ({}),
@@ -898,6 +1024,8 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
       choice({ op: "backgroundWaitThenDispose" }, 1),
       choice({ op: "backgroundWaitTimeout" }, 1),
       choice({ op: "toolListSwrRace" }, 2),
+      choice({ op: "catalogPerfBounds" }, 2),
+      choice({ op: "pathNsPerfBounds" }, 2),
       ...(snap.capCount > 0
         ? [
             choice({ op: "probeReadOnlyCatalog" }, 2),
@@ -946,6 +1074,9 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
       if (reply.error === "no-server" || reply.error === "disposed") return;
       assert(reply.ok, `${sent.action.op}-wait-outcome-ok`, `${sent.action.op} failed: ${reply.error}`);
     }
+    if ((sent.action.op === "catalogPerfBounds" || sent.action.op === "pathNsPerfBounds") && "ok" in reply && "error" in reply) {
+      assert(reply.ok, `${sent.action.op}-invariants-ok`, `${sent.action.op} failed: ${reply.error}`);
+    }
     if ((sent.action.op === "externalPathGate" || sent.action.op === "toolListSwrRace" || sent.action.op === "burstWarmDecay") && "ok" in reply && "error" in reply) {
       if (reply.error === "no-server" || reply.error === "disposed") return;
       assert(reply.ok, `${sent.action.op}-ok`, `${sent.action.op} failed: ${reply.error}`);
@@ -960,6 +1091,10 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
     if (snap.externalPathAllowedOk) w.collect("external-path-gated");
     if (snap.toolListSwrExercised) w.collect("tool-list-swr-raced");
     if (snap.burstWarmExercised && snap.burstPeakTargetDepth > 2) w.collect("burst-warm-decayed");
+    if (snap.catalogPerfExercised) w.collect("catalog-perf-bounded");
+    if (snap.pathNsPerfExercised) w.collect("path-ns-cache-verified");
+    assert(snap.catalogPerfViolations === 0, "catalog-perf-bounds-hold", `catalog perf bound violations: ${snap.catalogPerfViolations}`);
+    assert(snap.pathNsPerfViolations === 0, "path-and-namespace-perf-bounds-hold", `path/namespace perf bound violations: ${snap.pathNsPerfViolations}`);
     assert(
       !snap.extSensitivePrompted,
       "external-sensitive-never-prompts",
