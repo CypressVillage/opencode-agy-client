@@ -5,20 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { SubagentBroker, clearResolveResourcePathCache, hasSensitiveShellToken, isAgyCommand, isBlockedSubagentName, isChildStepOutputPath, resolveResourcePath, resolveResourcePathAsync, resolveResourcePathCacheSize, type SubagentCapability } from "../src/subagent-broker.js";
 import plugin from "../src/index.js";
-
-function withPluginServices(ctx: any) {
-  return {
-    mcp: { transform: async () => ({ dispose: async () => {} }) },
-    websearch: { transform: async () => ({ dispose: async () => {} }) },
-    tool: { transform: async () => ({ dispose: async () => {} }) },
-    integration: {
-      transform: async () => ({ dispose: async () => {} }),
-      connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
-    },
-    command: { transform: async () => ({ dispose: async () => {} }) },
-    ...ctx,
-  };
-}
+import { createReloadTestStorage, withPluginServices } from "./helpers/bridge-harness.js";
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -27,27 +14,6 @@ function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Pr
     .finally(() => {
       fs.rmSync(dir, { recursive: true, force: true });
     });
-}
-
-interface ReloadTestStorage {
-  readonly data: Map<string, unknown>;
-  get(key: string): Promise<unknown>;
-  set(key: string, value: unknown): Promise<void>;
-  remove(key: string): Promise<void>;
-}
-
-function createReloadTestStorage(): ReloadTestStorage {
-  const data = new Map<string, unknown>();
-  return {
-    data,
-    get: async (key) => data.get(key),
-    set: async (key, value) => {
-      data.set(key, value);
-    },
-    remove: async (key) => {
-      data.delete(key);
-    },
-  };
 }
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];

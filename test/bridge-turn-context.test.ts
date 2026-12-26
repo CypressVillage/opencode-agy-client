@@ -26,57 +26,14 @@ import {
 } from "../src/session-bridge.js";
 import plugin from "../src/index.js";
 import { SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
+import {
+  createReloadTestBridge,
+  createReloadTestStorage,
+  drainStream,
+  type ReloadTestStorage,
+} from "./helpers/bridge-harness.js";
 
-interface TestStorage {
-  readonly data: Map<string, unknown>;
-  get(key: string): Promise<unknown>;
-  set(key: string, value: unknown): Promise<void>;
-  remove(key: string): Promise<void>;
-}
-
-function createStorage(): TestStorage {
-  const data = new Map<string, unknown>();
-  return {
-    data,
-    get: async (key) => data.get(key),
-    set: async (key, value) => {
-      data.set(key, value);
-    },
-    remove: async (key) => {
-      data.delete(key);
-    },
-  };
-}
-
-type ReloadTestStorage = TestStorage;
-
-function createReloadTestStorage(): ReloadTestStorage {
-  return createStorage();
-}
-
-function createReloadTestBridge(options: {
-  readonly directory: string;
-  readonly storage: ReloadTestStorage;
-  readonly session: Record<string, unknown>;
-  readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
-  readonly deferredShutdownCloseMs?: number;
-}): AgySessionBridge {
-  const ctx = {
-    location: { directory: options.directory, project: { id: "proj_reload" } },
-    storage: options.storage,
-    permission: { assert: async () => {} },
-    provider: { reload: async () => {} },
-    session: options.session,
-  } as any;
-  return new AgySessionBridge(ctx, options.directory, {
-    disableHandover: true,
-    codeMode: { enabled: false },
-    skills: false,
-    worktrees: false,
-    ...(options.resolveSessionProviderID ? { resolveSessionProviderID: options.resolveSessionProviderID } : {}),
-    ...(options.deferredShutdownCloseMs !== undefined ? { deferredShutdownCloseMs: options.deferredShutdownCloseMs } : {}),
-  } as any);
-}
+const createStorage = createReloadTestStorage;
 
 function withTempDir<T>(prefix: string, fn: (directory: string) => Promise<T>): Promise<T> {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -315,17 +272,6 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
     createdForms,
     forms,
   };
-};
-
-const drainStream = async (stream: ReadableStream<any>): Promise<any[]> => {
-  const chunks: any[] = [];
-  const reader = stream.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-  }
-  return chunks;
 };
 
 const promptText = (calls: ReadonlyArray<PromptCall>): string =>

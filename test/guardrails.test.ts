@@ -66,24 +66,13 @@ import {
 } from "../src/binary.js";
 import { QUOTA_BRIDGE_PORT_ENV, QUOTA_BRIDGE_TOKEN_ENV, startAgyQuotaBridge, toQuotaV1Payload, type AgyQuotaBridgeHandle } from "../src/quota-bridge.js";
 import { SETTINGS_MIGRATED_STORAGE_KEY, SETTINGS_STORAGE_KEY } from "../src/settings-store.js";
-
-/**
- * Fills the OpenCode v2 plugin services a partial test context omits, so `plugin.setup`
- * always receives the transforms a real v2.5.1 host provides.
- */
-function withPluginServices(ctx: any) {
-  return {
-    mcp: { transform: async () => ({ dispose: async () => {} }) },
-    websearch: { transform: async () => ({ dispose: async () => {} }) },
-    tool: { transform: async () => ({ dispose: async () => {} }) },
-    integration: {
-      transform: async () => ({ dispose: async () => {} }),
-      connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
-    },
-    command: { transform: async () => ({ dispose: async () => {} }) },
-    ...ctx,
-  };
-}
+import {
+  createReloadTestBridge,
+  createReloadTestStorage,
+  drainStreamSummary as drainStream,
+  withPluginServices,
+  type ReloadTestStorage,
+} from "./helpers/bridge-harness.js";
 
 const octet = gen.int({ min: 0, max: 255 });
 const ipv4 = gen.tuple(octet, octet, octet, octet);
@@ -257,51 +246,6 @@ function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Pr
 
 
 
-
-interface ReloadTestStorage {
-  readonly data: Map<string, unknown>;
-  get(key: string): Promise<unknown>;
-  set(key: string, value: unknown): Promise<void>;
-  remove(key: string): Promise<void>;
-}
-
-function createReloadTestStorage(): ReloadTestStorage {
-  const data = new Map<string, unknown>();
-  return {
-    data,
-    get: async (key) => data.get(key),
-    set: async (key, value) => {
-      data.set(key, value);
-    },
-    remove: async (key) => {
-      data.delete(key);
-    },
-  };
-}
-
-function createReloadTestBridge(options: {
-  readonly directory: string;
-  readonly storage: ReloadTestStorage;
-  readonly session: Record<string, unknown>;
-  readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
-  readonly deferredShutdownCloseMs?: number;
-}): AgySessionBridge {
-  const ctx = {
-    location: { directory: options.directory, project: { id: "proj_reload" } },
-    storage: options.storage,
-    permission: { assert: async () => {} },
-    provider: { reload: async () => {} },
-    session: options.session,
-  } as any;
-  return new AgySessionBridge(ctx, options.directory, {
-    disableHandover: true,
-    codeMode: { enabled: false },
-    skills: false,
-    worktrees: false,
-    ...(options.resolveSessionProviderID ? { resolveSessionProviderID: options.resolveSessionProviderID } : {}),
-    ...(options.deferredShutdownCloseMs !== undefined ? { deferredShutdownCloseMs: options.deferredShutdownCloseMs } : {}),
-  } as any);
-}
 
 function markInterruptedTurn(bridge: AgySessionBridge, sessionID: string): void {
   const session = (bridge as any).getOrCreateSession(sessionID);
@@ -4427,27 +4371,6 @@ describe("Provider model limits and pricing lookup", () => {
     }
   });
 });
-
-async function drainStream(
-  stream: ReadableStream<any>,
-): Promise<{ readonly text: string; readonly rawFinish?: string; readonly unifiedFinish?: string; readonly error?: unknown }> {
-  const chunks: string[] = [];
-  let rawFinish: string | undefined;
-  let unifiedFinish: string | undefined;
-  let error: unknown;
-  const reader = stream.getReader();
-  while (true) {
-    const next = await reader.read();
-    if (next.done) break;
-    if (next.value?.type === "text-delta" && typeof next.value.delta === "string") chunks.push(next.value.delta);
-    if (next.value?.type === "error") error = next.value.error;
-    if (next.value?.type === "finish") {
-      rawFinish = next.value.finishReason?.raw;
-      unifiedFinish = next.value.finishReason?.unified;
-    }
-  }
-  return { text: chunks.join(""), rawFinish, unifiedFinish, error };
-}
 
 function makeFakeTurn(
   modelID: string,

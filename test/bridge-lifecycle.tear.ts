@@ -1,5 +1,6 @@
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { AgySessionBridge, type BridgeContext } from "../src/session-bridge.js";
+import { createFakeAcpCapabilities, createFakeAcpHandlers, createTearBridgeContext } from "./helpers/bridge-harness.js";
 
 type ModelID = "gemini-4-neon" | "claude-sonnet-4-6";
 type SessionID = "s1" | "s2" | "s3";
@@ -180,20 +181,9 @@ function makeBridgeContext(
   crashTargets?: Set<string>,
   syntheticCalls?: Array<{ readonly sessionID: string; readonly text: string }>,
 ): BridgeContext {
-  return {
-    location: { directory: process.cwd() },
-    storage: {
-      async get(key: string): Promise<unknown> {
-        await yieldTick();
-        return store.get(key);
-      },
-      async set(key: string, value: unknown): Promise<void> {
-        store.set(key, value);
-      },
-      async remove(key: string): Promise<void> {
-        store.delete(key);
-      },
-    },
+  return createTearBridgeContext({
+    store,
+    beforeGet: yieldTick,
     session: {
       async get(): Promise<unknown> {
         return undefined;
@@ -224,13 +214,7 @@ function makeBridgeContext(
         return [];
       },
     },
-    permission: {
-      async assert(): Promise<void> {},
-    },
-    provider: {
-      async reload(): Promise<void> {},
-    },
-  } as unknown as BridgeContext;
+  });
 }
 
 function makeFakeSubagentBroker(): FakeSubagentBroker {
@@ -270,12 +254,7 @@ function fakeCreateProc(app: LifecycleApp, spawned?: FakeProc[]) {
     const isProbe = sessionID === "";
     const isPrimary = sessionID !== "" && typeof options.onExit === "function";
     const initial = options ?? {};
-    const handlers: any = {
-      onUpdate: initial.onUpdate,
-      onPermissionRequest: initial.onPermissionRequest,
-      onElicitationRequest: initial.onElicitationRequest,
-      onExit: initial.onExit,
-    };
+    const handlers: any = createFakeAcpHandlers(initial);
 
     const proc: FakeProc & Record<string, any> = {
       id,
@@ -289,27 +268,7 @@ function fakeCreateProc(app: LifecycleApp, spawned?: FakeProc[]) {
 
       agentVersion: undefined,
 
-      supportsEmbeddedContext(): boolean {
-        return true;
-      },
-      supportsImage(): boolean {
-        return true;
-      },
-      supportsAudio(): boolean {
-        return false;
-      },
-      supportsSystemPromptAppend(): boolean {
-        return false;
-      },
-      supportsResumeSession(): boolean {
-        return true;
-      },
-      supportsForkSession(): boolean {
-        return true;
-      },
-      supportsCloseSession(): boolean {
-        return true;
-      },
+      ...createFakeAcpCapabilities(),
 
       async initialize(): Promise<any> {
         await yieldTick();

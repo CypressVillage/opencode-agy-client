@@ -1,5 +1,6 @@
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { AgySessionBridge, COOLDOWN_MIN_MS, type BridgeContext } from "../src/session-bridge.js";
+import { createFakeAcpCapabilities, createFakeAcpHandlers, createTearBridgeContext } from "./helpers/bridge-harness.js";
 
 const COOLDOWN_KEY = "opencode-agy-client:cooldowns:v1";
 const TOS_DISABLED_ERROR =
@@ -125,31 +126,9 @@ function cooldownCovers(bucket: CooldownBucket, modelID: ModelID): boolean {
 }
 
 function makeBridgeContext(app: CooldownApp): BridgeContext {
-  return {
-    location: { directory: process.cwd() },
-    storage: {
-      async get(key: string): Promise<unknown> {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        return app.store.get(key);
-      },
-      async set(key: string, value: unknown): Promise<void> {
-        app.store.set(key, value);
-      },
-      async remove(key: string): Promise<void> {
-        app.store.delete(key);
-      },
-    },
-    session: {
-      async get(): Promise<unknown> {
-        return undefined;
-      },
-    },
-    permission: {
-      async assert(): Promise<void> {},
-    },
-    provider: {
-      async reload(): Promise<void> {},
-    },
+  return createTearBridgeContext({
+    store: app.store,
+    beforeGet: () => new Promise<void>((resolve) => setImmediate(resolve)),
     integration: {
       connection: {
         async active(integrationID: string): Promise<unknown> {
@@ -166,16 +145,11 @@ function makeBridgeContext(app: CooldownApp): BridgeContext {
         },
       },
     },
-  } as unknown as BridgeContext;
+  });
 }
 
 function makeParkableProc(app: CooldownApp, options: any, acpPrefix: string): any {
-  const handlers: any = {
-    onUpdate: options?.onUpdate,
-    onPermissionRequest: options?.onPermissionRequest,
-    onElicitationRequest: options?.onElicitationRequest,
-    onExit: options?.onExit,
-  };
+  const handlers: any = createFakeAcpHandlers(options);
   let newSessionCalls = 0;
   const maybeThrowInjected = (atPromptOrClaimed: boolean) => {
     if (acpPrefix === "btw" || !atPromptOrClaimed) return;
@@ -217,13 +191,7 @@ function makeParkableProc(app: CooldownApp, options: any, acpPrefix: string): an
     rebindHandlers: (next: any) => {
       Object.assign(handlers, next);
     },
-    supportsCloseSession: () => true,
-    supportsEmbeddedContext: () => true,
-    supportsImage: () => true,
-    supportsAudio: () => false,
-    supportsSystemPromptAppend: () => false,
-    supportsResumeSession: () => true,
-    supportsForkSession: () => true,
+    ...createFakeAcpCapabilities(),
   };
   return proc;
 }

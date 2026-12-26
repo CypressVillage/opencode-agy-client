@@ -19,6 +19,7 @@ import {
   resolveOpenCodeSkills,
   skillBridgeCacheSizesForTests,
 } from "../src/skill-bridge.js";
+import { callMcpRpc } from "./helpers/mcp-harness.js";
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Promise<T> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -27,19 +28,6 @@ function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Pr
     .finally(() => {
       fs.rmSync(dir, { recursive: true, force: true });
     });
-}
-
-async function callMcpRpc(url: string, token: string, method: string, params?: unknown) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
-  const text = await res.text();
-  return { status: res.status, body: text ? JSON.parse(text) : undefined };
 }
 
 describe("opencode-skill resolution and instructions", () => {

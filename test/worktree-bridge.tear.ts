@@ -4,6 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { normalizePathKey } from "../src/mcp-http.js";
 import { WorktreeBridgeHost, type OpenCodeWorktreeHostContext } from "../src/worktree-bridge.js";
+import {
+  isMcpSessionActive,
+  makeGate,
+  normalizeMcpTmpText,
+  parseJsonText,
+  rawMcpToolCall,
+  runMcpBuildServerAction,
+  runMcpDisposeAction,
+  runMcpRevokeSessionAction,
+  type Gate,
+} from "./helpers/mcp-harness.js";
 
 type SessionID = "s1" | "s2";
 type CwdMode = "base" | "case" | "trailing" | "other";
@@ -66,26 +77,6 @@ type Reply =
       readonly disposedFlag: boolean;
       readonly enabled: boolean;
     };
-
-interface Gate {
-  readonly kind: string;
-  markEntered(): void;
-  readonly enteredPromise: Promise<void>;
-  release(): void;
-  readonly releasePromise: Promise<void>;
-}
-
-function makeGate(kind: string): Gate {
-  let markEntered!: () => void;
-  let release!: () => void;
-  const enteredPromise = new Promise<void>((resolve) => {
-    markEntered = resolve;
-  });
-  const releasePromise = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return { kind, markEntered: () => markEntered(), enteredPromise, release: () => release(), releasePromise };
-}
 
 interface ListBarrier {
   wait(): Promise<void>;
@@ -459,11 +450,7 @@ function makeListBarrier(expected: number): ListBarrier {
 }
 
 function sessionActive(app: App, sid: SessionID): boolean {
-  const internal = (app.host as any).server;
-  if (internal.disposed) return false;
-  const cap = internal.capabilities.get(sid);
-  const target = app.lastServer.get(sid);
-  return Boolean(cap && target && cap.token === target.token);
+  return isMcpSessionActive((app.host as any).server, app.lastServer, sid);
 }
 
 function cwdForMode(app: App, mode: CwdMode): string {
@@ -507,161 +494,61 @@ function gateKindForAction(app: App, action: Action): string | null {
 }
 
 function normalizeTmpText(app: App, text: string): string {
-  let out = text.split(app.root).join("<TMP_ROOT>");
-  const forwardRoot = app.root.replace(/\\/g, "/");
-  if (forwardRoot !== app.root) out = out.split(forwardRoot).join("<TMP_ROOT>");
-  return out.replace(/tear-worktree-bridge-[A-Za-z0-9_-]+/g, "tear-worktree-bridge-TMP");
+  return normalizeMcpTmpText(app.root, text, "tear-worktree-bridge-");
 }
 
-async function rawToolCall(
+function rawToolCall(
   app: App,
   sid: SessionID,
   toolName: string,
   args: Record<string, unknown>,
 ): Promise<{ status: number | "err"; resultKind: ToolReply["resultKind"]; text: string }> {
-  const target = app.lastServer.get(sid);
-  if (!target) return { status: "err", resultKind: "networkError", text: "no server built for session" };
-  try {
-    const response = await fetch(target.url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${target.token}` },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: toolName, arguments: args } }),
-      signal: AbortSignal.timeout(4000),
-    });
-    const raw = await response.text().catch(() => "");
-    if (response.status !== 200) return { status: response.status, resultKind: "httpError", text: normalizeTmpText(app, raw) };
-    let parsed: any;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return { status: response.status, resultKind: "httpError", text: normalizeTmpText(app, raw) };
-    }
-    if (parsed?.error) {
-      return {
-        status: response.status,
-        resultKind: "rpcError",
-        text: normalizeTmpText(app, String(parsed.error.message ?? JSON.stringify(parsed.error))),
-      };
-    }
-    const result = parsed?.result;
-    if (result && typeof result === "object" && Array.isArray(result.content)) {
-      const text = normalizeTmpText(
-        app,
-        result.content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n"),
-      );
-      return { status: response.status, resultKind: result.isError === true ? "toolError" : "ok", text };
-    }
-    return { status: response.status, resultKind: "httpError", text: raw };
-  } catch {
-    return { status: "err", resultKind: "networkError", text: "network-error" };
-  }
-}
-
-async function checkOldTokenStatus(target: { url: string; token: string }): Promise<number | "err"> {
-  try {
-    const response = await fetch(target.url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${target.token}` },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
-      signal: AbortSignal.timeout(4000),
-    });
-    await response.text().catch(() => "");
-    return response.status;
-  } catch {
-    return "err";
-  }
+  return rawMcpToolCall(
+    app.lastServer.get(sid),
+    toolName,
+    args,
+    (text) => normalizeTmpText(app, text),
+    "no server built for session",
+  );
 }
 
 async function runAction(app: App, action: Action): Promise<Reply> {
   if (action.op === "buildServer") {
-    const disposedAtStart = app.disposed;
     const internal = (app.host as any).server;
     const activeBefore = Boolean(!internal.disposed && internal.capabilities.has(action.sid));
     const cwd = cwdForMode(app, action.cwdMode);
     const normalizedCwdKey = normalizePathKey(cwd);
     const previous = app.lastServer.get(action.sid);
-    const expectedReuse = Boolean(previous && activeBefore && normalizePathKey(previous.cwdKey) === normalizedCwdKey);
-    let server;
-    try {
-      server = await app.host.buildMcpServer(action.sid, cwd);
-    } catch (error) {
-      app.unexpectedErrors.push(`build threw: ${error instanceof Error ? error.message : String(error)}`);
-      return {
-        op: "buildServer",
-        sid: action.sid,
-        ok: false,
-        disposedAtStart,
-        disposedAtEnd: app.disposed || Boolean(internal.disposed),
-        reused: false,
-        expectedReuse,
-        oldTokenStatus: null,
-        rotated: false,
-      };
-    }
-    const disposedAtEnd = app.disposed || Boolean((app.host as any).server.disposed);
-    if (!server) {
-      return {
-        op: "buildServer",
-        sid: action.sid,
-        ok: false,
-        disposedAtStart,
-        disposedAtEnd,
-        reused: false,
-        expectedReuse,
-        oldTokenStatus: null,
-        rotated: false,
-      };
-    }
-    const token = server.headers?.[0]?.value?.replace(/^Bearer /, "") ?? "";
-    const reused = Boolean(previous && previous.token === token);
-    let oldTokenStatus: number | "err" | null = null;
-    if (previous && !reused) {
-      oldTokenStatus = await checkOldTokenStatus(previous);
-    }
-    const cap = (app.host as any).server.capabilities.get(action.sid);
-    app.lastServer.set(action.sid, {
-      url: server.url,
-      token,
-      cwdKey: path.resolve(cwd),
-      tokenHash: cap?.tokenHash ?? Buffer.alloc(0),
-    });
-    return {
-      op: "buildServer",
+    return runMcpBuildServerAction({
       sid: action.sid,
-      ok: true,
-      disposedAtStart,
-      disposedAtEnd,
-      reused,
-      expectedReuse,
-      oldTokenStatus,
-      rotated: Boolean(previous && previous.token !== token),
-    };
+      disposedAtStart: app.disposed,
+      getDisposed: () => app.disposed,
+      getInternal: () => (app.host as any).server,
+      previous,
+      expectedReuse: Boolean(previous && activeBefore && normalizePathKey(previous.cwdKey) === normalizedCwdKey),
+      build: () => app.host.buildMcpServer(action.sid, cwd),
+      onThrow: (error) => {
+        app.unexpectedErrors.push(`build threw: ${error instanceof Error ? error.message : String(error)}`);
+      },
+      onSuccess: (server, token, tokenHash) => {
+        app.lastServer.set(action.sid, {
+          url: server.url,
+          token,
+          cwdKey: path.resolve(cwd),
+          tokenHash,
+        });
+      },
+    });
   }
 
   if (action.op === "revokeSession") {
-    await app.host.revokeSession(action.sid);
-    const caps: Map<string, unknown> = (app.host as any).server.capabilities;
-    return { op: "revokeSession", sid: action.sid, activeAfter: caps.has(action.sid) };
+    return runMcpRevokeSessionAction(app.host, () => (app.host as any).server, action.sid);
   }
 
   if (action.op === "dispose") {
     app.disposed = true;
-    await app.host.dispose();
-    const internal = (app.host as any).server;
-    const status = app.host.getStatusInfo();
-    const listening = Boolean(internal.server?.listening);
-    const boundPort = Number(internal.boundPort ?? 0);
-    const disposedFlag = Boolean(internal.disposed);
-    const clean = !listening && boundPort === 0 && disposedFlag;
+    app.disposeResult = await runMcpDisposeAction(app.host, () => (app.host as any).server);
     app.disposeFinished = true;
-    app.disposeResult = {
-      clean,
-      activeSessions: status.activeSessions,
-      listening,
-      boundPort,
-      disposedFlag,
-      enabled: status.enabled,
-    };
     return { op: "dispose", ...app.disposeResult };
   }
 
@@ -734,14 +621,6 @@ async function runAction(app: App, action: Action): Promise<Reply> {
     removeDelta: app.removeCalls - before.remove,
     overlappedRemove: removeOverlap?.entry.overlapped === true,
   };
-}
-
-function parseJsonText(text: string): any {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
-  }
 }
 
 export default test<Action, Record<string, never>, { worktree: typeof worktreeHost }>({

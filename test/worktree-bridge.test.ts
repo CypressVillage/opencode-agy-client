@@ -16,6 +16,7 @@ import {
   normalizeRecordedWorktrees,
   type OpenCodeWorktreeHostContext,
 } from "../src/worktree-bridge.js";
+import { callMcpRpc } from "./helpers/mcp-harness.js";
 
 const PACKAGE_VERSION: string = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
@@ -26,19 +27,6 @@ function withTempDir<T>(prefix: string, fn: (dir: string) => T | Promise<T>): Pr
     .finally(() => {
       fs.rmSync(dir, { recursive: true, force: true });
     });
-}
-
-async function callMcpRpc(url: string, token: string, method: string, params?: unknown) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
-  const text = await res.text();
-  return { status: res.status, body: text ? JSON.parse(text) : undefined };
 }
 
 function tokenOf(server: { headers: readonly { readonly name: string; readonly value: string }[] }): string {
