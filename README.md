@@ -4,12 +4,12 @@
 
 Use Google Antigravity models inside OpenCode through the official [Antigravity CLI (`agy`)](https://antigravity.google/docs/cli/acp/). Your login stays inside `agy` (this plugin never reads or copies OAuth tokens), and you get live quota tracking, OpenCode permissions, Code Mode, skills, Git worktrees, and subagents out of the box. See [Sign-in and account safety](#sign-in-and-account-safety) for policy details.
 
-![Antigravity Client in OpenCode Desktop (Rune): composer quota pill, live quota popover, and in-place refresh](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/demo.gif)
+![opencode-agy-client motion overview: Antigravity models, live quota, Code Mode, and two-way subagent delegation](https://raw.githubusercontent.com/bukanpeneliti/opencode-agy-client/main/docs/assets/demo.gif)
 
 <details>
 <summary>Watch higher-resolution video walkthrough</summary>
 
-https://github.com/user-attachments/assets/4162771d-cf2d-4357-8552-4fd60dd96833
+https://github.com/user-attachments/assets/cc5086cb-e74b-4c04-969c-18b384e6ba29
 
 </details>
 
