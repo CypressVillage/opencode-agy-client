@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.12.4 - 2026-12-27
+
+### Highlights
+
+- **Cancellation, Subagent Preservation, and MCP Aborts**: Preserves active subagent runs across ACP resets, capability rotations, and non-revert history resets, propagates abort signals through session setup, `/compact`, and Code Mode stdio/search/permission calls, and aborts matching in-flight MCP requests on revoke or `DELETE`. ([`dee4b4e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/dee4b4e), [`ad44476`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ad44476))
+- **Provider Cooldown, ACP, and Auth Hardening**: Gates cooldown and ToS checks at `doStream` and compaction entry, allows local slash commands during active cooldowns, drains stalled 429 streams, defers `stdin` `EPIPE` rejections until exit, maps ACP timeouts to HTTP 504, and merges `oauth-business` into `oauth-personal`. ([`a5fe18f`](https://github.com/bukanpeneliti/opencode-agy-client/commit/a5fe18f), [`3687c35`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3687c35), [`87f6836`](https://github.com/bukanpeneliti/opencode-agy-client/commit/87f6836), [`0dca83a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0dca83a), [`0e74fe9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0e74fe9))
+- **Code Mode Streaming, Caching, and Boundary Safety**: Adds IP-pinned keep-alive HTTP(S) agents, single-pass streaming `grep` and O(1)-window `read`, header-first binary `webfetch` rejection, `psychoscript` 0.21 abort propagation, and restored post-approval `realpath` boundary checks for external file access. ([`dd0cd64`](https://github.com/bukanpeneliti/opencode-agy-client/commit/dd0cd64), [`846c2ef`](https://github.com/bukanpeneliti/opencode-agy-client/commit/846c2ef), [`e10a9bf`](https://github.com/bukanpeneliti/opencode-agy-client/commit/e10a9bf), [`49ad517`](https://github.com/bukanpeneliti/opencode-agy-client/commit/49ad517))
+- **UI, Bridge, and Subagent Performance Upgrades**: Caches session hashes, Rune settings keys, and pill capsules, shares the loopback MCP listener across bridges, removes duplicate client-side slash commands, fixes TUI and Rune quota refresh races, and hardens subagent symlink and restart reconciliation. ([`586fe27`](https://github.com/bukanpeneliti/opencode-agy-client/commit/586fe27), [`0f150d5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0f150d5), [`9dd7c7a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9dd7c7a), [`6226b02`](https://github.com/bukanpeneliti/opencode-agy-client/commit/6226b02), [`d78f6b9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d78f6b9))
+
 ### Provider
 
 #### Improvements
@@ -20,6 +29,7 @@
 - Fixed TUI post-cooldown refresh delays, inverted hydration timestamp checks, and `requiresRefresh: false` clearing; fixed Rune session-reset cooldown refreshes, background error-toast leaks, cross-session pill binding, `serverMatches` alert gating, `off` to `auto` stale refreshes, and flight deduplication. ([`0f150d5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0f150d5))
 - Guarded warm-process parking against concurrent ToS latches, fixed Rune and TUI cache and hydration races, gated compaction cooldowns, and tightened prompt quota checks, revival, warm-slot claims, and ACP exit handling. ([`f72e4cb`](https://github.com/bukanpeneliti/opencode-agy-client/commit/f72e4cb), [`1ade9b9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/1ade9b9), [`9f08654`](https://github.com/bukanpeneliti/opencode-agy-client/commit/9f08654), [`3dc11d5`](https://github.com/bukanpeneliti/opencode-agy-client/commit/3dc11d5))
 - Allowed local slash commands (`/agy-status`, `/agy-quota`, `/agy-refresh`) during active cooldowns, persisted each interrupted-turn resume checkpoint, deferred `stdin` `EPIPE` pending-request rejection until ACP process exit so stderr diagnostics surface first, and mapped ACP timeouts to HTTP `504`. ([`0dca83a`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0dca83a), [`0e74fe9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/0e74fe9))
+- Wired abort signals through `ensureAcpSession`, rejected post-cancel permission and elicitation prompts, disposed unsettled `/compact` processes on timeout or abort, emitted `stream-start` before abort listener registration, mapped JSON-RPC `-32800` and `AbortError` to HTTP `499` `request_cancelled`, and aborted matching in-flight loopback MCP requests on `revokeSession`, HTTP `DELETE`, and typed `notifications/cancelled` without affecting sibling sessions. ([`dee4b4e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/dee4b4e), [`ad44476`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ad44476))
 
 ### Code Mode
 
@@ -32,6 +42,7 @@
 #### Bug fixes
 
 - Restored post-approval canonical `realpath` and boundary checks for external file access. ([`49ad517`](https://github.com/bukanpeneliti/opencode-agy-client/commit/49ad517))
+- Propagated abort signals through Code Mode stdio calls (sending `notifications/cancelled`), proxied `search`, and pending `permission.assert` checks, and aborted in-flight waiters ahead of capability revocation. ([`ad44476`](https://github.com/bukanpeneliti/opencode-agy-client/commit/ad44476))
 
 ### Subagents
 
@@ -43,6 +54,7 @@
 #### Bug fixes
 
 - Fixed active-run reconciliation, hardened symlink checks and background restore, and closed subagent guardrail and lifecycle gaps. ([`58bd222`](https://github.com/bukanpeneliti/opencode-agy-client/commit/58bd222), [`629b005`](https://github.com/bukanpeneliti/opencode-agy-client/commit/629b005), [`d78f6b9`](https://github.com/bukanpeneliti/opencode-agy-client/commit/d78f6b9))
+- Preserved active subagent runs across ACP process resets, capability rotations, exits, and non-revert history resets, continued session event handling if `subagentBroker.handleEvent` throws, and returned a completed notice when cancellation races with `run.succeeded`. ([`dee4b4e`](https://github.com/bukanpeneliti/opencode-agy-client/commit/dee4b4e))
 
 ## 0.12.3 - 2026-12-26
 
