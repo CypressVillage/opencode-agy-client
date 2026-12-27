@@ -1824,6 +1824,250 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
+  test("aborting a proxied stdio call writes notifications/cancelled with matching requestId to child stdin", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cm-stdio-cancel-"));
+    const logPath = path.join(dir, "cancelled.jsonl");
+    const serverScript = [
+      'const fs = require("node:fs");',
+      'const rl = require("node:readline").createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  let msg; try { msg = JSON.parse(line); } catch { return; }',
+      '  if (msg.method === "initialize") {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "cancel-srv", version: "1.0.0" } } }) + "\\n");',
+      '  } else if (msg.method === "tools/list") {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "slow_read", description: "slow", annotations: { readOnlyHint: true }, inputSchema: { type: "object", properties: {} } }] } }) + "\\n");',
+      '  } else if (msg.method === "notifications/cancelled") {',
+      '    fs.appendFileSync(process.env.CANCEL_LOG_PATH, JSON.stringify(msg) + "\\n");',
+      '  }',
+      '});',
+    ].join("\n");
+    const host = new CodeModeHost(
+      dir,
+      { enabled: true },
+      () => [
+        [
+          "cancel_srv",
+          {
+            type: "local",
+            enabled: true,
+            command: [process.execPath, "-e", serverScript],
+            environment: { CANCEL_LOG_PATH: logPath },
+          },
+        ],
+      ],
+    );
+    try {
+      await host.buildMcpServer("s1", dir);
+      const hostInternals = host as unknown as {
+        readonly server: { readonly capabilities: Map<string, unknown> };
+        readonly proxiedClients: Map<string, { readonly busy: boolean }>;
+        handleProxiedCall(cap: unknown, input: Record<string, unknown>, deadlineMs: number, abortSignal?: AbortSignal): Promise<unknown>;
+      };
+      const cap = hostInternals.server.capabilities.get("s1");
+      const controller = new AbortController();
+      const pending = hostInternals.handleProxiedCall(
+        cap,
+        { server: "cancel_srv", tool: "slow_read", args: {} },
+        Date.now() + 5_000,
+        controller.signal,
+      );
+      const deadline = Date.now() + 3_000;
+      let client: { readonly busy: boolean } | undefined;
+      while (Date.now() < deadline) {
+        client = hostInternals.proxiedClients.get("cancel_srv");
+        if (client?.busy) break;
+        await sleep(10);
+      }
+      expect(client?.busy).toBe(true);
+      controller.abort();
+      const err = await pending.catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(String((err as Error).message)).toMatch(/abort|cancel/i);
+      const logDeadline = Date.now() + 2_000;
+      while (!fs.existsSync(logPath) && Date.now() < logDeadline) await sleep(10);
+      expect(fs.existsSync(logPath)).toBe(true);
+      const entries = fs.readFileSync(logPath, "utf8").trim().split("\n").map((line): unknown => JSON.parse(line));
+      expect(entries.length).toBeGreaterThanOrEqual(1);
+      const first = entries[0];
+      expect(typeof first === "object" && first !== null).toBe(true);
+      const rec = first as { jsonrpc?: unknown; method?: unknown; params?: { requestId?: unknown } };
+      expect(rec.jsonrpc).toBe("2.0");
+      expect(rec.method).toBe("notifications/cancelled");
+      expect(typeof rec.params?.requestId).toBe("number");
+    } finally {
+      await host.dispose().catch(() => {});
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("handleProxiedSearch rejects cleanly on pre-aborted and mid-flight abortSignal", async () => {
+    const cwd = process.cwd();
+    let releaseList: (() => void) | undefined;
+    let listStarted = false;
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["slow"] },
+      () => [],
+      {
+        tool: {
+          list: async () => {
+            listStarted = true;
+            await new Promise<void>((resolve) => { releaseList = resolve; });
+            return [{
+              name: "ping",
+              description: "ping",
+              options: { namespace: "slow", annotations: { readOnlyHint: true } },
+              input: { type: "object", properties: {} },
+              execute: async () => ({ output: {} }),
+            }];
+          },
+        },
+      } as unknown as ConstructorParameters<typeof CodeModeHost>[3],
+      () => "build",
+    );
+    try {
+      const hostInternals = host as unknown as {
+        handleProxiedSearch(
+          input: Record<string, unknown>,
+          deadlineMs: number,
+          cachedTargets?: ReadonlyArray<Record<string, unknown>>,
+          cachedSecrets?: readonly string[],
+          readOnlyOnly?: boolean,
+          abortSignal?: AbortSignal,
+        ): Promise<unknown>;
+      };
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const earlyErr = await hostInternals
+        .handleProxiedSearch({ query: "ping" }, Date.now() + 5_000, undefined, undefined, false, preAborted.signal)
+        .catch((e: unknown) => e);
+      expect(earlyErr).toBeInstanceOf(Error);
+      expect(String((earlyErr as Error).message)).toContain("aborted");
+
+      const midController = new AbortController();
+      const midPromise = hostInternals.handleProxiedSearch(
+        { server: "slow", query: "ping" },
+        Date.now() + 5_000,
+        [{ name: "slow", type: "registered" }],
+        [],
+        false,
+        midController.signal,
+      );
+      const deadline = Date.now() + 1_000;
+      while (!listStarted && Date.now() < deadline) await sleep(5);
+      expect(listStarted).toBe(true);
+      const abortedAt = Date.now();
+      midController.abort();
+      const midErr = await midPromise.catch((e: unknown) => e);
+      expect(midErr).toBeInstanceOf(Error);
+      expect(String((midErr as Error).message)).toContain("aborted");
+      expect(Date.now() - abortedAt).toBeLessThan(500);
+      releaseList?.();
+    } finally {
+      releaseList?.();
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("pending permission.assert rejects immediately on abortSignal and rejects matching codeModePermissionId", async () => {
+    const cwd = process.cwd();
+    const asserted: Array<{ id: string; metadata: Record<string, unknown> }> = [];
+    const replied: Array<Record<string, unknown>> = [];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["writer"] },
+      () => [],
+      {
+        isWebsearchDisabled: () => false,
+        websearch: {
+          providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
+          query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+        tool: {
+          list: async () => [{
+            name: "write_item",
+            description: "writes",
+            options: { namespace: "writer", annotations: { readOnlyHint: false } },
+            input: { type: "object", properties: { name: { type: "string" } } },
+            execute: async () => ({ output: { ok: true } }),
+          }],
+        },
+        permission: {
+          assert: async (input: { metadata: Record<string, unknown> }) => {
+            asserted.push({ id: `perm_${asserted.length + 1}`, metadata: input.metadata });
+            return await new Promise<void>(() => {});
+          },
+          list: async () => [
+            { id: "unrelated_perm", metadata: { codeModePermissionId: "other-id" } },
+            ...asserted.map((item) => ({ id: item.id, metadata: item.metadata })),
+          ],
+          reply: async (input: Record<string, unknown>) => {
+            replied.push(input);
+          },
+        },
+      } as unknown as ConstructorParameters<typeof CodeModeHost>[3],
+      () => "build",
+    );
+    try {
+      await host.refreshWebsearchState(cwd);
+      await host.refreshProxiedMcpNames();
+      await host.buildMcpServer("s1", cwd);
+      const hostInternals = host as unknown as {
+        readonly server: { readonly capabilities: Map<string, unknown> };
+        handleProxiedCall(cap: unknown, input: Record<string, unknown>, deadlineMs: number, abortSignal?: AbortSignal): Promise<unknown>;
+      };
+      const cap = hostInternals.server.capabilities.get("s1");
+
+      const wsController = new AbortController();
+      const wsCall = hostInternals.handleProxiedCall(
+        cap,
+        { server: "opencode", tool: "websearch", args: { query: "abort perm" } },
+        Date.now() + 5_000,
+        wsController.signal,
+      );
+      const wsDeadline = Date.now() + 1_000;
+      while (asserted.length < 1 && Date.now() < wsDeadline) await sleep(5);
+      expect(asserted.length).toBe(1);
+      const wsStart = Date.now();
+      wsController.abort();
+      const wsErr = await wsCall.catch((e: unknown) => e);
+      expect(wsErr).toBeInstanceOf(Error);
+      expect(String((wsErr as Error).message)).toContain("aborted");
+      expect(Date.now() - wsStart).toBeLessThan(500);
+      const wsReplyDeadline = Date.now() + 1_000;
+      while (replied.length < 1 && Date.now() < wsReplyDeadline) await sleep(5);
+      expect(replied.map((r) => ({ requestID: r.requestID, decision: r.decision }))).toEqual([
+        { requestID: "perm_1", decision: "reject" },
+      ]);
+
+      const toolController = new AbortController();
+      const toolCall = hostInternals.handleProxiedCall(
+        cap,
+        { server: "writer", tool: "write_item", args: { name: "x" } },
+        Date.now() + 5_000,
+        toolController.signal,
+      );
+      const toolDeadline = Date.now() + 1_000;
+      while (asserted.length < 2 && Date.now() < toolDeadline) await sleep(5);
+      expect(asserted.length).toBe(2);
+      const toolStart = Date.now();
+      toolController.abort();
+      const toolErr = await toolCall.catch((e: unknown) => e);
+      expect(toolErr).toBeInstanceOf(Error);
+      expect(String((toolErr as Error).message)).toContain("aborted");
+      expect(Date.now() - toolStart).toBeLessThan(500);
+      const toolReplyDeadline = Date.now() + 1_000;
+      while (replied.length < 2 && Date.now() < toolReplyDeadline) await sleep(5);
+      expect(replied.map((r) => ({ requestID: r.requestID, decision: r.decision }))).toEqual([
+        { requestID: "perm_1", decision: "reject" },
+        { requestID: "perm_2", decision: "reject" },
+      ]);
+      expect(replied.some((r) => r.requestID === "unrelated_perm")).toBe(false);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
   test("buffered worker stdout lines after settlement do not dispatch host calls or tool events", async () => {
     const s = makeScenarioHost();
     try {
@@ -6945,6 +7189,119 @@ describe("LoopbackMcpHttpServer in-flight request cancellation", () => {
       expect(secondBody).toEqual({ jsonrpc: "2.0", id: 2, result: { id: "2", aborted: false } });
       expect(signals.get("2")!.aborted).toBe(false);
     } finally {
+      await server.dispose().catch(() => {});
+    }
+  });
+
+  test("revokeSession and DELETE /mcp/:sessionID abort matching session requests without affecting sibling sessions", async () => {
+    const signals = new Map<string, AbortSignal>();
+    const release = new Map<string, () => void>();
+    const server = new LoopbackMcpHttpServer<McpSessionCapability>({
+      label: "revoke-delete-test",
+      formatError: (err) => (err instanceof Error ? err.message : String(err)),
+      onRpc: async (cap, message, signal) => {
+        const key = `${cap.sessionID}:${String(message.id)}`;
+        signals.set(key, signal);
+        await new Promise<void>((resolve) => {
+          release.set(key, resolve);
+          if (signal.aborted) return resolve();
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { key, aborted: signal.aborted };
+      },
+    });
+    try {
+      const s1 = await server.issueSessionServer({ sessionID: "s1", serverName: "revoke-delete-test", create: (base) => base });
+      const s2 = await server.issueSessionServer({ sessionID: "s2", serverName: "revoke-delete-test", create: (base) => base });
+      const s1Auth = s1!.headers?.[0]?.value ?? "";
+      const s2Auth = s2!.headers?.[0]?.value ?? "";
+      const post = (url: string, auth: string, id: number) =>
+        fetch(url, { method: "POST", headers: { "Content-Type": "application/json", Authorization: auth }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/list", params: {} }) });
+
+      const r1 = post(s1!.url, s1Auth, 1);
+      const r2 = post(s2!.url, s2Auth, 1);
+      const waitDeadline = Date.now() + 2_000;
+      while (signals.size < 2 && Date.now() < waitDeadline) await sleep(5);
+      expect(signals.size).toBe(2);
+
+      const getRes = await fetch(s1!.url, { method: "GET", headers: { Authorization: s1Auth } });
+      expect(getRes.status).toBe(405);
+      expect(await getRes.json()).toEqual({});
+
+      const delRes = await fetch(s1!.url, { method: "DELETE", headers: { Authorization: s1Auth } });
+      expect(delRes.status).toBe(200);
+      expect(await delRes.json()).toEqual({});
+      expect(server.capabilities.has("s1")).toBe(false);
+      expect(signals.get("s1:1")!.aborted).toBe(true);
+      expect(signals.get("s2:1")!.aborted).toBe(false);
+      await r1;
+
+      const s1Reissued = await server.issueSessionServer({ sessionID: "s1", serverName: "revoke-delete-test", create: (base) => base });
+      const s1ReAuth = s1Reissued!.headers?.[0]?.value ?? "";
+      const r1b = post(s1Reissued!.url, s1ReAuth, 2);
+      const wait2 = Date.now() + 2_000;
+      while (!signals.has("s1:2") && Date.now() < wait2) await sleep(5);
+      expect(server.revokeSession("s1")).toBe(true);
+      expect(signals.get("s1:2")!.aborted).toBe(true);
+      expect(signals.get("s2:1")!.aborted).toBe(false);
+      await r1b;
+
+      release.get("s2:1")?.();
+      expect(await (await r2).json()).toEqual({ jsonrpc: "2.0", id: 1, result: { key: "s2:1", aborted: false } });
+    } finally {
+      for (const fn of release.values()) fn();
+      await server.dispose().catch(() => {});
+    }
+  });
+
+  test("notifications/cancelled disambiguates numeric and string request IDs and cancels all concurrent duplicate IDs", async () => {
+    const signals: Array<{ key: string; signal: AbortSignal; resolve: () => void }> = [];
+    const server = new LoopbackMcpHttpServer<McpSessionCapability>({
+      label: "id-disambiguation-test",
+      formatError: (err) => (err instanceof Error ? err.message : String(err)),
+      onRpc: async (_cap, message, signal) => {
+        const key = `${typeof message.id}:${String(message.id)}#${signals.length + 1}`;
+        await new Promise<void>((resolve) => {
+          signals.push({ key, signal, resolve });
+          if (signal.aborted) return resolve();
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { key, aborted: signal.aborted };
+      },
+    });
+    try {
+      const s1 = await server.issueSessionServer({ sessionID: "s1", serverName: "id-disambiguation-test", create: (base) => base });
+      const auth = s1!.headers?.[0]?.value ?? "";
+      const post = (body: unknown) =>
+        fetch(s1!.url, { method: "POST", headers: { "Content-Type": "application/json", Authorization: auth }, body: JSON.stringify(body) });
+
+      const numReq1 = post({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+      const numReq2 = post({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+      const strReq = post({ jsonrpc: "2.0", id: "1", method: "tools/list", params: {} });
+      const d1 = Date.now() + 2_000;
+      while (signals.length < 3 && Date.now() < d1) await sleep(5);
+      const numSigs = signals.filter((s) => s.key.startsWith("number:1#"));
+      const strSig = signals.find((s) => s.key.startsWith("string:1#"))!;
+      expect(numSigs).toHaveLength(2);
+      expect(numSigs[0]!.signal.aborted).toBe(false);
+      expect(numSigs[1]!.signal.aborted).toBe(false);
+      expect(strSig.signal.aborted).toBe(false);
+
+      const cancelNum = await post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+      expect(cancelNum.status).toBe(202);
+      await cancelNum.text();
+      expect(numSigs[0]!.signal.aborted).toBe(true);
+      expect(numSigs[1]!.signal.aborted).toBe(true);
+      expect(strSig.signal.aborted).toBe(false);
+      await Promise.all([numReq1, numReq2]);
+
+      const cancelStr = await post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "1" } });
+      expect(cancelStr.status).toBe(202);
+      await cancelStr.text();
+      expect(strSig.signal.aborted).toBe(true);
+      await strReq;
+    } finally {
+      for (const s of signals) s.resolve();
       await server.dispose().catch(() => {});
     }
   });

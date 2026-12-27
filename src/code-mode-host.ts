@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -781,6 +782,11 @@ class StdioMcpProxyClient {
       const onAbort = () => {
         const e = this.pending.get(id);
         if (!e) return;
+        if (!this.closed && this.proc.stdin.writable) {
+          try {
+            this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: "Request aborted" } })}\n`);
+          } catch {}
+        }
         this.pending.delete(id); clearTimeout(e.timer); e.cleanup?.();
         e.reject(new Error(`MCP request ${this.target.name}.${method} was aborted`));
       };
@@ -1223,8 +1229,8 @@ export class CodeModeHost {
   async revokeSession(sessionID: string): Promise<void> {
     const revokedCap = this.server.capabilities.get(sessionID);
     const revokedWorkspaceKey = revokedCap ? normalizePathKey(path.resolve(revokedCap.cwd)) : undefined;
-    revokeSessionCapability(this.server, sessionID);
     this.rejectWaiters("Code Mode session was revoked", sessionID);
+    revokeSessionCapability(this.server, sessionID);
     const jobs = [...this.activeJobs.values()].filter((job) => job.sessionID === sessionID);
     for (const job of jobs) job.cancel();
     for (const [jobId, completed] of [...this.completedJobs]) if (completed.sessionID === sessionID) this.completedJobs.delete(jobId);
@@ -1769,6 +1775,74 @@ export class CodeModeHost {
     return { agents };
   }
 
+  private async rejectPendingCodeModePermission(sessionID: string, codeModePermissionId: string, message: string): Promise<void> {
+    const list = this.openCodeCtx?.permission?.list;
+    const reply = this.openCodeCtx?.permission?.reply;
+    if (typeof list !== "function" || typeof reply !== "function") return;
+    try {
+      const pending = await list({ sessionID });
+      const targets = (Array.isArray(pending) ? pending : []).filter(
+        (req) => Boolean(req?.id) && req?.metadata?.codeModePermissionId === codeModePermissionId,
+      );
+      await Promise.all(
+        targets.map((req) =>
+          Promise.resolve(reply({ sessionID, requestID: req.id, decision: "reject", message })).catch(() => {}),
+        ),
+      );
+    } catch {}
+  }
+
+  private async assertPermissionAbortable(
+    sessionID: string,
+    input: {
+      readonly agent?: string;
+      readonly action: string;
+      readonly resources: readonly string[];
+      readonly save?: readonly string[];
+      readonly metadata?: Record<string, unknown>;
+    },
+    abortSignal?: AbortSignal,
+  ): Promise<void> {
+    if (abortSignal?.aborted) throw new Error("Code Mode request aborted");
+    const permission = this.openCodeCtx!.permission!;
+    const assertPermission = permission.assert!;
+    const canRejectPending = typeof permission.list === "function" && typeof permission.reply === "function";
+    const codeModePermissionId = canRejectPending ? crypto.randomUUID() : undefined;
+    const metadata = codeModePermissionId ? { ...(input.metadata ?? {}), codeModePermissionId } : input.metadata;
+    const taggedInput = {
+      sessionID,
+      ...(input.agent ? { agent: input.agent } : {}),
+      action: input.action,
+      resources: [...input.resources],
+      ...(input.save ? { save: [...input.save] } : {}),
+      ...(metadata !== undefined ? { metadata } : {}),
+    };
+    const assertPromise = Promise.resolve(assertPermission(taggedInput));
+    if (!abortSignal) {
+      await assertPromise;
+      return;
+    }
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        assertPromise,
+        new Promise<never>((_resolve, reject) => {
+          onAbort = () => {
+            void assertPromise.catch(() => {});
+            if (codeModePermissionId) {
+              void this.rejectPendingCodeModePermission(sessionID, codeModePermissionId, "Code Mode request aborted");
+            }
+            reject(new Error("Code Mode request aborted"));
+          };
+          if (abortSignal.aborted) onAbort();
+          else abortSignal.addEventListener("abort", onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      if (onAbort) abortSignal.removeEventListener("abort", onAbort);
+    }
+  }
+
   private async executeOpenCodeWebsearch(cap: SessionCapability, rawArgs: unknown, deadlineMs: number, abortSignal?: AbortSignal): Promise<Record<string, unknown>> {
     if (!this.isWebsearchEnabledNow()) throw new Error("tools.opencode.websearch is unavailable in this OpenCode host");
     if (!isPlainObject(rawArgs)) throw new TypeError("websearch input must be an object");
@@ -1778,7 +1852,7 @@ export class CodeModeHost {
     if (query.length > 2_000) throw new TypeError("websearch query exceeds 2000 characters");
     if (args.providerID !== undefined && !nonEmptyStr(args.providerID)) throw new TypeError("websearch providerID must be a non-empty string");
     const providerID = nonEmptyStr(args.providerID), limit = optIntArg(args.limit, "websearch limit", 10, 1, 20), maxContentChars = optIntArg(args.maxContentChars, "websearch maxContentChars", 4_000, 100, 20_000), agent = this.getSessionAgent?.(cap.sessionID);
-    await this.openCodeCtx!.permission!.assert!({ sessionID: cap.sessionID, ...(agent ? { agent } : {}), action: "websearch", resources: [query], save: ["*"], metadata: { query, ...(providerID ? { providerID } : {}) } });
+    await this.assertPermissionAbortable(cap.sessionID, { ...(agent ? { agent } : {}), action: "websearch", resources: [query], save: ["*"], metadata: { query, ...(providerID ? { providerID } : {}) } }, abortSignal);
     this.assertSessionCapabilityActive(cap);
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), Math.max(1_000, deadlineMs - Date.now()));
     timer.unref?.();
@@ -1805,7 +1879,8 @@ export class CodeModeHost {
     return { providerID: nonEmptyStr(payload?.providerID) ?? providerID ?? "", results };
   }
 
-  private async handleProxiedSearch(input: { readonly query?: unknown; readonly server?: unknown; readonly namespace?: unknown; readonly tool?: unknown; readonly includeSchema?: unknown; readonly limit?: unknown; readonly offset?: unknown }, deadlineMs: number, cachedTargets?: readonly CodeModeProxiedMcpTarget[], cachedSecrets?: readonly string[], readOnlyOnly = false) {
+  private async handleProxiedSearch(input: { readonly query?: unknown; readonly server?: unknown; readonly namespace?: unknown; readonly tool?: unknown; readonly includeSchema?: unknown; readonly limit?: unknown; readonly offset?: unknown }, deadlineMs: number, cachedTargets?: readonly CodeModeProxiedMcpTarget[], cachedSecrets?: readonly string[], readOnlyOnly = false, abortSignal?: AbortSignal) {
+    if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
     const targets = cachedTargets ?? this.resolveMcpTargets(), secrets = cachedSecrets ?? this.collectSecretsFromTargets(targets), openCodeTools = this.getOpenCodeVirtualTools(), serverFilter = nonEmptyStr(input.server) ?? nonEmptyStr(input.namespace) ?? "";
     const rawQuery = typeof input.query === "string" ? input.query.trim() : "";
     const queryFilter = rawQuery.toLowerCase(), queryTokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
@@ -1828,12 +1903,16 @@ export class CodeModeHost {
     const resolved: Array<{ readonly server: string; readonly tools: readonly McpToolRecord[]; readonly identity: object }> = [
       ...(includeBuiltin ? [{ server: BUILTIN_NAMESPACE, tools: CodeModeHost.BUILTIN_TOOL_RECORDS, identity: CodeModeHost.BUILTIN_TOOL_RECORDS }] : []), ...(includeOpenCode ? [{ server: OPENCODE_NAMESPACE, tools: openCodeTools, identity: openCodeTools }] : []),
     ];
-    const settled = await Promise.allSettled(selected.map(async (t) => {
+    const searchSettledPromise = Promise.allSettled(selected.map(async (t) => {
+      if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
       const match = await this.getRegisteredMcpToolsForTarget(t, secrets);
+      if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
       if (match?.hasRegisteredTools) {
         let effectiveMatch = match;
         if (readOnlyOnly && t.type === "stdio" && effectiveMatch.unannotatedNonReadOnlyNames.size > 0) {
+          if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
           const refreshed = await this.ensureStdioToolAnnotations(t, deadlineMs);
+          if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
           if (refreshed) effectiveMatch = (await this.getRegisteredMcpToolsForTarget(t, secrets)) ?? effectiveMatch;
         }
         const filtered = effectiveMatch.tools.filter((tool) => (!readOnlyOnly || effectiveMatch.readOnlyNames.has(tool.name)) && (!toolSubPrefix || tool.name.startsWith(toolSubPrefix)));
@@ -1844,11 +1923,18 @@ export class CodeModeHost {
       try {
         const existing = this.proxiedClients.get(t.name), cachedCatalog = this.proxiedCatalogCache.get(t.name);
         if (!existing && !serverFilter && cachedCatalog && cachedCatalog.length > 0) return { server: t.name, tools: cachedCatalog, identity: cachedCatalog };
-        const c = existing ?? (await this.proxiedSearchConnectLimit(() => this.getOrConnectProxiedClient(t)));
+        if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
+        const c = existing ?? (await this.proxiedSearchConnectLimit(() => {
+          if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
+          return this.getOrConnectProxiedClient(t);
+        }));
+        if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
         await c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
+        if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
         setBoundedMapEntry(this.proxiedCatalogCache, t.name, c.tools, MAX_HOST_MCP_CACHE_ENTRIES);
         return { server: t.name, tools: c.tools, identity: c.tools };
       } catch (error) {
+        if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
         const cached = this.proxiedCatalogCache.get(t.name);
         const clientTools = this.proxiedClients.get(t.name)?.tools;
         const fallback = cached && cached.length > 0 ? cached : clientTools && clientTools.length > 0 ? clientTools : undefined;
@@ -1856,6 +1942,18 @@ export class CodeModeHost {
         throw error;
       }
     }));
+    let onSearchAbort: (() => void) | undefined;
+    const settled = abortSignal
+      ? await Promise.race([
+          searchSettledPromise,
+          new Promise<never>((_resolve, reject) => {
+            onSearchAbort = () => reject(new Error("Code Mode search was aborted"));
+            if (abortSignal.aborted) onSearchAbort();
+            else abortSignal.addEventListener("abort", onSearchAbort, { once: true });
+          }),
+        ]).finally(() => { if (onSearchAbort) abortSignal.removeEventListener("abort", onSearchAbort); })
+      : await searchSettledPromise;
+    if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
     const failures: Array<{ readonly server: string; readonly error: string }> = [];
     settled.forEach((out, i) => out.status === "fulfilled" ? resolved.push(out.value) : failures.push({ server: selected[i].name, error: formatError(out.reason, secrets) }));
     if ((selected.length === 1 && !includeOpenCode && !includeBuiltin && failures.length === 1) || (failures.length > 0 && resolved.length === 0)) throw new Error(failures.map((f) => "MCP server \"" + f.server + "\" failed: " + f.error).join("; "));
@@ -1991,13 +2089,16 @@ export class CodeModeHost {
       const action = typeof tool.options?.permission === "string" && tool.options.permission.trim() ? tool.options.permission.trim() : `${actionNamespace}_${tool.name}`;
       const agent = this.getSessionAgent?.(cap.sessionID);
       const resource = typeof tool.id === "string" && tool.id.trim() ? tool.id.trim() : `${actionNamespace}_${tool.name}`;
-      await this.openCodeCtx.permission.assert({
-        sessionID: cap.sessionID as any,
-        ...(agent ? { agent: agent as any } : {}),
-        action,
-        resources: [resource],
-        metadata: { server: target.name, tool: tool.name, codemode: true },
-      });
+      await this.assertPermissionAbortable(
+        cap.sessionID,
+        {
+          ...(agent ? { agent } : {}),
+          action,
+          resources: [resource],
+          metadata: { server: target.name, tool: tool.name, codemode: true },
+        },
+        abortSignal,
+      );
       if (abortSignal?.aborted) throw new Error("Code Mode execution was cancelled");
       this.assertSessionCapabilityActive(cap);
     }
@@ -2074,7 +2175,7 @@ export class CodeModeHost {
     const targetPosix = toPosixPath(canonicalTarget);
     const agent = this.getSessionAgent?.(cap.sessionID);
     const assertCached = (cacheKey: string, request: { action: string; resources: string[]; metadata: Record<string, unknown> }): Promise<void> =>
-      cachedPromise(runPermissionCache, cacheKey, () => Promise.resolve(assertPermission({ sessionID: cap.sessionID as any, ...(agent ? { agent: agent as any } : {}), ...request })).then(() => undefined));
+      cachedPromise(runPermissionCache, cacheKey, () => this.assertPermissionAbortable(cap.sessionID, { ...(agent ? { agent } : {}), ...request }, abortSignal));
     await assertCached(`external_directory\0${dirResource}`, {
       action: "external_directory",
       resources: [dirResource],
@@ -2676,7 +2777,7 @@ export class CodeModeHost {
           }
           const runEnv = msg.type === "mcp_search" || msg.type === "mcp_call" ? getRunTargetsAndSecrets() : undefined;
           const rpcCall = msg.type === "mcp_search"
-            ? this.handleProxiedSearch(msg, deadlineMs, runEnv!.targets, runEnv!.secrets, Boolean(this.isReadOnlySession?.(cap.sessionID)))
+            ? this.handleProxiedSearch(msg, deadlineMs, runEnv!.targets, runEnv!.secrets, Boolean(this.isReadOnlySession?.(cap.sessionID)), jobAbort.signal)
             : msg.type === "mcp_call"
               ? this.handleProxiedCall(cap, msg, deadlineMs, jobAbort.signal, runEnv!.targets, runEnv!.secrets)
               : msg.type === "fs_permission"

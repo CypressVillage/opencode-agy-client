@@ -9,11 +9,20 @@ import {
 type SessionID = "s1" | "s2";
 type CallOp = "callActive" | "callStaleToken" | "callWrongToken" | "callBadHost" | "callBadOrigin";
 
+interface HeldRpc {
+  readonly signal: AbortSignal;
+  readonly release: () => void;
+}
+
 interface App {
   readonly server: LoopbackMcpHttpServer<McpSessionCapability>;
   readonly lastIssued: Map<SessionID, { readonly url: string; readonly token: string }>;
   readonly staleTokens: Map<SessionID, string[]>;
   readonly revokedSessions: Set<SessionID>;
+  readonly revokeEpochs: Map<SessionID, number>;
+  readonly heldRpcs: Map<number, HeldRpc>;
+  readonly heldReady: Map<number, () => void>;
+  holdSeq: number;
   disposeStarted: boolean;
   disposeFinished: boolean;
   earlyDisposeReturn: boolean;
@@ -22,6 +31,9 @@ interface App {
   sawWrong401: boolean;
   sawBadHost403: boolean;
   sawBadOrigin403: boolean;
+  sawCancelNotifyDisambiguated: boolean;
+  sawCancelDelete200: boolean;
+  sawCancelRevokeAborted: boolean;
   wentThroughRotation: boolean;
   readonly activeRotations: Map<SessionID, number>;
   rotationOverlap: boolean;
@@ -49,6 +61,9 @@ interface Snap {
   readonly sawWrong401: boolean;
   readonly sawBadHost403: boolean;
   readonly sawBadOrigin403: boolean;
+  readonly sawCancelNotifyDisambiguated: boolean;
+  readonly sawCancelDelete200: boolean;
+  readonly sawCancelRevokeAborted: boolean;
   readonly wentThroughRotation: boolean;
   readonly rotationOverlap: boolean;
 }
@@ -61,6 +76,7 @@ type Act =
   | { readonly op: "callWrongToken"; readonly sid: SessionID }
   | { readonly op: "callBadHost"; readonly sid: SessionID }
   | { readonly op: "callBadOrigin"; readonly sid: SessionID }
+  | { readonly op: "inFlightCancel"; readonly sid: SessionID; readonly idKind: "num" | "str"; readonly mode: "notify" | "delete" | "revoke" }
   | { readonly op: "revoke"; readonly sid: SessionID }
   | { readonly op: "dispose" };
 
@@ -87,6 +103,19 @@ type Reply =
     }
   | { readonly op: "concurrentRotate"; readonly sid: SessionID; readonly allOk: boolean; readonly distinctTokens: boolean; readonly disposedDuringCall: boolean }
   | ({ readonly op: CallOp; readonly sid: SessionID } & CallReplyFields)
+  | {
+      readonly op: "inFlightCancel";
+      readonly sid: SessionID;
+      readonly mode: "notify" | "delete" | "revoke";
+      readonly targetStarted: boolean;
+      readonly siblingStarted: boolean;
+      readonly targetAborted: boolean;
+      readonly siblingAborted: boolean;
+      readonly cancelStatus: number | "err" | null;
+      readonly capActiveAfter: boolean;
+      readonly disposedDuringCall: boolean;
+      readonly siblingUnchanged: boolean;
+    }
   | { readonly op: "revoke"; readonly sid: SessionID; readonly activeAfter: boolean }
   | { readonly op: "dispose" };
 
@@ -236,16 +265,32 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
     const server = new LoopbackMcpHttpServer<McpSessionCapability>({
       label: "tear-mcp-http",
       formatError: (error) => (error instanceof Error ? error.message : String(error)),
-      onRpc: async (_cap, message) => {
+      onRpc: async (_cap, message, signal) => {
+        if (message.method === "tear/hold") {
+          const holdKey = Number(message.params?.holdKey);
+          await new Promise<void>((resolve) => {
+            const release = () => resolve();
+            app.heldRpcs.set(holdKey, { signal, release });
+            app.heldReady.get(holdKey)?.();
+            app.heldReady.delete(holdKey);
+            if (signal.aborted) return resolve();
+            signal.addEventListener("abort", release, { once: true });
+          });
+          return { held: true, aborted: signal.aborted };
+        }
         if (message.method === "tools/list") return { tools: [{ name: "list" }, { name: "load" }] };
         return { method: message.method };
       },
     });
-    return {
+    const app: App = {
       server,
       lastIssued: new Map(),
       staleTokens: new Map(),
       revokedSessions: new Set(),
+      revokeEpochs: new Map(),
+      heldRpcs: new Map(),
+      heldReady: new Map(),
+      holdSeq: 0,
       disposeStarted: false,
       disposeFinished: false,
       earlyDisposeReturn: false,
@@ -254,10 +299,14 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
       sawWrong401: false,
       sawBadHost403: false,
       sawBadOrigin403: false,
+      sawCancelNotifyDisambiguated: false,
+      sawCancelDelete200: false,
+      sawCancelRevokeAborted: false,
       wentThroughRotation: false,
       activeRotations: new Map(),
       rotationOverlap: false,
     };
+    return app;
   },
   async act(app, a): Promise<Reply> {
     if (a.op === "concurrentRotate") {
@@ -358,7 +407,112 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
         };
       }
     }
+    if (a.op === "inFlightCancel") {
+      const siblingSid: SessionID = a.mode === "notify" ? a.sid : (a.sid === "s1" ? "s2" : "s1");
+      const targetInfo = app.lastIssued.get(a.sid);
+      const siblingInfo = app.lastIssued.get(siblingSid);
+      const disposedBefore = app.server.disposed;
+      if (disposedBefore || !targetInfo || !siblingInfo) {
+        return {
+          op: "inFlightCancel",
+          sid: a.sid,
+          mode: a.mode,
+          targetStarted: false,
+          siblingStarted: false,
+          targetAborted: false,
+          siblingAborted: false,
+          cancelStatus: null,
+          capActiveAfter: app.server.capabilities.has(a.sid),
+          disposedDuringCall: app.server.disposed,
+          siblingUnchanged: false,
+        };
+      }
+      const targetId: string | number = a.idKind === "num" ? 1 : "1";
+      const siblingId: string | number = a.mode === "notify" ? (a.idKind === "num" ? "1" : 1) : 1;
+      const targetKey = ++app.holdSeq;
+      const siblingKey = ++app.holdSeq;
+      const siblingEpochBefore = app.revokeEpochs.get(siblingSid) ?? 0;
+      const targetStartedP = new Promise<void>((resolve) => app.heldReady.set(targetKey, resolve));
+      const siblingStartedP = new Promise<void>((resolve) => app.heldReady.set(siblingKey, resolve));
+      const postHold = (info: { readonly url: string; readonly token: string }, id: string | number, holdKey: number) =>
+        fetch(info.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${info.token}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id, method: "tear/hold", params: { holdKey } }),
+        }).catch(() => undefined);
+      const targetFetch = postHold(targetInfo, targetId, targetKey);
+      const siblingFetch = postHold(siblingInfo, siblingId, siblingKey);
+      await Promise.race([targetStartedP, targetFetch]);
+      await Promise.race([siblingStartedP, siblingFetch]);
+      const targetHeld = app.heldRpcs.get(targetKey);
+      const siblingHeld = app.heldRpcs.get(siblingKey);
+      let cancelStatus: number | "err" | null = null;
+      if (targetHeld) {
+        if (a.mode === "notify") {
+          try {
+            const res = await fetch(targetInfo.url, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${targetInfo.token}` },
+              body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: targetId } }),
+            });
+            cancelStatus = res.status;
+            await res.text().catch(() => "");
+          } catch {
+            cancelStatus = "err";
+          }
+        } else if (a.mode === "delete") {
+          app.revokeEpochs.set(a.sid, (app.revokeEpochs.get(a.sid) ?? 0) + 1);
+          app.revokedSessions.add(a.sid);
+          try {
+            const res = await fetch(targetInfo.url, {
+              method: "DELETE",
+              headers: { Authorization: `Bearer ${targetInfo.token}` },
+            });
+            cancelStatus = res.status;
+            await res.text().catch(() => "");
+          } catch {
+            cancelStatus = "err";
+          }
+        } else {
+          app.revokeEpochs.set(a.sid, (app.revokeEpochs.get(a.sid) ?? 0) + 1);
+          revokeSessionCapability(app.server, a.sid);
+          app.revokedSessions.add(a.sid);
+        }
+      }
+      const targetAborted = Boolean(targetHeld?.signal.aborted);
+      const siblingAborted = Boolean(siblingHeld?.signal.aborted);
+      const siblingEpochAfter = app.revokeEpochs.get(siblingSid) ?? 0;
+      const disposedAfter = app.server.disposed;
+      const siblingUnchanged = siblingEpochBefore === siblingEpochAfter;
+      targetHeld?.release();
+      siblingHeld?.release();
+      await targetFetch;
+      await siblingFetch;
+      app.heldReady.delete(targetKey);
+      app.heldReady.delete(siblingKey);
+      app.heldRpcs.delete(targetKey);
+      app.heldRpcs.delete(siblingKey);
+      if (!disposedAfter && targetHeld && siblingHeld && siblingUnchanged) {
+        if (a.mode === "notify" && targetAborted && !siblingAborted) app.sawCancelNotifyDisambiguated = true;
+        if (a.mode === "delete" && cancelStatus === 200 && targetAborted && !siblingAborted) app.sawCancelDelete200 = true;
+        if (a.mode === "revoke" && targetAborted && !siblingAborted) app.sawCancelRevokeAborted = true;
+      }
+      return {
+        op: "inFlightCancel",
+        sid: a.sid,
+        mode: a.mode,
+        targetStarted: Boolean(targetHeld),
+        siblingStarted: Boolean(siblingHeld),
+        targetAborted,
+        siblingAborted,
+        cancelStatus,
+        capActiveAfter: app.server.capabilities.has(a.sid),
+        disposedDuringCall: disposedBefore || disposedAfter,
+        siblingUnchanged,
+      };
+    }
     if (a.op === "revoke") {
+      app.revokeEpochs.set(a.sid, (app.revokeEpochs.get(a.sid) ?? 0) + 1);
       revokeSessionCapability(app.server, a.sid);
       app.revokedSessions.add(a.sid);
       return { op: "revoke", sid: a.sid, activeAfter: app.server.capabilities.has(a.sid) };
@@ -405,6 +559,9 @@ const mcpHttpHost = host<App, Act, Reply, Snap>({
       sawWrong401: app.sawWrong401,
       sawBadHost403: app.sawBadHost403,
       sawBadOrigin403: app.sawBadOrigin403,
+      sawCancelNotifyDisambiguated: app.sawCancelNotifyDisambiguated,
+      sawCancelDelete200: app.sawCancelDelete200,
+      sawCancelRevokeAborted: app.sawCancelRevokeAborted,
       wentThroughRotation: app.wentThroughRotation,
       rotationOverlap: app.rotationOverlap,
     };
@@ -424,6 +581,9 @@ export default test<Act, Record<string, never>, { mcpHttp: typeof mcpHttpHost }>
     "bad-host-403": 5,
     "bad-origin-403": 5,
     "disposed-closed": 5,
+    "cancel-notify-disambiguated": 5,
+    "cancel-delete-200": 5,
+    "cancel-revoke-aborted": 5,
   },
   hosts: { mcpHttp: mcpHttpHost },
   state: () => ({}),
@@ -453,6 +613,14 @@ export default test<Act, Record<string, never>, { mcpHttp: typeof mcpHttpHost }>
       opts.push(choice({ op: "callBadHost", sid: "s2" }, 1));
       opts.push(choice({ op: "callBadOrigin", sid: "s2" }, 1));
       if (snap.hasStaleS2) opts.push(choice({ op: "callStaleToken", sid: "s2" }, 1));
+    }
+    if (snap.everRegisteredS1 && snap.hasS1 && !snap.disposed) {
+      opts.push(choice({ op: "inFlightCancel", sid: "s1", idKind: "num", mode: "notify" }, 2));
+      opts.push(choice({ op: "inFlightCancel", sid: "s1", idKind: "str", mode: "notify" }, 2));
+    }
+    if (snap.everRegisteredS1 && snap.everRegisteredS2 && snap.hasS1 && snap.hasS2 && !snap.disposed) {
+      opts.push(choice({ op: "inFlightCancel", sid: "s1", idKind: "num", mode: "delete" }, 2));
+      opts.push(choice({ op: "inFlightCancel", sid: "s2", idKind: "num", mode: "revoke" }, 2));
     }
     return opts;
   },
@@ -484,6 +652,32 @@ export default test<Act, Record<string, never>, { mcpHttp: typeof mcpHttpHost }>
           "concurrent-rotate-returns-distinct-tokens",
           `concurrent issueCapability rotation for ${reply.sid} failed or returned duplicate tokens (allOk=${reply.allOk}, distinct=${reply.distinctTokens})`,
         );
+      }
+    }
+    if (reply.op === "inFlightCancel") {
+      if (reply.targetStarted && !reply.disposedDuringCall) {
+        if (reply.mode === "revoke") {
+          assert(reply.targetAborted, "revoke-aborts-in-flight", `revoke(${reply.sid}) did not abort matching in-flight request`);
+          assert(!reply.capActiveAfter, "revoke-removes-capability", `revoke(${reply.sid}) left the capability registered`);
+        }
+        if (reply.mode === "delete" && reply.cancelStatus === 200) {
+          assert(reply.targetAborted, "delete-aborts-in-flight", `DELETE(${reply.sid}) did not abort matching in-flight request`);
+          assert(!reply.capActiveAfter, "delete-removes-capability", `DELETE(${reply.sid}) left the capability registered`);
+        }
+        if (reply.mode === "notify" && reply.cancelStatus === 202) {
+          assert(reply.targetAborted, "notify-aborts-matching-id", `notifications/cancelled(${reply.sid}) did not abort matching request`);
+        }
+        if (reply.siblingStarted && reply.siblingUnchanged) {
+          if (reply.mode === "notify" && reply.cancelStatus === 202) {
+            assert(!reply.siblingAborted, "notify-disambiguates-id-type", `notifications/cancelled(${reply.sid}) aborted opposite-type request ID`);
+          }
+          if (reply.mode === "delete" && reply.cancelStatus === 200) {
+            assert(!reply.siblingAborted, "delete-preserves-sibling-session", `DELETE(${reply.sid}) aborted sibling session request`);
+          }
+          if (reply.mode === "revoke") {
+            assert(!reply.siblingAborted, "revoke-preserves-sibling-session", `revoke(${reply.sid}) aborted sibling session request`);
+          }
+        }
       }
     }
     if (reply.op === "revoke") {
@@ -534,6 +728,9 @@ export default test<Act, Record<string, never>, { mcpHttp: typeof mcpHttpHost }>
     if (snap.sawStale401) w.collect("rotated-401");
     if (snap.sawBadHost403) w.collect("bad-host-403");
     if (snap.sawBadOrigin403) w.collect("bad-origin-403");
+    if (snap.sawCancelNotifyDisambiguated) w.collect("cancel-notify-disambiguated");
+    if (snap.sawCancelDelete200) w.collect("cancel-delete-200");
+    if (snap.sawCancelRevokeAborted) w.collect("cancel-revoke-aborted");
     if (snap.disposeFinished && snap.disposed && !snap.serverListening && !snap.portBound) w.collect("disposed-closed");
     assert(!snap.earlyDisposeReturn, "dispose-waits-for-close", "dispose() returned while the HTTP server was still listening");
     assert(!snap.rotationOverlap, "on-before-rotate-never-overlaps-per-session", "onBeforeRotate ran concurrently for the same session");

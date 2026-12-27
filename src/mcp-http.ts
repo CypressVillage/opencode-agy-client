@@ -226,9 +226,13 @@ export function assertCapabilityActive<TCap extends McpSessionCapability>(
 }
 
 export function revokeSessionCapability<TCap extends McpSessionCapability>(
-  server: { readonly capabilities: Map<string, TCap> },
+  server: { readonly capabilities: Map<string, TCap>; readonly revokeSession?: (sessionID: string) => boolean },
   sessionID: string,
 ): void {
+  if (typeof server.revokeSession === "function") {
+    server.revokeSession(sessionID);
+    return;
+  }
   server.capabilities.delete(sessionID);
 }
 
@@ -325,7 +329,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
   private disposePromise?: Promise<void>;
   private isDisposed = false;
   private readonly maxBodyBytes: number;
-  private readonly inFlightRequests = new Map<string, AbortController>();
+  private readonly inFlightRequests = new Map<string, Set<AbortController>>();
   private readonly issueLocks = new Map<string, Promise<unknown>>();
 
   constructor(
@@ -379,7 +383,9 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
   }
 
   revokeSession(sessionID: string): boolean {
-    return this.capabilities.delete(sessionID);
+    const removed = this.capabilities.delete(sessionID);
+    this.abortSessionInFlightRequests(sessionID);
+    return removed;
   }
 
   async issueCwdServer(
@@ -455,10 +461,21 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     return this.boundPort;
   }
 
-  private abortInFlightRequests(): void {
-    for (const [key, ac] of [...this.inFlightRequests]) {
+  private requestKey = (sessionID: string, id: string | number) => `${sessionID}\0${typeof id}:${String(id)}`;
+
+  private abortSessionInFlightRequests(sessionID: string): void {
+    const prefix = `${sessionID}\0`;
+    for (const [key, controllers] of [...this.inFlightRequests]) {
+      if (!key.startsWith(prefix)) continue;
       this.inFlightRequests.delete(key);
-      ac.abort();
+      for (const ac of [...controllers]) ac.abort();
+    }
+  }
+
+  private abortInFlightRequests(): void {
+    for (const [key, controllers] of [...this.inFlightRequests]) {
+      this.inFlightRequests.delete(key);
+      for (const ac of [...controllers]) ac.abort();
     }
   }
 
@@ -494,7 +511,11 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
       try { sessionID = decodeURIComponent(match[1]); } catch { return jsonErr(400, "Invalid session path"); }
       const cap = this.capabilities.get(sessionID);
       if (!cap || !verifyBearerAuthorization(req.headers.authorization, cap.tokenHash)) return jsonErr(401, "Unauthorized");
-      if (req.method === "DELETE" || req.method === "GET") return writeJsonHttpResponse(res, req.method === "DELETE" ? 200 : 405, {});
+      if (req.method === "DELETE") {
+        this.revokeSession(sessionID);
+        return writeJsonHttpResponse(res, 200, {});
+      }
+      if (req.method === "GET") return writeJsonHttpResponse(res, 405, {});
       if (req.method !== "POST") return jsonErr(405, "Method not allowed");
 
       const chunks: Buffer[] = [];
@@ -520,7 +541,8 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
         if (message.method === "notifications/cancelled" && message.params && typeof message.params === "object") {
           const requestId = (message.params as { requestId?: unknown }).requestId;
           if (typeof requestId === "string" || typeof requestId === "number") {
-            this.inFlightRequests.get(`${sessionID}\0${String(requestId)}`)?.abort();
+            const controllers = this.inFlightRequests.get(this.requestKey(sessionID, requestId));
+            for (const ac of [...(controllers ?? [])]) ac.abort();
           }
         }
         if (!res.writableEnded && !res.destroyed) { res.writeHead(202); res.end(); }
@@ -528,8 +550,16 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
       }
 
       const ac = new AbortController();
-      const reqKey = typeof message.id === "string" || typeof message.id === "number" ? `${sessionID}\0${String(message.id)}` : undefined;
-      if (reqKey) this.inFlightRequests.set(reqKey, ac);
+      const reqKey = typeof message.id === "string" || typeof message.id === "number" ? this.requestKey(sessionID, message.id) : undefined;
+      let reqSet: Set<AbortController> | undefined;
+      if (reqKey) {
+        reqSet = this.inFlightRequests.get(reqKey);
+        if (!reqSet) {
+          reqSet = new Set();
+          this.inFlightRequests.set(reqKey, reqSet);
+        }
+        reqSet.add(ac);
+      }
       const onClose = () => { if (!res.writableFinished) ac.abort(); };
       res.on("close", onClose);
       try {
@@ -539,7 +569,10 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
         else rpcErr(200, message.id, -32603, this.options.formatError(err));
       } finally {
         res.off("close", onClose);
-        if (reqKey && this.inFlightRequests.get(reqKey) === ac) this.inFlightRequests.delete(reqKey);
+        if (reqKey && reqSet) {
+          reqSet.delete(ac);
+          if (reqSet.size === 0 && this.inFlightRequests.get(reqKey) === reqSet) this.inFlightRequests.delete(reqKey);
+        }
       }
     } catch {
       jsonErr(500, "Internal server error");
