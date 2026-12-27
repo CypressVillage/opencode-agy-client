@@ -10626,3 +10626,345 @@ describe("lint-changed AST rules", () => {
     expect(lintSourceText("src/b.ts", "const x = <any>y;").map((d) => d.rule)).toEqual(["no-unjustified-any"]);
   });
 });
+
+describe("cancellation hardening regressions", () => {
+  test("aborting doStream mid-ensureAcpSession disposes spawned proc and records no upstream failure", async () => {
+    for (const stage of ["initialize", "newSession"] as const) {
+      await withTempDir(`agy-cancel-setup-${stage}-`, async (directory) => {
+        const harness = createLifecycleHarness(directory);
+        let markEntered!: () => void;
+        const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+        const spawned: Array<{ disposed: boolean; isClosed: boolean }> = [];
+        const bridge = harness.makeBridge({
+          createProc: (procOptions: { readonly onExit?: (code: number | null, sig: NodeJS.Signals | null, tail: string) => void; readonly env?: { readonly OPENCODE_SESSION_ID?: string } }) => {
+            const p = makeFakeAcpProc({
+              disposed: false,
+              initialize: async () => {
+                if (stage === "initialize") {
+                  markEntered();
+                  return new Promise<never>(() => {});
+                }
+                return { agentInfo: { version: "1.6.0" } };
+              },
+              newSession: async () => {
+                if (stage === "newSession") {
+                  markEntered();
+                  return new Promise<never>(() => {});
+                }
+                return { sessionId: "acp-setup-abort", models: { currentModelId: "gemini-4-neon" } };
+              },
+              dispose: async () => {
+                p.disposed = true;
+                p.isClosed = true;
+                procOptions.onExit?.(0, null, "");
+              },
+            });
+            spawned.push(p);
+            return p;
+          },
+        });
+        const failSpy = spyOn(bridge as unknown as { recordUpstreamFailure: (...args: unknown[]) => void }, "recordUpstreamFailure");
+        try {
+          const sid = `ses_cancel_setup_${stage}`;
+          const ac = new AbortController();
+          const streamPromise = bridge.createLanguageModel("gemini-4-neon").doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+            headers: primaryHeaders(sid, "build"),
+            abortSignal: ac.signal,
+          } as unknown as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+          await entered;
+          ac.abort();
+          const res = await streamPromise;
+          const chunks = await drainStream(res.stream);
+          const s = (bridge as unknown as { sessions: Map<string, { proc?: unknown; startLock?: Promise<void> }> }).sessions.get(sid);
+          expect(chunks.some((c) => c.type === "error")).toBe(true);
+          expect(spawned).toHaveLength(1);
+          expect(spawned[0]!.disposed).toBe(true);
+          expect(s?.proc).toBeUndefined();
+          expect(s?.startLock).toBeUndefined();
+          expect(failSpy).not.toHaveBeenCalled();
+          expect(bridge.getActiveCooldowns()).toEqual([]);
+        } finally {
+          failSpy.mockRestore();
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      });
+    }
+  });
+
+  test("handlePermissionRequest and handleElicitationRequest reject immediately after cancel", async () => {
+    await withTempDir("agy-post-cancel-reverse-", async (directory) => {
+      const storage = createStorage();
+      let assertCalls = 0;
+      let formCreateCalls = 0;
+      let formCancelCalls = 0;
+      let onFormCreate: (() => void) | undefined;
+      const ctx = {
+        location: { directory },
+        storage,
+        session: {
+          get: async () => undefined,
+          form: {
+            create: async () => {
+              formCreateCalls += 1;
+              onFormCreate?.();
+              return { id: "form-race-1" };
+            },
+            get: async () => undefined,
+            cancel: async () => {
+              formCancelCalls += 1;
+              return {};
+            },
+          },
+        },
+        worktree: { list: async () => [] },
+        agent: { get: async () => undefined },
+        skill: { list: async () => [] },
+        permission: {
+          assert: async () => {
+            assertCalls += 1;
+          },
+        },
+        provider: { reload: async () => {} },
+      };
+      const bridge = new AgySessionBridge(ctx as unknown as ConstructorParameters<typeof AgySessionBridge>[0], directory, {
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        disableHandover: true,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+      });
+      try {
+        const internal = bridge as unknown as {
+          getOrCreateSession: (sid: string) => { activeTurn?: ReturnType<typeof makeTestActiveTurn> };
+          handlePermissionRequest: (s: unknown, req: unknown) => Promise<{ outcome: string }>;
+          handleElicitationRequest: (s: unknown, req: unknown) => Promise<{ action: string }>;
+        };
+        const s = internal.getOrCreateSession("ses_post_cancel_reverse");
+        s.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", cancelled: true });
+
+        const permOutcome = await internal.handlePermissionRequest(s, {
+          sessionId: "acp-1",
+          options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }],
+          toolCall: { toolCallId: "tc-1", kind: "read", name: "read", title: "Read file", rawInput: {} },
+        });
+        expect(permOutcome).toEqual({ outcome: "cancelled" });
+        expect(assertCalls).toBe(0);
+
+        const elicOutcome = await internal.handleElicitationRequest(s, {
+          sessionId: "acp-1",
+          mode: "form",
+          message: "Pick one",
+          requestedSchema: { type: "object", properties: { ans: { type: "string" } } },
+        });
+        expect(elicOutcome).toEqual({ action: "cancel" });
+        expect(formCreateCalls).toBe(0);
+
+        // Cancel arriving mid-form.create must cancel the newly created form immediately.
+        s.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", cancelled: false });
+        onFormCreate = () => {
+          if (s.activeTurn) s.activeTurn.cancelled = true;
+        };
+        const raceOutcome = await internal.handleElicitationRequest(s, {
+          sessionId: "acp-1",
+          mode: "form",
+          message: "Race form",
+          requestedSchema: { type: "object", properties: { ans: { type: "string" } } },
+        });
+        expect(raceOutcome).toEqual({ action: "cancel" });
+        expect(formCreateCalls).toBe(1);
+        expect(formCancelCalls).toBe(1);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("ReadableStream.start emits stream-start before finish when aborted just before start", async () => {
+    await withTempDir("agy-stream-start-preabort-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      const bridge = harness.makeBridge();
+      try {
+        const sid = "ses_preabort_start";
+        const s = (bridge as unknown as { getOrCreateSession: (id: string) => { resumeFallbackWarning?: string } }).getOrCreateSession(sid);
+        s.resumeFallbackWarning = "Fallback warning before abort";
+        const ac = new AbortController();
+        const origRemove = ac.signal.removeEventListener.bind(ac.signal);
+        let abortedOnce = false;
+        ac.signal.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | EventListenerOptions) => {
+          origRemove(type, listener, options);
+          if (!abortedOnce && type === "abort" && typeof listener === "function" && listener.name === "onPrepAbort") {
+            abortedOnce = true;
+            ac.abort();
+          }
+        }) as typeof ac.signal.removeEventListener;
+
+        const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+          headers: primaryHeaders(sid, "build"),
+          abortSignal: ac.signal,
+        } as unknown as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+        const chunks = await drainStream(res.stream);
+        expect(abortedOnce).toBe(true);
+        expect(chunks[0]).toEqual({
+          type: "stream-start",
+          warnings: [{ type: "other", message: "Fallback warning before abort" }],
+        });
+        expect(s.resumeFallbackWarning).toBeUndefined();
+        const finishIdx = chunks.findIndex((c) => c.type === "finish");
+        expect(finishIdx).toBeGreaterThan(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("compactSession settles and disposes unsettled proc on abort/timeout and skips recordUpstreamFailure for AbortError", async () => {
+    await withTempDir("agy-compact-cancel-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      let cancelCalls = 0;
+      let disposeCalls = 0;
+      let hangCompact = false;
+      let timeoutCompact = false;
+      let onCompactStart: (() => void) | undefined;
+      const bridge = harness.makeBridge({
+        cancelSettleTimeoutMs: 25,
+        createProc: (procOptions: { readonly onUpdate?: (sid: string, u: unknown) => void; readonly onExit?: (code: number | null, sig: NodeJS.Signals | null, tail: string) => void }) => {
+          const p = makeFakeAcpProc({
+            disposed: false,
+            initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+            newSession: async () => ({ sessionId: "acp-compact-cancel", models: { currentModelId: "gemini-4-neon" } }),
+            resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+            prompt: async (_sid: string, blocks?: ReadonlyArray<{ readonly text?: string }>) => {
+              if (blocks?.[0]?.text === "/compact") {
+                onCompactStart?.();
+                if (hangCompact) return new Promise<never>(() => {});
+                if (timeoutCompact) throw Object.assign(new Error("compact timed out"), { acpTimeout: true });
+              }
+              procOptions.onUpdate?.("acp-compact-cancel", {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "ok" },
+              });
+              return { stopReason: "end_turn" };
+            },
+            notifyCancel: () => {
+              cancelCalls += 1;
+            },
+            dispose: async () => {
+              disposeCalls += 1;
+              p.disposed = true;
+              p.isClosed = true;
+              procOptions.onExit?.(0, null, "");
+            },
+          });
+          return p;
+        },
+      });
+      const failSpy = spyOn(bridge as unknown as { recordUpstreamFailure: (...args: unknown[]) => void }, "recordUpstreamFailure");
+      try {
+        const sid = "ses_compact_cancel";
+        expect((await runLifecycleTurn(bridge, sid, "warm")).rawFinish).toBe("end_turn");
+
+        timeoutCompact = true;
+        const timedOut = await bridge.compactSession(sid);
+        expect(timedOut.compacted).toBe(false);
+        expect(timedOut.reason).toBe("Antigravity /compact timed out");
+        expect(cancelCalls).toBe(1);
+        expect(failSpy).not.toHaveBeenCalled();
+
+        timeoutCompact = false;
+        hangCompact = true;
+        onCompactStart = () => {
+          (bridge as unknown as { disposeAbort: AbortController }).disposeAbort.abort(new Error("abort compact"));
+        };
+        const aborted = await bridge.compactSession(sid);
+        expect(aborted.compacted).toBe(false);
+        expect(aborted.reason).toBe("Antigravity /compact aborted");
+        expect(cancelCalls).toBe(2);
+        expect(disposeCalls).toBe(1);
+        const s = (bridge as unknown as { sessions: Map<string, { proc?: unknown; acpSessionId?: string }> }).sessions.get(sid);
+        expect(s?.proc).toBeUndefined();
+        expect(s?.acpSessionId).toBeUndefined();
+        expect(failSpy).not.toHaveBeenCalled();
+      } finally {
+        failSpy.mockRestore();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+
+    await withTempDir("agy-compact-abort-err-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      const bridge = harness.makeBridge();
+      const failSpy = spyOn(bridge as unknown as { recordUpstreamFailure: (...args: unknown[]) => void }, "recordUpstreamFailure");
+      const ensureSpy = spyOn(bridge as unknown as { ensureAcpSession: () => Promise<never> }, "ensureAcpSession")
+        .mockRejectedValue(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+      try {
+        const sid = "ses_compact_abort_err";
+        harness.storage.data.set(`opencode-agy-client:session:${sid}`, "acp-stored-1");
+        const res = await bridge.compactSession(sid);
+        expect(res.compacted).toBe(false);
+        expect(failSpy).not.toHaveBeenCalled();
+        expect(bridge.getActiveCooldowns()).toEqual([]);
+      } finally {
+        ensureSpy.mockRestore();
+        failSpy.mockRestore();
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("JSON-RPC -32800 maps to 499 request_cancelled, prevents resume retry, and settles prompt as cancelled", async () => {
+    const cancelledRpcErr = toUpstreamApiCallError(new AcpRpcError("Request cancelled", -32800));
+    expect(cancelledRpcErr.statusCode).toBe(499);
+    expect(cancelledRpcErr.isRetryable).toBe(false);
+    expect(cancelledRpcErr.responseBody).toContain("request_cancelled");
+
+    const abortErr = toUpstreamApiCallError(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+    expect(abortErr.statusCode).toBe(499);
+    expect(abortErr.isRetryable).toBe(false);
+    expect(abortErr.responseBody).toContain("request_cancelled");
+
+    await withTempDir("agy-rpc-32800-", async (directory) => {
+      const harness = createLifecycleHarness(directory);
+      let resumeCalls = 0;
+      const bridge = harness.makeBridge({
+        resumeRetryDelayMs: 0,
+        createProc: (procOptions: { readonly onExit?: (code: number | null, sig: NodeJS.Signals | null, tail: string) => void }) => {
+          const p = makeFakeAcpProc({
+            disposed: false,
+            initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+            resumeSession: async () => {
+              resumeCalls += 1;
+              throw new AcpRpcError("Request cancelled", -32800);
+            },
+            newSession: async () => ({ sessionId: "acp-fresh-32800", models: { currentModelId: "gemini-4-neon" } }),
+            prompt: async () => {
+              throw new AcpRpcError("Request cancelled", -32800);
+            },
+            dispose: async () => {
+              p.disposed = true;
+              p.isClosed = true;
+              procOptions.onExit?.(0, null, "");
+            },
+          });
+          return p;
+        },
+      });
+      try {
+        const sid = "ses_32800";
+        harness.storage.data.set(`opencode-agy-client:session:${sid}`, "acp-old-32800");
+        const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+          headers: primaryHeaders(sid, "build"),
+        } as unknown as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+        const chunks = await drainStream(res.stream);
+        expect(resumeCalls).toBe(1);
+        expect(chunks.some((c) => c.type === "error")).toBe(false);
+        const finish = chunks.find((c) => c.type === "finish") as { finishReason?: { raw?: string } } | undefined;
+        expect(finish?.finishReason?.raw).toBe("cancelled");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});

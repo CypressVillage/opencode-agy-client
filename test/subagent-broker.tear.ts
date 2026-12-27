@@ -65,6 +65,8 @@ interface BrokerApp {
   restoreShutdownAwaitingBgIssue: string | null;
   parentSwitchOrchestratorOk: boolean;
   parentSwitchOrchestratorIssue: string | null;
+  revokeCapOnlyPreservesRunsOk: boolean;
+  revokeCapOnlyPreservesRunsIssue: string | null;
   restoredParentLifecycleOk: boolean;
   restoredParentLifecycleIssue: string | null;
   activeInterruptedWrites: number;
@@ -103,6 +105,8 @@ interface BrokerSnapshot {
   readonly restoreShutdownAwaitingBgIssue: string | null;
   readonly parentSwitchOrchestratorOk: boolean;
   readonly parentSwitchOrchestratorIssue: string | null;
+  readonly revokeCapOnlyPreservesRunsOk: boolean;
+  readonly revokeCapOnlyPreservesRunsIssue: string | null;
   readonly restoredParentLifecycleOk: boolean;
   readonly restoredParentLifecycleIssue: string | null;
   readonly maxConcurrentInterruptedWrites: number;
@@ -123,6 +127,7 @@ type Action =
   | { readonly op: "restoreBusyChildNoDuplicateResume" }
   | { readonly op: "restoreShutdownAwaitingBg" }
   | { readonly op: "parentSwitchOrchestrator" }
+  | { readonly op: "revokeCapOnlyPreservesActiveRuns" }
   | { readonly op: "restoredParentLifecycleWithoutCap" }
   | { readonly op: "continueChild"; readonly childSlot: 0 | 1 }
   | { readonly op: "cancelChild"; readonly childSlot: 0 | 1 }
@@ -165,6 +170,7 @@ type Reply =
   | { readonly op: "restoreBusyChildNoDuplicateResume"; readonly ok: boolean }
   | { readonly op: "restoreShutdownAwaitingBg"; readonly ok: boolean }
   | { readonly op: "parentSwitchOrchestrator"; readonly ok: boolean }
+  | { readonly op: "revokeCapOnlyPreservesActiveRuns"; readonly ok: boolean }
   | { readonly op: "restoredParentLifecycleWithoutCap"; readonly ok: boolean }
   | {
       readonly op: "continueChild";
@@ -501,6 +507,8 @@ function createBrokerApp(): BrokerApp {
     restoreShutdownAwaitingBgIssue: null,
     parentSwitchOrchestratorOk: false,
     parentSwitchOrchestratorIssue: null,
+    revokeCapOnlyPreservesRunsOk: false,
+    revokeCapOnlyPreservesRunsIssue: null,
     restoredParentLifecycleOk: false,
     restoredParentLifecycleIssue: null,
     activeInterruptedWrites: 0,
@@ -846,6 +854,62 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         }
         app.parentSwitchOrchestratorOk = true;
         return { op: "parentSwitchOrchestrator", ok: true };
+      } finally {
+        local.holdChildPrompts = false;
+        await local.broker.dispose();
+      }
+    }
+
+    if (action.op === "revokeCapOnlyPreservesActiveRuns") {
+      const local = createBrokerApp();
+      local.holdChildPrompts = true;
+      try {
+        await local.broker.start();
+        const firstCap = await local.broker.issueCapability("p1", process.cwd(), "build");
+        local.cap = firstCap;
+        const started = await callSubagentTool(local, "run", {
+          description: "cap-only revoke task",
+          prompt: "work",
+          agent: "explore",
+        });
+        const childID = started.childSessionID;
+        const activeBefore = local.broker.hasActiveRuns("p1");
+        await local.broker.revokeSession("p1", { cancelActiveRuns: false });
+        const brokerInternal = local.broker as unknown as { mcpServer: { capabilities: Map<string, unknown> } };
+        const hasCapAfterRevoke = brokerInternal.mcpServer.capabilities.has("p1");
+        const activeAfterRevoke = local.broker.hasActiveRuns("p1");
+        const interruptedAfterRevoke = childID ? local.interruptedChildIDs.has(childID) : false;
+
+        const rebuiltCap = await local.broker.issueCapability("p1", process.cwd(), "build");
+        const rotatedCap = await local.broker.issueCapability("p1", process.cwd(), "plan");
+        const tokenRotated = rotatedCap.token !== rebuiltCap.token;
+        const activeAfterRotate = local.broker.hasActiveRuns("p1");
+        const interruptedAfterRotate = childID ? local.interruptedChildIDs.has(childID) : false;
+
+        await local.broker.revokeSession("p1");
+        const hasCapAfterTerminal = brokerInternal.mcpServer.capabilities.has("p1");
+        const activeAfterTerminal = local.broker.hasActiveRuns("p1");
+        const interruptedAfterTerminal = childID ? local.interruptedChildIDs.has(childID) : false;
+
+        if (
+          !started.ok ||
+          !childID ||
+          !activeBefore ||
+          hasCapAfterRevoke ||
+          !activeAfterRevoke ||
+          interruptedAfterRevoke ||
+          !tokenRotated ||
+          !activeAfterRotate ||
+          interruptedAfterRotate ||
+          hasCapAfterTerminal ||
+          activeAfterTerminal ||
+          !interruptedAfterTerminal
+        ) {
+          app.revokeCapOnlyPreservesRunsIssue ??= `ok=${started.ok} activeBefore=${activeBefore} hasCapAfterRevoke=${hasCapAfterRevoke} activeAfterRevoke=${activeAfterRevoke} intRevoke=${interruptedAfterRevoke} tokenRotated=${tokenRotated} activeAfterRotate=${activeAfterRotate} intRotate=${interruptedAfterRotate} hasCapAfterTerm=${hasCapAfterTerminal} activeAfterTerm=${activeAfterTerminal} intTerm=${interruptedAfterTerminal}`;
+          return { op: "revokeCapOnlyPreservesActiveRuns", ok: false };
+        }
+        app.revokeCapOnlyPreservesRunsOk = true;
+        return { op: "revokeCapOnlyPreservesActiveRuns", ok: true };
       } finally {
         local.holdChildPrompts = false;
         await local.broker.dispose();
@@ -1228,6 +1292,8 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       restoreShutdownAwaitingBgIssue: app.restoreShutdownAwaitingBgIssue,
       parentSwitchOrchestratorOk: app.parentSwitchOrchestratorOk,
       parentSwitchOrchestratorIssue: app.parentSwitchOrchestratorIssue,
+      revokeCapOnlyPreservesRunsOk: app.revokeCapOnlyPreservesRunsOk,
+      revokeCapOnlyPreservesRunsIssue: app.revokeCapOnlyPreservesRunsIssue,
       restoredParentLifecycleOk: app.restoredParentLifecycleOk,
       restoredParentLifecycleIssue: app.restoredParentLifecycleIssue,
       maxConcurrentInterruptedWrites: app.maxConcurrentInterruptedWrites,
@@ -1275,6 +1341,7 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     options.push(choice({ op: "restoreBusyChildNoDuplicateResume" }, 2));
     options.push(choice({ op: "restoreShutdownAwaitingBg" }, 2));
     options.push(choice({ op: "parentSwitchOrchestrator" }, 2));
+    options.push(choice({ op: "revokeCapOnlyPreservesActiveRuns" }, 2));
     options.push(choice({ op: "restoredParentLifecycleWithoutCap" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "build" }, 2));
     options.push(choice({ op: "reissueCap", parentAgent: "plan" }, 2));
@@ -1423,6 +1490,7 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
     if (snap.restoreBusyChildOk) w.collect("restore-busy-child-no-dup");
     if (snap.restoreShutdownAwaitingBgOk) w.collect("restore-shutdown-awaiting-bg");
     if (snap.parentSwitchOrchestratorOk) w.collect("parent-switch-orchestrator");
+    if (snap.revokeCapOnlyPreservesRunsOk) w.collect("revoke-cap-only-preserves-runs");
     if (snap.restoredParentLifecycleOk) w.collect("restored-parent-lifecycle-without-cap");
     assert(
       snap.unexpectedRunError === null,
@@ -1523,6 +1591,11 @@ export default test<Action, undefined, { broker: typeof brokerHost }>({
       snap.parentSwitchOrchestratorIssue === null,
       "parent-switch-orchestrator-revokes-cap-and-runs",
       `parentSwitchOrchestrator failed: ${snap.parentSwitchOrchestratorIssue ?? ""}`,
+    );
+    assert(
+      snap.revokeCapOnlyPreservesRunsIssue === null,
+      "revoke-cap-only-preserves-active-runs",
+      `revokeCapOnlyPreservesActiveRuns failed: ${snap.revokeCapOnlyPreservesRunsIssue ?? ""}`,
     );
     assert(
       snap.restoredParentLifecycleIssue === null,

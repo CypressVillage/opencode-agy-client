@@ -769,7 +769,7 @@ export default Plugin.define({
               if (typeof sid !== "string" || !sid) continue;
               const handleSessionEvent = async () => {
                 try {
-                  try { await subagentBroker?.handleEvent(evt); } catch { return; }
+                  try { await subagentBroker?.handleEvent(evt); } catch {}
                   const t = evt.type;
                   if (t === "session.execution.interrupted") {
                     const interruptReason = typeof data?.reason === "string" ? data.reason : undefined;

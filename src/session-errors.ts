@@ -1,6 +1,6 @@
 import { APICallError, type LanguageModelV3FinishReason } from "@ai-sdk/provider";
 import { AcpTimeoutError } from "./acp-client.js";
-import { scrubSecrets } from "./binary.js";
+import { isAbortError, scrubSecrets } from "./binary.js";
 import { classifyQuotaError, isGlobalBreakerError, isTosDisabledError, parseQuotaRetrySeconds } from "./prompt-guard.js";
 
 export type UnifiedFinishReason = LanguageModelV3FinishReason["unified"];
@@ -136,6 +136,7 @@ function classifyUpstreamError(msg: string, retryAfter?: number, structured?: St
   if (specific) return specific;
   if (structured?.statusCode !== undefined) return classifyStructuredStatus(structured.statusCode, msg, retryAfter);
   if (isTimeout) return { statusCode: 504, errorCode: "server_error" };
+  if (acpCode === -32800) return { statusCode: 499, errorCode: "request_cancelled" };
   if (acpCode === -32000) return { statusCode: 401, errorCode: "authentication_error" };
   if (acpCode === -32002) return { statusCode: 404, errorCode: "invalid_request_error" };
   if (acpCode === -32602 || acpCode === -32600) return { statusCode: 400, errorCode: "invalid_request_error" };
@@ -164,7 +165,9 @@ export function toUpstreamApiCallError(error: unknown): APICallError {
   const isTimeout = error instanceof AcpTimeoutError || (typeof error === "object" && error !== null && "acpTimeout" in error && (error as { acpTimeout?: unknown }).acpTimeout === true);
   const signal = structured.signal ? `${message}\n${structured.signal}` : message;
   const retryAfter = structured.retryAfter ?? parseQuotaRetrySeconds(message) ?? (structured.serializedData ? parseQuotaRetrySeconds(structured.serializedData) : undefined);
-  const matched = classifyUpstreamError(signal, retryAfter, structured, acpCode, isTimeout);
+  const matched = acpCode === -32800 || isAbortError(error)
+    ? { statusCode: 499, errorCode: "request_cancelled" }
+    : classifyUpstreamError(signal, retryAfter, structured, acpCode, isTimeout);
   return createAcpApiCallError({
     message,
     statusCode: matched.statusCode,

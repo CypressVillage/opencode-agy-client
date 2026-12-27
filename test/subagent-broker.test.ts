@@ -6368,4 +6368,141 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
       }
     }
   });
+
+  test("revokeSession with cancelActiveRuns: false revokes capability while keeping active child runs alive", async () => {
+    const harness = createHarness();
+    let releasePrompt = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    const brokerInternal = harness.broker as unknown as {
+      ctx: { session: { interrupt: (input: { readonly sessionID: string }) => Promise<void> } };
+      mcpServer: { capabilities: Map<string, { readonly token?: string }> };
+    };
+    const interruptSpy = spyOn(brokerInternal.ctx.session, "interrupt");
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releasePrompt = resolve;
+      });
+      activeRun = callSubagentTool(harness, "run", {
+        description: "cap-only revoke task",
+        prompt: "work",
+        agent: "explore",
+      });
+      const childID = await activeChildID(harness);
+      expect(brokerInternal.mcpServer.capabilities.has("p1")).toBe(true);
+      expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+
+      await harness.broker.revokeSession("p1", { cancelActiveRuns: false });
+
+      expect(brokerInternal.mcpServer.capabilities.has("p1")).toBe(false);
+      expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+      expect(interruptSpy.mock.calls.some((call) => call[0].sessionID === childID)).toBe(false);
+
+      releasePrompt();
+      harness.childPromptGate = undefined;
+      const outcome = await activeRun;
+      expect(outcome.ok).toBe(true);
+      expect(outcome.errorCode).toBeNull();
+    } finally {
+      releasePrompt();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      interruptSpy.mockRestore();
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("issueCapability token rotation on parent agent change preserves active child runs", async () => {
+    const harness = createHarness();
+    let releasePrompt = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    const brokerInternal = harness.broker as unknown as {
+      ctx: { session: { interrupt: (input: { readonly sessionID: string }) => Promise<void> } };
+      mcpServer: { capabilities: Map<string, { readonly token?: string }> };
+    };
+    const interruptSpy = spyOn(brokerInternal.ctx.session, "interrupt");
+    try {
+      await harness.broker.start();
+      const firstCap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.cap = firstCap;
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releasePrompt = resolve;
+      });
+      activeRun = callSubagentTool(harness, "run", {
+        description: "rotate cap task",
+        prompt: "work",
+        agent: "explore",
+      });
+      const childID = await activeChildID(harness);
+      expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+
+      const rotatedCap = await harness.broker.issueCapability("p1", process.cwd(), "plan");
+      expect(rotatedCap.token).not.toBe(firstCap.token);
+      expect(brokerInternal.mcpServer.capabilities.get("p1")?.token).toBe(rotatedCap.token);
+      expect(harness.broker.hasActiveRuns("p1")).toBe(true);
+      expect(interruptSpy.mock.calls.some((call) => call[0].sessionID === childID)).toBe(false);
+
+      releasePrompt();
+      harness.childPromptGate = undefined;
+      const outcome = await activeRun;
+      expect(outcome.ok).toBe(true);
+    } finally {
+      releasePrompt();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      interruptSpy.mockRestore();
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("cancel racing with run.succeeded returns completed notice without marking child settled", async () => {
+    const harness = createHarness();
+    let releasePrompt = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releasePrompt = resolve;
+      });
+      activeRun = callSubagentTool(harness, "run", {
+        description: "late cancel race",
+        prompt: "work",
+        agent: "explore",
+      });
+      const childID = await activeChildID(harness);
+      const brokerInternal = harness.broker as unknown as {
+        childRuns: Map<string, { succeeded?: boolean }>;
+      };
+      const run = brokerInternal.childRuns.get(childID);
+      expect(run).toBeDefined();
+      run!.succeeded = true;
+
+      const cancelResult = (await harness.broker.handleMcpRpc(
+        harness.cap,
+        { jsonrpc: "2.0", id: ++harness.nextRpcId, method: "tools/call", params: { name: "cancel", arguments: { sessionID: childID } } },
+        new AbortController().signal,
+      )) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
+      const cancelText = Array.isArray(cancelResult?.content)
+        ? cancelResult.content.map((part) => (typeof part?.text === "string" ? part.text : "")).join("\n")
+        : "";
+
+      expect(cancelResult.isError).not.toBe(true);
+      expect(cancelText).toBe(`OpenCode subagent child session "${childID}" already finished with status "completed".`);
+      expect(harness.broker.consumeSettledChildIds([childID]).size).toBe(0);
+
+      releasePrompt();
+      harness.childPromptGate = undefined;
+      await activeRun;
+    } finally {
+      releasePrompt();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
 });

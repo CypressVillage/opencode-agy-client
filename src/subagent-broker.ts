@@ -1070,7 +1070,7 @@ export class SubagentBroker {
     return {
       sessionID: parentSessionID, tokenEncoding: "base64url" as const,
       canReuse: (ex: Capability) => normalizePathKey(ex.cwd) === normalizePathKey(boundCwd) && ex.parentAgent === resolvedAgent,
-      onBeforeRotate: async () => { await this.revokeSession(parentSessionID).catch(() => {}); },
+      onBeforeRotate: async () => { await this.revokeSession(parentSessionID, { cancelActiveRuns: false }).catch(() => {}); },
       create: (base: McpSessionCapability): Capability => ({ ...base, parentSessionID, parentAgent: resolvedAgent, cwd: boundCwd }),
     };
   }
@@ -1540,8 +1540,9 @@ export class SubagentBroker {
 
   private activeParentRuns = (parentID: string) => [...(this.parentRuns.get(parentID) ?? [])].map((id) => this.runs.get(id)).filter((r): r is SubagentRun => Boolean(r));
 
-  async revokeSession(parentSessionID: string): Promise<void> {
+  async revokeSession(parentSessionID: string, options?: { readonly cancelActiveRuns?: boolean }): Promise<void> {
     this.mcpServer.revokeSession(parentSessionID);
+    if (options?.cancelActiveRuns === false) return;
     const runs = this.activeParentRuns(parentSessionID);
     if (runs.length > 0) await Promise.allSettled(runs.map((r) => this.cancelRun(r, "REVOKED", "Subagent session access was revoked")));
   }
@@ -2258,8 +2259,11 @@ export class SubagentBroker {
     }
     if (run.parentSessionID !== capability.parentSessionID) throw new SubagentFailure("INVALID_INPUT", `Child session "${sessionID}" does not belong to this parent session`);
     const hadBackgroundWork = run.awaitingBackground || run.backgroundJobs.size > 0 || run.activeJobs.size > 0;
-    this.markSettledChild(sessionID);
     await this.cancelRun(run, "CANCELLED", "SubagentRun cancelled by request");
+    if (run.succeeded) {
+      return `OpenCode subagent child session "${sessionID}" already finished with status "completed".`;
+    }
+    this.markSettledChild(sessionID);
     return hadBackgroundWork
       ? `Cancelled OpenCode subagent child session "${sessionID}" (${run.agent}). If a detached background shell job was already running in that child session, verify it has exited if needed.`
       : `Cancelled OpenCode subagent child session "${sessionID}" (${run.agent}).`;

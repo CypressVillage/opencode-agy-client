@@ -3489,17 +3489,21 @@ describe("synchronous session fork hook", () => {
         eventQueue.push({ type: "session.deleted", data: { sessionID: "ses_shard_fast" } });
 
         const deadline = Date.now() + 1_000;
-        while (!deleted.includes("ses_shard_fast") && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
-        expect(deleted).toEqual(["ses_shard_fast"]);
+        while ((!deleted.includes("ses_shard_fast") || !deleted.includes("ses_shard_fail")) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(deleted).toContain("ses_shard_fast");
+        expect(deleted).toContain("ses_shard_fail");
+        expect(deleted).not.toContain("ses_shard_slow");
         expect(order).toContain("broker:ses_shard_slow");
         expect(order).toContain("broker:ses_shard_fail");
-        expect(order).not.toContain("bridge:ses_shard_fail");
+        expect(order).toContain("bridge:ses_shard_fail");
+        expect(order.indexOf("broker:ses_shard_fail")).toBeLessThan(order.indexOf("bridge:ses_shard_fail"));
         expect(order.indexOf("broker:ses_shard_fast")).toBeLessThan(order.indexOf("bridge:ses_shard_fast"));
 
         releaseBlocked();
         const secondDeadline = Date.now() + 1_000;
         while (!deleted.includes("ses_shard_slow") && Date.now() < secondDeadline) await new Promise((resolve) => setTimeout(resolve, 5));
-        expect(deleted).toEqual(["ses_shard_fast", "ses_shard_slow"]);
+        expect(deleted).toContain("ses_shard_slow");
+        expect(deleted).toHaveLength(3);
         expect(order.indexOf("broker:ses_shard_slow")).toBeLessThan(order.indexOf("bridge:ses_shard_slow"));
       } finally {
         releaseBlocked();
@@ -13662,5 +13666,65 @@ describe("test preload network and env guardrails", () => {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, "fetch");
     expect(descriptor?.writable).toBe(true);
     expect(descriptor?.configurable).toBe(true);
+  });
+});
+
+describe("resetSession subagent preservation", () => {
+  test("resetSession history change and doStream preserve active subagent runs while delete cancels them", async () => {
+    const revokeCalls: Array<{ sid: string; options: { readonly cancelActiveRuns?: boolean } | undefined }> = [];
+    const activeRuns = new Set<string>(["ses_hist", "ses_stream_hist", "ses_del"]);
+    const fakeBroker = {
+      isEnabled: true,
+      hasActiveRuns: (sid: string) => activeRuns.has(sid),
+      isChildSession: () => false,
+      revokeSession: async (sid: string, options?: { readonly cancelActiveRuns?: boolean }) => {
+        revokeCalls.push({ sid, options });
+        if (options?.cancelActiveRuns !== false) activeRuns.delete(sid);
+      },
+    };
+    type BrokerOpt = NonNullable<ConstructorParameters<typeof AgySessionBridge>[2]>["subagentBroker"];
+    type BridgeCtx = ConstructorParameters<typeof AgySessionBridge>[0];
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory: process.cwd(), project: { id: "proj_reset_subagent_preserve" } },
+        storage: createReloadTestStorage(),
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+      } as unknown as BridgeCtx,
+      process.cwd(),
+      { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, subagentBroker: fakeBroker as unknown as BrokerOpt },
+    );
+    try {
+      await bridge.resetSession("ses_hist", { reason: "Session history changed", preserveSubagentRuns: true });
+      expect(revokeCalls).toContainEqual({ sid: "ses_hist", options: { cancelActiveRuns: false } });
+      expect(activeRuns.has("ses_hist")).toBe(true);
+
+      const s = (bridge as unknown as { getOrCreateSession: (sid: string) => { historyCheckpoints?: string[] } }).getOrCreateSession("ses_stream_hist");
+      s.historyCheckpoints = ["old-checkpoint-hash"];
+      const origReset = bridge.resetSession.bind(bridge);
+      const abortController = new AbortController();
+      const resetSpy = spyOn(bridge, "resetSession").mockImplementation(async (sid, opts) => {
+        await origReset(sid, opts);
+        abortController.abort();
+      });
+      await bridge.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "new history" }] }],
+        abortSignal: abortController.signal,
+        headers: {
+          "x-opencode-request-kind": "primary",
+          "x-opencode-session-id": "ses_stream_hist",
+        },
+      } as unknown as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]).catch(() => {});
+      expect(resetSpy.mock.calls.some((call) => call[0] === "ses_stream_hist" && call[1]?.preserveSubagentRuns === true)).toBe(true);
+      expect(revokeCalls).toContainEqual({ sid: "ses_stream_hist", options: { cancelActiveRuns: false } });
+      expect(activeRuns.has("ses_stream_hist")).toBe(true);
+      resetSpy.mockRestore();
+
+      await bridge.resetSession("ses_del", { reason: "Session deleted" });
+      expect(revokeCalls).toContainEqual({ sid: "ses_del", options: undefined });
+      expect(activeRuns.has("ses_del")).toBe(false);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
   });
 });

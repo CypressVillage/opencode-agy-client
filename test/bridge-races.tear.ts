@@ -51,6 +51,8 @@ interface CooldownApp {
   reconcileClearedCount: number;
   promptQuotaChecked: number;
   promptQuotaIssue: string | null;
+  compactTimeoutDisposeChecked: number;
+  compactTimeoutDisposeIssue: string | null;
   readonly inFlightUncoveredBySession: Map<string, number>;
   readonly inFlightNonTosBySession: Map<string, number>;
   readonly compactDiscoveryBySession: Map<string, number>;
@@ -91,6 +93,8 @@ interface CooldownSnapshot {
   readonly reconcileClearedCount: number;
   readonly promptQuotaChecked: number;
   readonly promptQuotaIssue: string | null;
+  readonly compactTimeoutDisposeChecked: number;
+  readonly compactTimeoutDisposeIssue: string | null;
 }
 
 type Action =
@@ -103,6 +107,7 @@ type Action =
   | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider" }
   | { readonly op: "establishQuota429"; readonly sessionID: SessionID; readonly modelID: ModelID }
   | { readonly op: "promptNonRetryableQuota"; readonly sessionID: SessionID; readonly modelID: ModelID }
+  | { readonly op: "compactTimeoutUnsettled"; readonly sessionID: SessionID }
   | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos" }
   | { readonly op: "parkWarmSlots" }
   | {
@@ -128,6 +133,7 @@ type Reply =
   | { readonly op: "switchCredential"; readonly target: ConnID; readonly integrationID: "agy-client" | "other-provider"; readonly blockKind: string }
   | { readonly op: "establishQuota429"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly rawFinish: string }
   | { readonly op: "promptNonRetryableQuota"; readonly sessionID: SessionID; readonly modelID: ModelID; readonly ok: boolean }
+  | { readonly op: "compactTimeoutUnsettled"; readonly sessionID: SessionID; readonly ok: boolean }
   | { readonly op: "recordUsageFailure"; readonly kind: "quota" | "tos"; readonly blockKind: string }
   | { readonly op: "parkWarmSlots"; readonly parkedWarm: boolean; readonly parkedBtw: boolean }
   | {
@@ -349,6 +355,8 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       reconcileClearedCount: 0,
       promptQuotaChecked: 0,
       promptQuotaIssue: null,
+      compactTimeoutDisposeChecked: 0,
+      compactTimeoutDisposeIssue: null,
       inFlightUncoveredBySession: new Map(),
       inFlightNonTosBySession: new Map(),
       compactDiscoveryBySession: new Map(),
@@ -617,6 +625,87 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
         }
         app.promptQuotaChecked += 1;
         return { op: "promptNonRetryableQuota", sessionID: action.sessionID, modelID: action.modelID, ok };
+      } finally {
+        await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    }
+
+    if (action.op === "compactTimeoutUnsettled") {
+      const store = new Map<string, unknown>();
+      let cancelCalls = 0;
+      let disposeCalls = 0;
+      let hangCompact = false;
+      let abortCompact: (() => void) | undefined;
+      const isolated = new AgySessionBridge(
+        createTearBridgeContext({ store, beforeGet: () => new Promise<void>((resolve) => setImmediate(resolve)) }),
+        process.cwd(),
+        {
+          codeMode: { enabled: false },
+          disableHandover: true,
+          cancelSettleTimeoutMs: 25,
+          resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+          createProc: (options: { readonly onUpdate?: (sid: string, u: unknown) => void; readonly onExit?: (code: number | null, sig: NodeJS.Signals | null, tail: string) => void }) => {
+            const handlers = createFakeAcpHandlers(options);
+            const proc = {
+              isClosed: false,
+              agentVersion: "1.6.0",
+              dispose: async () => {
+                disposeCalls += 1;
+                proc.isClosed = true;
+                handlers.onExit?.(0, null, "");
+              },
+              initialize: async () => ({ agentInfo: { version: "1.6.0" } }),
+              authenticateIfConfigured: async () => false,
+              withAuthRetry: async <T>(fn: () => Promise<T>): Promise<T> => await fn(),
+              newSession: async () => ({ sessionId: "acp-ct", models: { currentModelId: "gemini-4-neon" } }),
+              resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+              setConfigOption: async () => ({ configOptions: [] }),
+              setModel: async () => ({}),
+              prompt: async (_sid: string, blocks?: ReadonlyArray<{ readonly text?: string }>) => {
+                if (blocks?.[0]?.text === "/compact" && hangCompact) {
+                  abortCompact?.();
+                  return await new Promise<never>(() => {});
+                }
+                handlers.onUpdate?.("acp-ct", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+                return { stopReason: "end_turn" };
+              },
+              notifyCancel: () => { cancelCalls += 1; },
+              cancel: () => {},
+              closeSession: async () => ({}),
+              setMcpServers: () => {},
+              rebindHandlers: (next: Record<string, unknown>) => { Object.assign(handlers, next); },
+              ...createFakeAcpCapabilities(),
+            };
+            return proc as unknown as ReturnType<NonNullable<ConstructorParameters<typeof AgySessionBridge>[2]>["createProc"] extends ((...args: never[]) => infer R) | undefined ? R : never>;
+          },
+        },
+      );
+      try {
+        const res = await isolated.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "warm" }] }],
+          headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": action.sessionID },
+        } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+        const reader = res.stream.getReader();
+        while (!(await reader.read()).done) {}
+        hangCompact = true;
+        abortCompact = () => {
+          (isolated as unknown as { disposeAbort: AbortController }).disposeAbort.abort(new Error("abort compact"));
+        };
+        const compactRes = await isolated.compactSession(action.sessionID);
+        const s = (isolated as unknown as { sessions: Map<string, { proc?: unknown; acpSessionId?: string }> }).sessions.get(action.sessionID);
+        const ok =
+          compactRes.compacted === false &&
+          cancelCalls === 1 &&
+          disposeCalls === 1 &&
+          s?.proc === undefined &&
+          s?.acpSessionId === undefined &&
+          isolated.getActiveCooldowns().length === 0 &&
+          isolated.getGlobalBlockState().kind === "none";
+        if (!ok) {
+          app.compactTimeoutDisposeIssue ??= `res=${JSON.stringify(compactRes)} cancel=${cancelCalls} dispose=${disposeCalls} hasProc=${Boolean(s?.proc)} hasSid=${Boolean(s?.acpSessionId)} cds=${isolated.getActiveCooldowns().length}`;
+        }
+        app.compactTimeoutDisposeChecked += 1;
+        return { op: "compactTimeoutUnsettled", sessionID: action.sessionID, ok };
       } finally {
         await isolated.disposeAll({ allowHandover: false }).catch(() => {});
       }
@@ -905,6 +994,8 @@ const cooldownHost = host<CooldownApp, Action, Reply, CooldownSnapshot>({
       reconcileClearedCount: app.reconcileClearedCount,
       promptQuotaChecked: app.promptQuotaChecked,
       promptQuotaIssue: app.promptQuotaIssue,
+      compactTimeoutDisposeChecked: app.compactTimeoutDisposeChecked,
+      compactTimeoutDisposeIssue: app.compactTimeoutDisposeIssue,
     };
   },
   async close(app) {
@@ -922,6 +1013,7 @@ export default test<Action>({
     "session-429-bucket": 5,
     "quota-reconciled": 5,
     "prompt-nrq-checked": 5,
+    "compact-timeout-dispose-checked": 5,
   },
   hosts: { bridge: cooldownHost },
   choices(w): Choice<Action>[] {
@@ -934,6 +1026,7 @@ export default test<Action>({
         choice({ op: "triggerTosDisable", sessionID: "s1", modelID: "gemini-4-neon" }, 3),
         choice({ op: "establishQuota429", sessionID: "s2", modelID: "gemini-4-neon" }, 3),
         choice({ op: "promptNonRetryableQuota", sessionID: "s2", modelID: "gemini-4-neon" }, 3),
+        choice({ op: "compactTimeoutUnsettled", sessionID: "s2" }, 3),
         choice({ op: "recordUsageFailure", kind: "quota" }, 2),
         choice({ op: "recordUsageFailure", kind: "tos" }, 2),
         choice({ op: "switchCredential", target: snap.activeConnId === "conn-a" ? "conn-b" : "conn-a", integrationID: "agy-client" }, 2),
@@ -1007,6 +1100,12 @@ export default test<Action>({
     if (snap.reconcileClearedCount > 0) w.collect("quota-reconciled");
     if (snap.compactCheckedCount > 0) w.collect("compact-blocked-checked");
     if (snap.promptQuotaChecked > 0) w.collect("prompt-nrq-checked");
+    if (snap.compactTimeoutDisposeChecked > 0) w.collect("compact-timeout-dispose-checked");
+    assert(
+      snap.compactTimeoutDisposeIssue === null,
+      "compact-timeout-unsettled-disposes-proc",
+      `compactTimeoutUnsettled check failed: ${snap.compactTimeoutDisposeIssue ?? ""}`,
+    );
     assert(
       snap.promptQuotaIssue === null,
       "non-retryable-quota-prompt-trips-cooldown",

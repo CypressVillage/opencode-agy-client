@@ -75,6 +75,10 @@ interface LifecycleApp {
   scopedPermIssue: string | null;
   claimedWarmDisposeChecked: boolean;
   claimedWarmDisposeIssue: string | null;
+  abortDuringSetupChecked: boolean;
+  abortDuringSetupIssue: string | null;
+  postCancelReverseChecked: boolean;
+  postCancelReverseIssue: string | null;
 }
 
 interface LifecycleSnapshot {
@@ -109,6 +113,10 @@ interface LifecycleSnapshot {
   readonly scopedPermIssue: string | null;
   readonly claimedWarmDisposeChecked: boolean;
   readonly claimedWarmDisposeIssue: string | null;
+  readonly abortDuringSetupChecked: boolean;
+  readonly abortDuringSetupIssue: string | null;
+  readonly postCancelReverseChecked: boolean;
+  readonly postCancelReverseIssue: string | null;
 }
 
 type Action =
@@ -131,6 +139,8 @@ type Action =
   | { readonly op: "quota429StreamNotice"; readonly mode: "settle" | "hang" | "replaced" }
   | { readonly op: "scopedPermissionCancel" }
   | { readonly op: "disposeDuringClaimedWarmPrep" }
+  | { readonly op: "abortDuringEnsureSetup" }
+  | { readonly op: "postCancelReverseRequest" }
   | { readonly op: "dispose" };
 
 type Reply =
@@ -153,6 +163,8 @@ type Reply =
   | { readonly op: "quota429StreamNotice"; readonly mode: "settle" | "hang" | "replaced"; readonly ok: boolean }
   | { readonly op: "scopedPermissionCancel"; readonly ok: boolean }
   | { readonly op: "disposeDuringClaimedWarmPrep"; readonly ok: boolean }
+  | { readonly op: "abortDuringEnsureSetup"; readonly ok: boolean }
+  | { readonly op: "postCancelReverseRequest"; readonly ok: boolean }
   | { readonly op: "dispose" };
 
 function yieldTick(): Promise<void> {
@@ -431,6 +443,10 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       scopedPermIssue: null,
       claimedWarmDisposeChecked: false,
       claimedWarmDisposeIssue: null,
+      abortDuringSetupChecked: false,
+      abortDuringSetupIssue: null,
+      postCancelReverseChecked: false,
+      postCancelReverseIssue: null,
     };
     const bridge = new AgySessionBridge(makeBridgeContext(store, app), process.cwd(), {
       codeMode: { enabled: false },
@@ -967,6 +983,135 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       }
     }
 
+    if (action.op === "abortDuringEnsureSetup") {
+      const sid = `iso-ab-${++app.nextIsolatedId}`;
+      const spawned: Array<{ disposed: boolean; isClosed: boolean }> = [];
+      let markEntered!: () => void;
+      const enteredInit = new Promise<void>((resolve) => { markEntered = resolve; });
+      const ctx = createTearBridgeContext({
+        store: new Map(),
+        beforeGet: yieldTick,
+        session: { async get(): Promise<unknown> { return undefined; } },
+        agent: { async get(): Promise<unknown> { return undefined; } },
+        skill: { async list(): Promise<unknown> { return []; } },
+      });
+      const isolated = new AgySessionBridge(ctx, process.cwd(), {
+        codeMode: { enabled: false },
+        disableHandover: true,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        createProc: (options: { readonly onExit?: (code: number | null, sig: NodeJS.Signals | null, tail: string) => void }) => {
+          const proc = {
+            ...createFakeAcpCapabilities(),
+            isClosed: false,
+            disposed: false,
+            async initialize() {
+              markEntered();
+              return await new Promise<never>(() => {});
+            },
+            async authenticateIfConfigured() { return false; },
+            async withAuthRetry<T>(fn: () => Promise<T>) { return await fn(); },
+            async newSession() { return { sessionId: `acp-${sid}`, models: { currentModelId: "gemini-4-neon" } }; },
+            async resumeSession() { return { sessionId: `acp-${sid}`, models: { currentModelId: "gemini-4-neon" } }; },
+            async forkSession() { return { sessionId: `acp-${sid}`, models: { currentModelId: "gemini-4-neon" } }; },
+            async setConfigOption() { return { configOptions: [] }; },
+            async setModel() { return {}; },
+            async prompt() { return { stopReason: "end_turn" }; },
+            notifyCancel() {},
+            cancel() {},
+            async closeSession() { return {}; },
+            setMcpServers() {},
+            rebindHandlers() {},
+            async dispose() {
+              proc.disposed = true;
+              proc.isClosed = true;
+              options.onExit?.(0, null, "");
+            },
+          };
+          spawned.push(proc);
+          return proc as unknown as ReturnType<NonNullable<ConstructorParameters<typeof AgySessionBridge>[2]>["createProc"] extends ((...args: never[]) => infer R) | undefined ? R : never>;
+        },
+      });
+      try {
+        const ac = new AbortController();
+        const turnP = isolated.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "abort setup" }] }],
+          headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid, "x-opencode-agent": "build" },
+          abortSignal: ac.signal,
+        } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+        await enteredInit;
+        ac.abort();
+        const res = await turnP;
+        const reader = res.stream.getReader();
+        while (!(await reader.read()).done) {}
+        const s = (isolated as unknown as { sessions: Map<string, { proc?: unknown; startLock?: Promise<void> }> }).sessions.get(sid);
+        const ok = spawned.length === 1 && spawned[0]!.disposed && s?.proc === undefined && s?.startLock === undefined && isolated.getActiveCooldowns().length === 0;
+        if (!ok) {
+          app.abortDuringSetupIssue ??= `spawns=${spawned.length} disposed=${spawned[0]?.disposed} hasProc=${Boolean(s?.proc)} hasLock=${Boolean(s?.startLock)} cds=${isolated.getActiveCooldowns().length}`;
+        }
+        app.abortDuringSetupChecked = true;
+        return { op: "abortDuringEnsureSetup", ok };
+      } finally {
+        await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    }
+
+    if (action.op === "postCancelReverseRequest") {
+      const sid = `iso-pc-${++app.nextIsolatedId}`;
+      let assertCalls = 0;
+      let formCreateCalls = 0;
+      const ctx = createTearBridgeContext({
+        store: new Map(),
+        permission: {
+          assert: async () => { assertCalls += 1; },
+          list: async () => [],
+          reply: async () => {},
+        },
+        session: {
+          async get({ sessionID }: { readonly sessionID: string }): Promise<unknown> { return { id: sessionID }; },
+          form: {
+            async create() { formCreateCalls += 1; return { id: "form-never" }; },
+            async get() { return undefined; },
+            async cancel() { return {}; },
+          },
+        },
+      });
+      const isolated = new AgySessionBridge(ctx, process.cwd(), {
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        disableHandover: true,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+      });
+      try {
+        const internal = isolated as unknown as {
+          getOrCreateSession: (id: string) => { activeTurn?: ReturnType<typeof makeTestActiveTurn> };
+          handlePermissionRequest: (s: unknown, req: unknown) => Promise<{ outcome: string }>;
+          handleElicitationRequest: (s: unknown, req: unknown) => Promise<{ action: string }>;
+        };
+        const s = internal.getOrCreateSession(sid);
+        s.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", cancelled: true });
+        const perm = await internal.handlePermissionRequest(s, {
+          sessionId: "acp_pc",
+          options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }],
+          toolCall: { toolCallId: "tc_pc", kind: "read", name: "read", title: "Read", rawInput: {} },
+        });
+        const elic = await internal.handleElicitationRequest(s, {
+          sessionId: "acp_pc",
+          mode: "form",
+          message: "Pick",
+          requestedSchema: { type: "object", properties: { q: { type: "string" } } },
+        });
+        const ok = perm.outcome === "cancelled" && elic.action === "cancel" && assertCalls === 0 && formCreateCalls === 0;
+        if (!ok) {
+          app.postCancelReverseIssue ??= `perm=${perm.outcome} elic=${elic.action} assertCalls=${assertCalls} formCreateCalls=${formCreateCalls}`;
+        }
+        app.postCancelReverseChecked = true;
+        return { op: "postCancelReverseRequest", ok };
+      } finally {
+        await isolated.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    }
+
     app.disposed = true;
     await app.bridge.disposeAll({ allowHandover: false });
     if ((app.bridge as any).warmProc !== undefined || (app.bridge as any).btwWarmProc !== undefined) {
@@ -1033,6 +1178,10 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       scopedPermIssue: app.scopedPermIssue,
       claimedWarmDisposeChecked: app.claimedWarmDisposeChecked,
       claimedWarmDisposeIssue: app.claimedWarmDisposeIssue,
+      abortDuringSetupChecked: app.abortDuringSetupChecked,
+      abortDuringSetupIssue: app.abortDuringSetupIssue,
+      postCancelReverseChecked: app.postCancelReverseChecked,
+      postCancelReverseIssue: app.postCancelReverseIssue,
     };
   },
   async close(app) {
@@ -1051,6 +1200,8 @@ export default test<Action>({
     "multi-session-live": 10,
     "disposed-clean": 5,
     "claimed-warm-dispose-checked": 5,
+    "abort-during-setup-checked": 5,
+    "post-cancel-reverse-checked": 5,
   },
   hosts: { bridge: lifecycleHost },
   choices(w): Choice<Action>[] {
@@ -1096,6 +1247,8 @@ export default test<Action>({
     options.push(choice({ op: "quota429StreamNotice", mode: "replaced" }, 1));
     options.push(choice({ op: "scopedPermissionCancel" }, 2));
     options.push(choice({ op: "disposeDuringClaimedWarmPrep" }, 2));
+    options.push(choice({ op: "abortDuringEnsureSetup" }, 2));
+    options.push(choice({ op: "postCancelReverseRequest" }, 2));
     if (!snap.disposed) options.push(choice({ op: "dispose" }, 1));
     return options;
   },
@@ -1118,7 +1271,11 @@ export default test<Action>({
     if (snap.quota429HangRecycled) w.collect("quota-429-hang-recycled");
     if (snap.scopedPermOk) w.collect("scoped-perm-ok");
     if (snap.claimedWarmDisposeChecked) w.collect("claimed-warm-dispose-checked");
+    if (snap.abortDuringSetupChecked) w.collect("abort-during-setup-checked");
+    if (snap.postCancelReverseChecked) w.collect("post-cancel-reverse-checked");
     assert(snap.claimedWarmDisposeIssue === null, "claimed-warm-proc-disposed-during-prep", `claimed warmProc dispose check failed: ${snap.claimedWarmDisposeIssue ?? ""}`);
+    assert(snap.abortDuringSetupIssue === null, "abort-during-ensure-acp-session-cleans-proc", `abortDuringEnsureSetup failed: ${snap.abortDuringSetupIssue ?? ""}`);
+    assert(snap.postCancelReverseIssue === null, "post-cancel-reverse-requests-rejected", `postCancelReverseRequest failed: ${snap.postCancelReverseIssue ?? ""}`);
     assert(snap.scopedPermIssue === null, "scoped-permission-cancel-contract", `scoped permission cancellation failed: ${snap.scopedPermIssue ?? ""}`);
     assert(
       snap.maxConcurrentProcsPerSession <= 1,
