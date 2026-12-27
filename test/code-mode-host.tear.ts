@@ -268,7 +268,7 @@ function sessionInterfered(h: any, target: { readonly url: string; readonly auth
 const cmHost = host<App, Act, Reply, Snap>({
   open() {
     const cwd = process.cwd();
-    const externalDir = mkdtempSync(join(tmpdir(), "cm-tear-ext-"));
+    const externalDir = (realpathSync.native ?? realpathSync)(mkdtempSync(join(tmpdir(), "cm-tear-ext-")));
     const externalNotePath = join(externalDir, "note.txt");
     const externalEnvPath = join(externalDir, ".env");
     writeFileSync(externalNotePath, "EXT-OK-TOKEN", "utf8");
@@ -858,7 +858,7 @@ const cmHost = host<App, Act, Reply, Snap>({
           const th = tempHost as any;
           const fileA = join(app.externalDir, "rt-a.txt"), fileB = join(app.externalDir, "rt-b.txt");
           writeFileSync(fileA, "alpha", "utf8"); writeFileSync(fileB, "beta", "utf8");
-          const canonicalDir = realpathSync(app.externalDir);
+          const canonicalDir = app.externalDir;
           const origStatRaw = fs.promises.stat, origStat = origStatRaw.bind(fs.promises);
           let boundaryStatCalls = 0, boundaryRpCalls = 0, targetRpCalls = 0;
           fs.promises.stat = ((p: fs.PathLike, opts?: any) => { if (resolve(String(p)) === canonicalDir) boundaryStatCalls += 1; return origStat(p, opts); }) as typeof fs.promises.stat;
