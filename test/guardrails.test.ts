@@ -12967,7 +12967,7 @@ describe("core parity regressions", () => {
       'for (let i = 0; i < 6; i++) {',
       '  process.stderr.write(`L${i}:` + "x".repeat(60000) + "\\n");',
       '}',
-      'process.exit(1);',
+      'process.exitCode = 1;',
     ].join("");
     let capturedTail = "";
     const exited = new Promise<void>((resolve) => {

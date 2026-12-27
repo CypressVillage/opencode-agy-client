@@ -7735,10 +7735,10 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
   });
 
   test("per-run external realpath/stat cache memoizes boundary and target syscalls without bypassing permissions or boundary checks", async () => {
-    const cwd = process.cwd(), extDir = fs.mkdtempSync(path.join(os.tmpdir(), "cm-ext-cache-"));
+    const cwd = process.cwd(), extDir = (fs.realpathSync.native ?? fs.realpathSync)(fs.mkdtempSync(path.join(os.tmpdir(), "cm-ext-cache-")));
     const fileA = path.join(extDir, "a.txt"), fileB = path.join(extDir, "b.txt");
     fs.writeFileSync(fileA, "alpha", "utf8"); fs.writeFileSync(fileB, "beta", "utf8");
-    const canonicalDir = fs.realpathSync(extDir);
+    const canonicalDir = extDir;
     const permInputs: Array<Record<string, any>> = [];
     const host = new CodeModeHost(cwd, { enabled: true }, () => [], { permission: { assert: async (input: any) => { permInputs.push(input); } } } as any, () => "build");
     (host as any).server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd });
