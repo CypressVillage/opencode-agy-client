@@ -192,6 +192,7 @@ function runGit(args, cwd) {
     shell: false,
     windowsHide: true,
     encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   });
 }

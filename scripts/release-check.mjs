@@ -80,7 +80,21 @@ function run(cmd, cmdArgs) {
     encoding: "utf8",
     shell: false,
     windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
   });
+}
+
+function summarizeFailureOutput(res) {
+  const lines = `${res.stdout || ""}\n${res.stderr || ""}`
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+  if (lines.length === 0) return "";
+  const interesting = lines.filter((line) =>
+    /(\(fail\)|\bFAIL\b|\berror:|Expected:|Received:|assert:|replay\b)/i.test(line),
+  );
+  const picked = interesting.length > 0 ? interesting.slice(0, 15) : lines.slice(-10);
+  return picked.join(" | ");
 }
 
 // --- 1. package.json metadata -------------------------------------------------
@@ -391,7 +405,7 @@ if (skipTests) {
   } else if (unitCheck.error) {
     fail(`unit tests (bun test) runs (${unitCheck.error.message})`);
   } else if (unitCheck.status !== 0) {
-    const out = `${unitCheck.stdout || ""}\n${unitCheck.stderr || ""}`.trim().split("\n").slice(0, 5).join(" ");
+    const out = summarizeFailureOutput(unitCheck);
     fail(`unit tests (bun test) succeeds (exit ${unitCheck.status}${out ? `: ${out}` : ""})`);
   } else {
     pass("unit tests (bun test)");
@@ -410,7 +424,7 @@ if (skipTests || skipTear) {
     if (tearCheck.error) {
       fail(`tear model tests (tear test --runs 50) runs (${tearCheck.error.message})`);
     } else if (tearCheck.status !== 0) {
-      const out = `${tearCheck.stdout || ""}\n${tearCheck.stderr || ""}`.trim().split("\n").slice(0, 5).join(" ");
+      const out = summarizeFailureOutput(tearCheck);
       fail(`tear model tests (tear test --runs 50) succeeds (exit ${tearCheck.status}${out ? `: ${out}` : ""})`);
     } else {
       pass("tear model tests (tear test --runs 50)");
