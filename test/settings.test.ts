@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -55,15 +55,8 @@ function createTempWorkspace(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "agy-settings-test-"));
 }
 
-async function withMissingAgyBinary<T>(run: () => Promise<T>): Promise<T> {
-  const previous = process.env.AGY_BIN;
-  process.env.AGY_BIN = "__nonexistent_agy_binary_for_duplicate_connection_test__";
-  try {
-    return await run();
-  } finally {
-    if (previous === undefined) delete process.env.AGY_BIN;
-    else process.env.AGY_BIN = previous;
-  }
+function withMissingAgyBinary<T>(run: () => Promise<T>): Promise<T> {
+  return withEnv({ AGY_BIN: "__nonexistent_agy_binary_for_duplicate_connection_test__" }, run);
 }
 
 async function getFreeLoopbackPort(): Promise<number> {
@@ -293,20 +286,52 @@ async function setupMockPlugin(params?: {
   };
 }
 
+type MockPlugin = Awaited<ReturnType<typeof setupMockPlugin>>;
+type MockPluginParams = Parameters<typeof setupMockPlugin>[0];
+
+function restoreEnv(key: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}
+
+async function withEnv<T>(vars: Record<string, string | undefined>, run: () => Promise<T>): Promise<T> {
+  const previous = Object.entries(vars).map(([key]) => [key, process.env[key]] as const);
+  for (const [key, value] of Object.entries(vars)) restoreEnv(key, value);
+  try {
+    return await run();
+  } finally {
+    for (const [key, value] of previous) restoreEnv(key, value);
+  }
+}
+
+async function withMockPlugin<T>(params: MockPluginParams, run: (harness: MockPlugin) => Promise<T>): Promise<T> {
+  const harness = await setupMockPlugin(params);
+  try {
+    return await run(harness);
+  } finally {
+    await harness.cleanup();
+  }
+}
+
+function expectRpcError(result: unknown, code?: string, name?: string): RpcErrorEnvelope {
+  expect(isRpcError(result)).toBe(true);
+  const envelope = result as RpcErrorEnvelope;
+  if (code !== undefined) expect(envelope.data.code).toBe(code);
+  if (name !== undefined) expect(envelope.name).toBe(name);
+  return envelope;
+}
+
 const originalQuotaEnvToken = process.env[QUOTA_BRIDGE_TOKEN_ENV];
 const originalQuotaEnvPort = process.env[QUOTA_BRIDGE_PORT_ENV];
 
+beforeEach(() => {
+  delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+  delete process.env[QUOTA_BRIDGE_PORT_ENV];
+});
+
 afterEach(() => {
-  if (originalQuotaEnvToken === undefined) {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-  } else {
-    process.env[QUOTA_BRIDGE_TOKEN_ENV] = originalQuotaEnvToken;
-  }
-  if (originalQuotaEnvPort === undefined) {
-    delete process.env[QUOTA_BRIDGE_PORT_ENV];
-  } else {
-    process.env[QUOTA_BRIDGE_PORT_ENV] = originalQuotaEnvPort;
-  }
+  restoreEnv(QUOTA_BRIDGE_TOKEN_ENV, originalQuotaEnvToken);
+  restoreEnv(QUOTA_BRIDGE_PORT_ENV, originalQuotaEnvPort);
 });
 
 describe("reserved MCP server names shared between code-mode config and settings store", () => {
@@ -322,179 +347,92 @@ describe("reserved MCP server names shared between code-mode config and settings
 
 describe("server settings persistence and RPC handlers", () => {
   test("imports legacy opencode.json(c) options into storage once and reports the legacy notice", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    delete process.env[QUOTA_BRIDGE_PORT_ENV];
     const legacyToken = "l".repeat(32) + "4242";
-    const harness = await setupMockPlugin({
-      options: {
-        tui: false,
-        gui: false,
-        updates: { autoCheck: false },
-        codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
-        mcpForward: { enabled: false, allow: ["remote-api"], deny: ["deny-me"] },
-        skills: false,
-        worktrees: false,
-        authMethod: "oauth-personal",
-        quotaBridge: { enabled: false, port: 43210, token: legacyToken },
-      },
-    });
-
-    try {
-      expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({
-        tui: { quotaIndicator: false, sidebar: false, commands: false },
-        gui: { quotaPill: "off", commands: false },
-        updates: { autoCheck: false },
-        codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
-        skills: false,
-        worktrees: false,
-        quotaBridge: { enabled: false, port: 43210, token: legacyToken },
-        authMethod: "oauth-personal",
-        mcpForward: { enabled: false, allow: ["remote-api"], deny: ["deny-me"] },
-      });
+    const options = {
+      tui: false, gui: false, updates: { autoCheck: false },
+      codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
+      mcpForward: { enabled: false, allow: ["remote-api"], deny: ["deny-me"] },
+      skills: false, worktrees: false, authMethod: "oauth-personal",
+      quotaBridge: { enabled: false, port: 43210, token: legacyToken },
+    };
+    const base = {
+      tui: { quotaIndicator: false, sidebar: false, commands: false },
+      gui: { quotaPill: "off", commands: false },
+      updates: { autoCheck: false },
+      codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
+      skills: false, worktrees: false,
+      quotaBridge: { enabled: false, port: 43210 },
+      authMethod: "oauth-personal",
+      mcpForward: { enabled: false, allow: ["remote-api"], deny: ["deny-me"] },
+    };
+    await withMockPlugin({ options }, async (harness) => {
+      expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({ ...base, quotaBridge: { enabled: false, port: 43210, token: legacyToken } });
       expect(harness.storageMap.has(SETTINGS_MIGRATED_STORAGE_KEY)).toBe(true);
-
       const snap = await harness.callRpc("getSettings");
-      expect(snap.effective).toEqual({
-        tui: { quotaIndicator: false, sidebar: false, commands: false },
-        gui: { quotaPill: "off", commands: false },
-        updates: { autoCheck: false },
-        codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
-        skills: false,
-        worktrees: false,
-        quotaBridge: { enabled: false, port: 43210 },
-        authMethod: "oauth-personal",
-        mcpForward: { enabled: false, allow: ["remote-api"], deny: ["deny-me"] },
-      });
-      expect(snap.overrides).toEqual({
-        tui: { quotaIndicator: false, sidebar: false, commands: false },
-        gui: { quotaPill: "off", commands: false },
-        updates: { autoCheck: false },
-        codeMode: { enabled: false, mcpAllow: ["docs"], mcpDeny: ["blocked"] },
-        skills: false,
-        worktrees: false,
-        quotaBridge: { enabled: false, port: 43210, hasTokenOverride: true },
-        authMethod: "oauth-personal",
-        mcpForward: { enabled: false, allow: ["remote-api"], deny: ["deny-me"] },
-      });
-      expect(snap.quotaBridgeToken).toEqual({
-        configured: true,
-        source: "storage",
-        readOnly: false,
-        masked: "••••••••4242",
-      });
+      expect(snap.effective).toEqual(base);
+      expect(snap.overrides).toEqual({ ...base, quotaBridge: { enabled: false, port: 43210, hasTokenOverride: true } });
+      expect(snap.quotaBridgeToken).toEqual({ configured: true, source: "storage", readOnly: false, masked: "••••••••4242" });
       expect(snap.quotaBridgePort).toEqual({ port: 43210, source: "storage", readOnly: false });
       expect(snap.legacyOptionsNotice).toContain("were imported into Antigravity Settings");
       expect(JSON.stringify(snap)).not.toContain(legacyToken);
-
       const status = await harness.callRpc("status");
       expect(status.summary).toContain("Warning [config]");
       expect(status.summary).toContain("were imported into Antigravity Settings");
-    } finally {
-      await harness.cleanup();
-    }
+    });
   });
 
   test("existing saved overrides win over imported legacy options", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    delete process.env[QUOTA_BRIDGE_PORT_ENV];
     const storedToken = "s".repeat(32) + "1111";
     const importedToken = "i".repeat(32) + "2222";
-    const harness = await setupMockPlugin({
-      options: {
-        tui: { commands: false },
-        quotaBridge: { token: importedToken, port: 43211 },
-      },
-      initialStorage: {
-        [SETTINGS_STORAGE_KEY]: {
-          tui: { commands: true },
-          quotaBridge: { token: storedToken },
-        },
-      },
-    });
-
-    try {
-      expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({
-        tui: { commands: true },
-        quotaBridge: { token: storedToken, port: 43211 },
-      });
+    await withMockPlugin({
+      options: { tui: { commands: false }, quotaBridge: { token: importedToken, port: 43211 } },
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { tui: { commands: true }, quotaBridge: { token: storedToken } } },
+    }, async (harness) => {
+      expect(harness.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({ tui: { commands: true }, quotaBridge: { token: storedToken, port: 43211 } });
       expect(harness.storageMap.has(SETTINGS_MIGRATED_STORAGE_KEY)).toBe(true);
-
       const snap = await harness.callRpc("getSettings");
       expect(snap.effective.tui.commands).toBe(true);
       expect(snap.effective.quotaBridge.port).toBe(43211);
-      expect(snap.overrides).toEqual({
-        tui: { commands: true },
-        quotaBridge: { port: 43211, hasTokenOverride: true },
-      });
-      expect(snap.quotaBridgeToken).toEqual({
-        configured: true,
-        source: "storage",
-        readOnly: false,
-        masked: "••••••••1111",
-      });
+      expect(snap.overrides).toEqual({ tui: { commands: true }, quotaBridge: { port: 43211, hasTokenOverride: true } });
+      expect(snap.quotaBridgeToken).toEqual({ configured: true, source: "storage", readOnly: false, masked: "••••••••1111" });
       expect(snap.quotaBridgePort).toEqual({ port: 43211, source: "storage", readOnly: false });
       expect(JSON.stringify(snap)).not.toContain(storedToken);
       expect(JSON.stringify(snap)).not.toContain(importedToken);
-    } finally {
-      await harness.cleanup();
-    }
+    });
   });
 
   test("legacy import is idempotent once the migration marker exists and keeps warning about stale options", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    delete process.env[QUOTA_BRIDGE_PORT_ENV];
     const dir = createTempWorkspace();
     const sharedStorage: Record<string, any> = {};
-
-    const first = await setupMockPlugin({
-      directory: dir,
-      options: { skills: false, quotaBridge: { port: 43212 } },
-      initialStorage: sharedStorage,
-    });
     try {
-      expect(first.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({
-        skills: false,
-        quotaBridge: { port: 43212 },
+      await withMockPlugin({ directory: dir, options: { skills: false, quotaBridge: { port: 43212 } }, initialStorage: sharedStorage }, async (first) => {
+        expect(first.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({ skills: false, quotaBridge: { port: 43212 } });
+        for (const [key, value] of first.storageMap.entries()) sharedStorage[key] = value;
       });
-      for (const [key, value] of first.storageMap.entries()) sharedStorage[key] = value;
-    } finally {
-      await first.cleanup();
-    }
-
-    const second = await setupMockPlugin({
-      directory: dir,
-      options: { worktrees: false, quotaBridge: { port: 43213 }, codeMode: { enabled: false } },
-      initialStorage: sharedStorage,
-    });
-    try {
-      expect(second.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({
-        skills: false,
-        quotaBridge: { port: 43212 },
+      await withMockPlugin({
+        directory: dir,
+        options: { worktrees: false, quotaBridge: { port: 43213 }, codeMode: { enabled: false } },
+        initialStorage: sharedStorage,
+      }, async (second) => {
+        expect(second.storageMap.get(SETTINGS_STORAGE_KEY)).toEqual({ skills: false, quotaBridge: { port: 43212 } });
+        const snap = await second.callRpc("getSettings");
+        expect(snap.effective.skills).toBe(false);
+        expect(snap.effective.worktrees).toBe(true);
+        expect(snap.effective.codeMode.enabled).toBe(true);
+        expect(snap.effective.quotaBridge.port).toBe(43212);
+        expect(snap.legacyOptionsNotice).toContain("no longer read");
+        const status = await second.callRpc("status");
+        expect(status.summary).toContain("Warning [config]");
+        expect(status.summary).toContain("no longer read");
+        for (const [key, value] of second.storageMap.entries()) sharedStorage[key] = value;
       });
-      const snap = await second.callRpc("getSettings");
-      expect(snap.effective.skills).toBe(false);
-      expect(snap.effective.worktrees).toBe(true);
-      expect(snap.effective.codeMode.enabled).toBe(true);
-      expect(snap.effective.quotaBridge.port).toBe(43212);
-      expect(snap.legacyOptionsNotice).toContain("no longer read");
-
-      const status = await second.callRpc("status");
-      expect(status.summary).toContain("Warning [config]");
-      expect(status.summary).toContain("no longer read");
-
-      for (const [key, value] of second.storageMap.entries()) sharedStorage[key] = value;
+      await withMockPlugin({ directory: dir, options: {}, initialStorage: sharedStorage }, async (third) => {
+        const snap = await third.callRpc("getSettings");
+        expect(snap.legacyOptionsNotice).toBeUndefined();
+        const status = await third.callRpc("status");
+        expect(status.summary).not.toContain("Warning [config]");
+      });
     } finally {
-      await second.cleanup();
-    }
-
-    const third = await setupMockPlugin({ directory: dir, options: {}, initialStorage: sharedStorage });
-    try {
-      const snap = await third.callRpc("getSettings");
-      expect(snap.legacyOptionsNotice).toBeUndefined();
-      const status = await third.callRpc("status");
-      expect(status.summary).not.toContain("Warning [config]");
-    } finally {
-      await third.cleanup();
       fs.rmSync(dir, { recursive: true, force: true });
     }
 
@@ -532,19 +470,9 @@ describe("server settings persistence and RPC handlers", () => {
   });
 
   test("UI-only updates set requiresRefresh: false and resetSettings clears keys, sections, or all overrides", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    delete process.env[QUOTA_BRIDGE_PORT_ENV];
-    const harness = await setupMockPlugin({
-      initialStorage: {
-        [SETTINGS_STORAGE_KEY]: {
-          tui: { sidebar: true },
-          gui: { quotaPill: "auto" },
-          quotaBridge: { enabled: false },
-        },
-      },
-    });
-
-    try {
+    await withMockPlugin({
+      initialStorage: { [SETTINGS_STORAGE_KEY]: { tui: { sidebar: true }, gui: { quotaPill: "auto" }, quotaBridge: { enabled: false } } },
+    }, async (harness) => {
       const uiUpdate = await harness.callRpc("updateSettings", {
         tui: { sidebar: false, commands: false },
         gui: { quotaPill: "off" },
@@ -552,62 +480,38 @@ describe("server settings persistence and RPC handlers", () => {
       });
       expect(uiUpdate.requiresRefresh).toBe(false);
       expect(uiUpdate.changedKeys).toEqual(["tui.sidebar", "tui.commands", "gui.quotaPill", "updates.autoCheck"]);
-
-      // Reset a single key
       const resetOne = await harness.callRpc("resetSettings", { keys: ["tui.sidebar"] });
       expect(resetOne.requiresRefresh).toBe(false);
       expect(resetOne.changedKeys).toEqual(["tui.sidebar"]);
       expect(resetOne.effective.tui.sidebar).toBe(true);
       expect(resetOne.effective.tui.commands).toBe(false);
       expect(resetOne.overrides.tui).toEqual({ commands: false });
-
-      // Reset a section
       const resetSection = await harness.callRpc("resetSettings", { sections: ["gui"] });
       expect(resetSection.effective.gui.quotaPill).toBe("auto");
       expect(resetSection.overrides.gui).toBeUndefined();
-
-      // Reset all remaining overrides
       const resetAll = await harness.callRpc("resetSettings", {});
       expect(resetAll.overrides).toEqual({});
       expect(resetAll.effective.tui.commands).toBe(true);
       expect(resetAll.effective.updates.autoCheck).toBe(true);
       expect(harness.storageMap.has("opencode-agy-client:settings:v1")).toBe(false);
-    } finally {
-      await harness.cleanup();
-    }
+    });
   });
 
   test("quotaBridge.port validates, clears to Auto, env-locks, and reconciles the live bridge", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    delete process.env[QUOTA_BRIDGE_PORT_ENV];
     const portA = await getFreeLoopbackPort();
     const portB = await getFreeLoopbackPort();
     expect(portA).not.toBe(portB);
-    expect(resolveQuotaBridgePortState({}, undefined)).toEqual({
-      info: { port: 0, source: "default", readOnly: false },
-      effectivePort: 0,
-    });
-    expect(resolveQuotaBridgePortState({ quotaBridge: { port: portA } }, undefined)).toEqual({
-      info: { port: portA, source: "storage", readOnly: false },
-      effectivePort: portA,
-    });
-    expect(resolveQuotaBridgePortState({}, portB)).toEqual({
-      info: { port: portB, source: "env", readOnly: true },
-      effectivePort: portB,
-    });
-    const harness = await setupMockPlugin({});
-
-    try {
+    expect(resolveQuotaBridgePortState({}, undefined)).toEqual({ info: { port: 0, source: "default", readOnly: false }, effectivePort: 0 });
+    expect(resolveQuotaBridgePortState({ quotaBridge: { port: portA } }, undefined)).toEqual({ info: { port: portA, source: "storage", readOnly: false }, effectivePort: portA });
+    expect(resolveQuotaBridgePortState({}, portB)).toEqual({ info: { port: portB, source: "env", readOnly: true }, effectivePort: portB });
+    await withMockPlugin({}, async (harness) => {
       const initial = await harness.callRpc("getSettings");
       expect(initial.effective.quotaBridge).toEqual({ enabled: true, port: 0 });
       expect(initial.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
-
       for (const invalid of [70000, 1.5, -1, "4800"]) {
         const bad = await harness.callRpc("updateSettings", { quotaBridge: { port: invalid } });
-        expect(isRpcError(bad)).toBe(true);
-        if (isRpcError(bad)) expect(bad.data.code).toBe("invalid_port");
+        expectRpcError(bad, "invalid_port");
       }
-
       const pinned = await harness.callRpc("updateSettings", { quotaBridge: { port: portA } });
       expect(isRpcError(pinned)).toBe(false);
       expect(pinned.changedKeys).toEqual(["quotaBridge.port"]);
@@ -616,358 +520,172 @@ describe("server settings persistence and RPC handlers", () => {
       expect(pinned.overrides.quotaBridge).toEqual({ port: portA });
       const pinnedStatus = await harness.callRpc("status", { verbose: true });
       expect(pinnedStatus.summary).toContain(`http://127.0.0.1:${portA}/quota`);
-
       const repinned = await harness.callRpc("updateSettings", { quotaBridge: { port: portB } });
       expect(repinned.quotaBridgePort).toEqual({ port: portB, source: "storage", readOnly: false });
       const repinnedStatus = await harness.callRpc("status", { verbose: true });
       expect(repinnedStatus.summary).toContain(`http://127.0.0.1:${portB}/quota`);
       expect(repinnedStatus.summary).not.toContain(`http://127.0.0.1:${portA}/quota`);
-
       const auto = await harness.callRpc("updateSettings", { quotaBridge: { port: 0 } });
       expect(auto.effective.quotaBridge.port).toBe(0);
       expect(auto.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
       expect(auto.overrides.quotaBridge).toBeUndefined();
-
       const rePinned = await harness.callRpc("updateSettings", { quotaBridge: { port: portA } });
       expect(rePinned.effective.quotaBridge.port).toBe(portA);
       const cleared = await harness.callRpc("updateSettings", { quotaBridge: { port: null } });
       expect(cleared.effective.quotaBridge.port).toBe(0);
       expect(cleared.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
-
       process.env[QUOTA_BRIDGE_PORT_ENV] = String(portB);
       const envSnap = await harness.callRpc("getSettings");
       expect(envSnap.effective.quotaBridge.port).toBe(portB);
       expect(envSnap.quotaBridgePort).toEqual({ port: portB, source: "env", readOnly: true });
       const locked = await harness.callRpc("updateSettings", { quotaBridge: { port: portA } });
-      expect(isRpcError(locked)).toBe(true);
-      if (isRpcError(locked)) expect(locked.data.code).toBe("port_env_locked");
-
+      expectRpcError(locked, "port_env_locked");
       process.env[QUOTA_BRIDGE_PORT_ENV] = "not-a-port";
       const ignoredEnv = await harness.callRpc("getSettings");
       expect(ignoredEnv.quotaBridgePort).toEqual({ port: 0, source: "default", readOnly: false });
-    } finally {
-      delete process.env[QUOTA_BRIDGE_PORT_ENV];
-      await harness.cleanup();
-    }
+    });
   });
 
   test("masks quotaBridge.token with env > storage > none precedence and never leaks raw secrets", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const storageToken = "s".repeat(32) + "4321";
-
-    const harness = await setupMockPlugin({
-      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
-    });
-
-    try {
+    const storage = { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } };
+    await withMockPlugin({ initialStorage: storage }, async (harness) => {
       const snap1 = await harness.callRpc("getSettings");
-      expect(snap1.quotaBridgeToken).toEqual({
-        configured: false,
-        source: "none",
-        readOnly: false,
-      });
-
+      expect(snap1.quotaBridgeToken).toEqual({ configured: false, source: "none", readOnly: false });
       const shortErr = await harness.callRpc("updateSettings", { quotaBridge: { token: "too-short" } });
-      expect(isRpcError(shortErr)).toBe(true);
-      if (isRpcError(shortErr)) {
-        expect(shortErr.name).toBe("settings_error");
-        expect(shortErr.data.code).toBe("invalid_token");
-      }
-
+      expectRpcError(shortErr, "invalid_token", "settings_error");
       const updated = await harness.callRpc("updateSettings", { quotaBridge: { token: storageToken } });
       expect(isRpcError(updated)).toBe(false);
       expect(updated.requiresRefresh).toBe(false);
       expect(updated.changedKeys).toEqual(["quotaBridge.token"]);
-      expect(updated.quotaBridgeToken).toEqual({
-        configured: true,
-        source: "storage",
-        readOnly: false,
-        masked: "••••••••4321",
-      });
+      expect(updated.quotaBridgeToken).toEqual({ configured: true, source: "storage", readOnly: false, masked: "••••••••4321" });
       expect(updated.overrides.quotaBridge?.hasTokenOverride).toBe(true);
       expect(JSON.stringify(updated)).not.toContain(storageToken);
       expect(JSON.stringify(harness.emittedEvents)).not.toContain(storageToken);
-
       const cleared = await harness.callRpc("updateSettings", { quotaBridge: { token: null } });
-      expect(cleared.quotaBridgeToken).toEqual({
-        configured: false,
-        source: "none",
-        readOnly: false,
-      });
+      expect(cleared.quotaBridgeToken).toEqual({ configured: false, source: "none", readOnly: false });
       expect(cleared.overrides.quotaBridge).toEqual({ enabled: false });
-    } finally {
-      await harness.cleanup();
-    }
-
-    // A legacy opencode.json(c) token is imported into storage; no "config" source remains.
-    const legacyToken = "c".repeat(32) + "9876";
-    const legacyHarness = await setupMockPlugin({
-      options: { quotaBridge: { enabled: false, token: legacyToken } },
     });
-    try {
+    const legacyToken = "c".repeat(32) + "9876";
+    await withMockPlugin({ options: { quotaBridge: { enabled: false, token: legacyToken } } }, async (legacyHarness) => {
       const snap = await legacyHarness.callRpc("getSettings");
-      expect(snap.quotaBridgeToken).toEqual({
-        configured: true,
-        source: "storage",
-        readOnly: false,
-        masked: "••••••••9876",
-      });
+      expect(snap.quotaBridgeToken).toEqual({ configured: true, source: "storage", readOnly: false, masked: "••••••••9876" });
       expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.");
       expect(JSON.stringify(snap)).not.toContain(legacyToken);
-    } finally {
-      await legacyHarness.cleanup();
-    }
-
+    });
     const envToken = "e".repeat(32) + "abcd";
     process.env[QUOTA_BRIDGE_TOKEN_ENV] = envToken;
-    const lockedHarness = await setupMockPlugin({
-      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
-    });
-    try {
+    await withMockPlugin({ initialStorage: storage }, async (lockedHarness) => {
       const snap = await lockedHarness.callRpc("getSettings");
-      expect(snap.quotaBridgeToken).toEqual({
-        configured: true,
-        source: "env",
-        readOnly: true,
-        masked: "••••••••abcd",
-      });
+      expect(snap.quotaBridgeToken).toEqual({ configured: true, source: "env", readOnly: true, masked: "••••••••abcd" });
       expect(JSON.stringify(snap)).not.toContain(envToken);
-
-      const err = await lockedHarness.callRpc("updateSettings", {
-        quotaBridge: { token: storageToken },
-      });
-      expect(isRpcError(err)).toBe(true);
-      if (isRpcError(err)) {
-        expect(err.name).toBe("settings_error");
-        expect(err.data.code).toBe("token_env_locked");
-      }
-    } finally {
-      await lockedHarness.cleanup();
-    }
+      const err = await lockedHarness.callRpc("updateSettings", { quotaBridge: { token: storageToken } });
+      expectRpcError(err, "token_env_locked", "settings_error");
+    });
   });
 
   test("ephemeral auto-generated quota bridge token is NOT misclassified as env-locked", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const harness = await setupMockPlugin({});
-    try {
-      // startAgyQuotaBridge wrote an ephemeral token to process.env, but getSettings must still show source: "none", readOnly: false
+    await withMockPlugin({}, async (harness) => {
       const snap = await harness.callRpc("getSettings");
-      expect(snap.quotaBridgeToken).toEqual({
-        configured: false,
-        source: "none",
-        readOnly: false,
-      });
-
+      expect(snap.quotaBridgeToken).toEqual({ configured: false, source: "none", readOnly: false });
       const customToken = "x".repeat(32) + "1234";
       const updated = await harness.callRpc("updateSettings", { quotaBridge: { token: customToken } });
       expect(isRpcError(updated)).toBe(false);
-      expect(updated.quotaBridgeToken).toEqual({
-        configured: true,
-        source: "storage",
-        readOnly: false,
-        masked: "••••••••1234",
-      });
-    } finally {
-      await harness.cleanup();
-    }
+      expect(updated.quotaBridgeToken).toEqual({ configured: true, source: "storage", readOnly: false, masked: "••••••••1234" });
+    });
   });
 
   test("quotaBridge.enabled toggle starts and stops the loopback HTTP server cleanly", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const token = "q".repeat(32) + "7777";
-    const harness = await setupMockPlugin({
-      initialStorage: {
-        [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false, token } },
-      },
-    });
-    try {
+    await withMockPlugin({ initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false, token } } } }, async (harness) => {
       const statusOff = await harness.callRpc("status", { verbose: true });
       expect(statusOff.summary).toMatch(/Quota bridge\s+disabled/);
-
-      // Enable quota bridge via updateSettings
       const enabledRes = await harness.callRpc("updateSettings", { quotaBridge: { enabled: true } });
       expect(enabledRes.effective.quotaBridge.enabled).toBe(true);
       expect(enabledRes.requiresRefresh).toBe(false);
-
       const statusOn = await harness.callRpc("status", { verbose: true });
       const urlMatch = statusOn.summary.match(/http:\/\/127\.0\.0\.1:\d+\/quota/);
       expect(urlMatch).not.toBeNull();
       const url = urlMatch![0];
-
-      // Confirm HTTP server is listening and enforces Bearer token
       const unauthRes = await fetch(url);
       expect(unauthRes.status).toBe(401);
-
-      // Disable quota bridge again and confirm server stops cleanly
       const disabledRes = await harness.callRpc("updateSettings", { quotaBridge: { enabled: false } });
       expect(disabledRes.effective.quotaBridge.enabled).toBe(false);
       const statusOffAgain = await harness.callRpc("status", { verbose: true });
       expect(statusOffAgain.summary).toMatch(/Quota bridge\s+disabled/);
-    } finally {
-      await harness.cleanup();
-    }
+    });
   });
 
   test("discovers live MCP servers and excludes internal agy-client servers", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const harness = await setupMockPlugin({
+    const mcpConfigEntries = [
+      ["code", { type: "local", command: ["node", "code.mjs"] }],
+      ["opencode-skill", { type: "local", command: ["node", "skill.mjs"] }],
+      ["opencode-worktree", { type: "local", command: ["node", "wt.mjs"] }],
+      ["opencode-subagent", { type: "local", command: ["node", "sub.mjs"] }],
+      ["filesystem", { type: "local", command: ["npx", "mcp-fs"] }],
+      ["no-cm", { type: "local", command: ["npx", "mcp-nocm"], codemode: false }],
+      ["remote-api", { type: "remote", url: "https://example.com/mcp" }],
+      ["oauth-remote", { type: "remote", url: "https://oauth.example.com/mcp", oauth: true }],
+      ["remote-no-cm", { type: "remote", url: "https://nocm.example.com/mcp", codemode: false }],
+      ["bad-remote", { type: "remote", url: "ftp://example.com/mcp" }],
+      ["disabled-srv", { type: "local", command: ["npx", "mcp-off"], disabled: true }],
+    ];
+    const mcpLiveList = [
+      { name: "code", status: { status: "connected" } },
+      { name: "filesystem", status: { status: "connected" } },
+      { name: "remote-api", status: { status: "failed", error: "timeout" } },
+      { name: "live-only", status: { status: "pending" } },
+    ];
+    await withMockPlugin({
       initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
-      mcpConfigEntries: [
-        ["code", { type: "local", command: ["node", "code.mjs"] }],
-        ["opencode-skill", { type: "local", command: ["node", "skill.mjs"] }],
-        ["opencode-worktree", { type: "local", command: ["node", "wt.mjs"] }],
-        ["opencode-subagent", { type: "local", command: ["node", "sub.mjs"] }],
-        ["filesystem", { type: "local", command: ["npx", "mcp-fs"] }],
-        ["no-cm", { type: "local", command: ["npx", "mcp-nocm"], codemode: false }],
-        ["remote-api", { type: "remote", url: "https://example.com/mcp" }],
-        ["oauth-remote", { type: "remote", url: "https://oauth.example.com/mcp", oauth: true }],
-        ["remote-no-cm", { type: "remote", url: "https://nocm.example.com/mcp", codemode: false }],
-        ["bad-remote", { type: "remote", url: "ftp://example.com/mcp" }],
-        ["disabled-srv", { type: "local", command: ["npx", "mcp-off"], disabled: true }],
-      ],
-      mcpLiveList: [
-        { name: "code", status: { status: "connected" } },
-        { name: "filesystem", status: { status: "connected" } },
-        { name: "remote-api", status: { status: "failed", error: "timeout" } },
-        { name: "live-only", status: { status: "pending" } },
-      ],
-    });
-
-    try {
+      mcpConfigEntries, mcpLiveList,
+    }, async (harness) => {
       const snap = await harness.callRpc("getSettings");
       const names = snap.availableMcpServers.map((s: any) => s.name);
       expect(names).toEqual(["bad-remote", "disabled-srv", "filesystem", "live-only", "no-cm", "oauth-remote", "remote-api", "remote-no-cm"]);
-
       const byName = new Map<string, any>(snap.availableMcpServers.map((s: any) => [s.name, s]));
-      expect(byName.get("filesystem")).toEqual({
-        name: "filesystem",
-        type: "local",
-        status: "connected",
-        codeModeEligible: true,
-        forwardEligible: true,
-      });
-      expect(byName.get("no-cm")).toEqual({
-        name: "no-cm",
-        type: "local",
-        status: "unknown",
-        codemode: false,
-        codeModeEligible: false,
-        forwardEligible: true,
-      });
-      expect(byName.get("remote-api")).toEqual({
-        name: "remote-api",
-        type: "remote",
-        status: "failed",
-        codeModeEligible: true,
-        forwardEligible: true,
-      });
-      expect(byName.get("oauth-remote")).toEqual({
-        name: "oauth-remote",
-        type: "remote",
-        status: "unknown",
-        codeModeEligible: true,
-        forwardEligible: false,
-      });
-      expect(byName.get("remote-no-cm")).toEqual({
-        name: "remote-no-cm",
-        type: "remote",
-        status: "unknown",
-        codemode: false,
-        codeModeEligible: false,
-        forwardEligible: true,
-      });
-      expect(byName.get("bad-remote")).toEqual({
-        name: "bad-remote",
-        type: "remote",
-        status: "unknown",
-        codeModeEligible: false,
-        forwardEligible: false,
-      });
-      expect(byName.get("disabled-srv")).toEqual({
-        name: "disabled-srv",
-        type: "local",
-        status: "disabled",
-        disabled: true,
-        codeModeEligible: false,
-        forwardEligible: false,
-      });
-      expect(byName.get("live-only")).toEqual({
-        name: "live-only",
-        type: "unknown",
-        status: "pending",
-        codeModeEligible: false,
-        forwardEligible: false,
-      });
-    } finally {
-      await harness.cleanup();
-    }
+      expect(byName.get("filesystem")).toEqual({ name: "filesystem", type: "local", status: "connected", codeModeEligible: true, forwardEligible: true });
+      expect(byName.get("no-cm")).toEqual({ name: "no-cm", type: "local", status: "unknown", codemode: false, codeModeEligible: false, forwardEligible: true });
+      expect(byName.get("remote-api")).toEqual({ name: "remote-api", type: "remote", status: "failed", codeModeEligible: true, forwardEligible: true });
+      expect(byName.get("oauth-remote")).toEqual({ name: "oauth-remote", type: "remote", status: "unknown", codeModeEligible: true, forwardEligible: false });
+      expect(byName.get("remote-no-cm")).toEqual({ name: "remote-no-cm", type: "remote", status: "unknown", codemode: false, codeModeEligible: false, forwardEligible: true });
+      expect(byName.get("bad-remote")).toEqual({ name: "bad-remote", type: "remote", status: "unknown", codeModeEligible: false, forwardEligible: false });
+      expect(byName.get("disabled-srv")).toEqual({ name: "disabled-srv", type: "local", status: "disabled", disabled: true, codeModeEligible: false, forwardEligible: false });
+      expect(byName.get("live-only")).toEqual({ name: "live-only", type: "unknown", status: "pending", codeModeEligible: false, forwardEligible: false });
+    });
   });
 
   test("validates authMethod and resetSettings inputs with structured settings_error", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const harness = await setupMockPlugin({
-      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+    await withMockPlugin({ initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } } }, async (harness) => {
+      expectRpcError(await harness.callRpc("updateSettings", { authMethod: "invalid-method" }), "invalid_auth_method");
+      expectRpcError(await harness.callRpc("resetSettings", { sections: ["nonexistent"] }), "invalid_input");
+      expectRpcError(await harness.callRpc("resetSettings", { keys: ["tui.doesNotExist"] }), "invalid_input");
     });
-    try {
-      const badAuth = await harness.callRpc("updateSettings", { authMethod: "invalid-method" });
-      expect(isRpcError(badAuth)).toBe(true);
-      if (isRpcError(badAuth)) {
-        expect(badAuth.data.code).toBe("invalid_auth_method");
-      }
-
-      const badSection = await harness.callRpc("resetSettings", { sections: ["nonexistent"] });
-      expect(isRpcError(badSection)).toBe(true);
-      if (isRpcError(badSection)) {
-        expect(badSection.data.code).toBe("invalid_input");
-      }
-
-      const badKey = await harness.callRpc("resetSettings", { keys: ["tui.doesNotExist"] });
-      expect(isRpcError(badKey)).toBe(true);
-      if (isRpcError(badKey)) {
-        expect(badKey.data.code).toBe("invalid_input");
-      }
-    } finally {
-      await harness.cleanup();
-    }
   });
 
   test("a saved authMethod override of \"\" wins over an imported legacy authMethod at startup", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const prevGeminiKey = process.env.GEMINI_API_KEY;
-    const prevAcpAuth = process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-    delete process.env.GEMINI_API_KEY;
-    delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-    const harness = await setupMockPlugin({
-      options: { authMethod: "gemini-api-key", quotaBridge: { enabled: false } },
-      initialStorage: { [SETTINGS_STORAGE_KEY]: { authMethod: "" } },
+    await withEnv({ GEMINI_API_KEY: undefined, ANTIGRAVITY_ACP_AUTH_METHOD: undefined }, async () => {
+      await withMockPlugin({
+        options: { authMethod: "gemini-api-key", quotaBridge: { enabled: false } },
+        initialStorage: { [SETTINGS_STORAGE_KEY]: { authMethod: "" } },
+      }, async (harness) => {
+        const snap = await harness.callRpc("getSettings");
+        expect(snap.effective.authMethod).toBe("");
+        expect(snap.overrides.authMethod).toBe("");
+        expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.");
+        const status = await harness.callRpc("status", { verbose: true });
+        expect(status.summary).toContain("cached-login");
+        expect(status.summary).not.toContain("gemini-api-key");
+      });
     });
-    try {
-      const snap = await harness.callRpc("getSettings");
-      expect(snap.effective.authMethod).toBe("");
-      expect(snap.overrides.authMethod).toBe("");
-      expect(snap.legacyOptionsNotice).toBe("Options from opencode.json(c) were imported into Antigravity Settings. You can remove that options block.");
-
-      const status = await harness.callRpc("status", { verbose: true });
-      expect(status.summary).toContain("cached-login");
-      expect(status.summary).not.toContain("gemini-api-key");
-    } finally {
-      await harness.cleanup();
-      if (prevGeminiKey !== undefined) process.env.GEMINI_API_KEY = prevGeminiKey;
-      if (prevAcpAuth !== undefined) process.env.ANTIGRAVITY_ACP_AUTH_METHOD = prevAcpAuth;
-    }
   });
 
   test("emits settings_changed and bumps updatedAt when a patch adds an override that matches the base value", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const harness = await setupMockPlugin({
-      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
-    });
-    try {
+    await withMockPlugin({ initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } } }, async (harness) => {
       const before = await harness.callRpc("getSettings");
       expect(before.effective.tui.sidebar).toBe(true);
       expect(before.overrides.tui).toBeUndefined();
       const emittedBefore = harness.emittedEvents.filter((event) => event.type === "settings_changed").length;
-
       await new Promise((resolve) => setTimeout(resolve, 5));
       const res = await harness.callRpc("updateSettings", { tui: { sidebar: true } });
       expect(res.changedKeys).toEqual([]);
@@ -975,17 +693,13 @@ describe("server settings persistence and RPC handlers", () => {
       expect(res.effective.tui.sidebar).toBe(true);
       expect(res.overrides.tui).toEqual({ sidebar: true });
       expect(res.updatedAt).toBeGreaterThan(before.updatedAt);
-
       const emitted = harness.emittedEvents.filter((event) => event.type === "settings_changed");
       expect(emitted.length).toBe(emittedBefore + 1);
       expect(emitted.at(-1)?.payload.overrides.tui).toEqual({ sidebar: true });
-
       const repeated = await harness.callRpc("updateSettings", { tui: { sidebar: true } });
       expect(repeated.updatedAt).toBe(res.updatedAt);
       expect(harness.emittedEvents.filter((event) => event.type === "settings_changed").length).toBe(emittedBefore + 1);
-    } finally {
-      await harness.cleanup();
-    }
+    });
   });
 });
 
@@ -1061,41 +775,31 @@ describe("quotaBridge.token strict validation and env-lock alignment", () => {
 describe("live provider activation on authMethod settings changes", () => {
   const INTEGRATION_MIGRATED_KEY = "opencode-agy-client:integration-migrated:v1";
 
-  test("updateSettings enables and updateSettings/resetSettings disables activation live", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const prevAcpAuth = process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-    const prevGeminiKey = process.env.GEMINI_API_KEY;
-    delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-    delete process.env.GEMINI_API_KEY;
+  test("updateSettings enables and updateSettings/resetSettings disables activation live", () => withEnv({ GEMINI_API_KEY: undefined, ANTIGRAVITY_ACP_AUTH_METHOD: undefined }, async () => {
     const connectCalls: any[] = [];
-    const harness = await setupMockPlugin({
+    await withMockPlugin({
       initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
       connectExternal: async (input) => {
         connectCalls.push(input);
         throw new Error("connect.external must not be called");
       },
-    });
-    try {
+    }, async (harness) => {
       expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
-
       let previousReloads = harness.providerReloadCount;
       const enabled = await harness.callRpc("updateSettings", { authMethod: "oauth-personal" });
       expect(isRpcError(enabled)).toBe(false);
       expect(harness.providerReloadCount).toBeGreaterThan(previousReloads);
       expect(harness.latestProviderEntry?.info?.activation).toBe("enabled");
-
       previousReloads = harness.providerReloadCount;
       const cleared = await harness.callRpc("updateSettings", { authMethod: "" });
       expect(isRpcError(cleared)).toBe(false);
       expect(harness.providerReloadCount).toBeGreaterThan(previousReloads);
       expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
-
       previousReloads = harness.providerReloadCount;
       const platform = await harness.callRpc("updateSettings", { authMethod: "agent-platform" });
       expect(isRpcError(platform)).toBe(false);
       expect(harness.providerReloadCount).toBeGreaterThan(previousReloads);
       expect(harness.latestProviderEntry?.info?.activation).toBe("enabled");
-
       previousReloads = harness.providerReloadCount;
       const reset = await harness.callRpc("resetSettings", { keys: ["authMethod"] });
       expect(isRpcError(reset)).toBe(false);
@@ -1103,46 +807,27 @@ describe("live provider activation on authMethod settings changes", () => {
       expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
       expect(harness.connectExternalCalls).toBe(0);
       expect(connectCalls).toEqual([]);
-    } finally {
-      await harness.cleanup();
-      if (prevAcpAuth === undefined) delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-      else process.env.ANTIGRAVITY_ACP_AUTH_METHOD = prevAcpAuth;
-      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-      else process.env.GEMINI_API_KEY = prevGeminiKey;
-    }
-  });
+    });
+  }));
 
-  test("preserves active /connect connection precedence over authMethod settings", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const prevAcpAuth = process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-    const prevGeminiKey = process.env.GEMINI_API_KEY;
-    delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-    delete process.env.GEMINI_API_KEY;
+  test("preserves active /connect connection precedence over authMethod settings", () => withEnv({ GEMINI_API_KEY: undefined, ANTIGRAVITY_ACP_AUTH_METHOD: undefined }, async () => {
     const connection = { id: "conn-1", type: "external", methodID: "oauth-personal", label: "Connected Antigravity" };
     const credential = { type: "external", methodID: "oauth-personal" };
-    const harness = await setupMockPlugin({
+    await withMockPlugin({
       initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
       integrationConnection: connection,
       integrationCredential: credential,
-    });
-    try {
+    }, async (harness) => {
       expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
       const updated = await harness.callRpc("updateSettings", { authMethod: "oauth-business" });
       expect(isRpcError(updated)).toBe(false);
       expect(updated.effective.authMethod).toBe("oauth-personal");
       expect(harness.latestProviderEntry?.info?.activation).toBe("auto");
-
       const status = await harness.callRpc("status", { verbose: true });
       expect(status.summary).toContain("oauth-personal (connection: Connected Antigravity)");
       expect(status.summary).not.toContain("oauth-business");
-    } finally {
-      await harness.cleanup();
-      if (prevAcpAuth === undefined) delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-      else process.env.ANTIGRAVITY_ACP_AUTH_METHOD = prevAcpAuth;
-      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-      else process.env.GEMINI_API_KEY = prevGeminiKey;
-    }
-  });
+    });
+  }));
 
   test("normalizes legacy oauth-business settings and connections while removing it from auth choices", async () => {
     expect(sanitizeStoredOverrides({ authMethod: "oauth-business" })).toEqual({ authMethod: "oauth-personal" });
@@ -1156,211 +841,110 @@ describe("live provider activation on authMethod settings changes", () => {
     expect(inputAuthSchema).toContain("oauth-business");
     expect(effectiveAuthSchema).not.toContain("oauth-business");
 
-    const harness = await setupMockPlugin({
+    await withMockPlugin({
       initialStorage: { [SETTINGS_STORAGE_KEY]: { authMethod: "oauth-business", quotaBridge: { enabled: false } } },
-    });
-    try {
-      expect(harness.integrationMethods.map((m: any) => m.id ?? `key:${m.label}`)).toEqual([
-        "oauth-personal",
-        "key:Gemini API key",
-        "agent-platform",
-      ]);
+    }, async (harness) => {
+      expect(harness.integrationMethods.map((m: any) => m.id ?? `key:${m.label}`)).toEqual(["oauth-personal", "key:Gemini API key", "agent-platform"]);
       const personal = harness.integrationMethods.find((m: any) => m.id === "oauth-personal");
       expect(personal.label).toContain("Work");
       expect(personal.label).toContain("Enterprise");
-
       const loaded = await harness.callRpc("getSettings");
       expect(loaded.effective.authMethod).toBe("oauth-personal");
       expect(loaded.overrides.authMethod).toBe("oauth-personal");
-
       const patched = await harness.callRpc("updateSettings", { authMethod: "oauth-business" });
       expect(isRpcError(patched)).toBe(false);
       expect(patched.effective.authMethod).toBe("oauth-personal");
       expect(patched.overrides.authMethod).toBe("oauth-personal");
-
       const invalid = await harness.callRpc("updateSettings", { authMethod: "oauth-business-v2" });
       expect(isRpcError(invalid)).toBe(true);
-    } finally {
-      await harness.cleanup();
-    }
+    });
   });
 
-  test("restores explicit activation on startup when the integration migration marker exists", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const prevAcpAuth = process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-    const prevGeminiKey = process.env.GEMINI_API_KEY;
-    delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-    delete process.env.GEMINI_API_KEY;
-    const explicitHarness = await setupMockPlugin({
-      initialStorage: {
-        [INTEGRATION_MIGRATED_KEY]: true,
-        [SETTINGS_STORAGE_KEY]: { authMethod: "oauth-personal" },
-      },
+  test("restores explicit activation on startup when the integration migration marker exists", () => withEnv({ GEMINI_API_KEY: undefined, ANTIGRAVITY_ACP_AUTH_METHOD: undefined }, async () => {
+    await withMockPlugin({
+      initialStorage: { [INTEGRATION_MIGRATED_KEY]: true, [SETTINGS_STORAGE_KEY]: { authMethod: "oauth-personal" } },
+    }, async (explicitHarness) => {
+      await withMockPlugin({
+        initialStorage: { [INTEGRATION_MIGRATED_KEY]: true, [SETTINGS_STORAGE_KEY]: {} },
+      }, async (emptyHarness) => {
+        expect(explicitHarness.latestProviderEntry?.info?.activation).toBe("enabled");
+        expect(emptyHarness.latestProviderEntry?.info?.activation).toBe("auto");
+      });
     });
-    const emptyHarness = await setupMockPlugin({
-      initialStorage: {
-        [INTEGRATION_MIGRATED_KEY]: true,
-        [SETTINGS_STORAGE_KEY]: {},
-      },
-    });
-    try {
-      expect(explicitHarness.latestProviderEntry?.info?.activation).toBe("enabled");
-      expect(emptyHarness.latestProviderEntry?.info?.activation).toBe("auto");
-    } finally {
-      await explicitHarness.cleanup();
-      await emptyHarness.cleanup();
-      if (prevAcpAuth === undefined) delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
-      else process.env.ANTIGRAVITY_ACP_AUTH_METHOD = prevAcpAuth;
-      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-      else process.env.GEMINI_API_KEY = prevGeminiKey;
-    }
-  });
+  }));
 });
 
 describe("formatDuplicateConnectionsWarning", () => {
-  test("returns undefined for empty groups or groups with fewer than 2 entries", () => {
-    expect(formatDuplicateConnectionsWarning([])).toBeUndefined();
-    expect(
-      formatDuplicateConnectionsWarning([
-        { methodID: "oauth-personal", entries: [] },
-        { methodID: "agent-platform", entries: [{ label: "Work", active: true }] },
-      ]),
-    ).toBeUndefined();
+  const group = (methodID: string, ...entries: Array<[string, boolean]>) => ({
+    methodID,
+    entries: entries.map(([label, active]) => ({ label, active })),
   });
-
-  test("formats a single duplicated method with one active and one unused account", () => {
-    expect(
-      formatDuplicateConnectionsWarning([
-        {
-          methodID: "oauth-personal",
-          entries: [
-            { label: "Antigravity Client (ACP)", active: true },
-            { label: "Antigravity Client (ACP) 2", active: false },
-          ],
-        },
-      ]),
-    ).toBe(
-      'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.',
-    );
-  });
-
-  test("formats a single duplicated method with one active and two unused accounts", () => {
-    expect(
-      formatDuplicateConnectionsWarning([
-        {
-          methodID: "oauth-personal",
-          entries: [
-            { label: "Antigravity Client (ACP)", active: true },
-            { label: "Antigravity Client (ACP) 2", active: false },
-            { label: "Antigravity Client (ACP) 3", active: false },
-          ],
-        },
-      ]),
-    ).toBe(
-      'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)" active; unused: "Antigravity Client (ACP) 2", "Antigravity Client (ACP) 3"). Remove unused accounts in Provider settings or with /connect.',
-    );
-  });
-
-  test("formats a single duplicated method with no active entries", () => {
-    expect(
-      formatDuplicateConnectionsWarning([
-        {
-          methodID: "oauth-personal",
-          entries: [
-            { label: "Antigravity Client (ACP)", active: false },
-            { label: "Antigravity Client (ACP) 2", active: false },
-          ],
-        },
-      ]),
-    ).toBe(
-      'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)", "Antigravity Client (ACP) 2"). Remove extra accounts in Provider settings or with /connect.',
-    );
-  });
-
-  test("formats multiple duplicated methods into one warning", () => {
-    expect(
-      formatDuplicateConnectionsWarning([
-        {
-          methodID: "oauth-personal",
-          entries: [
-            { label: "Personal", active: true },
-            { label: "Personal 2", active: false },
-          ],
-        },
-        {
-          methodID: "agent-platform",
-          entries: [
-            { label: "Vertex", active: false },
-            { label: "Vertex 2", active: false },
-          ],
-        },
-      ]),
-    ).toBe(
-      'Duplicate accounts found: Google login (personal, Work, or Enterprise) ("Personal" active, "Personal 2" unused); Vertex AI / Agent Platform ("Vertex", "Vertex 2"). Remove extra accounts in Provider settings or with /connect.',
-    );
-    expect(
-      formatDuplicateConnectionsWarning([
-        {
-          methodID: "oauth-business",
-          entries: [
-            { label: "Legacy", active: true },
-            { label: "Legacy 2", active: false },
-          ],
-        },
-      ]),
-    ).toBe(
-      'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Legacy" active, "Legacy 2" unused). Remove "Legacy 2" in Provider settings or with /connect.',
-    );
+  const cases: ReadonlyArray<{ readonly name: string; readonly input: unknown; readonly expected: string | undefined }> = [
+    { name: "returns undefined for empty groups", input: [], expected: undefined },
+    { name: "returns undefined for groups with fewer than 2 entries", input: [group("oauth-personal"), group("agent-platform", ["Work", true])], expected: undefined },
+    {
+      name: "formats a single duplicated method with one active and one unused account",
+      input: [group("oauth-personal", ["Antigravity Client (ACP)", true], ["Antigravity Client (ACP) 2", false])],
+      expected: 'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.',
+    },
+    {
+      name: "formats a single duplicated method with one active and two unused accounts",
+      input: [group("oauth-personal", ["Antigravity Client (ACP)", true], ["Antigravity Client (ACP) 2", false], ["Antigravity Client (ACP) 3", false])],
+      expected: 'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)" active; unused: "Antigravity Client (ACP) 2", "Antigravity Client (ACP) 3"). Remove unused accounts in Provider settings or with /connect.',
+    },
+    {
+      name: "formats a single duplicated method with no active entries",
+      input: [group("oauth-personal", ["Antigravity Client (ACP)", false], ["Antigravity Client (ACP) 2", false])],
+      expected: 'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)", "Antigravity Client (ACP) 2"). Remove extra accounts in Provider settings or with /connect.',
+    },
+    {
+      name: "formats multiple duplicated methods into one warning",
+      input: [group("oauth-personal", ["Personal", true], ["Personal 2", false]), group("agent-platform", ["Vertex", false], ["Vertex 2", false])],
+      expected: 'Duplicate accounts found: Google login (personal, Work, or Enterprise) ("Personal" active, "Personal 2" unused); Vertex AI / Agent Platform ("Vertex", "Vertex 2"). Remove extra accounts in Provider settings or with /connect.',
+    },
+    {
+      name: "normalizes oauth-business duplicate warning",
+      input: [group("oauth-business", ["Legacy", true], ["Legacy 2", false])],
+      expected: 'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Legacy" active, "Legacy 2" unused). Remove "Legacy 2" in Provider settings or with /connect.',
+    },
+  ];
+  test.each(cases)("$name", ({ input, expected }) => {
+    expect(formatDuplicateConnectionsWarning(input as Parameters<typeof formatDuplicateConnectionsWarning>[0])).toBe(expected);
   });
 });
 
-describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshots", () => {
-  const duplicateWarning =
-    'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.';
+const duplicateWarning =
+  'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.';
+type DuplicateParams = { readonly connections: any[]; readonly active: () => any; readonly resolve: (conn: any) => any };
+const duplicateConnections = () => [
+  { id: "conn-active", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
+  { id: "conn-dup", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
+];
 
-  function createDuplicateBridge(params: {
-    readonly connections: any[];
-    readonly active: () => any;
-    readonly resolve: (conn: any) => any;
-  }) {
+describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshots", () => {
+  function createDuplicateBridge(params: DuplicateParams) {
     const dir = createTempWorkspace();
     const resolveCalls: string[] = [];
     const ctx: any = {
       location: { directory: dir, project: { id: "proj-dup" } },
       storage: { get: async () => undefined, set: async () => {}, remove: async () => {} },
-      session: { get: async () => undefined },
-      permission: { assert: async () => {} },
-      provider: { reload: async () => {} },
+      session: { get: async () => undefined }, permission: { assert: async () => {} }, provider: { reload: async () => {} },
       integration: {
         get: async () => ({ data: { connections: params.connections } }),
         connection: {
           active: async () => params.active(),
-          resolve: async (conn: any) => {
-            resolveCalls.push(String(conn?.id));
-            return await params.resolve(conn);
-          },
+          resolve: async (conn: any) => { resolveCalls.push(String(conn?.id)); return await params.resolve(conn); },
           status: async () => {},
         },
       },
     };
     const bridge = new AgySessionBridge(ctx, dir, {
-      authMethod: "oauth-personal",
-      codeMode: { enabled: false },
-      skills: false,
-      worktrees: false,
-      disableHandover: true,
+      authMethod: "oauth-personal", codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true,
     });
     return { bridge, ctx, dir, resolveCalls };
   }
 
-  async function withDuplicateBridge<T>(
-    params: {
-      readonly connections: any[];
-      readonly active: () => any;
-      readonly resolve: (conn: any) => any;
-    },
-    run: (env: ReturnType<typeof createDuplicateBridge>) => Promise<T>,
-  ): Promise<T> {
+  async function withDuplicateBridge<T>(params: DuplicateParams, run: (env: ReturnType<typeof createDuplicateBridge>) => Promise<T>): Promise<T> {
     const env = createDuplicateBridge(params);
     try {
       return await run(env);
@@ -1376,22 +960,14 @@ describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshot
       { id: "key-1", type: "credential", method: "key", label: "Gemini API Key" },
       { id: "key-2", type: "credential", method: "key", label: "Gemini API Key 2" },
     ];
-    await withDuplicateBridge(
-      {
-        connections,
-        active: () => connections[0],
-        resolve: () => ({ type: "external", methodID: "oauth-personal" }),
-      },
-      async ({ bridge, resolveCalls }) => {
-        expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
-        expect(bridge.getDuplicateConnectionWarning()).toBeUndefined();
-        expect(resolveCalls).toEqual([]);
-
-        connections.splice(0, connections.length);
-        expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
-        expect(resolveCalls).toEqual([]);
-      },
-    );
+    await withDuplicateBridge({ connections, active: () => connections[0], resolve: () => ({ type: "external", methodID: "oauth-personal" }) }, async ({ bridge, resolveCalls }) => {
+      expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
+      expect(bridge.getDuplicateConnectionWarning()).toBeUndefined();
+      expect(resolveCalls).toEqual([]);
+      connections.splice(0, connections.length);
+      expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
+      expect(resolveCalls).toEqual([]);
+    });
   });
 
   test("returns undefined when two external connections have distinct methodIDs", async () => {
@@ -1399,210 +975,132 @@ describe("AgySessionBridge.refreshDuplicateConnectionWarning and status snapshot
       { id: "personal-1", type: "credential", method: "external", label: "Personal" },
       { id: "business-1", type: "credential", method: "external", label: "Work" },
     ];
-    await withDuplicateBridge(
-      {
-        connections,
-        active: () => connections[0],
-        resolve: (conn) => ({
-          type: "external",
-          methodID: conn.id === "personal-1" ? "oauth-personal" : "agent-platform",
-        }),
-      },
-      async ({ bridge, resolveCalls }) => {
-        expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
-        expect(resolveCalls).toEqual(["personal-1", "business-1"]);
-        expect(bridge.getStatusSnapshot().warnings).toEqual([]);
-        expect(bridge.getStatusMarkdown()).not.toContain("Duplicate Google login");
-        expect(bridge.getStatusSummary()).not.toContain("Duplicate Google login");
-      },
-    );
+    await withDuplicateBridge({
+      connections, active: () => connections[0],
+      resolve: (conn) => ({ type: "external", methodID: conn.id === "personal-1" ? "oauth-personal" : "agent-platform" }),
+    }, async ({ bridge, resolveCalls }) => {
+      expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
+      expect(resolveCalls).toEqual(["personal-1", "business-1"]);
+      expect(bridge.getStatusSnapshot().warnings).toEqual([]);
+      expect(bridge.getStatusMarkdown()).not.toContain("Duplicate Google login");
+      expect(bridge.getStatusSummary()).not.toContain("Duplicate Google login");
+    });
   });
 
   test("detects duplicate external connections, prefers the live active connection, and renders the warning in status output", async () => {
-    const connections = [
-      { id: "conn-active", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
-      { id: "conn-dup", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
-    ];
+    const connections = duplicateConnections();
     let activeConn: any = connections[1];
-    await withDuplicateBridge(
-      {
-        connections,
-        active: () => activeConn,
-        resolve: () => ({ type: "external", methodID: "oauth-personal" }),
-      },
-      async ({ bridge }) => {
-        await bridge.resolveAuth();
-        activeConn = connections[0];
-        expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
-        expect(bridge.getDuplicateConnectionWarning()).toBe(duplicateWarning);
-        const snapshot = bridge.getStatusSnapshot();
-        expect(snapshot.warnings).toContainEqual({ category: "auth", message: duplicateWarning });
-        expect(bridge.getStatusMarkdown()).toContain(duplicateWarning);
-        expect(bridge.getStatusSummary()).toContain(duplicateWarning);
-      },
-    );
+    await withDuplicateBridge({ connections, active: () => activeConn, resolve: () => ({ type: "external", methodID: "oauth-personal" }) }, async ({ bridge }) => {
+      await bridge.resolveAuth();
+      activeConn = connections[0];
+      expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
+      expect(bridge.getDuplicateConnectionWarning()).toBe(duplicateWarning);
+      const snapshot = bridge.getStatusSnapshot();
+      expect(snapshot.warnings).toContainEqual({ category: "auth", message: duplicateWarning });
+      expect(bridge.getStatusMarkdown()).toContain(duplicateWarning);
+      expect(bridge.getStatusSummary()).toContain(duplicateWarning);
+    });
   });
 
   test("falls back to activeSourceConnection when connection.active throws or returns no credential", async () => {
-    const connections = [
-      { id: "conn-active", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
-      { id: "conn-dup", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
-    ];
+    const connections = duplicateConnections();
     let activeConn: any = connections[0];
     let throwActive = false;
-    await withDuplicateBridge(
-      {
-        connections,
-        active: () => {
-          if (throwActive) throw new Error("active unavailable");
-          return activeConn;
-        },
-        resolve: () => ({ type: "external", methodID: "oauth-personal" }),
-      },
-      async ({ bridge }) => {
-        await bridge.resolveAuth();
-        throwActive = true;
-        expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
-
-        throwActive = false;
-        activeConn = undefined;
-        expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
-      },
-    );
+    await withDuplicateBridge({
+      connections,
+      active: () => { if (throwActive) throw new Error("active unavailable"); return activeConn; },
+      resolve: () => ({ type: "external", methodID: "oauth-personal" }),
+    }, async ({ bridge }) => {
+      await bridge.resolveAuth();
+      throwActive = true;
+      expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
+      throwActive = false;
+      activeConn = undefined;
+      expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
+    });
   });
 
   test("clears the warning once the duplicate is removed and warning refresh or handleCredentialChanged runs", async () => {
-    const connections = [
-      { id: "conn-active", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
-      { id: "conn-dup", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
-    ];
+    const connections = duplicateConnections();
     await withMissingAgyBinary(async () => {
-      await withDuplicateBridge(
-        {
-          connections,
-          active: () => connections[0],
-          resolve: () => ({ type: "external", methodID: "oauth-personal" }),
-        },
-        async ({ bridge }) => {
-          expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
-          connections.splice(1, 1);
-          expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
-          expect(bridge.getStatusSnapshot().warnings).toEqual([]);
-          expect(bridge.getStatusMarkdown()).not.toContain("Duplicate Google login (personal, Work, or Enterprise)");
-          expect(bridge.getStatusSummary()).not.toContain("Duplicate Google login (personal, Work, or Enterprise)");
-
-          connections.push({
-            id: "conn-dup-2",
-            type: "credential",
-            method: "external",
-            label: "Antigravity Client (ACP) 2",
-          });
-          expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
-          connections.splice(1, 1);
-          await bridge.handleCredentialChanged("agy-client");
-          expect(bridge.getDuplicateConnectionWarning()).toBeUndefined();
-          expect(bridge.getStatusSnapshot().warnings).toEqual([]);
-        },
-      );
+      await withDuplicateBridge({ connections, active: () => connections[0], resolve: () => ({ type: "external", methodID: "oauth-personal" }) }, async ({ bridge }) => {
+        expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
+        connections.splice(1, 1);
+        expect(await bridge.refreshDuplicateConnectionWarning()).toBeUndefined();
+        expect(bridge.getStatusSnapshot().warnings).toEqual([]);
+        expect(bridge.getStatusMarkdown()).not.toContain("Duplicate Google login (personal, Work, or Enterprise)");
+        expect(bridge.getStatusSummary()).not.toContain("Duplicate Google login (personal, Work, or Enterprise)");
+        connections.push({ id: "conn-dup-2", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" });
+        expect(await bridge.refreshDuplicateConnectionWarning()).toBe(duplicateWarning);
+        connections.splice(1, 1);
+        await bridge.handleCredentialChanged("agy-client");
+        expect(bridge.getDuplicateConnectionWarning()).toBeUndefined();
+        expect(bridge.getStatusSnapshot().warnings).toEqual([]);
+      });
     });
   });
 });
 
 describe("duplicate external connections plugin wiring", () => {
-  const duplicateWarning =
-    'Duplicate Google login (personal, Work, or Enterprise) accounts found ("Antigravity Client (ACP)" active, "Antigravity Client (ACP) 2" unused). Remove "Antigravity Client (ACP) 2" in Provider settings or with /connect.';
+  const wiringParams = (connections: any[]) => ({
+    initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+    integrationConnection: connections[0],
+    integrationCredential: { type: "external", methodID: "oauth-personal" },
+    integrationGet: async () => ({ data: { connections: [...connections] } }),
+  });
 
   test("getSettings and status surface duplicateConnectionsNotice only while duplicates exist", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    delete process.env[QUOTA_BRIDGE_PORT_ENV];
-    const connections = [
-      { id: "conn-active", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
-      { id: "conn-dup", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
-    ];
-    const harness = await setupMockPlugin({
-      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
-      integrationConnection: connections[0],
-      integrationCredential: { type: "external", methodID: "oauth-personal" },
-      integrationGet: async () => ({ data: { connections: [...connections] } }),
-    });
-    try {
+    const connections = duplicateConnections();
+    await withMockPlugin(wiringParams(connections), async (harness) => {
       const snap = await harness.callRpc("getSettings");
       expect(snap.duplicateConnectionsNotice).toBe(duplicateWarning);
-
       const status = await harness.callRpc("status", { verbose: true });
       expect(status.markdown).toContain(duplicateWarning);
       expect(status.summary).toContain(duplicateWarning);
-
       connections.splice(1, 1);
       const after = await harness.callRpc("getSettings");
       expect(after.duplicateConnectionsNotice).toBeUndefined();
       expect("duplicateConnectionsNotice" in after).toBe(false);
-
       const afterStatus = await harness.callRpc("status", { verbose: true });
       expect(afterStatus.markdown).not.toContain("Duplicate Google login (personal, Work, or Enterprise)");
       expect(afterStatus.summary).not.toContain("Duplicate Google login (personal, Work, or Enterprise)");
-    } finally {
-      await harness.cleanup();
-    }
+    });
   });
 
   test("credential.updated clears duplicateConnectionsNotice and emits settings_changed", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    delete process.env[QUOTA_BRIDGE_PORT_ENV];
-    const connections = [
-      { id: "conn-active", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
-      { id: "conn-dup", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
-    ];
+    const connections = duplicateConnections();
     await withMissingAgyBinary(async () => {
-      const harness = await setupMockPlugin({
-        initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
-        integrationConnection: connections[0],
-        integrationCredential: { type: "external", methodID: "oauth-personal" },
-        integrationGet: async () => ({ data: { connections: [...connections] } }),
-      });
-      try {
+      await withMockPlugin(wiringParams(connections), async (harness) => {
         const before = await harness.callRpc("getSettings");
         expect(before.duplicateConnectionsNotice).toBe(duplicateWarning);
-
         const beforeCount = harness.emittedEvents.filter((event) => event.type === "settings_changed").length;
         connections.splice(1, 1);
         harness.pushEvent({ type: "credential.updated", data: { integrationID: "agy-client" } });
-
         const deadline = Date.now() + 5000;
         while (harness.emittedEvents.filter((event) => event.type === "settings_changed").length === beforeCount) {
           if (Date.now() > deadline) throw new Error("Timed out waiting for settings_changed after credential.updated");
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
-
         const emitted = harness.emittedEvents.filter((event) => event.type === "settings_changed");
         const payload = emitted.at(-1)!.payload;
         expect(payload.requiresRefresh).toBe(false);
         expect(payload.changedKeys).toEqual([]);
         expect(payload.duplicateConnectionsNotice).toBeUndefined();
-
         const after = await harness.callRpc("getSettings");
         expect(after.duplicateConnectionsNotice).toBeUndefined();
         expect("duplicateConnectionsNotice" in after).toBe(false);
-      } finally {
-        await harness.cleanup();
-      }
+      });
     });
   });
 
   test("getSettings runs duplicate-connection refresh concurrently with mcp.list", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    delete process.env[QUOTA_BRIDGE_PORT_ENV];
     let armed = false;
     const order: string[] = [];
     let resolveMcpStarted: () => void = () => {};
     let resolveRefreshStarted: () => void = () => {};
-    const mcpStarted = new Promise<void>((resolve) => {
-      resolveMcpStarted = resolve;
-    });
-    const refreshStarted = new Promise<void>((resolve) => {
-      resolveRefreshStarted = resolve;
-    });
-    const harness = await setupMockPlugin({
+    const mcpStarted = new Promise<void>((resolve) => { resolveMcpStarted = resolve; });
+    const refreshStarted = new Promise<void>((resolve) => { resolveRefreshStarted = resolve; });
+    await withMockPlugin({
       initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
       mcpList: async () => {
         if (!armed) return { data: [] };
@@ -1620,28 +1118,26 @@ describe("duplicate external connections plugin wiring", () => {
         order.push("refresh:after-mcp-start");
         return { data: { connections: [] } };
       },
-    });
-    try {
-      armed = true;
-      const snapPromise = harness.callRpc("getSettings");
-      const outcome = await Promise.race([
-        snapPromise.then((snap) => ({ snap })),
-        new Promise<{ readonly timeout: true }>((resolve) => setTimeout(() => resolve({ timeout: true }), 3_000)),
-      ]);
-      if ("timeout" in outcome) {
-        throw new Error("getSettings deadlocked: duplicate-connection refresh and mcp.list were serialized");
+    }, async (harness) => {
+      try {
+        armed = true;
+        const snapPromise = harness.callRpc("getSettings");
+        const outcome = await Promise.race([
+          snapPromise.then((snap) => ({ snap })),
+          new Promise<{ readonly timeout: true }>((resolve) => setTimeout(() => resolve({ timeout: true }), 3_000)),
+        ]);
+        if ("timeout" in outcome) throw new Error("getSettings deadlocked: duplicate-connection refresh and mcp.list were serialized");
+        expect(outcome.snap.duplicateConnectionsNotice).toBeUndefined();
+        expect(order.indexOf("mcp:start")).toBeGreaterThanOrEqual(0);
+        expect(order.indexOf("refresh:start")).toBeGreaterThanOrEqual(0);
+        expect(order.indexOf("mcp:start")).toBeLessThan(order.indexOf("refresh:after-mcp-start"));
+        expect(order.indexOf("refresh:start")).toBeLessThan(order.indexOf("mcp:after-refresh-start"));
+      } finally {
+        armed = false;
+        resolveMcpStarted();
+        resolveRefreshStarted();
       }
-      expect(outcome.snap.duplicateConnectionsNotice).toBeUndefined();
-      expect(order.indexOf("mcp:start")).toBeGreaterThanOrEqual(0);
-      expect(order.indexOf("refresh:start")).toBeGreaterThanOrEqual(0);
-      expect(order.indexOf("mcp:start")).toBeLessThan(order.indexOf("refresh:after-mcp-start"));
-      expect(order.indexOf("refresh:start")).toBeLessThan(order.indexOf("mcp:after-refresh-start"));
-    } finally {
-      armed = false;
-      resolveMcpStarted();
-      resolveRefreshStarted();
-      await harness.cleanup();
-    }
+    });
   });
 });
 
@@ -1849,141 +1345,69 @@ function quotaErrorText(err: unknown): string {
 
 describe("AgyQuotaBridge pause gate, error callback, and closed suppression", () => {
   const BRIDGE_TEST_TOKEN = "t".repeat(40);
-  const MISSING_BINARY_SENTINEL = ["__nonexistent", "binary", "for", "quota-bridge", "test__"].join("_");
-
-  async function withMissingBinary<T>(run: () => Promise<T>): Promise<T> {
-    const previous = process.env.AGY_BIN;
-    process.env.AGY_BIN = MISSING_BINARY_SENTINEL;
+  const authorize = () => ({ headers: { Authorization: `Bearer ${BRIDGE_TEST_TOKEN}` } });
+  const startBridge = (overrides: Record<string, unknown>) => startAgyQuotaBridge({
+    getAgyVersion: () => undefined,
+    getQuotaPauseReason: () => undefined,
+    token: BRIDGE_TEST_TOKEN,
+    port: 0,
+    timeoutMs: 200,
+    cacheTtlMs: 0,
+    ...overrides,
+  } as Parameters<typeof startAgyQuotaBridge>[0]);
+  async function withBridge<T>(overrides: Record<string, unknown>, run: (handle: Awaited<ReturnType<typeof startAgyQuotaBridge>>) => Promise<T>): Promise<T> {
+    const handle = await startBridge(overrides);
     try {
-      return await run();
+      return await run(handle);
     } finally {
-      if (previous === undefined) {
-        delete process.env.AGY_BIN;
-      } else {
-        process.env.AGY_BIN = previous;
+      await handle.close();
+    }
+  }
+
+  test.each([
+    { name: "throws synchronously", reason: () => { throw new Error("pause state unavailable"); }, checkBody: true },
+    { name: "rejects asynchronously", reason: async () => { throw new Error("pause state unavailable"); }, checkBody: false },
+  ])("fails closed with an HTTP 503 pause when getQuotaPauseReason $name", async ({ reason, checkBody }) => {
+    let versionCalls = 0;
+    await withBridge({ getAgyVersion: () => { versionCalls += 1; return "1.6.0"; }, getQuotaPauseReason: reason }, async (handle) => {
+      const res = await fetch(handle.url, authorize());
+      expect(res.status).toBe(503);
+      if (checkBody) {
+        const body = (await res.json()) as { error?: string };
+        expect(body.error).toContain("paused");
       }
-    }
-  }
-
-  function authorize(): { readonly headers: Record<string, string> } {
-    return { headers: { Authorization: `Bearer ${BRIDGE_TEST_TOKEN}` } };
-  }
-
-  test("fails closed with an HTTP 503 pause when getQuotaPauseReason throws synchronously", async () => {
-    let versionCalls = 0;
-    const handle = await startAgyQuotaBridge({
-      getAgyVersion: () => {
-        versionCalls += 1;
-        return "1.6.0";
-      },
-      getQuotaPauseReason: () => {
-        throw new Error("pause state unavailable");
-      },
-      token: BRIDGE_TEST_TOKEN,
-      port: 0,
-      timeoutMs: 200,
-      cacheTtlMs: 0,
-    });
-    try {
-      const res = await fetch(handle.url, authorize());
-      const body = (await res.json()) as { error?: string };
-      expect(res.status).toBe(503);
-      expect(body.error).toContain("paused");
       expect(versionCalls).toBe(0);
-    } finally {
-      await handle.close();
-    }
-  });
-
-  test("fails closed with an HTTP 503 pause when getQuotaPauseReason rejects asynchronously", async () => {
-    let versionCalls = 0;
-    const handle = await startAgyQuotaBridge({
-      getAgyVersion: () => {
-        versionCalls += 1;
-        return "1.6.0";
-      },
-      getQuotaPauseReason: async () => {
-        throw new Error("pause state unavailable");
-      },
-      token: BRIDGE_TEST_TOKEN,
-      port: 0,
-      timeoutMs: 200,
-      cacheTtlMs: 0,
     });
-    try {
-      const res = await fetch(handle.url, authorize());
-      expect(res.status).toBe(503);
-      expect(versionCalls).toBe(0);
-    } finally {
-      await handle.close();
-    }
   });
 
   test("reports quota fetch failures through onQuotaError and survives a throwing callback", async () => {
     const errors: unknown[] = [];
-    const handle = await startAgyQuotaBridge({
-      getAgyVersion: () => undefined,
-      getQuotaPauseReason: () => undefined,
-      onQuotaError: (err) => {
-        errors.push(err);
-      },
-      token: BRIDGE_TEST_TOKEN,
-      port: 0,
-      timeoutMs: 200,
-      cacheTtlMs: 0,
-    });
-    try {
-      await withMissingBinary(async () => {
+    await withBridge({ onQuotaError: (err) => { errors.push(err); } }, async (handle) => {
+      await withMissingAgyBinary(async () => {
         const res = await fetch(handle.url, authorize());
         expect(res.status).toBe(502);
         await new Promise((resolve) => setTimeout(resolve, 20));
         expect(errors.length).toBe(1);
         expect(quotaErrorText(errors[0]).length).toBeGreaterThan(0);
       });
-    } finally {
-      await handle.close();
-    }
-
-    const throwingHandle = await startAgyQuotaBridge({
-      getAgyVersion: () => undefined,
-      getQuotaPauseReason: () => undefined,
-      onQuotaError: () => {
-        throw new Error("callback exploded");
-      },
-      token: BRIDGE_TEST_TOKEN,
-      port: 0,
-      timeoutMs: 200,
-      cacheTtlMs: 0,
     });
-    try {
-      await withMissingBinary(async () => {
-        const res = await fetch(throwingHandle.url, authorize());
+    await withBridge({ onQuotaError: () => { throw new Error("callback exploded"); } }, async (handle) => {
+      await withMissingAgyBinary(async () => {
+        const res = await fetch(handle.url, authorize());
         expect(res.status).toBe(502);
         await new Promise((resolve) => setTimeout(resolve, 20));
       });
-    } finally {
-      await throwingHandle.close();
-    }
+    });
   });
 
   test("re-reads the live authMethod getter on every quota request", async () => {
     const getterCalls: Array<string | undefined> = [];
     let currentMethod: string | undefined = "oauth-personal";
-    const handle = await startAgyQuotaBridge({
-      getAgyVersion: () => undefined,
+    await withBridge({
       authMethod: "oauth-personal",
-      getAuthMethod: () => {
-        getterCalls.push(currentMethod);
-        return currentMethod;
-      },
-      getQuotaPauseReason: () => undefined,
-      token: BRIDGE_TEST_TOKEN,
-      port: 0,
-      timeoutMs: 200,
-      cacheTtlMs: 0,
-    });
-    try {
-      await withMissingBinary(async () => {
+      getAuthMethod: () => { getterCalls.push(currentMethod); return currentMethod; },
+    }, async (handle) => {
+      await withMissingAgyBinary(async () => {
         const first = await fetch(handle.url, authorize());
         expect(first.status).toBe(502);
         currentMethod = "gemini-api-key";
@@ -1991,38 +1415,21 @@ describe("AgyQuotaBridge pause gate, error callback, and closed suppression", ()
         expect(second.status).toBe(502);
         expect(getterCalls).toEqual(["oauth-personal", "gemini-api-key"]);
       });
-    } finally {
-      await handle.close();
-    }
+    });
   });
 
   test("suppresses onQuotaError once the bridge is closed", async () => {
     const errors: unknown[] = [];
     let pauseCalls = 0;
     let releasePause: () => void = () => {};
-    const pauseGate = new Promise<void>((resolve) => {
-      releasePause = resolve;
+    const pauseGate = new Promise<void>((resolve) => { releasePause = resolve; });
+    const handle = await startBridge({
+      getQuotaPauseReason: async () => { pauseCalls += 1; await pauseGate; return undefined; },
+      onQuotaError: (err) => { errors.push(err); },
     });
-    const handle = await startAgyQuotaBridge({
-      getAgyVersion: () => undefined,
-      getQuotaPauseReason: async () => {
-        pauseCalls += 1;
-        await pauseGate;
-        return undefined;
-      },
-      onQuotaError: (err) => {
-        errors.push(err);
-      },
-      token: BRIDGE_TEST_TOKEN,
-      port: 0,
-      timeoutMs: 200,
-      cacheTtlMs: 0,
-    });
-    await withMissingBinary(async () => {
+    await withMissingAgyBinary(async () => {
       const pending = fetch(handle.url, authorize()).catch(() => undefined);
-      for (let i = 0; i < 200 && pauseCalls === 0; i += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      for (let i = 0; i < 200 && pauseCalls === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
       expect(pauseCalls).toBe(1);
       await handle.close();
       releasePause();
@@ -2106,110 +1513,62 @@ describe("startAgyQuotaBridge dedupe", () => {
 describe("TOS-5: agy usage failures trip the server breaker", () => {
   const QUOTA_429_FAILURE = "RESOURCE_EXHAUSTED (code 429) Individual quota reached";
   const TOS_403_FAILURE = "PERMISSION_DENIED (code 403): account disabled in this account for violation of Terms of Service";
+  const withFakeAgyBinary = <T>(run: () => Promise<T>): Promise<T> => withEnv({ AGY_BIN: process.execPath }, run);
 
-  async function withFakeAgyBinary<T>(run: () => Promise<T>): Promise<T> {
-    const previous = process.env.AGY_BIN;
-    process.env.AGY_BIN = process.execPath;
-    try {
-      return await run();
-    } finally {
-      if (previous === undefined) {
-        delete process.env.AGY_BIN;
-      } else {
-        process.env.AGY_BIN = previous;
-      }
-    }
-  }
-
-  // Seeds the real `agy usage` failure cache through the documented usage-runner seam, so the
-  // plugin's unmodified quota fetch path throws this message without spawning a process.
   async function primeAgyUsageFailure(message: string): Promise<void> {
     clearAgyQuotaCache();
     await fetchAgyQuotaStructured({
       cacheTtlMs: 0,
       failureCacheTtlMs: 60_000,
-      usageRunner: async () => {
-        throw new Error(message);
-      },
+      usageRunner: async () => { throw new Error(message); },
     }).catch(() => {});
   }
 
-  test("an agy usage 429 failure through rpc.quota trips the breaker and returns the cooldown block", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const harness = await setupMockPlugin({
-      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
-    });
+  async function withPrimedFailure(failure: string, params: MockPluginParams, run: (harness: MockPlugin) => Promise<void>): Promise<void> {
     try {
       await withFakeAgyBinary(async () => {
-        await primeAgyUsageFailure(QUOTA_429_FAILURE);
-        const res = await harness.callRpc("quota");
-        expect(isRpcError(res)).toBe(true);
-        if (!isRpcError(res)) return;
-        expect(res.name).toBe("quota_failed");
-        expect(res.message).toContain("RESOURCE_EXHAUSTED");
-        expect(res.data.kind).toBe("cooldown");
-        expect(typeof res.data.untilMs).toBe("number");
-        expect(res.data.untilMs).toBeGreaterThan(Date.now());
+        await primeAgyUsageFailure(failure);
+        await withMockPlugin(params, run);
+      });
+    } finally {
+      clearAgyQuotaCache();
+    }
+  }
 
+  const rpcFailureCases = [
+    { name: "429 failure through rpc.quota trips the breaker and returns the cooldown block", failure: QUOTA_429_FAILURE, includes: "RESOURCE_EXHAUSTED", kind: "cooldown" },
+    { name: "403 ToS-disabled failure through rpc.quota returns the tos_disabled block", failure: TOS_403_FAILURE, includes: "Terms of Service", kind: "tos_disabled" },
+  ];
+  test.each(rpcFailureCases)("an agy usage $name", async ({ failure, includes, kind }) => {
+    await withPrimedFailure(failure, { initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } } }, async (harness) => {
+      const err = expectRpcError(await harness.callRpc("quota"), undefined, "quota_failed");
+      expect(err.message).toContain(includes);
+      expect(err.data.kind).toBe(kind);
+      if (kind === "cooldown") {
+        expect(typeof err.data.untilMs).toBe("number");
+        expect(err.data.untilMs).toBeGreaterThan(Date.now());
         const status = await harness.callRpc("status", { verbose: true });
         expect(status.block.kind).toBe("cooldown");
-      });
-    } finally {
-      await harness.cleanup();
-      clearAgyQuotaCache();
-    }
-  });
-
-  test("an agy usage 403 ToS-disabled failure through rpc.quota returns the tos_disabled block", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-    const harness = await setupMockPlugin({
-      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: false } } },
+      } else {
+        expect(err.data.untilMs).toBeUndefined();
+      }
     });
-    try {
-      await withFakeAgyBinary(async () => {
-        await primeAgyUsageFailure(TOS_403_FAILURE);
-        const res = await harness.callRpc("quota");
-        expect(isRpcError(res)).toBe(true);
-        if (!isRpcError(res)) return;
-        expect(res.name).toBe("quota_failed");
-        expect(res.message).toContain("Terms of Service");
-        expect(res.data.kind).toBe("tos_disabled");
-        expect(res.data.untilMs).toBeUndefined();
-      });
-    } finally {
-      await harness.cleanup();
-      clearAgyQuotaCache();
-    }
   });
 
   test("a quota-bridge 429 failure trips the breaker through onQuotaError", async () => {
-    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
     const token = "z".repeat(32) + "5150";
-    const harness = await setupMockPlugin({
-      initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: true, token } } },
+    await withPrimedFailure(QUOTA_429_FAILURE, { initialStorage: { [SETTINGS_STORAGE_KEY]: { quotaBridge: { enabled: true, token } } } }, async (harness) => {
+      const status = await harness.callRpc("status", { verbose: true });
+      const url = status.summary.match(/http:\/\/127\.0\.0\.1:\d+\/quota/)?.[0];
+      expect(typeof url).toBe("string");
+      if (!url) return;
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      expect(res.status).toBe(502);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const err = expectRpcError(await harness.callRpc("quota"));
+      expect(err.data.kind).toBe("cooldown");
+      expect(err.message).toContain("cooldown is active");
     });
-    try {
-      await withFakeAgyBinary(async () => {
-        await primeAgyUsageFailure(QUOTA_429_FAILURE);
-        const status = await harness.callRpc("status", { verbose: true });
-        const url = status.summary.match(/http:\/\/127\.0\.0\.1:\d+\/quota/)?.[0];
-        expect(typeof url).toBe("string");
-        if (!url) return;
-
-        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-        expect(res.status).toBe(502);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-
-        const quota = await harness.callRpc("quota");
-        expect(isRpcError(quota)).toBe(true);
-        if (!isRpcError(quota)) return;
-        expect(quota.data.kind).toBe("cooldown");
-        expect(quota.message).toContain("cooldown is active");
-      });
-    } finally {
-      await harness.cleanup();
-      clearAgyQuotaCache();
-    }
   });
 });
 // --- Track A pure settings-store and RPC contract PBT coverage ---
