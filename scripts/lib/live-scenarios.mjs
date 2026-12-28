@@ -667,7 +667,7 @@ const INTERACTION_HANDLERS = [
     list: async (ctx, sid) => pickArray(await ctx.harness.listPermissions(sid), ["permissions", "requests", "items", "data"]),
     listName: "listPermissions", replyName: "replyPermission",
     idOf: (permission) => permission?.id ?? permission?.requestID ?? permission?.permissionID ?? null,
-    valueOf: (decision) => (typeof decision === "string" ? decision : decision?.decision ?? "once"),
+    toValue: (decision) => (typeof decision === "string" ? decision : decision?.decision ?? "once"),
     record: (observed, item, value, id, sid) => { observed.permissions.push(item); observed.replies.push({ kind: "permission", id, decision: value, sessionID: sid }); },
   },
   {
@@ -697,7 +697,7 @@ async function pollHandler(ctx, sid, handler, ask, replied, observed) {
       decision = handler.fallback;
     }
     if (!decision) continue;
-    const value = handler.valueOf ? handler.valueOf(decision) : decision;
+    const value = handler.toValue ? handler.toValue(decision) : decision;
     replied.add(id);
     try {
       await ctx.harness[handler.replyName](sid, id, value);
