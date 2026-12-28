@@ -2140,4 +2140,198 @@ describe("worktree bridge parallel canonicalization", () => {
       }
     });
   });
+
+  test("notifications/cancelled settles an in-flight worktree_remove call promptly", async () => {
+    await withTempDir("agy-wt-cancel-remove-", async (root) => {
+      const workspaceRoot = path.join(root, "workspace");
+      const removable = path.join(root, "recorded-wt");
+      fs.mkdirSync(workspaceRoot);
+      fs.mkdirSync(removable);
+      let removeCalls = 0;
+      let releaseRemove!: () => void;
+      const removeGate = new Promise<void>((resolve) => {
+        releaseRemove = resolve;
+      });
+      const host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_cancel",
+          worktree: {
+            list: async () => [{ directory: removable }],
+            remove: async () => {
+              removeCalls += 1;
+              await removeGate;
+            },
+          },
+          permission: { assert: async () => {} },
+        },
+        () => "build",
+      );
+      let pending: Promise<Response> | undefined;
+      try {
+        const server = await host.buildMcpServer("ses_cancel_remove", workspaceRoot);
+        const token = tokenOf(server!);
+        const rpc = (body: unknown) =>
+          fetch(server!.url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify(body),
+          });
+        pending = rpc({
+          jsonrpc: "2.0",
+          id: 77,
+          method: "tools/call",
+          params: { name: "worktree_remove", arguments: { directory: removable } },
+        });
+        const deadline = Date.now() + 2_000;
+        while (removeCalls === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(removeCalls).toBe(1);
+        const cancelRes = await rpc({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 77 } });
+        expect(cancelRes.status).toBe(202);
+        await cancelRes.text();
+        const settled = await Promise.race([
+          pending.then(async (res) => ({ status: res.status, body: await res.json() })),
+          new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 1_000)),
+        ]);
+        expect(settled).not.toBe("timeout");
+        if (settled === "timeout") return;
+        expect(settled.body.result).toBeUndefined();
+        expect(String(settled.body.error?.message ?? "")).toContain("cancelled");
+      } finally {
+        releaseRemove();
+        if (pending) await pending.then((res) => res.body?.cancel()).catch(() => {});
+        await host.dispose();
+      }
+    });
+  });
+
+  test("revoking the session during worktree_create path validation prevents worktree.create", async () => {
+    await withTempDir("agy-wt-create-validate-revoke-", async (root) => {
+      const cwd = path.join(root, "cwd");
+      fs.mkdirSync(cwd);
+      let createCalls = 0;
+      let host!: WorktreeBridgeHost;
+      host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_create_validate_revoke",
+          worktree: {
+            create: async () => {
+              createCalls += 1;
+              return { directory: path.join(root, "created-wt") };
+            },
+          },
+        },
+        () => "build",
+      );
+      const originalNative = fs.realpath.native;
+      const originalRealpath = fs.promises.realpath.bind(fs.promises);
+      const realpathSpy = spyOn(fs.promises, "realpath");
+      try {
+        Object.defineProperty(fs.realpath, "native", { value: undefined, configurable: true, writable: true });
+        realpathSpy.mockImplementation((async (p: fs.PathLike) => {
+          await host.revokeSession("ses_create_validate_revoke");
+          return originalRealpath(p);
+        }) as never);
+        const server = await host.buildMcpServer("ses_create_validate_revoke", cwd);
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", {
+          name: "worktree_create",
+          arguments: { directory: path.join(root, "new-wt") },
+        });
+        expect(res.body.result).toBeUndefined();
+        expect(String(res.body.error?.message ?? "")).toContain("revoked");
+        expect(createCalls).toBe(0);
+      } finally {
+        realpathSpy.mockRestore();
+        Object.defineProperty(fs.realpath, "native", { value: originalNative, configurable: true, writable: true });
+        await host.dispose();
+      }
+    });
+  });
+
+  test("revoking the session during worktree_create from stat prevents worktree.create", async () => {
+    await withTempDir("agy-wt-create-stat-revoke-", async (root) => {
+      const cwd = path.join(root, "cwd");
+      const fromDir = path.join(root, "from-src");
+      fs.mkdirSync(cwd);
+      fs.mkdirSync(fromDir);
+      let createCalls = 0;
+      let host!: WorktreeBridgeHost;
+      host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_create_stat_revoke",
+          worktree: {
+            create: async () => {
+              createCalls += 1;
+              return { directory: path.join(root, "created-wt") };
+            },
+          },
+        },
+        () => "build",
+      );
+      const realStat = fs.promises.stat.bind(fs.promises);
+      const statSpy = spyOn(fs.promises, "stat").mockImplementation(((p: fs.PathLike, opts?: any) => {
+        return (async () => {
+          if (normalizePathKey(String(p)) === normalizePathKey(fromDir)) await host.revokeSession("ses_create_stat_revoke");
+          return realStat(p, opts);
+        })();
+      }) as typeof fs.promises.stat);
+      try {
+        const server = await host.buildMcpServer("ses_create_stat_revoke", cwd);
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", {
+          name: "worktree_create",
+          arguments: { from: fromDir },
+        });
+        expect(res.body.result).toBeUndefined();
+        expect(String(res.body.error?.message ?? "")).toContain("revoked");
+        expect(createCalls).toBe(0);
+      } finally {
+        statSpy.mockRestore();
+        await host.dispose();
+      }
+    });
+  });
+
+  test("revoking the session during session_move workspace canonicalization prevents session.move", async () => {
+    await withTempDir("agy-wt-move-canon-revoke-", async (root) => {
+      const cwd = path.join(root, "cwd");
+      const destination = path.join(cwd, "dest");
+      fs.mkdirSync(destination, { recursive: true });
+      let moveCalls = 0;
+      let host!: WorktreeBridgeHost;
+      host = new WorktreeBridgeHost(
+        {
+          projectID: "proj_move_canon_revoke",
+          worktree: { list: async () => [] },
+          session: {
+            move: async () => {
+              moveCalls += 1;
+            },
+          },
+          permission: { assert: async () => {} },
+        },
+        () => "build",
+      );
+      const originalNative = fs.realpath.native;
+      const originalRealpath = fs.promises.realpath.bind(fs.promises);
+      const realpathSpy = spyOn(fs.promises, "realpath");
+      try {
+        Object.defineProperty(fs.realpath, "native", { value: undefined, configurable: true, writable: true });
+        realpathSpy.mockImplementation((async (p: fs.PathLike) => {
+          if (normalizePathKey(String(p)) === normalizePathKey(cwd)) await host.revokeSession("ses_move_canon_revoke");
+          return originalRealpath(p);
+        }) as never);
+        const server = await host.buildMcpServer("ses_move_canon_revoke", cwd);
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", {
+          name: "session_move",
+          arguments: { directory: destination },
+        });
+        expect(res.body.result).toBeUndefined();
+        expect(String(res.body.error?.message ?? "")).toContain("revoked");
+        expect(moveCalls).toBe(0);
+      } finally {
+        realpathSpy.mockRestore();
+        Object.defineProperty(fs.realpath, "native", { value: originalNative, configurable: true, writable: true });
+        await host.dispose();
+      }
+    });
+  });
 });
