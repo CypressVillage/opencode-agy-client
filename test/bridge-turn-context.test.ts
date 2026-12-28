@@ -4904,6 +4904,28 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
     });
   });
 
+const trackedBridge = (ctx: any, directory: string, options: any) =>
+  trackBridge(new AgySessionBridge(ctx, directory, options));
+
+const minimalTrackedBridge = (
+  directory: string,
+  storage: any = createStorage(),
+  options: Record<string, unknown> = {},
+  ctxOverrides: Record<string, unknown> = {},
+) =>
+  trackedBridge(
+    {
+      location: { directory, project: { id: "proj_test" } },
+      storage,
+      permission: { assert: async () => {} },
+      provider: { reload: async () => {} },
+      session: { get: async () => ({ location: { directory } }), context: async () => [] },
+      ...ctxOverrides,
+    },
+    directory,
+    { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, ...options },
+  );
+
   describe("session bridge performance optimizations (Options 4-7)", () => {
     test("cold-start overlaps proc.initialize() with buildMcpServers(), applies setMcpServers() before newSession, and disposes proc on prep error", async () => {
       await withTempDir("agy-perf-cold-overlap-", async (directory) => {
@@ -4918,7 +4940,7 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         let newSessionMcpSnapshot: ReadonlyArray<any> | undefined;
         let disposedCount = 0;
 
-        const makeBridge = () => new AgySessionBridge(
+        const makeBridge = () => trackedBridge(
           {
             location: { directory, project: { id: "proj_perf" } },
             storage: createStorage(),
@@ -4994,7 +5016,6 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
           dispose: async () => {},
         };
 
-        try {
           const model = bridge.createLanguageModel("gemini-4-neon");
           const { stream } = await model.doStream({
             prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
@@ -5005,10 +5026,6 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
           expect(setMcpCalls.length).toBe(1);
           expect(newSessionMcpSnapshot?.map((s: any) => s.name)).toContain("opencode-worktree");
           expect(events.indexOf("setMcpServers")).toBeLessThan(events.indexOf("newSession"));
-        } finally {
-          releaseInit();
-          await bridge.disposeAll({ allowHandover: false });
-        }
 
         // Verify speculative proc is disposed when prep fails.
         disposedCount = 0;
@@ -5016,16 +5033,12 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         (failingBridge as any).buildMcpServers = async () => {
           throw new Error("prep boom");
         };
-        try {
-          const model = failingBridge.createLanguageModel("gemini-4-neon");
-          await expect(model.doStream({
+          const failingModel = failingBridge.createLanguageModel("gemini-4-neon");
+          await expect(failingModel.doStream({
             prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
             headers: primaryHeaders("ses_overlap_fail", "build"),
           } as any)).rejects.toThrow("prep boom");
           expect(disposedCount).toBe(1);
-        } finally {
-          await failingBridge.disposeAll({ allowHandover: false });
-        }
       });
     });
 
@@ -5034,24 +5047,9 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         let activeCalls = 0;
         let activeConn: any = { id: "conn_1", label: "First" };
         let resolvedCred: any = { type: "external", methodID: "oauth-personal" };
-        const bridge = new AgySessionBridge(
-          {
-            location: { directory, project: { id: "proj_auth" } },
-            storage: createStorage(),
-            permission: { assert: async () => {} },
-            provider: { reload: async () => {} },
-            session: { get: async () => ({ location: { directory } }), context: async () => [] },
-            integration: {
-              connection: {
-                active: async () => { activeCalls += 1; return activeConn; },
-                resolve: async () => ({ credential: resolvedCred }),
-              },
-            },
-          } as any,
-          directory,
-          { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
-        );
-        try {
+        const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
+          integration: { connection: { active: async () => { activeCalls += 1; return activeConn; }, resolve: async () => ({ credential: resolvedCred }) } },
+        });
           const first = await bridge.resolveAuth();
           const second = await bridge.resolveAuth();
           expect(activeCalls).toBe(1);
@@ -5073,36 +5071,24 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
           const afterInvalidate = await bridge.resolveAuth();
           expect(activeCalls).toBe(3);
           expect(afterInvalidate.method).toBe("gemini-api-key");
-        } finally {
-          await bridge.disposeAll({ allowHandover: false });
-        }
       });
     });
 
     test("inspectExternalHistory skips ctx.session.context on live turns with no trailing external assistant turn", async () => {
       await withTempDir("agy-perf-ext-history-", async (directory) => {
         let contextCalls = 0;
-        const bridge = new AgySessionBridge(
-          {
-            location: { directory, project: { id: "proj_hist" } },
-            storage: createStorage(),
-            permission: { assert: async () => {} },
-            provider: { reload: async () => {} },
-            session: {
-              get: async () => ({ location: { directory } }),
-              context: async () => {
-                contextCalls += 1;
-                return [
-                  { type: "assistant", model: { providerID: "other-provider" }, content: [{ type: "text", text: "ext" }] },
-                  { type: "assistant", native: { "agy-client": { acp: true } }, content: [{ type: "text", text: "acp" }] },
-                ];
-              },
+        const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
+          session: {
+            get: async () => ({ location: { directory } }),
+            context: async () => {
+              contextCalls += 1;
+              return [
+                { type: "assistant", model: { providerID: "other-provider" }, content: [{ type: "text", text: "ext" }] },
+                { type: "assistant", native: { "agy-client": { acp: true } }, content: [{ type: "text", text: "acp" }] },
+              ];
             },
-          } as any,
-          directory,
-          { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
-        );
-        try {
+          },
+        });
           const promptNoTrailingExt = [
             { role: "user", content: [{ type: "text", text: "q1" }] },
             { role: "assistant", content: [{ type: "text", text: "ext reply" }] },
@@ -5127,9 +5113,6 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
           ];
           await (bridge as any).inspectExternalHistory("ses_h1", promptWithTrailingExt, "live");
           expect(contextCalls).toBe(2);
-        } finally {
-          await bridge.disposeAll({ allowHandover: false });
-        }
       });
     });
 
@@ -5141,37 +5124,25 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
           ["opencode-agy-client:session:ses_live", "acp-live"],
         ]);
         const scanPrefixes: string[] = [];
-        const bridge = new AgySessionBridge(
-          {
-            location: { directory, project: { id: "proj_sweep" } },
-            storage: {
-              get: async (k: string) => kv.get(k),
-              set: async (k: string, v: unknown) => { kv.set(k, v); },
-              remove: async (k: string) => { kv.delete(k); },
-              scan: async ({ prefix }: { prefix: string }) => {
-                scanPrefixes.push(prefix);
-                return { entries: [...kv.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })) };
-              },
-            },
-            permission: { assert: async () => {} },
-            provider: { reload: async () => {} },
-            session: {
-              get: async ({ sessionID }: { sessionID: string }) => (sessionID === "ses_live" ? { id: sessionID } : undefined),
-              context: async () => [],
-            },
-          } as any,
-          directory,
-          { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
-        );
-        try {
+        const bridge = minimalTrackedBridge(directory, {
+          get: async (k: string) => kv.get(k),
+          set: async (k: string, v: unknown) => { kv.set(k, v); },
+          remove: async (k: string) => { kv.delete(k); },
+          scan: async ({ prefix }: { prefix: string }) => {
+            scanPrefixes.push(prefix);
+            return { entries: [...kv.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })) };
+          },
+        }, {}, {
+          session: {
+            get: async ({ sessionID }: { sessionID: string }) => (sessionID === "ses_live" ? { id: sessionID } : undefined),
+            context: async () => [],
+          },
+        });
           await bridge.sweepOrphanStorageKeys();
           expect(scanPrefixes).toEqual(["opencode-agy-client:"]);
           expect(kv.has("opencode-agy-client:session:ses_orphan")).toBe(false);
           expect(kv.has("opencode-agy-client:title:ses_orphan")).toBe(false);
           expect(kv.has("opencode-agy-client:session:ses_live")).toBe(true);
-        } finally {
-          await bridge.disposeAll({ allowHandover: false });
-        }
       });
     });
 
@@ -5187,50 +5158,36 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
           ["opencode-agy-client:date:ses_res", "2026-12-19"],
         ]);
         const getCounts = new Map<string, number>();
-        const bridge = new AgySessionBridge(
-          {
-            location: { directory, project: { id: "proj_res" } },
-            storage: {
-              get: async (k: string) => {
-                getCounts.set(k, (getCounts.get(k) ?? 0) + 1);
-                return kv.get(k);
-              },
-              set: async (k: string, v: unknown) => { kv.set(k, v); },
-              remove: async (k: string) => { kv.delete(k); },
-            },
-            permission: { assert: async () => {} },
-            provider: { reload: async () => {} },
-            session: {
-              get: async () => ({ id: "ses_res", location: { directory }, agent: "build" }),
-              context: async () => [],
-            },
-            createProc: undefined,
-          } as any,
-          directory,
-          {
-            codeMode: { enabled: false },
-            skills: false,
-            worktrees: false,
-            disableHandover: true,
-            createProc: (opts: any) => (makeFakeAcpProc({
-              supportsSystemPromptAppend: () => true,
-              resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
-              newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
-              prompt: async (sid: string) => {
-                opts.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
-                return { stopReason: "end_turn" };
-              },
-              rebindHandlers: () => {}
-            })) as any,
+        const bridge = minimalTrackedBridge(directory, {
+          get: async (k: string) => {
+            getCounts.set(k, (getCounts.get(k) ?? 0) + 1);
+            return kv.get(k);
           },
-        );
+          set: async (k: string, v: unknown) => { kv.set(k, v); },
+          remove: async (k: string) => { kv.delete(k); },
+        }, {
+          createProc: (opts: any) => (makeFakeAcpProc({
+            supportsSystemPromptAppend: () => true,
+            resumeSession: async (id: string) => ({ sessionId: id, models: { currentModelId: "gemini-4-neon" } }),
+            newSession: async () => ({ sessionId: "acp-new", models: { currentModelId: "gemini-4-neon" } }),
+            prompt: async (sid: string) => {
+              opts.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+              return { stopReason: "end_turn" };
+            },
+            rebindHandlers: () => {}
+          })),
+        }, {
+          session: {
+            get: async () => ({ id: "ses_res", location: { directory }, agent: "build" }),
+            context: async () => [],
+          },
+        });
         const origCompute = (bridge as any).computeSessionInstructions.bind(bridge);
         let computeCalls = 0;
         (bridge as any).computeSessionInstructions = async (...args: any[]) => {
           computeCalls += 1;
           return origCompute(...args);
         };
-        try {
           const model = bridge.createLanguageModel("gemini-4-neon");
           const result = await model.doGenerate({
             headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_res", "x-opencode-agent": "build" },
@@ -5245,33 +5202,19 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
           expect(getCounts.get("opencode-agy-client:instructions-base-chunks:ses_res")).toBe(1);
           expect(getCounts.get("opencode-agy-client:agent:ses_res")).toBe(1);
           expect(getCounts.get("opencode-agy-client:date:ses_res")).toBe(1);
-        } finally {
-          await bridge.disposeAll({ allowHandover: false });
-        }
       });
     });
 
     test("updateCatalogFromSessionData skips redundant syncCatalogToStorage calls when raw source is unchanged within TTL", async () => {
       await withTempDir("agy-perf-catalog-sig-", async (directory) => {
         const storage = createStorage();
-        const bridge = new AgySessionBridge(
-          {
-            location: { directory, project: { id: "proj_cat_sig" } },
-            storage,
-            permission: { assert: async () => {} },
-            provider: { reload: async () => {} },
-            session: { get: async () => ({}), context: async () => [] },
-          } as any,
-          directory,
-          { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
-        );
+        const bridge = minimalTrackedBridge(directory, storage);
         let syncCalls = 0;
         const origSync = (bridge as any).syncCatalogToStorage.bind(bridge);
         (bridge as any).syncCatalogToStorage = (...args: any[]) => {
           syncCalls += 1;
           return origSync(...args);
         };
-        try {
           const sample = {
             models: { availableModels: [{ modelId: "gemini-4-neon", name: "Gemini 4 Neon" }], currentModelId: "gemini-4-neon" },
             configOptions: [{ id: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] }],
@@ -5290,13 +5233,32 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
           });
           await (bridge as any).catalogWriteChain;
           expect(syncCalls).toBe(2);
-        } finally {
-          await bridge.disposeAll({ allowHandover: false });
-        }
       });
     });
   });
 });
+
+const trackedBridge = (ctx: any, directory: string, options: any) =>
+  trackBridge(new AgySessionBridge(ctx, directory, options));
+
+const minimalTrackedBridge = (
+  directory: string,
+  storage: any = createStorage(),
+  options: Record<string, unknown> = {},
+  ctxOverrides: Record<string, unknown> = {},
+) =>
+  trackedBridge(
+    {
+      location: { directory, project: { id: "proj_test" } },
+      storage,
+      permission: { assert: async () => {} },
+      provider: { reload: async () => {} },
+      session: { get: async () => ({ location: { directory } }), context: async () => [] },
+      ...ctxOverrides,
+    },
+    directory,
+    { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, ...options },
+  );
 
 describe("core turn trim consistency", () => {
   test("bounds string tool-result scrubbing input beyond 64 KB + 32 KB while preserving the 64 KB cap", async () => {
@@ -5324,7 +5286,6 @@ describe("core turn trim consistency", () => {
       });
       const { bridge } = harness;
       const sid = "ses_core_trim_scrub";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const parts = await drainStream(stream);
@@ -5336,9 +5297,6 @@ describe("core turn trim consistency", () => {
         expect(outText).toContain("[REDACTED]");
         expect(outText.length).toBe(TOOL_OUTPUT_MAX_CHARS);
         expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5367,7 +5325,6 @@ describe("core turn trim consistency", () => {
       });
       const { bridge } = harness;
       const sid = "ses_core_trim_scrub_structured";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const parts = await drainStream(stream);
@@ -5379,9 +5336,6 @@ describe("core turn trim consistency", () => {
         expect(outText).toContain("[REDACTED]");
         expect(outText.length).toBe(TOOL_OUTPUT_MAX_CHARS);
         expect(outText).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5409,7 +5363,6 @@ describe("core turn trim consistency", () => {
       });
       const { bridge } = harness;
       const sid = "ses_core_trim_scrub_small_structured";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const parts = await drainStream(stream);
@@ -5422,9 +5375,6 @@ describe("core turn trim consistency", () => {
         expect(result.note).toBe("token [REDACTED]");
         expect(result.count).toBe(42);
         expect(result.nested).toEqual({ ok: true });
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5457,7 +5407,6 @@ describe("core turn trim consistency", () => {
       });
       const { bridge } = harness;
       const sid = "ses_core_trim_scrub_escaped";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const parts = await drainStream(stream);
@@ -5472,9 +5421,6 @@ describe("core turn trim consistency", () => {
         const serialized = JSON.stringify(result);
         expect(serialized).not.toContain(tokenSecret);
         expect(serialized).not.toContain(apiSecret);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5484,7 +5430,6 @@ describe("core turn trim consistency", () => {
       const { bridge } = harness;
       const sid = "ses_core_trim_skills";
       writeSkill(directory, "reuse-skill");
-      try {
         (bridge as any).skillBridgeHost = undefined;
         const host = (bridge as any).ensureSkillBridgeHost();
         const getSessionSkills = (host as any).getSessionSkills as (sessionID: string, cwd: string) => Promise<any>;
@@ -5523,9 +5468,6 @@ describe("core turn trim consistency", () => {
         expect(fourth).toHaveLength(1);
         expect(fourth).not.toBe(third);
         expect(session.resolvedOpenCodeSkills).toBe(fourth);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5542,34 +5484,25 @@ describe("core turn trim consistency", () => {
         { id: "conn-a", type: "credential", method: "external", label: "Antigravity Client (ACP)" },
         { id: "conn-b", type: "credential", method: "external", label: "Antigravity Client (ACP) 2" },
       ];
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_core_trim_dup" } },
-          storage: createStorage(),
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async () => undefined, context: async () => [] },
-          skill: { list: async () => ({ location: { directory }, data: [] }) },
-          integration: {
-            get: async () => {
-              getCalls += 1;
-              if (gated) await getGate;
-              return { data: { connections } };
-            },
-            connection: {
-              active: async () => connections[0],
-              resolve: async () => {
-                resolveCalls += 1;
-                return { credential: { type: "external", methodID: "oauth-personal" } };
-              },
-              status: async () => {},
-            },
+      const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
+        session: { get: async () => undefined, context: async () => [] },
+        skill: { list: async () => ({ location: { directory }, data: [] }) },
+        integration: {
+          get: async () => {
+            getCalls += 1;
+            if (gated) await getGate;
+            return { data: { connections } };
           },
-        } as any,
-        directory,
-        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true } as any,
-      );
-      try {
+          connection: {
+            active: async () => connections[0],
+            resolve: async () => {
+              resolveCalls += 1;
+              return { credential: { type: "external", methodID: "oauth-personal" } };
+            },
+            status: async () => {},
+          },
+        },
+      });
         const first = bridge.refreshDuplicateConnectionWarning();
         const second = bridge.refreshDuplicateConnectionWarning();
         releaseGet();
@@ -5584,9 +5517,6 @@ describe("core turn trim consistency", () => {
         expect(third).toBe(firstResult);
         expect(getCalls).toBe(2);
         expect(resolveCalls).toBe(4);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5594,7 +5524,6 @@ describe("core turn trim consistency", () => {
     await withTempDir("agy-core-trim-status-", async (directory) => {
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
-      try {
         const orig = (bridge as any).getStatusSnapshot.bind(bridge) as (sid?: string) => any;
         let snapshotCalls = 0;
         (bridge as any).getStatusSnapshot = (sid?: string) => {
@@ -5607,9 +5536,6 @@ describe("core turn trim consistency", () => {
         expect(formatted).toEqual({ summary: formatStatusPlain(snap, { verbose: true }), markdown: formatStatusMarkdown(snap, { verbose: true }) });
         expect(formatted.summary).toBe(bridge.getStatusSummary(undefined, { verbose: true }));
         expect(formatted.markdown).toBe(bridge.getStatusMarkdown(undefined, { verbose: true }));
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -5649,7 +5575,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
       const effectivePrompt = [...priorPrompt, { role: "user", content: [{ type: "text", text: "next turn" }] }];
       const expectedWindow = buildHistoryCheckpointWindow(effectivePrompt);
 
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({
           prompt: effectivePrompt,
@@ -5688,30 +5613,18 @@ describe("summarized history checkpoint reuse in doStream", () => {
           prefixDigest: expectedMutatedWindow.prefixDigest,
           prefixMessages: expectedMutatedWindow.prefixMessages,
         });
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("inspectExternalHistory fallback ignores native localStatus messages and sessionConfirmedMissing matches unified error shapes", async () => {
     await withTempDir("agy-compat-native-missing-", async (directory) => {
       let getError: unknown = { _tag: "Session.NotFoundError", message: "missing" };
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_compat" } },
-          storage: createStorage(),
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: {
-            get: async () => { throw getError; },
-            context: async () => { throw new Error("context unavailable"); },
-          },
-        } as any,
-        directory,
-        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
-      );
-      try {
+      const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
+        session: {
+          get: async () => { throw getError; },
+          context: async () => { throw new Error("context unavailable"); },
+        },
+      });
         const prompt = [
           { role: "user", content: [{ type: "text", text: "q1" }] },
           { role: "assistant", providerMetadata: { "agy-client": { acp: true } }, content: [{ type: "text", text: "acp" }] },
@@ -5735,9 +5648,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         expect(await (bridge as any).sessionConfirmedMissing("ses_compat")).toBe(true);
         getError = new Error("transient network timeout");
         expect(await (bridge as any).sessionConfirmedMissing("ses_compat")).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5790,7 +5700,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         asserted.push(input);
         return origAssert(input);
       };
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "write file" }] }],
@@ -5808,9 +5717,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         expect(rawInput.content).not.toContain(tailSecret);
         expect(rawInput.content.startsWith("[REDACTED] ")).toBe(true);
         expect(rawInput.content.endsWith(" [REDACTED]")).toBe(true);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5843,7 +5749,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         asserted.push(input);
         return origAssert(input);
       };
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "run check" }] }],
@@ -5856,9 +5761,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         expect(metadata.rawInput).toEqual({ command: "echo [REDACTED]", workdir: directory });
         expect(metadata.input).toEqual(metadata.rawInput);
         expect(JSON.stringify(metadata)).not.toContain(secret);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5905,7 +5807,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         asserted.push(input);
         return origAssert(input);
       };
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "read inputs" }] }],
@@ -5923,9 +5824,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         expect("input" in arrMeta).toBe(false);
         expect(arrMeta.rawInput).toEqual(["README.md", "secret=[REDACTED]"]);
         expect(JSON.stringify(arrMeta)).not.toContain(secret);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5958,7 +5856,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         asserted.push(input);
         return origAssert(input);
       };
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "run code mode" }] }],
@@ -5974,9 +5871,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         expect("input" in metadata).toBe(false);
         expect("rawInput" in metadata).toBe(false);
         expect(JSON.stringify(metadata)).not.toContain(scriptText);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -6021,7 +5915,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         },
       });
       const { bridge } = harness;
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "stream chunks" }] }],
@@ -6032,9 +5925,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         expect(toolResult).toBeDefined();
         const outText = typeof toolResult.result === "string" ? toolResult.result : toolResult.result?.value;
         expect(outText).toBe(expectedOutput);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -6043,7 +5933,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
       const harness = createBridgeHarness(directory);
       const { bridge, newSessionCalls } = harness;
       const sid = "ses_captured_prior_groups";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const sys = { role: "system", content: "System instructions" };
         const u1 = { role: "user", content: [{ type: "text", text: "turn 1" }] };
@@ -6091,9 +5980,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         // resetSession clears capturedPriorGroups.
         await bridge.resetSession(sid, { reason: "test reset" });
         expect(session.capturedPriorGroups).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -6102,7 +5988,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
       const harness = createBridgeHarness(directory);
       const { bridge, newSessionCalls } = harness;
       const sid = "ses_fresh_object_prior_groups";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const sys = { role: "system", content: "System instructions" };
         const u1 = { role: "user", content: [{ type: "text", text: "turn 1" }] };
@@ -6130,26 +6015,15 @@ describe("summarized history checkpoint reuse in doStream", () => {
         await drainStream(third.stream);
         expect(newSessionCalls).toHaveLength(1);
         expect(session.capturedPriorGroups.groups).toEqual(fingerprintPromptGroups([u1, a1, u2, a2, u3], []));
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("getStatusSnapshot without an injected runtime diagnostic uses the async cache and never probes synchronously", async () => {
     await withTempDir("agy-status-async-diag-", async (directory) => {
-      const bridge = new AgySessionBridge(
-        { location: { directory, project: { id: "proj_status_async" } }, storage: createStorage() } as any,
-        directory,
-        {
-          disableHandover: true,
-          codeMode: { enabled: true },
-          skills: false,
-          worktrees: false,
-          resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
-        } as any,
-      );
-      try {
+      const bridge = minimalTrackedBridge(directory, createStorage(), {
+        codeMode: { enabled: true },
+        resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+      });
         expect((bridge as any).codeModeHost.nodeBinary).toBeFalsy();
         const first = bridge.getStatusSnapshot();
         expect(first.bridges.codeMode.state).toBe("enabled");
@@ -6173,9 +6047,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         expect(fourth.bridges.codeMode.state).toBe("enabled");
         expect((bridge as any).codeModeRuntimeDiagnosticPromise).toBeInstanceOf(Promise);
         await (bridge as any).codeModeRuntimeDiagnosticPromise;
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -6183,22 +6054,14 @@ describe("summarized history checkpoint reuse in doStream", () => {
     await withTempDir("agy-status-injected-diag-", async (directory) => {
       const runtimeError = "Node.js v22.12.0 at C:\\node\\node.exe is below the required version (Node.js 24+ or Bun 1.4+). Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.";
       let calls = 0;
-      const bridge = new AgySessionBridge(
-        { location: { directory, project: { id: "proj_status_injected" } }, storage: createStorage() } as any,
-        directory,
-        {
-          disableHandover: true,
-          codeMode: { enabled: true },
-          skills: false,
-          worktrees: false,
-          resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
-          resolveCodeModeRuntimeDiagnostic: () => {
-            calls += 1;
-            return { path: null, runtime: "node", version: "22.12.0", error: runtimeError };
-          },
-        } as any,
-      );
-      try {
+      const bridge = minimalTrackedBridge(directory, createStorage(), {
+        codeMode: { enabled: true },
+        resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+        resolveCodeModeRuntimeDiagnostic: () => {
+          calls += 1;
+          return { path: null, runtime: "node", version: "22.12.0", error: runtimeError };
+        },
+      });
         expect((bridge as any).codeModeHost.nodeBinary).toBeFalsy();
         const snap = bridge.getStatusSnapshot();
         expect(snap.bridges.codeMode).toEqual({ state: "unavailable", warning: runtimeError });
@@ -6207,9 +6070,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         expect((bridge as any).codeModeRuntimeDiagnosticPromise).toBeUndefined();
         bridge.getStatusSnapshot();
         expect(calls).toBe(2);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -6284,7 +6144,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
     await withTempDir("agy-reuse-sig-", async (directory) => {
       writeSkill(directory, "sig-skill");
       const { bridge } = createBridgeHarness(directory);
-      try {
         const sid = "ses_reuse_sig";
         const entries = [{ id: "sig-skill", description: "sig skill" }];
         bridge.setSessionSkills(sid, entries);
@@ -6297,32 +6156,20 @@ describe("summarized history checkpoint reuse in doStream", () => {
         } finally {
           stringifySpy.mockRestore();
         }
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("hasManualOpenCodeSkillsCached reuses skillBridgeHost.listCatalogSkillsCached and invalidates on invalidateSkillCache", async () => {
     await withTempDir("agy-manual-host-cache-", async (directory) => {
       let listCalls = 0;
-      const ctx: any = {
-        location: { directory, project: { id: "proj_manual_host" } },
-        storage: createStorage(),
+      const bridge = minimalTrackedBridge(directory, createStorage(), { skills: true }, {
         skill: {
           list: async () => {
             listCalls += 1;
             return { data: [{ id: "manual-skill", description: "Manual", autoinvoke: false, path: path.join(directory, "SKILL.md") }] };
           },
         },
-      };
-      const bridge = new AgySessionBridge(ctx, directory, {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: true,
-        worktrees: false,
       });
-      try {
         const host = (bridge as any).skillBridgeHost;
         expect(host).toBeDefined();
         const catalogSpy = spyOn(host, "listCatalogSkillsCached");
@@ -6344,9 +6191,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
         } finally {
           catalogSpy.mockRestore();
         }
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -6369,7 +6213,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
             return { stopReason: "cancelled" };
           },
         });
-        try {
           const model = harness.bridge.createLanguageModel("gemini-4-neon");
           const ac = new AbortController();
           if (opts.abort) {
@@ -6391,9 +6234,6 @@ describe("summarized history checkpoint reuse in doStream", () => {
             abortSignal: ac.signal,
           } as any);
           return await drainStream(stream);
-        } finally {
-          await harness.bridge.disposeAll({ allowHandover: false });
-        }
       };
 
       const notice = "Antigravity stopped before producing a response.";
@@ -6437,14 +6277,10 @@ describe("SubagentBroker regression: legacy interrupted-turns", () => {
           synthetic.push(input);
         },
       };
-      const bridge = createReloadTestBridge({ directory, storage, session });
-      try {
+      const bridge = trackBridge(createReloadTestBridge({ directory, storage, session }));
         await bridge.resumeInterruptedTurns({ jitterMaxMs: 0 });
         expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_legacy_directory"]);
         expect(storage.data.has(legacyKey)).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -6490,13 +6326,13 @@ describe("OpenCode todowrite mapping", () => {
       provider: { reload: async () => {} },
       session: { get: async () => ({}) },
     } as any;
-    return new AgySessionBridge(ctx, directory, {
+    return trackBridge(new AgySessionBridge(ctx, directory, {
       disableHandover: true,
       codeMode: { enabled: false },
       skills: false,
       worktrees: false,
       isTodoToolEnabled: () => todoToolEnabled,
-    });
+    }));
   }
 
   function collectStepsParts(
@@ -6527,7 +6363,6 @@ describe("OpenCode todowrite mapping", () => {
   test("emitStepsUpdate keeps the steps tool with a description subtitle when todowrite is unavailable", async () => {
     await withTempDir("agy-steps-tool-", async (root) => {
       const bridge = createStepsTestBridge(root, false);
-      try {
         for (const [index, kind] of STEP_UPDATE_KINDS.entries()) {
           const parts = collectStepsParts(bridge, `ses_steps_${index}`, kind);
           expect(parts.map((part) => part.type)).toEqual([
@@ -6557,16 +6392,12 @@ describe("OpenCode todowrite mapping", () => {
           expect(result.isError).toBe(false);
           expect(result.result).toEqual({ type: "text", value: EXPECTED_CHECKLIST });
         }
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("emitStepsUpdate emits todowrite todos when the todowrite tool is available", async () => {
     await withTempDir("agy-todowrite-tool-", async (root) => {
       const bridge = createStepsTestBridge(root, true);
-      try {
         for (const [index, kind] of STEP_UPDATE_KINDS.entries()) {
           const parts = collectStepsParts(bridge, `ses_todos_${index}`, kind);
           expect(parts.map((part) => part.type)).toEqual([
@@ -6593,9 +6424,6 @@ describe("OpenCode todowrite mapping", () => {
           expect(result.isError).toBe(false);
           expect(result.result).toEqual({ todos: EXPECTED_TODOS });
         }
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -6702,7 +6530,7 @@ describe("history checkpoint interrupted state", () => {
       return proc;
     };
 
-    const bridge = new AgySessionBridge(
+    const bridge = trackBridge(new AgySessionBridge(
       {
         location: { directory, project: { id: "proj_history" } },
         storage,
@@ -6718,7 +6546,7 @@ describe("history checkpoint interrupted state", () => {
         disableHandover: true,
         createProc: makeProc,
       },
-    );
+    ));
 
     const drainStream = async (stream: ReadableStream<any>) => {
       const chunks: any[] = [];
@@ -6767,7 +6595,6 @@ describe("history checkpoint interrupted state", () => {
           },
         });
 
-        try {
           const model = harness.bridge.createLanguageModel("gemini-4-neon");
           const user1 = { role: "user", content: [{ type: "text", text: "Start long task" }] };
           const turn1 = await model.doStream({
@@ -6805,9 +6632,6 @@ describe("history checkpoint interrupted state", () => {
           const savedAfterComplete = harness.storage.data.get(historyKey) as { checkpoints: unknown[]; interrupted: boolean };
           expect(savedAfterComplete.interrupted).toBe(false);
           expect(savedAfterComplete.checkpoints).toHaveLength(3);
-        } finally {
-          await harness.bridge.disposeAll({ allowHandover: false });
-        }
       }
     });
   });
@@ -6836,7 +6660,6 @@ describe("history checkpoint interrupted state", () => {
         },
       });
 
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const user1 = { role: "user", content: [{ type: "text", text: "Initial request" }] };
         const turn1 = await model.doStream({
@@ -6866,9 +6689,6 @@ describe("history checkpoint interrupted state", () => {
         expect(secondBlocksText).toContain("External follow-up");
         expect(secondBlocksText).toContain("External model answer");
         expect(secondBlocksText).not.toContain("Interrupted partial fragment");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -6914,7 +6734,6 @@ describe("history checkpoint interrupted state", () => {
         },
       });
 
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const user1 = { role: "user", content: [{ type: "text", text: "Read the readme" }] };
         const turn1 = await model.doStream({
@@ -6957,9 +6776,6 @@ describe("history checkpoint interrupted state", () => {
         expect(secondBlocksText).not.toContain("Conversation handoff");
         const savedAfterComplete = harness.storage.data.get(historyKey) as { checkpoints: unknown[]; interrupted: boolean };
         expect(savedAfterComplete.interrupted).toBe(false);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -6990,7 +6806,6 @@ describe("history checkpoint interrupted state", () => {
         },
       });
 
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const user1 = { role: "user", content: [{ type: "text", text: "Run tool" }] };
         const turn1 = await model.doStream({
@@ -7040,9 +6855,6 @@ describe("history checkpoint interrupted state", () => {
         // 4) resetSession clears persisted history and interrupted state.
         await harness.bridge.resetSession(sidTool, { reason: "test reset" });
         expect(harness.storage.data.has(`opencode-agy-client:history:${sidTool}`)).toBe(false);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -7060,7 +6872,6 @@ describe("history checkpoint interrupted state", () => {
         },
       });
 
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const headers = {
           "x-opencode-session-id": sid,
@@ -7089,9 +6900,6 @@ describe("history checkpoint interrupted state", () => {
           checkpoints: fingerprintPromptGroups([user1]).map(({ hash, role }) => ({ hash, role })),
           interrupted: false,
         });
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -7122,7 +6930,6 @@ describe("history checkpoint interrupted state", () => {
         },
       });
 
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const turn2 = await model.doStream({
           prompt: [user1, assistant1, { role: "user", content: [{ type: "text", text: "Turn 2" }] }],
@@ -7142,9 +6949,6 @@ describe("history checkpoint interrupted state", () => {
         };
         expect(upgraded.interrupted).toBe(false);
         expect(upgraded.checkpoints).toHaveLength(3);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -7206,12 +7010,12 @@ describe("orphan storage sweep", () => {
             },
           }),
     };
-    const bridge = new AgySessionBridge(ctx, directory, {
+    const bridge = trackBridge(new AgySessionBridge(ctx, directory, {
       disableHandover: true,
       codeMode: { enabled: false },
       skills: false,
       worktrees: false,
-    } as any);
+    }));
     return { bridge, storage: base };
   };
 
@@ -7238,7 +7042,6 @@ describe("orphan storage sweep", () => {
           s.data.set("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef", { version: 1, models: [] });
         },
       });
-      try {
         (bridge as any).getOrCreateSession("ses_memory_only");
         (bridge as any).activeSourceConnection = activeOnlyConn;
         await bridge.sweepOrphanStorageKeys();
@@ -7253,9 +7056,6 @@ describe("orphan storage sweep", () => {
         expect(storage.data.has(catalogKeyFor(goodConn))).toBe(true);
         expect(storage.data.has(catalogKeyFor(activeOnlyConn))).toBe(true);
         expect(storage.data.has("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef")).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -7269,13 +7069,9 @@ describe("orphan storage sweep", () => {
             s.data.set("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef", { version: 1, models: [] });
           },
         });
-        try {
           await bridge.sweepOrphanStorageKeys();
           expect(storage.data.has("opencode-agy-client:session:ses_orphan_catalog")).toBe(false);
           expect(storage.data.has("opencode-agy-client:catalog-connection:v1:deadbeefdeadbeef")).toBe(true);
-        } finally {
-          await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-        }
       });
     }
   });
@@ -7286,14 +7082,10 @@ describe("orphan storage sweep", () => {
         withScan: false,
         seed: (s) => seedSessionKeys(s, "ses_orphan_noscan"),
       });
-      try {
         await bridge.hydrateCatalog();
         await bridge.sweepOrphanStorageKeys();
         expect(storage.data.has("opencode-agy-client:session:ses_orphan_noscan")).toBe(true);
         expect(storage.data.has("opencode-agy-client:history:ses_orphan_noscan")).toBe(true);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 });
@@ -7302,23 +7094,14 @@ describe("server polish shell and push hooks", () => {
   test("hasManualOpenCodeSkills is cached per directory and invalidated by invalidateManualSkillsCache", async () => {
     await withTempDir("agy-manual-skills-cache-", async (root) => {
       let skillListCalls = 0;
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_manual_skills" } },
-        storage: createReloadTestStorage(),
+      const bridge = minimalTrackedBridge(root, createReloadTestStorage(), { skills: true }, {
         skill: {
           list: async () => {
             skillListCalls += 1;
             return { data: [{ id: "manual-only", description: "Manual skill", autoinvoke: false, path: path.join(root, "SKILL.md") }] };
           },
         },
-      };
-      const bridge = new AgySessionBridge(ctx, root, {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: true,
-        worktrees: false,
       });
-      try {
         expect(await (bridge as any).hasManualOpenCodeSkillsCached(root)).toBe(true);
         expect(await (bridge as any).hasManualOpenCodeSkillsCached(root)).toBe(true);
         expect(skillListCalls).toBe(1);
@@ -7326,24 +7109,16 @@ describe("server polish shell and push hooks", () => {
         bridge.invalidateManualSkillsCache();
         expect(await (bridge as any).hasManualOpenCodeSkillsCached(root)).toBe(true);
         expect(skillListCalls).toBe(2);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("buildMcpServers preserves deterministic server order when bridges attach concurrently", async () => {
     await withTempDir("agy-mcp-order-", async (root) => {
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_mcp_order" } },
-        storage: createReloadTestStorage(),
-      };
       const delaySrv = (name: string, ms: number) => async () => {
         await new Promise((r) => setTimeout(r, ms));
         return { name, type: "http", url: `http://127.0.0.1:1/${name}`, headers: [] };
       };
-      const bridge = new AgySessionBridge(ctx, root, {
-        disableHandover: true,
+      const bridge = minimalTrackedBridge(root, createReloadTestStorage(), {
         codeMode: { enabled: true },
         skills: true,
         worktrees: true,
@@ -7355,7 +7130,6 @@ describe("server polish shell and push hooks", () => {
       (bridge as any).codeModeHost = { buildMcpServer: delaySrv("code", 30), refreshProxiedMcpNames: async () => [], getProxiedMcpNames: () => [], revokeSession: async () => {}, dispose: async () => {} };
       (bridge as any).skillBridgeHost = { buildMcpServer: delaySrv("opencode-skill", 20), getCatalogGeneration: () => 0, listCatalogSkillsCached: async (cwd: string) => (await (bridge as any).ctx.skill.list({ location: { directory: cwd } })).data, isEnabled: true, revokeSession: async () => {}, dispose: async () => {} };
       (bridge as any).worktreeBridgeHost = { buildMcpServer: delaySrv("opencode-worktree", 10), revokeSession: async () => {}, dispose: async () => {} };
-      try {
         const res = await (bridge as any).buildMcpServers("ses_order", root, true, "build", true, true, false);
         expect(res.servers.map((s: any) => s.name)).toEqual([
           "code",
@@ -7369,9 +7143,6 @@ describe("server polish shell and push hooks", () => {
           "opencode-worktree",
           "opencode-subagent",
         ]);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -7542,12 +7313,11 @@ describe("Code Mode live inner tool streaming", () => {
 
   test("handleCodeModeToolEvent streams providerExecuted inner parts and settles on detach", async () => {
     await withTempDir("agy-cm-live-turn-", async (root) => {
-      const bridge = createReloadTestBridge({
+      const bridge = trackBridge(createReloadTestBridge({
         directory: root,
         storage: createReloadTestStorage(),
         session: { get: async () => ({}), wait: async () => {} },
-      });
-      try {
+      }));
         const session = (bridge as any).getOrCreateSession("ses_cm_turn_live");
         const parts: any[] = [];
         session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) }, codeModeExecutions: new Map() });
@@ -7564,20 +7334,16 @@ describe("Code Mode live inner tool streaming", () => {
         expect(results[0].result).toEqual({ type: "text", value: "Completed in 7ms" });
         expect(session.activeTurn.codeModeExecutions.size).toBe(0);
         session.activeTurn = undefined;
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("handleCodeModeToolEvent streams inner search as codemode_search and normalizes server to namespace", async () => {
     await withTempDir("agy-cm-search-turn-", async (root) => {
-      const bridge = createReloadTestBridge({
+      const bridge = trackBridge(createReloadTestBridge({
         directory: root,
         storage: createReloadTestStorage(),
         session: { get: async () => ({}), wait: async () => {} },
-      });
-      try {
+      }));
         const session = (bridge as any).getOrCreateSession("ses_cm_search_live");
         const parts: any[] = [];
         session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) }, codeModeExecutions: new Map() });
@@ -7591,20 +7357,16 @@ describe("Code Mode live inner tool streaming", () => {
         expect(JSON.parse(calls[1].input).namespace).toBe("explicit-ns");
         (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_search_live", executionId: "exec-search", event: "detach" });
         session.activeTurn = undefined;
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("closePendingToolsOnAbort settles open inner Code Mode calls with error results and clears executions", async () => {
     await withTempDir("agy-cm-abort-turn-", async (root) => {
-      const bridge = createReloadTestBridge({
+      const bridge = trackBridge(createReloadTestBridge({
         directory: root,
         storage: createReloadTestStorage(),
         session: { get: async () => ({}), wait: async () => {} },
-      });
-      try {
+      }));
         const session = (bridge as any).getOrCreateSession("ses_cm_turn_abort");
         const parts: any[] = [];
         session.activeTurn = makeTestActiveTurn({ modelID: "gemini-4-neon", controller: { enqueue: (part: any) => parts.push(part) }, codeModeExecutions: new Map() });
@@ -7618,9 +7380,6 @@ describe("Code Mode live inner tool streaming", () => {
         expect(results[0].result).toEqual({ status: "cancelled", message: "Tool call cancelled before completion." });
         expect(session.activeTurn.codeModeExecutions.size).toBe(0);
         session.activeTurn = undefined;
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -7636,7 +7395,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       const { bridge, storage } = harness;
       const updateCalls: string[] = [];
       (bridge as any).ctx.session.update = async ({ title }: any) => { updateCalls.push(String(title)); };
-      try {
         const parent = (bridge as any).getOrCreateSession("ses_title_parent");
         parent.lastAcpTitle = "Parent ACP Title";
         const child = (bridge as any).getOrCreateSession("ses_title_child");
@@ -7663,9 +7421,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         expect(storage.data.get("opencode-agy-client:title:ses_title_eager_child")).toEqual({ autoTitle: "Parent ACP Title" });
         await (bridge as any).inheritForkedSessionState("ses_title_eager_renamed", "ses_title_renamed_parent");
         expect(storage.data.get("opencode-agy-client:title:ses_title_eager_renamed")).toEqual({ userRenamed: "Parent User Title" });
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -7673,7 +7428,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
     await withTempDir("agy-item9-auto-title-scope-", async (directory) => {
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
-      try {
         const other = (bridge as any).getOrCreateSession("ses_b");
         bridge.markAutoTitle("ses_a", "Duplicate prompt");
         expect((bridge as any).recentAutoTitles.has("Duplicate prompt")).toBe(false);
@@ -7681,9 +7435,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         bridge.handleSessionRenamed("ses_b", "Duplicate prompt");
         expect(other.userRenamedTitle).toBe("Duplicate prompt");
         expect((bridge as any).getOrCreateSession("ses_a").lastAutoTitle).toBe("Duplicate prompt");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -7699,7 +7450,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         if (updateCalls.length === 1) await firstGate;
       };
       const sid = "ses_push_rename_race";
-      try {
         const s = (bridge as any).getOrCreateSession(sid);
         (bridge as any).pushAcpTitle(s, "ACP Title In Flight", true);
         expect(updateCalls).toEqual(["ACP Title In Flight"]);
@@ -7712,10 +7462,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         expect(s.lastTitleSent).toBeUndefined();
         expect(updateCalls).toEqual(["ACP Title In Flight", "User Chosen Title"]);
         expect(storage.data.get(`opencode-agy-client:title:${sid}`)).toEqual({ userRenamed: "User Chosen Title" });
-      } finally {
-        releaseFirst();
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -7724,7 +7470,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       const harness = createBridgeHarness(directory);
       const { bridge, storage } = harness;
       const sid = "ses_deleted_title";
-      try {
         const s = (bridge as any).getOrCreateSession(sid);
         s.lastAutoTitle = "Before Delete";
         bridge.saveTitleState(sid, { autoTitle: "Before Delete" });
@@ -7735,9 +7480,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         bridge.saveTitleState(sid, { acpTitle: "Late ACP Title", autoTitle: "Late Auto", userRenamed: "Late User" });
         await tick();
         expect(storage.data.has(`opencode-agy-client:title:${sid}`)).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -7749,7 +7491,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       const syntheticCalls: any[] = [];
       (bridge as any).ctx.session.synthetic = async (input: any) => { syntheticCalls.push(input); };
       (bridge as any).bridgeOptions.batchFlushGraceMs = 0;
-      try {
         const s = (bridge as any).getOrCreateSession(sid);
         s.deferredRestartWaiting = true;
         s.deferredRestartNoticeText = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
@@ -7768,9 +7509,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         expect(text).toContain("The server restarted while you were working");
         expect(text).toContain("buffered-result-xyz");
         expect(s.deferredRestartWaiting).toBeFalsy();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
   test("Item 12: append-true handleSessionMoved inside and outside root fresh-appends once without prompt duplication", async () => {
@@ -7779,7 +7517,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       const insideID = "ses_append_moved_inside";
       const outsideID = "ses_append_moved_outside";
       const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const runTurn = async (sid: string) => {
           const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
@@ -7820,9 +7557,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         await runTurn(outsideID);
         expect(harness.newSessionCalls).toHaveLength(outsideNewFrom + 1);
         assertFreshAppend(outsidePromptFrom);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -7853,23 +7587,14 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         });
         return proc;
       };
-      const makeBridge = () => new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_item12_reload" } },
-          storage,
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
-          skill: { list: async () => ({ location: { directory }, data: [] }) },
-        } as any,
-        directory,
-        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, createProc } as any,
-      );
+      const makeBridge = () => minimalTrackedBridge(directory, storage, { createProc }, {
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+        skill: { list: async () => ({ location: { directory }, data: [] }) },
+      });
       const sid = "ses_two_bridge_append";
       const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
       const bridge1 = makeBridge();
       let bridge2: AgySessionBridge | undefined;
-      try {
         const model1 = bridge1.createLanguageModel("gemini-4-neon");
         const first = await model1.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
         await drainStream(first.stream);
@@ -7909,10 +7634,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         expect(thirdText).not.toContain("ALPHA CUSTOM SYSTEM");
         expect(thirdText).not.toContain("[OpenCode session instructions]");
         expect(thirdText).not.toContain("SESSION INSTRUCTIONS");
-      } finally {
-        await bridge2?.disposeAll({ allowHandover: false }).catch(() => {});
-        await bridge1.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
   test("Item 12: append-true steer pivot under custom alpha does not duplicate agent or instruction blocks", async () => {
@@ -7939,7 +7660,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       const bridgeAny = bridge as any;
       const origCreate = bridgeAny.createProcFn.bind(bridge);
       bridgeAny.createProcFn = (opts: any) => { const p = origCreate(opts); p.supportsSystemPromptAppend = () => true; return p; };
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
@@ -7969,10 +7689,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         expect(secondText).not.toContain("ALPHA CUSTOM SYSTEM");
         expect(secondText).not.toContain("[OpenCode session instructions]");
         expect(secondText).not.toContain("SESSION INSTRUCTIONS");
-      } finally {
-        releaseFirstTool();
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -7981,7 +7697,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
       const sid = "ses_append_external";
       const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "alpha"), providerOptions: alphaOptions } as any);
         await drainStream(first.stream);
@@ -8005,9 +7720,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         expect(text).not.toContain("ALPHA CUSTOM SYSTEM");
         expect(text).not.toContain("[OpenCode session instructions]");
         expect(text).not.toContain("SESSION INSTRUCTIONS");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8017,7 +7729,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
       const sid = "ses_append_skill_catalog";
       const entry = (id: string) => ({ id, description: `${id} description` });
       const optionsFor = (skills: ReturnType<typeof entry>[]) => ({ [ACP_PROVIDER_ID]: { instructions: "SESSION INSTRUCTIONS", skills } });
-      try {
         (harness.bridge as any).ctx.skill.list = async ({ location }: any) => ({ location, data: listSkillCatalog(location.directory) });
         (harness.bridge as any).skillBridgeHost.invalidateSkillCache = () => {};
         writeSkill(directory, "skill-one");
@@ -8059,9 +7770,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         expect(resumedText).toContain("again");
         expect(resumedText).not.toContain("[OpenCode session instructions]");
         expect(resumedText).not.toContain("skill-three description");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8069,7 +7777,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
     await withTempDir("agy-item12-append-agent-fallback-", async (directory) => {
       const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
       const sid = "ses_append_agent_fallback";
-      try {
         (harness.bridge as any).ctx.agent = {
           get: async ({ agentID }: any) => agentID === "alpha" ? { data: { mode: "primary", system: "ALPHA FALLBACK SYSTEM" } } : undefined,
         };
@@ -8100,9 +7807,6 @@ describe("bridge interaction gaps: title races, deferred restart flush, append-t
         expect(resumedText).not.toContain("[Active OpenCode agent:");
         expect(resumedText).not.toContain("ALPHA FALLBACK SYSTEM");
         expect(resumedText).not.toContain("SESSION INSTRUCTIONS");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -8150,7 +7854,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       const { procs, counts } = instrumentProcs(harness);
       patchBinary(anyBridge);
       const sid = "ses_warm_handoff";
-      try {
         expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
         expect(procs).toHaveLength(1);
         expect(counts.init).toBe(1);
@@ -8166,9 +7869,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(anyBridge.warmProc).toBeUndefined();
         expect(anyBridge.sessions.get(sid).proc).toBe(procs[0]);
         expect(harness.promptCalls).toHaveLength(1);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8180,7 +7880,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       const { procs, counts, createOpts, rebinds } = instrumentProcs(harness);
       patchBinary(anyBridge);
       const sid = "ses_warm_elicit";
-      try {
         expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
         expect(procs).toHaveLength(1);
         expect(counts.init).toBe(1);
@@ -8216,9 +7915,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         bridge.handleFormEvent({ type: "form.replied", data: { id: formID, answer: { choice: "A" } } });
         expect(await pending).toEqual({ action: "accept", content: { choice: "A" } });
         expect(anyBridge.pendingForms.size).toBe(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8230,7 +7926,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       const { procs, counts } = instrumentProcs(harness);
       patchBinary(anyBridge);
       const sid = "ses_warm_auth_mismatch";
-      try {
         expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
         expect(anyBridge.warmProc?.proc).toBe(procs[0]);
 
@@ -8247,9 +7942,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(anyBridge.warmProc).toBeUndefined();
         expect(anyBridge.sessions.get(sid).proc).toBe(procs[1]);
         expect(harness.promptCalls).toHaveLength(1);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8260,15 +7952,11 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       const anyBridge: any = bridge;
       const { procs } = instrumentProcs(harness);
       patchBinary(anyBridge);
-      try {
         expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
         expect(anyBridge.warmProc?.proc).toBe(procs[0]);
         await bridge.disposeAll({ allowHandover: false });
         expect(anyBridge.warmProc).toBeUndefined();
         expect(procs[0].isClosed).toBe(true);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8279,16 +7967,12 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       const anyBridge: any = bridge;
       const { procs } = instrumentProcs(harness);
       patchBinary(anyBridge, { warmProcIdleMs: 20 });
-      try {
         expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
         expect(anyBridge.warmProc?.proc).toBe(procs[0]);
         expect(procs[0].isClosed).toBe(false);
         await sleep(80);
         expect(anyBridge.warmProc).toBeUndefined();
         expect(procs[0].isClosed).toBe(true);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8312,7 +7996,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         s.proc = proc;
         return { s, proc };
       };
-      try {
         const root = mk("ses_root_fast", false, process.cwd());
         expect(await bridge.retireIdleChildSession("ses_root_fast", 0)).toBe(false);
         expect(getCalls).toBe(0);
@@ -8331,9 +8014,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(getCalls).toBe(beforeChild);
         expect(child.proc.disposed).toBe(true);
         expect(child.s.proc).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8344,7 +8024,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       const anyBridge: any = bridge;
       const sid1 = "ses_reap_retain";
       const sid2 = "ses_reap_clear";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         for (const sid of [sid1, sid2]) {
           const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
@@ -8371,9 +8050,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(s2.proc).toBeUndefined();
         expect(s2.capturedPriorGroups).toBeUndefined();
         expect(s2.historyCheckpoints).toBe(hist2);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8386,55 +8062,33 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       storage.data.set(`opencode-agy-client:known-sessions:${sid}`, seededOld);
 
       let nextId = 1;
-      const makeBridge = () =>
-        new AgySessionBridge(
-          {
-            location: { directory, project: { id: "proj_known" } },
-            storage,
-            permission: { assert: async () => {} },
-            provider: { reload: async () => {} },
-            session: {
-              get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }),
-              context: async () => [],
-              interrupt: async () => {},
-            },
-          } as any,
-          directory,
-          {
-            disableHandover: true,
-            codeMode: { enabled: false },
-            skills: false,
-            worktrees: false,
-            createProc: () => (makeFakeAcpProc({
-              supportsResumeSession: () => false,
-              supportsForkSession: () => false,
-              newSession: async () => ({ sessionId: `acp-new-${nextId++}`, models: { currentModelId: "gemini-4-neon" } }),
-              prompt: async () => ({ stopReason: "end_turn" }),
-              rebindHandlers: () => {}
-            })),
-          } as any,
-        );
+      const makeBridge = () => minimalTrackedBridge(directory, storage, {
+        createProc: () => (makeFakeAcpProc({
+          supportsResumeSession: () => false,
+          supportsForkSession: () => false,
+          newSession: async () => ({ sessionId: `acp-new-${nextId++}`, models: { currentModelId: "gemini-4-neon" } }),
+          prompt: async () => ({ stopReason: "end_turn" }),
+          rebindHandlers: () => {}
+        })),
+      }, {
+        session: {
+          get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }),
+          context: async () => [],
+          interrupt: async () => {},
+        },
+      });
 
       const bridge1 = makeBridge();
-      try {
-        const model = bridge1.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(stream);
+        await drainStream((await bridge1.createLanguageModel("gemini-4-neon").doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any)).stream); // SAFETY: test passes minimal stream options.
         expect(bridge1.getAcpSessionId(sid)).toBe("acp-new-1");
         const ids1 = bridge1.getAcpSessionIds(sid);
         expect(ids1.length).toBe(16);
         expect(ids1[0]).toBe("acp-old-2");
         expect(ids1.at(-2)).toBe("acp-old-16");
         expect(ids1.at(-1)).toBe("acp-new-1");
-      } finally {
-        await bridge1.disposeAll({ allowHandover: false });
-      }
 
       const bridge2 = makeBridge();
-      try {
-        const model = bridge2.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
-        await drainStream(stream);
+        await drainStream((await bridge2.createLanguageModel("gemini-4-neon").doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any)).stream); // SAFETY: test passes minimal stream options.
         expect(bridge2.getAcpSessionId(sid)).toBe("acp-new-2");
         const ids2 = bridge2.getAcpSessionIds(sid);
         expect(ids2.length).toBe(16);
@@ -8442,9 +8096,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(ids2.at(-2)).toBe("acp-new-1");
         expect(ids2.at(-1)).toBe("acp-new-2");
         expect(storage.data.get(`opencode-agy-client:known-sessions:${sid}`)).toEqual([...ids2]);
-      } finally {
-        await bridge2.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8485,7 +8136,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
           return { stopReason: "end_turn" };
         },
       });
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders("ses_empty_err", "build") } as any);
         const parts = await drainStream(stream);
@@ -8501,9 +8151,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(okPart).toBeDefined();
         expect(okPart.isError).toBe(false);
         expect(okPart.result).toEqual({ type: "text", value: "" });
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8515,20 +8162,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       const disposeGate = new Promise<void>((r) => { releaseDispose = r; });
       let procIndex = 0;
 
-      const makeBridge = () => new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_barrier" } },
-          storage,
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
-        } as any,
-        directory,
-        {
-          disableHandover: true,
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
+      const makeBridge = () => minimalTrackedBridge(directory, storage, {
           createProc: (opts: any): any => {
             const idx = ++procIndex;
             const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
@@ -8553,8 +8187,9 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
               }
             });
           },
-        } as any,
-      );
+      }, {
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+      });
 
       const sid = "ses_reload_barrier";
       const bridge1 = makeBridge();
@@ -8564,7 +8199,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
 
       const disposing = bridge1.disposeAll({ allowHandover: false });
       const bridge2 = makeBridge();
-      try {
         const model2 = bridge2.createLanguageModel("gemini-4-neon");
         const followUpPrompt = [
           ...userPrompt,
@@ -8580,11 +8214,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         await Promise.all([disposing, turn2Promise]);
         expect(order.indexOf("old-dispose-done")).toBeGreaterThanOrEqual(0);
         expect(order.indexOf("resume-start-2")).toBeGreaterThan(order.indexOf("old-dispose-done"));
-      } finally {
-        releaseDispose();
-        await disposing.catch(() => {});
-        await bridge2.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8597,20 +8226,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       let releaseStale!: () => void;
       const staleGate = new Promise<void>((r) => { releaseStale = r; });
 
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_warm_mcp" } },
-          storage,
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
-        } as any,
-        directory,
-        {
-          disableHandover: true,
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
+      const bridge = minimalTrackedBridge(directory, storage, {
           createProc: (opts: any): any => {
             const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
             return makeFakeAcpProc({
@@ -8627,9 +8243,9 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
               rebindHandlers: (next: any) => Object.assign(handlers, next)
             });
           },
-        } as any,
-      );
-      try {
+      }, {
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+      });
         const s = (bridge as any).getOrCreateSession(sid);
         s.cwd = directory;
         s.lastMcpSignature = "stale-signature";
@@ -8650,10 +8266,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         expect(res.sessionState).toBe("resumed");
         expect(order.indexOf("stale-dispose-done")).toBeGreaterThanOrEqual(0);
         expect(order.indexOf("new-resume-start")).toBeGreaterThan(order.indexOf("stale-dispose-done"));
-      } finally {
-        releaseStale();
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8663,20 +8275,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         const storage = createStorage();
         let resumeCalls = 0;
         let newSessionCalls = 0;
-        const bridge = new AgySessionBridge(
-          {
-            location: { directory, project: { id: "proj_resume_retry" } },
-            storage,
-            permission: { assert: async () => {} },
-            provider: { reload: async () => {} },
-            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
-          } as any,
-          directory,
-          {
-            disableHandover: true,
-            codeMode: { enabled: false },
-            skills: false,
-            worktrees: false,
+        const bridge = minimalTrackedBridge(directory, storage, {
             resumeRetryDelayMs: 5,
             createProc: (opts: any): any => {
               const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
@@ -8697,8 +8296,9 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
                 rebindHandlers: (next: any) => Object.assign(handlers, next)
               });
             },
-          } as any,
-        );
+        }, {
+          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+        });
         return { bridge, storage, counts: () => ({ resumeCalls, newSessionCalls }) };
       };
 
@@ -8706,37 +8306,26 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         if (attempt === 1) throw new Error("ECONNRESET temporary network error");
         return { sessionId, models: { currentModelId: "gemini-4-neon" } };
       });
-      try {
         transient.storage.data.set("opencode-agy-client:session:ses_transient", "acp-stored-1");
-        const model = transient.bridge.createLanguageModel("gemini-4-neon");
-        const parts = await drainStream((await model.doStream({ prompt: userPrompt, headers: primaryHeaders("ses_transient", "build") } as any)).stream);
+        const parts = await drainStream((await transient.bridge.createLanguageModel("gemini-4-neon").doStream({ prompt: userPrompt, headers: primaryHeaders("ses_transient", "build") } as any)).stream); // SAFETY: test passes minimal stream options.
         const startPart = parts.find((p: any) => p.type === "stream-start");
         expect(transient.counts()).toEqual({ resumeCalls: 2, newSessionCalls: 0 });
         expect(transient.bridge.getAcpSessionId("ses_transient")).toBe("acp-stored-1");
         expect(startPart?.warnings ?? []).toEqual([]);
-      } finally {
-        await transient.bridge.disposeAll({ allowHandover: false });
-      }
 
       const emptyRes = makeBridge(async () => ({}));
-      try {
         emptyRes.storage.data.set("opencode-agy-client:session:ses_empty_res", "acp-stored-2");
-        const model = emptyRes.bridge.createLanguageModel("gemini-4-neon");
-        const parts = await drainStream((await model.doStream({ prompt: userPrompt, headers: primaryHeaders("ses_empty_res", "build") } as any)).stream);
-        const startPart = parts.find((p: any) => p.type === "stream-start");
+        const emptyParts = await drainStream((await emptyRes.bridge.createLanguageModel("gemini-4-neon").doStream({ prompt: userPrompt, headers: primaryHeaders("ses_empty_res", "build") } as any)).stream); // SAFETY: test passes minimal stream options.
+        const emptyStartPart = emptyParts.find((p: any) => p.type === "stream-start");
         expect(emptyRes.counts()).toEqual({ resumeCalls: 2, newSessionCalls: 1 });
         expect(emptyRes.bridge.getAcpSessionId("ses_empty_res")).toBe("acp-fresh-1");
-        expect(startPart?.warnings).toEqual([{ type: "other", message: "Could not resume the previous Antigravity session. Started a new session." }]);
-      } finally {
-        await emptyRes.bridge.disposeAll({ allowHandover: false });
-      }
+        expect(emptyStartPart?.warnings).toEqual([{ type: "other", message: "Could not resume the previous Antigravity session. Started a new session." }]);
     });
   });
 
   test("Fix 3C: full-mode fresh handoff uses FULL_HANDOFF_MAX_CHARS (256k) while delta stays at 64k", async () => {
     await withTempDir("agy-handoff-cap-", async (directory) => {
       const harness = createBridgeHarness(directory);
-      try {
         expect(FULL_HANDOFF_MAX_CHARS).toBe(256_000);
         const largeHistoryPrompt = [
           { role: "user", content: [{ type: "text", text: `START-${"a".repeat(35_000)}` }] },
@@ -8764,9 +8353,6 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
         const deltaHandoffText = String(harness.promptCalls[1].blocks[0]?.text ?? "");
         expect(deltaHandoffText.length).toBeLessThanOrEqual(64_000);
         expect(deltaHandoffText).toContain("[... earlier external turns omitted to stay within handoff budget ...]");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8778,20 +8364,7 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
       let nextUsed = 100_000;
       let resumeError: Error | undefined;
 
-      const makeBridge = () => new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_ctx_baseline" } },
-          storage,
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
-        } as any,
-        directory,
-        {
-          disableHandover: true,
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
+      const makeBridge = () => minimalTrackedBridge(directory, storage, {
           resumeRetryDelayMs: 5,
           createProc: (opts: any): any => {
             const handlers = { onUpdate: opts?.onUpdate, onExit: opts?.onExit };
@@ -8810,21 +8383,17 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
               rebindHandlers: (next: any) => Object.assign(handlers, next)
             });
           },
-        } as any,
-      );
+      }, {
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+      });
 
       const bridge1 = makeBridge();
-      try {
         const model1 = bridge1.createLanguageModel("gemini-4-neon");
         await drainStream((await model1.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any)).stream);
         expect(storage.data.get(baselineKey)).toEqual({ used: 100_000, modelId: "gemini-4-neon" });
-      } finally {
-        await bridge1.disposeAll({ allowHandover: false });
-      }
 
       nextUsed = 40_000;
       const bridge2 = makeBridge();
-      try {
         const model2 = bridge2.createLanguageModel("gemini-4-neon");
         const followUpPrompt = [
           ...userPrompt,
@@ -8837,23 +8406,16 @@ describe("warm ACP proc handoff, retire fast path, and idle reap cache clearing"
 
         await bridge2.resetSession(sid);
         expect(storage.data.get(baselineKey)).toBeUndefined();
-      } finally {
-        await bridge2.disposeAll({ allowHandover: false });
-      }
 
       storage.data.set(`opencode-agy-client:session:${sid}`, "acp-missing");
       storage.data.set(baselineKey, { used: 100_000, modelId: "gemini-4-neon" });
       resumeError = new Error("session not found");
       nextUsed = 0;
       const bridge3 = makeBridge();
-      try {
         const model3 = bridge3.createLanguageModel("gemini-4-neon");
         await drainStream((await model3.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any)).stream);
         expect(storage.data.get(baselineKey)).toBeUndefined();
         expect((bridge3 as any).sessions.get(sid)?.lastPositiveContextUsed).toBeUndefined();
-      } finally {
-        await bridge3.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -8874,30 +8436,17 @@ describe("core perf regressions", () => {
           return { entries: [...kv.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })) };
         },
       };
-      const makeBridge = () => new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_sweep_cooldown" } },
-          storage,
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async () => undefined, context: async () => [] },
-        } as any,
-        directory,
-        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
-      );
+      const makeBridge = () => minimalTrackedBridge(directory, storage, {}, {
+        session: { get: async () => undefined, context: async () => [] },
+      });
 
       const first = makeBridge();
-      try {
         await first.sweepOrphanStorageKeys();
         expect(scans).toBe(1);
         expect(kv.has("opencode-agy-client:session:ses_orphan_a")).toBe(false);
-      } finally {
-        await first.disposeAll({ allowHandover: false });
-      }
 
       kv.set("opencode-agy-client:session:ses_orphan_b", "acp-b");
       const second = makeBridge();
-      try {
         await second.sweepOrphanStorageKeys({ respectCooldown: true });
         expect(scans).toBe(1);
         expect(kv.has("opencode-agy-client:session:ses_orphan_b")).toBe(true);
@@ -8905,22 +8454,15 @@ describe("core perf regressions", () => {
         await second.sweepOrphanStorageKeys();
         expect(scans).toBe(2);
         expect(kv.has("opencode-agy-client:session:ses_orphan_b")).toBe(false);
-      } finally {
-        await second.disposeAll({ allowHandover: false });
-      }
 
       const markerKey = [...kv.keys()].find((key) => key.includes("orphan-sweep"));
       expect(markerKey).toBeDefined();
       kv.set(markerKey!, { sweptAt: Date.now() - ORPHAN_SWEEP_COOLDOWN_MS - 1, version: 1 });
       kv.set("opencode-agy-client:session:ses_orphan_c", "acp-c");
       const third = makeBridge();
-      try {
         await third.sweepOrphanStorageKeys({ respectCooldown: true });
         expect(scans).toBe(3);
         expect(kv.has("opencode-agy-client:session:ses_orphan_c")).toBe(false);
-      } finally {
-        await third.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -8935,18 +8477,9 @@ describe("core perf regressions", () => {
         set: async (key: string, value: unknown) => { kv.set(key, value); },
         remove: async (key: string) => { removes += 1; kv.delete(key); },
       };
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_clear_interrupted" } },
-          storage,
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async () => undefined, context: async () => [] },
-        } as any,
-        directory,
-        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
-      );
-      try {
+      const bridge = minimalTrackedBridge(directory, storage, {}, {
+        session: { get: async () => undefined, context: async () => [] },
+      });
         await bridge.clearPersistedInterruptedTurn("ses_pre_a");
         expect(kv.get("opencode-agy-client:interrupted-turns")).toEqual({ savedAt: expect.any(Number), reason: "reload", sessions: ["ses_pre_b"] });
         await bridge.clearPersistedInterruptedTurn("ses_pre_b");
@@ -8957,26 +8490,14 @@ describe("core perf regressions", () => {
         await bridge.clearPersistedInterruptedTurn("ses_unknown");
         expect(gets).toBe(0);
         expect(removes).toBe(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("computeSessionInstructions reuses cached hashes and object when baseText and bridgeText match", async () => {
     await withTempDir("agy-perf-ins-cache-", async (directory) => {
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_ins_cache" } },
-          storage: createStorage(),
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async () => undefined, context: async () => [] },
-        } as any,
-        directory,
-        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
-      );
-      try {
+      const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
+        session: { get: async () => undefined, context: async () => [] },
+      });
         const s = (bridge as any).getOrCreateSession("ses_ins_cache");
         const first = await (bridge as any).computeSessionInstructions(s, { instructions: "Rule A\n\nRule B" });
         const second = await (bridge as any).computeSessionInstructions(s, { instructions: "Rule A\n\nRule B" });
@@ -8989,55 +8510,32 @@ describe("core perf regressions", () => {
         expect(third).not.toBe(first);
         expect(third.hash).not.toBe(first.hash);
         expect(third.baseHash).not.toBe(first.baseHash);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("reaperTimer starts lazily when a session is active and clears when idle or disposed", async () => {
     await withTempDir("agy-perf-lazy-reaper-", async (directory) => {
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_lazy_reaper" } },
-          storage: createStorage(),
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async () => undefined, context: async () => [] },
-        } as any,
-        directory,
-        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
-      );
-      try {
+      const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
+        session: { get: async () => undefined, context: async () => [] },
+      });
         expect((bridge as any).reaperTimer).toBeUndefined();
-        (bridge as any).getOrCreateSession("ses_lazy_1");
-        expect((bridge as any).reaperTimer).toBeDefined();
+        (bridge as any).getOrCreateSession("ses_lazy_1"); // SAFETY: test inspects private reaper timer state.
+        expect((bridge as any).reaperTimer).toBeDefined(); // SAFETY: test inspects private reaper timer state.
         await bridge.deleteSession("ses_lazy_1");
-        expect((bridge as any).reaperTimer).toBeUndefined();
+        expect((bridge as any).reaperTimer).toBeUndefined(); // SAFETY: test inspects private reaper timer state.
 
-        (bridge as any).getOrCreateSession("ses_lazy_2");
-        expect((bridge as any).reaperTimer).toBeDefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
-      expect((bridge as any).reaperTimer).toBeUndefined();
+        (bridge as any).getOrCreateSession("ses_lazy_2"); // SAFETY: test inspects private reaper timer state.
+        expect((bridge as any).reaperTimer).toBeDefined(); // SAFETY: test inspects private reaper timer state.
+      await bridge.disposeAll({ allowHandover: false });
+      expect((bridge as any).reaperTimer).toBeUndefined(); // SAFETY: test inspects private reaper timer state.
     });
   });
 
   test("non-terminal diff chunks stay raw when terminal supplies rawOutput and format on fallback", async () => {
     await withTempDir("agy-perf-lazy-diff-", async (directory) => {
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_lazy_diff" } },
-          storage: createStorage(),
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async () => undefined, context: async () => [] },
-        } as any,
-        directory,
-        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
-      );
-      try {
+      const bridge = minimalTrackedBridge(directory, createStorage(), {}, {
+        session: { get: async () => undefined, context: async () => [] },
+      });
         const s = (bridge as any).getOrCreateSession("ses_diff_1");
         const events: any[] = [];
         const makeTurn = () => ({
@@ -9100,9 +8598,6 @@ describe("core perf regressions", () => {
         expect(text2).toContain("--- b.ts");
         expect(text2).toContain("- oldLine");
         expect(text2).toContain("+ newLine");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -9117,24 +8612,16 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
         if (mode === "cooldown") {
           await storage.set("opencode-agy-client:cooldowns:v1", { gemini: { until: Date.now() + 120_000, reason: "5h limit", kind: "allowance" } });
         }
-        const bridge = new AgySessionBridge(
-          {
-            location: { directory, project: { id: "proj_r2_gate" } },
-            storage,
-            permission: { assert: async () => {}, list: async () => [], reply: async () => {} },
-            provider: { reload: async () => {} },
-            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
-          } as any,
-          directory,
-          { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, resolveBinaryDiagnostic: () => ({ path: null, error: null }) } as any,
-        );
+        const bridge = minimalTrackedBridge(directory, storage, { resolveBinaryDiagnostic: () => ({ path: null, error: null }) }, {
+          permission: { assert: async () => {}, list: async () => [], reply: async () => {} },
+          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+        });
         const spies = [
           spyOn(bridge as any, "ensureLazyForkFromParent"),
           spyOn(bridge as any, "loadSuppressedBackgroundCounts"),
           spyOn(bridge as any, "loadHistoryCheckpoints"),
           spyOn(bridge as any, "ensureAcpSession"),
         ];
-        try {
           if (mode === "tos") (bridge as any).latchTosDisabled("default", "upstream terms of service block");
           const sid = `ses_early_${mode}`;
           const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
@@ -9149,10 +8636,7 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
           expect(err?.isRetryable).toBe(false);
           for (const s of spies) expect(s).not.toHaveBeenCalled();
           expect(storage.data.has(`opencode-agy-client:session:${sid}`)).toBe(false);
-        } finally {
           for (const s of spies) s.mockRestore();
-          await bridge.disposeAll({ allowHandover: false });
-        }
       }
     });
   });
@@ -9163,29 +8647,21 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
       let activeReplies = 0, maxActiveReplies = 0, releaseReplies!: () => void;
       const repliesGate = new Promise<void>((resolve) => { releaseReplies = resolve; });
       let listItems: any[] = [];
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_r2_perm" } },
-          storage: createStorage(),
-          permission: {
-            assert: () => new Promise<void>(() => {}),
-            list: async () => listItems,
-            reply: async (input: any) => {
-              replyIds.push(input.requestID);
-              activeReplies += 1;
-              maxActiveReplies = Math.max(maxActiveReplies, activeReplies);
-              await repliesGate;
-              activeReplies -= 1;
-            },
+      const bridge = minimalTrackedBridge(directory, createStorage(), { resolveBinaryDiagnostic: () => ({ path: null, error: null }) }, {
+        permission: {
+          assert: () => new Promise<void>(() => {}),
+          list: async () => listItems,
+          reply: async (input: any) => {
+            replyIds.push(input.requestID);
+            activeReplies += 1;
+            maxActiveReplies = Math.max(maxActiveReplies, activeReplies);
+            await repliesGate;
+            activeReplies -= 1;
           },
-          provider: { reload: async () => {} },
-          session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
-        } as any,
-        directory,
-        { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true, resolveBinaryDiagnostic: () => ({ path: null, error: null }) } as any,
-      );
+        },
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }), context: async () => [] },
+      });
       const sid = "ses_scoped_perm";
-      try {
         const s = (bridge as any).getOrCreateSession(sid);
         const req = (id: string) => ({
           sessionId: "acp_scoped_perm",
@@ -9211,10 +8687,6 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
         expect(await p1).toEqual({ outcome: "cancelled" });
         expect(await p2).toEqual({ outcome: "cancelled" });
         expect((bridge as any).pendingPermissions.size).toBe(0);
-      } finally {
-        releaseReplies();
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -9226,7 +8698,7 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
   }) => {
     const procs: any[] = [];
     let callSeq = 0, sessionSeq = 0;
-    const bridge = new AgySessionBridge(
+    const bridge = trackBridge(new AgySessionBridge(
       {
         location: { directory, project: { id: "proj_local_btw" } },
         storage: createStorage(),
@@ -9261,7 +8733,7 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
           return proc;
         },
       } as any,
-    );
+    ));
     (bridge as any).resolveAuth = async () => ({ method: "gemini-api-key", source: "option", identity: "btw-api-key-id", apiKey: options.apiKey });
     return { bridge, procs };
   };
@@ -9284,7 +8756,6 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
           closeCount += 1; events.push("close1:start"); await sleep(150); events.push("close1:end");
         },
       });
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const headers = { "x-opencode-session-id": "ses_btw_queue", "x-opencode-request-kind": "generate" };
         const first = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "q1" }] }], headers } as any);
@@ -9298,9 +8769,6 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
         expect(secondSummary.rawFinish).toBe("end_turn");
         expect(secondSummary.unifiedFinish).toBe("stop");
         expect(secondSummary.text).toBe("second ok");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -9317,7 +8785,6 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
           throw new Error("synthetic side failure");
         },
       });
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const finishRes = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "q" }] }], headers: { "x-opencode-session-id": "ses_scrub_ok", "x-opencode-request-kind": "generate" } } as any);
         const finishChunks = await drainStream(finishRes.stream);
@@ -9333,9 +8800,6 @@ describe("Option A round 2 hot-path and protocol regressions", () => {
         expect(errSummary.text).not.toContain(secret);
         expect(errSummary.unifiedFinish).toBe("error");
         expect(String((errSummary.error as Error)?.message ?? errSummary.error)).toContain("synthetic side failure");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -9454,24 +8918,7 @@ process.stdin.on("data", (chunk) => {
         },
         prompt: async () => ({ stopReason: "end_turn" }),
       });
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory: root, project: { id: "proj_btw" } },
-          storage,
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async () => ({ location: { directory: root } }) },
-        } as any,
-        root,
-        {
-          disableHandover: true,
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
-          createProc: () => fakeProc,
-        } as any,
-      );
-      try {
+      const bridge = minimalTrackedBridge(root, storage, { createProc: () => fakeProc });
         const session = (bridge as any).getOrCreateSession("ses_btw_warm");
         session.cwd = root;
         session.acpSessionId = "acp-parent-live";
@@ -9487,10 +8934,7 @@ process.stdin.on("data", (chunk) => {
         expect(forkCalls).toBe(1);
         const sessionKeyReads = getSpy.mock.calls.filter(([k]) => typeof k === "string" && k.includes("ses_btw_warm"));
         expect(sessionKeyReads).toHaveLength(0);
-      } finally {
         getSpy.mockRestore();
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -9534,7 +8978,7 @@ process.stdin.on("data", (chunk) => {
           });
         }
 
-        const bridge = new AgySessionBridge(
+        const bridge = trackedBridge(
           {
             location: { directory, project: { id: "proj_local_cmd_gate" } },
             storage,
@@ -9551,7 +8995,6 @@ process.stdin.on("data", (chunk) => {
           spyOn(bridge as any, "loadHistoryCheckpoints"),
           spyOn(bridge as any, "ensureAcpSession"),
         ];
-        try {
           if (mode === "tos") (bridge as any).latchTosDisabled("default", "upstream terms of service block");
           const model = bridge.createLanguageModel("gemini-4-neon");
 
@@ -9587,10 +9030,7 @@ process.stdin.on("data", (chunk) => {
           }
 
           for (const s of spies) expect(s).not.toHaveBeenCalled();
-        } finally {
           for (const s of spies) s.mockRestore();
-          await bridge.disposeAll({ allowHandover: false });
-        }
       }
     });
   });
@@ -9600,9 +9040,7 @@ process.stdin.on("data", (chunk) => {
       const storage = createStorage();
       const syntheticCalls1: string[] = [];
       const syntheticCalls2: string[] = [];
-      const makeCtx = (calls: string[]) => ({
-        location: { directory, project: { id: "proj_resume_jitter" } },
-        storage,
+      const makeBridge = (calls: string[]) => minimalTrackedBridge(directory, storage, {}, {
         session: {
           get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }),
           synthetic: async ({ sessionID }: any) => { calls.push(sessionID); },
@@ -9610,11 +9048,7 @@ process.stdin.on("data", (chunk) => {
           context: async () => [],
         },
       });
-      const bridge1 = new AgySessionBridge(
-        makeCtx(syntheticCalls1) as any,
-        directory,
-        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-      );
+      const bridge1 = makeBridge(syntheticCalls1);
       const key = (bridge1 as any).interruptedTurnsStorageKey();
       await storage.set(key, { savedAt: Date.now(), reason: "reload", sessions: ["ses_r1", "ses_r2"] });
 
@@ -9628,29 +9062,17 @@ process.stdin.on("data", (chunk) => {
         return origWaitAbortable(ms, runPromise);
       });
       const randomSpy = spyOn(Math, "random").mockReturnValue(0.5);
-      try {
         await bridge1.resumeInterruptedTurns({ settleTimeoutMs: 20, retryDelaysMs: [], jitterMaxMs: 200 });
         expect(triggeredDispose).toBe(true);
         expect(syntheticCalls1).toEqual(["ses_r1"]);
         expect((await storage.get(key) as { sessions?: string[] } | undefined)?.sessions).toEqual(["ses_r2"]);
-      } finally {
         randomSpy.mockRestore();
         waitSpy.mockRestore();
-        await bridge1.disposeAll({ allowHandover: false });
-      }
 
-      const bridge2 = new AgySessionBridge(
-        makeCtx(syntheticCalls2) as any,
-        directory,
-        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-      );
-      try {
+      const bridge2 = makeBridge(syntheticCalls2);
         await bridge2.resumeInterruptedTurns({ settleTimeoutMs: 20, retryDelaysMs: [], jitterMaxMs: 0 });
         expect(syntheticCalls2).toEqual(["ses_r2"]);
         expect(storage.data.has(key)).toBe(false);
-      } finally {
-        await bridge2.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -9662,34 +9084,27 @@ process.stdin.on("data", (chunk) => {
       let markSecondStarted!: () => void;
       const secondStarted = new Promise<void>((resolve) => { markSecondStarted = resolve; });
 
-      const bridge1 = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_resume_hang" } },
-          storage,
-          session: {
-            get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }),
-            synthetic: async ({ sessionID }: any, opts?: { signal?: AbortSignal }) => {
-              syntheticCalls1.push(sessionID);
-              if (sessionID === "ses_h2") {
-                markSecondStarted();
-                await new Promise<void>((_resolve, reject) => {
-                  const onAbort = () => reject(new Error("aborted"));
-                  if (opts?.signal?.aborted) { onAbort(); return; }
-                  opts?.signal?.addEventListener("abort", onAbort, { once: true });
-                });
-              }
-            },
-            wait: async () => {},
-            context: async () => [],
+      const bridge1 = minimalTrackedBridge(directory, storage, {}, {
+        session: {
+          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }),
+          synthetic: async ({ sessionID }: any, opts?: { signal?: AbortSignal }) => {
+            syntheticCalls1.push(sessionID);
+            if (sessionID === "ses_h2") {
+              markSecondStarted();
+              await new Promise<void>((_resolve, reject) => {
+                const onAbort = () => reject(new Error("aborted"));
+                if (opts?.signal?.aborted) { onAbort(); return; }
+                opts?.signal?.addEventListener("abort", onAbort, { once: true });
+              });
+            }
           },
-        } as any,
-        directory,
-        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-      );
+          wait: async () => {},
+          context: async () => [],
+        },
+      });
       const key = (bridge1 as any).interruptedTurnsStorageKey();
       await storage.set(key, { savedAt: Date.now(), reason: "reload", sessions: ["ses_h1", "ses_h2", "ses_h3"] });
 
-      try {
         const resumeP = bridge1.resumeInterruptedTurns({ settleTimeoutMs: 20, retryDelaysMs: [], jitterMaxMs: 0 });
         await secondStarted;
         expect((await storage.get(key) as { sessions?: string[] } | undefined)?.sessions).toEqual(["ses_h2", "ses_h3"]);
@@ -9697,31 +9112,18 @@ process.stdin.on("data", (chunk) => {
         await resumeP;
         expect(syntheticCalls1).toEqual(["ses_h1", "ses_h2"]);
         expect((await storage.get(key) as { sessions?: string[] } | undefined)?.sessions).toEqual(["ses_h2", "ses_h3"]);
-      } finally {
-        await bridge1.disposeAll({ allowHandover: false });
-      }
 
-      const bridge2 = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_resume_hang" } },
-          storage,
-          session: {
-            get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }),
-            synthetic: async ({ sessionID }: any) => { syntheticCalls2.push(sessionID); },
-            wait: async () => {},
-            context: async () => [],
-          },
-        } as any,
-        directory,
-        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-      );
-      try {
+      const bridge2 = minimalTrackedBridge(directory, storage, {}, {
+        session: {
+          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client", id: "gemini-4-neon" }, location: { directory } }),
+          synthetic: async ({ sessionID }: any) => { syntheticCalls2.push(sessionID); },
+          wait: async () => {},
+          context: async () => [],
+        },
+      });
         await bridge2.resumeInterruptedTurns({ settleTimeoutMs: 20, retryDelaysMs: [], jitterMaxMs: 0 });
         expect(syntheticCalls2).toEqual(["ses_h2", "ses_h3"]);
         expect(storage.data.has(key)).toBe(false);
-      } finally {
-        await bridge2.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -10013,7 +9415,6 @@ describe("cancellation hardening regressions", () => {
           },
         });
         const failSpy = spyOn(bridge as unknown as { recordUpstreamFailure: (...args: unknown[]) => void }, "recordUpstreamFailure");
-        try {
           const sid = `ses_cancel_setup_${stage}`;
           const ac = new AbortController();
           const streamPromise = bridge.createLanguageModel("gemini-4-neon").doStream({
@@ -10033,10 +9434,7 @@ describe("cancellation hardening regressions", () => {
           expect(s?.startLock).toBeUndefined();
           expect(failSpy).not.toHaveBeenCalled();
           expect(bridge.getActiveCooldowns()).toEqual([]);
-        } finally {
           failSpy.mockRestore();
-          await bridge.disposeAll({ allowHandover: false });
-        }
       });
     }
   });
@@ -10048,9 +9446,7 @@ describe("cancellation hardening regressions", () => {
       let formCreateCalls = 0;
       let formCancelCalls = 0;
       let onFormCreate: (() => void) | undefined;
-      const ctx = {
-        location: { directory },
-        storage,
+      const bridge = minimalTrackedBridge(directory, storage, { resolveBinaryDiagnostic: () => ({ path: "agy", error: null }) }, {
         session: {
           get: async () => undefined,
           form: {
@@ -10069,21 +9465,8 @@ describe("cancellation hardening regressions", () => {
         worktree: { list: async () => [] },
         agent: { get: async () => undefined },
         skill: { list: async () => [] },
-        permission: {
-          assert: async () => {
-            assertCalls += 1;
-          },
-        },
-        provider: { reload: async () => {} },
-      };
-      const bridge = new AgySessionBridge(ctx as unknown as ConstructorParameters<typeof AgySessionBridge>[0], directory, {
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        disableHandover: true,
-        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        permission: { assert: async () => { assertCalls += 1; } },
       });
-      try {
         const internal = bridge as unknown as {
           getOrCreateSession: (sid: string) => { activeTurn?: ReturnType<typeof makeTestActiveTurn> };
           handlePermissionRequest: (s: unknown, req: unknown) => Promise<{ outcome: string }>;
@@ -10123,9 +9506,6 @@ describe("cancellation hardening regressions", () => {
         expect(raceOutcome).toEqual({ action: "cancel" });
         expect(formCreateCalls).toBe(1);
         expect(formCancelCalls).toBe(1);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -10133,7 +9513,6 @@ describe("cancellation hardening regressions", () => {
     await withTempDir("agy-stream-start-preabort-", async (directory) => {
       const harness = createLifecycleHarness(directory);
       const bridge = harness.makeBridge();
-      try {
         const sid = "ses_preabort_start";
         const s = (bridge as unknown as { getOrCreateSession: (id: string) => { resumeFallbackWarning?: string } }).getOrCreateSession(sid);
         s.resumeFallbackWarning = "Fallback warning before abort";
@@ -10162,9 +9541,6 @@ describe("cancellation hardening regressions", () => {
         expect(s.resumeFallbackWarning).toBeUndefined();
         const finishIdx = chunks.findIndex((c) => c.type === "finish");
         expect(finishIdx).toBeGreaterThan(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -10210,7 +9586,6 @@ describe("cancellation hardening regressions", () => {
         },
       });
       const failSpy = spyOn(bridge as unknown as { recordUpstreamFailure: (...args: unknown[]) => void }, "recordUpstreamFailure");
-      try {
         const sid = "ses_compact_cancel";
         expect((await runLifecycleTurn(bridge, sid, "warm")).rawFinish).toBe("end_turn");
 
@@ -10235,10 +9610,7 @@ describe("cancellation hardening regressions", () => {
         expect(s?.proc).toBeUndefined();
         expect(s?.acpSessionId).toBeUndefined();
         expect(failSpy).not.toHaveBeenCalled();
-      } finally {
         failSpy.mockRestore();
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
 
     await withTempDir("agy-compact-abort-err-", async (directory) => {
@@ -10247,18 +9619,14 @@ describe("cancellation hardening regressions", () => {
       const failSpy = spyOn(bridge as unknown as { recordUpstreamFailure: (...args: unknown[]) => void }, "recordUpstreamFailure");
       const ensureSpy = spyOn(bridge as unknown as { ensureAcpSession: () => Promise<never> }, "ensureAcpSession")
         .mockRejectedValue(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-      try {
         const sid = "ses_compact_abort_err";
         harness.storage.data.set(`opencode-agy-client:session:${sid}`, "acp-stored-1");
         const res = await bridge.compactSession(sid);
         expect(res.compacted).toBe(false);
         expect(failSpy).not.toHaveBeenCalled();
         expect(bridge.getActiveCooldowns()).toEqual([]);
-      } finally {
         ensureSpy.mockRestore();
         failSpy.mockRestore();
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -10299,7 +9667,6 @@ describe("cancellation hardening regressions", () => {
           return p;
         },
       });
-      try {
         const sid = "ses_32800";
         harness.storage.data.set(`opencode-agy-client:session:${sid}`, "acp-old-32800");
         const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
@@ -10311,9 +9678,6 @@ describe("cancellation hardening regressions", () => {
         expect(chunks.some((c) => c.type === "error")).toBe(false);
         const finish = chunks.find((c) => c.type === "finish") as { finishReason?: { raw?: string } } | undefined;
         expect(finish?.finishReason?.raw).toBe("cancelled");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -10339,39 +9703,25 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
         consumeSettledChildIds: () => new Set<string>(),
         revokeSession: async () => {},
       };
-      const makeBridge = () =>
-        new AgySessionBridge(
-          {
-            location: { directory, project: { id: "proj_deferred_persist" } },
-            storage,
-            permission: { assert: async () => {} },
-            provider: { reload: async () => {} },
-            session: {
-              get: async ({ sessionID }: { readonly sessionID: string }) => ({
-                id: sessionID,
-                model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
-                location: { directory },
-              }),
-              context: async () => [],
-              wait: async () => {},
-              synthetic: async ({ sessionID }: { readonly sessionID: string }) => {
-                syntheticCalls.push(sessionID);
-              },
-            },
-          } as unknown as ConstructorParameters<typeof AgySessionBridge>[0],
-          directory,
-          {
-            disableHandover: true,
-            codeMode: { enabled: false },
-            skills: false,
-            worktrees: false,
-            subagentBroker: fakeBroker,
-            batchFlushGraceMs: 20,
-          } as unknown as NonNullable<ConstructorParameters<typeof AgySessionBridge>[2]>,
-        );
+      const makeBridge = () => minimalTrackedBridge(directory, storage, {
+        subagentBroker: fakeBroker,
+        batchFlushGraceMs: 20,
+      }, {
+        session: {
+          get: async ({ sessionID }: { readonly sessionID: string }) => ({
+            id: sessionID,
+            model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+            location: { directory },
+          }),
+          context: async () => [],
+          wait: async () => {},
+          synthetic: async ({ sessionID }: { readonly sessionID: string }) => {
+            syntheticCalls.push(sessionID);
+          },
+        },
+      });
       const bridge = makeBridge();
       let bridge2: AgySessionBridge | undefined;
-      try {
         const restartText =
           "The server restarted while you were working. Continue from where you left off without repeating completed work.";
         const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
@@ -10407,10 +9757,6 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
         expect(syntheticCalls).toEqual([]);
         const resumed = bridge2 as unknown as { readonly sessions: Map<string, Record<string, any>> };
         expect(resumed.sessions.get(sid)?.deferredRestartWaiting).toBe(true);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-        await bridge2?.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -10452,7 +9798,6 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
           },
         });
         const abortController = new AbortController();
-        try {
           const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
             prompt: [{ role: "user", content: [{ type: "text", text: "revive" }] }],
             headers: primaryHeaders(`ses_revive_${mode}`, "build"),
@@ -10470,9 +9815,6 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
           const summary = await draining;
           expect(summary.error).toBeUndefined();
           expect(summary.rawFinish).toBe(mode === "abort" ? "cancelled" : "plugin_disposed");
-        } finally {
-          await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-        }
       });
     }
   });
@@ -10482,7 +9824,6 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
       const harness = createBridgeHarness(directory);
       const { bridge, promptCalls } = harness;
       const sid = "ses_flush_buffered_reset";
-      try {
         const internal = bridge as unknown as {
           getOrCreateSession: (id: string) => Record<string, any>;
         };
@@ -10500,9 +9841,6 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
         expect(summary.rawFinish).toBe("end_turn");
         expect(promptText(promptCalls)).toContain("buffered-child-result");
         expect(session.bufferedBackgroundResults).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -10526,7 +9864,6 @@ describe("session bridge regression fixes B24 B25 B26", () => {
         releaseBuild = resolve;
       });
       const activeSessions = new Set<string>();
-      try {
         anyBridge.worktreesEnabled = true;
         anyBridge.worktreeBridgeHost = {
           isEnabled: true,
@@ -10557,10 +9894,6 @@ describe("session bridge regression fixes B24 B25 B26", () => {
         releaseBuild();
         await settleMs(25);
         expect(activeSessions.has(sid)).toBe(false);
-      } finally {
-        releaseBuild();
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -10595,7 +9928,6 @@ describe("session bridge regression fixes B24 B25 B26", () => {
         buildMcpServer: async () => ({ type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/sub", headers: [] }),
         revokeSession: async () => {},
       };
-      try {
         anyBridge.bridgeOptions.subagentBroker = fakeBroker;
         bridge.setSessionInstructions(sid, "B24B FRESH INSTRUCTIONS");
         const s = anyBridge.getOrCreateSession(sid);
@@ -10621,10 +9953,6 @@ describe("session bridge regression fixes B24 B25 B26", () => {
         expect(s.pendingSilentCompactionInstructionReplay).toBe(true);
         expect(s.injectedOpenCodeInstructionsHash).toBe("stored-old-instructions-hash");
         expect(storage.data.get(instructionsKey)).toBe("stored-old-instructions-hash");
-      } finally {
-        releaseReconcile();
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -10657,7 +9985,6 @@ describe("session bridge regression fixes B24 B25 B26", () => {
       };
       const retireSession = makeLocked("ses_b25_retire_locked", true);
       const reapSession = makeLocked("ses_b25_reap_locked", false);
-      try {
         anyBridge.ctx.session.get = async ({ sessionID }: any) => ({ id: sessionID, parentID: "ses_parent_b25", location: { directory } });
         expect(await bridge.retireIdleChildSession("ses_b25_retire_locked", 0)).toBe(false);
         expect(retireSession.proc.disposed).toBe(false);
@@ -10672,11 +9999,6 @@ describe("session bridge regression fixes B24 B25 B26", () => {
         await anyBridge.reapIdleSessions();
         expect(retireSession.proc.disposed).toBe(true);
         expect(reapSession.proc.disposed).toBe(true);
-      } finally {
-        retireSession.release();
-        reapSession.release();
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -10688,7 +10010,6 @@ describe("session bridge regression fixes B24 B25 B26", () => {
       const anyBridge = bridge as any;
       const parentID = "ses_b26a_parent";
       let releaseFirst: () => void = () => {};
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const warm = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(parentID, "build") } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
         await drainStream(warm.stream);
@@ -10732,10 +10053,6 @@ describe("session bridge regression fixes B24 B25 B26", () => {
         for (const childID of children) {
           expect(storage.data.get(`opencode-agy-client:session:${childID}`)).toBeTruthy();
         }
-      } finally {
-        releaseFirst();
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -10748,7 +10065,6 @@ describe("session bridge regression fixes B24 B25 B26", () => {
       const parentID = "ses_b26b_parent";
       const childID = "ses_b26b_child";
       let releaseFork: () => void = () => {};
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const warm = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(parentID, "build") } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
         await drainStream(warm.stream);
@@ -10778,10 +10094,6 @@ describe("session bridge regression fixes B24 B25 B26", () => {
         await Promise.all([forkPromise, deletePromise]);
         expect(closeCalls).toContain(orphanAcpId);
         expect(storage.data.has(`opencode-agy-client:session:${childID}`)).toBe(false);
-      } finally {
-        releaseFork();
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 });
@@ -10797,7 +10109,6 @@ describe("session bridge regression fixes B27 B28 B29", () => {
       const anyBridge = bridge as any;
       const sid = "ses_b27_exit_perm";
       const proc = makeFakeAcpProc({ dispose: async () => {} });
-      try {
         harness.permissionControl.assertImpl = () => new Promise<void>(() => {});
         const s = anyBridge.getOrCreateSession(sid);
         s.cwd = directory;
@@ -10822,9 +10133,6 @@ describe("session bridge regression fixes B27 B28 B29", () => {
         await settleMs(10);
         expect(harness.permissionControl.replyCalls.map((call: any) => call.requestID)).toEqual(["req-old-turn"]);
         expect(harness.permissionControl.replyCalls[0]?.decision).toBe("reject");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -10856,14 +10164,10 @@ describe("session bridge regression fixes B27 B28 B29", () => {
         };
         anyBridge.cachedBinaryDiagnostic = undefined;
         anyBridge.binaryDiagnosticPromise = undefined;
-        try {
           expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
           expect(procs).toHaveLength(1);
           expect(anyBridge.warmProc).toBeUndefined();
           expect(procs[0].disposed).toBe(true);
-        } finally {
-          await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-        }
       }
     });
   });
@@ -10874,7 +10178,6 @@ describe("session bridge regression fixes B27 B28 B29", () => {
       const { bridge } = harness;
       // SAFETY: test calls private loadPriorMessagesFromContext to inspect filterSettledBackgroundPrompt().prompt.
       const anyBridge = bridge as any;
-      try {
         const prior = await anyBridge.loadPriorMessagesFromContext(
           "ses_b29_suppressed",
           [
@@ -10894,9 +10197,6 @@ describe("session bridge regression fixes B27 B28 B29", () => {
         expect(serialized).toContain("Earlier question");
         expect(serialized).not.toContain("background-result");
         expect(serialized).not.toContain("historical-bg-payload");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 });
@@ -10927,7 +10227,6 @@ describe("session bridge regression fixes Bugs 31-32", () => {
       // SAFETY: test inspects private bridge sessions and calls private interrupt paths.
       const anyBridge = bridge as any;
       const sid = "ses_b31a_shutdown_history";
-      try {
         // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
         const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "persist on shutdown abort" }] }],
@@ -10944,9 +10243,6 @@ describe("session bridge regression fixes Bugs 31-32", () => {
         expect(saved?.interrupted).toBe(true);
         expect(saved?.checkpoints?.length ?? 0).toBeGreaterThan(0);
         await draining;
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -10967,7 +10263,6 @@ describe("session bridge regression fixes Bugs 31-32", () => {
         { sid: "ses_b31b_upstream_quota", message: "RESOURCE_EXHAUSTED (code 429): quota exceeded" },
         { sid: "ses_b31b_upstream_global", message: "PERMISSION_DENIED (code 403): upstream blocked" },
       ] as const;
-      try {
         for (const c of cases) {
           syntheticCalls.length = 0;
           const s = anyBridge.getOrCreateSession(c.sid);
@@ -10986,9 +10281,6 @@ describe("session bridge regression fixes Bugs 31-32", () => {
             resume: true,
           });
         }
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -11012,7 +10304,6 @@ describe("session bridge regression fixes Bugs 31-32", () => {
         syntheticCalls.push(input);
       };
       anyBridge.bridgeOptions.batchFlushGraceMs = 0;
-      try {
         // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
         const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "trigger prompt rejection" }] }],
@@ -11030,9 +10321,6 @@ describe("session bridge regression fixes Bugs 31-32", () => {
           text: "[opencode-agy-client:batch-flush]",
           resume: true,
         });
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -11062,7 +10350,6 @@ describe("session bridge regression fixes Bugs 31-32", () => {
         getStatusInfo: () => readyStatus,
       };
       anyBridge.bridgeOptions.subagentBroker = fakeBroker;
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
@@ -11099,26 +10386,15 @@ describe("session bridge regression fixes Bugs 31-32", () => {
         const built = await anyBridge.buildMcpServers(sid, directory, true, "build", false, false, false);
         expect(built.subagentWarning).toBe("constructor subagent warning");
         expect(anyBridge.subagentWarning).toBe("constructor subagent warning");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
   test("Bugs 31-32 B32(b): terminal tool update with null rawOutput preserves streamed chunks and keeps direct outputs", async () => {
     await withTempDir("agy-b32b-null-rawoutput-", async (directory) => {
-      const ctx = {
-        location: { directory, project: { id: "proj_b32b_tool" } },
-        storage: createStorage(),
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
-        session: { get: async () => undefined, context: async () => [] },
-      };
       // SAFETY: test constructs a minimal bridge context without a real host.
-      const bridge = new AgySessionBridge(ctx as any, directory, { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true });
+      const bridge = minimalTrackedBridge(directory);
       // SAFETY: test invokes private ACP update handling and inspects emitted tool-result events.
       const anyBridge = bridge as any;
-      try {
         const s = anyBridge.getOrCreateSession("ses_b32b_tool");
         const events: any[] = [];
         const turn = {
@@ -11211,9 +10487,6 @@ describe("session bridge regression fixes Bugs 31-32", () => {
         });
         const contentResult = events.find((e) => e.type === "tool-result" && e.toolCallId === "tc_content");
         expect(contentResult?.result).toEqual({ type: "text", value: "final content" });
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -11239,7 +10512,6 @@ describe("session bridge regression fixes Bugs 31-32", () => {
       };
       anyBridge.cachedBinaryDiagnostic = undefined;
       anyBridge.binaryDiagnosticPromise = undefined;
-      try {
         // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
         const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "side question?" }] }],
@@ -11248,9 +10520,6 @@ describe("session bridge regression fixes Bugs 31-32", () => {
         const summary = await drainStreamSummary(stream);
         expect(summary.error).toBeUndefined();
         outcome = { ...summary, parked: Boolean(anyBridge.btwWarmProc) };
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
     return outcome!;
   };
