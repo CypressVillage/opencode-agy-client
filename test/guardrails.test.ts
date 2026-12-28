@@ -82,6 +82,8 @@ import {
 } from "./helpers/bridge-harness.js";
 import { jsonUsage, withTempDir } from "./helpers/mcp-harness.js";
 
+type Loose = Record<string, any>;
+
 const octet = gen.int({ min: 0, max: 255 });
 const ipv4 = gen.tuple(octet, octet, octet, octet);
 const hexGroup = gen.int({ min: 0, max: 0xffff }).map((value) => value.toString(16));
@@ -254,54 +256,357 @@ function markInterruptedTurn(bridge: AgySessionBridge, sessionID: string): void 
 const RELOAD_RESUME_PROMPT = "[OpenCode plugin reloaded; continue from where you left off.]";
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+type ReloadHarnessOptions = {
+  readonly directory?: string;
+  readonly storage?: ReloadTestStorage;
+  readonly synthetic?: any[];
+  readonly session?: Record<string, any>;
+  readonly get?: (input: any) => Promise<any>;
+  readonly wait?: () => Promise<void>;
+  readonly context?: (input: any) => Promise<any[]>;
+  readonly onSynthetic?: (input: any) => void | Promise<void>;
+};
+
+function makeReloadHarness(root: string, options: ReloadHarnessOptions = {}) {
+  const directory = options.directory ?? path.join(root, "loc");
+  fs.mkdirSync(directory, { recursive: true });
+  const storage = options.storage ?? createReloadTestStorage();
+  const synthetic = options.synthetic ?? [];
+  const session = options.session ?? {
+    get: options.get ?? (async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } })),
+    wait: options.wait ?? (async () => {}),
+    ...(options.context ? { context: options.context } : {}),
+    synthetic: options.onSynthetic ?? (async (input: any) => {
+      synthetic.push(input);
+    }),
+  };
+  const bridges: AgySessionBridge[] = [];
+  const makeBridge = (overrides: Record<string, unknown> = {}) => {
+    const bridge = createReloadTestBridge({ directory, storage, session, ...overrides } as Loose);
+    bridges.push(bridge);
+    return bridge;
+  };
+  const persistTurn = async (sessionID: string, overrides: Record<string, unknown> = {}) => {
+    const owner = makeBridge(overrides);
+    markInterruptedTurn(owner, sessionID);
+    await owner.disposeAll({ allowHandover: false });
+    return owner;
+  };
+  const dispose = async () => {
+    for (const bridge of bridges) await bridge.disposeAll({ allowHandover: false });
+  };
+  return { root, directory, storage, synthetic, session, makeBridge, persistTurn, dispose };
+}
+
+async function withReloadHarness(
+  prefix: string,
+  fn: (harness: ReturnType<typeof makeReloadHarness>) => Promise<void>,
+  options: ReloadHarnessOptions = {},
+): Promise<void> {
+  await withTempDir(prefix, async (root) => {
+    const harness = makeReloadHarness(root, options);
+    try {
+      await fn(harness);
+    } finally {
+      await harness.dispose();
+    }
+  });
+}
+
+function instructionSystem(instructions: any[], baseText = "base") {
+  return [
+    { text: baseText },
+    { metadata: { experimental: { instructions } } },
+  ];
+}
+
+function makeInstructionsFixture(root: string) {
+  const repoRoot = path.join(root, "repo");
+  const homeDir = path.join(root, "home");
+  fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+  fs.mkdirSync(homeDir, { recursive: true });
+  return { repoRoot, homeDir };
+}
+
+function makeHandoverProcFactory() {
+  const procs: Array<{ id: number; disposed: boolean; resumedIds: string[] }> = [];
+  let nextProcId = 0;
+  const makeProc = (options: any): any => {
+    const id = ++nextProcId;
+    const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
+    const rec = { id, disposed: false, resumedIds: [] as string[] };
+    procs.push(rec);
+    const proc: any = makeFakeAcpProc({
+      id,
+      newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
+      resumeSession: async (sid: string) => {
+        rec.resumedIds.push(sid);
+        return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
+      },
+      prompt: async () => {
+        handlers.onUpdate?.("acp-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+        return { stopReason: "end_turn" };
+      },
+      rebindHandlers: (next: any) => Object.assign(handlers, next),
+      dispose: async () => {
+        if (rec.disposed) return;
+        rec.disposed = true;
+        proc.isClosed = true;
+        handlers.onExit?.(0, null, "");
+      },
+    });
+    return proc;
+  };
+  return { procs, makeProc };
+}
+
+async function runBridgeTurn(bridge: AgySessionBridge, sessionID: string, historyTurns: number) {
+  const prompt: any[] = [];
+  for (let i = 0; i < historyTurns; i++) {
+    prompt.push({ role: "user", content: [{ type: "text", text: `turn-${i}` }] });
+    prompt.push({ role: "assistant", content: [{ type: "text", text: "ok" }] });
+  }
+  prompt.push({ role: "user", content: [{ type: "text", text: `turn-${historyTurns}` }] });
+  const model = bridge.createLanguageModel("gemini-4-neon");
+  const { stream } = await model.doStream({
+    prompt,
+    headers: { "x-opencode-session-id": sessionID, "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
+  } as Loose);
+  const reader = stream.getReader();
+  for (;;) {
+    const { done } = await reader.read();
+    if (done) break;
+  }
+}
+
+function createCodeModeResultBridge(directory: string): AgySessionBridge {
+  const ctx = {
+    location: { directory, project: { id: "proj_code_mode_result" } },
+    storage: createReloadTestStorage(),
+    permission: { assert: async () => {} },
+    provider: { reload: async () => {} },
+    session: { get: async () => ({}) },
+  } as Loose;
+  return new AgySessionBridge(ctx, directory, {
+    disableHandover: true,
+    codeMode: { enabled: false },
+    skills: false,
+    worktrees: false,
+    isTodoToolEnabled: () => false,
+  });
+}
+
+async function withCodeModeBridge(prefix: string, fn: (bridge: AgySessionBridge) => Promise<void> | void): Promise<void> {
+  await withTempDir(prefix, async (root) => {
+    const bridge = createCodeModeResultBridge(root);
+    try {
+      await fn(bridge);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+}
+
+async function runTransformFixture(options: {
+  readonly prefix: string;
+  readonly catalog: unknown;
+  readonly projectID: string;
+  readonly authCase: { readonly connection?: any; readonly credential?: any };
+  readonly catalogByProvider: Record<string, any>;
+}): Promise<any[]> {
+  return await withTempDir(options.prefix, async (root) => {
+    const storage = createReloadTestStorage();
+    await storage.set("opencode-agy-client:catalog:v1", options.catalog);
+    await storage.set("opencode-agy-client:integration-migrated:v1", true);
+    let addedProvider: any;
+    const ctx: any = {
+      options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
+      location: { directory: root, project: { id: options.projectID } },
+      storage,
+      integration: {
+        transform: async () => {},
+        connection: {
+          active: async () => options.authCase.connection,
+          resolve: async () => (options.authCase.credential ? { credential: options.authCase.credential } : undefined),
+          status: async () => {},
+        },
+      },
+      provider: {
+        reload: async () => {},
+        transform: async (fn: (editor: any) => void) => {
+          fn({
+            get: (id: string) => options.catalogByProvider[id],
+            remove: () => {},
+            add: (entry: any) => {
+              addedProvider = entry;
+            },
+          });
+        },
+      },
+      aisdk: { hook: async () => {} },
+      session: { hook: async () => {}, get: async () => ({}) },
+    };
+    const dispose = await (plugin as unknown as Loose).setup(withPluginServices(ctx));
+    try {
+      expect(addedProvider).toBeDefined();
+      return addedProvider.models as any[];
+    } finally {
+      if (typeof dispose === "function") await dispose();
+    }
+  });
+}
+
+const DISABLED_BRIDGE_OPTIONS = { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false };
+
+function makeBridgeContext(options: {
+  readonly directory: string;
+  readonly projectID: string;
+  readonly storage?: ReloadTestStorage;
+  readonly session?: Record<string, any>;
+  readonly permission?: Record<string, any>;
+  readonly provider?: Record<string, any>;
+  readonly integration?: Record<string, any>;
+}) {
+  return {
+    location: { directory: options.directory, project: { id: options.projectID } },
+    storage: options.storage ?? createReloadTestStorage(),
+    permission: options.permission ?? { assert: async () => {} },
+    provider: options.provider ?? { reload: async () => {} },
+    session: options.session ?? { get: async () => ({}) },
+    ...(options.integration ? { integration: options.integration } : {}),
+  };
+}
+
+async function withBridge(
+  prefix: string,
+  create: (root: string) => AgySessionBridge,
+  fn: (bridge: AgySessionBridge, root: string) => Promise<void> | void,
+): Promise<void> {
+  await withTempDir(prefix, async (root) => {
+    const bridge = create(root);
+    try {
+      await fn(bridge, root);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  });
+}
+
+function makeHandoverBridge(
+  directory: string,
+  storage: ReloadTestStorage,
+  makeProc: (options: any) => any,
+  projectID: string,
+  extraOptions: Record<string, any>,
+) {
+  return new AgySessionBridge(
+    makeBridgeContext({
+      directory,
+      projectID,
+      storage,
+      session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }) },
+    }) as Loose,
+    directory,
+    { codeMode: { enabled: false }, skills: false, worktrees: false, ...extraOptions, createProc: makeProc },
+  );
+}
+
+function makePluginTestCtx(options: {
+  readonly root: string;
+  readonly storage: ReloadTestStorage;
+  readonly projectID: string;
+  readonly transform?: (fn: (editor: any) => void) => Promise<void> | void;
+  readonly sessionHook?: (name: string, fn: any, filter?: any) => Promise<void> | void;
+}) {
+  return {
+    location: { directory: options.root, project: { id: options.projectID } },
+    options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
+    storage: options.storage,
+    provider: {
+      transform: options.transform ?? (async () => {}),
+      reload: async () => {},
+    },
+    aisdk: { hook: async () => {} },
+    session: {
+      hook: options.sessionHook ?? (async () => {}),
+      get: async () => ({}),
+    },
+  };
+}
+
+async function withCapturedBridge(
+  ctx: any,
+  fn: (bridge: AgySessionBridge) => Promise<void>,
+  cleanup?: () => void | Promise<void>,
+): Promise<void> {
+  let capturedBridge: AgySessionBridge | undefined;
+  const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
+    capturedBridge = this;
+  });
+  let dispose: (() => Promise<void>) | undefined;
+  try {
+    dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
+    await fn(capturedBridge!);
+  } finally {
+    hydrateSpy.mockRestore();
+    await cleanup?.();
+    await dispose?.();
+  }
+}
+
+async function runModelStream(bridge: AgySessionBridge, modelID: string, sessionID: string, text: string) {
+  return await drainStream(
+    (
+      await bridge.createLanguageModel(modelID).doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text }] }],
+        headers: { "x-opencode-session-id": sessionID, "x-opencode-request-kind": "primary" },
+      } as Loose)
+    ).stream,
+  );
+}
+
+function expectValidModels(models: any[]) {
+  for (const entry of models) {
+    expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
+  }
+}
+
+
+
 describe("AgySessionBridge reload auto-resume", () => {
   test("isolates interrupted turn records by location and leaves foreign records intact", async () => {
-    await withTempDir("agy-reload-location-", async (root) => {
+    await withReloadHarness("agy-reload-location-", async ({ root, storage, synthetic, makeBridge, persistTurn }) => {
       const dirA = path.join(root, "a");
       const dirB = path.join(root, "b");
       fs.mkdirSync(dirA);
       fs.mkdirSync(dirB);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          synthetic.push(input);
-        },
-      };
 
-      const owner = createReloadTestBridge({ directory: dirA, storage, session });
-      markInterruptedTurn(owner, "ses_loc");
-      await owner.disposeAll({ allowHandover: false });
+      await persistTurn("ses_loc", { directory: dirA });
       expect(storage.data.size).toBe(1);
 
-      const foreign = createReloadTestBridge({ directory: dirB, storage, session });
+      const foreign = makeBridge({ directory: dirB });
       await foreign.resumeInterruptedTurns();
       expect(synthetic).toHaveLength(0);
       expect(storage.data.size).toBe(1);
       await foreign.disposeAll({ allowHandover: false });
 
-      const ownerReloaded = createReloadTestBridge({ directory: dirA, storage, session });
+      const ownerReloaded = makeBridge({ directory: dirA });
       await ownerReloaded.resumeInterruptedTurns({ jitterMaxMs: 0 });
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_loc"]);
       expect(storage.data.size).toBe(0);
-      await ownerReloaded.disposeAll({ allowHandover: false });
     });
   });
 
   test("claims only matching sessions from a legacy unscoped interrupted-turns record", async () => {
-    await withTempDir("agy-reload-legacy-", async (root) => {
+    await withReloadHarness("agy-reload-legacy-", async ({ root, storage, synthetic, makeBridge }) => {
       const dirA = path.join(root, "a");
       const dirB = path.join(root, "b");
       fs.mkdirSync(dirA);
       fs.mkdirSync(dirB);
-      const storage = createReloadTestStorage();
       const legacyKey = "opencode-agy-client:interrupted-turns";
       storage.data.set(legacyKey, { savedAt: Date.now(), sessions: ["ses_legacy_a", "ses_legacy_b"] });
-      const synthetic: any[] = [];
       const locations: Record<string, string> = { ses_legacy_a: dirA, ses_legacy_b: dirB };
-      const session = {
+      const customSession = {
         get: async ({ sessionID }: any) => ({
           id: sessionID, model: { providerID: "agy-client" }, location: { directory: locations[sessionID] },
         }),
@@ -311,48 +616,29 @@ describe("AgySessionBridge reload auto-resume", () => {
         },
       };
 
-      const bridgeA = createReloadTestBridge({ directory: dirA, storage, session });
+      const bridgeA = makeBridge({ directory: dirA, session: customSession });
       await bridgeA.resumeInterruptedTurns({ jitterMaxMs: 0 });
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_legacy_a"]);
       expect(storage.data.get(legacyKey)).toEqual({ savedAt: expect.any(Number), sessions: ["ses_legacy_b"] });
       await bridgeA.disposeAll({ allowHandover: false });
 
-      const bridgeB = createReloadTestBridge({ directory: dirB, storage, session });
+      const bridgeB = makeBridge({ directory: dirB, session: customSession });
       await bridgeB.resumeInterruptedTurns({ jitterMaxMs: 0 });
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_legacy_a", "ses_legacy_b"]);
       expect(storage.data.has(legacyKey)).toBe(false);
-      await bridgeB.disposeAll({ allowHandover: false });
     });
   });
 
   test("keeps the record when a second reload disposes during a pending settle wait", async () => {
-    await withTempDir("agy-reload-rapid-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      let blockWait = true;
-      let signalWaitStarted: () => void = () => {};
-      const waitStarted = new Promise<void>((resolve) => {
-        signalWaitStarted = resolve;
-      });
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {
-          if (!blockWait) return;
-          signalWaitStarted();
-          await new Promise<void>(() => {});
-        },
-        synthetic: async (input: any) => {
-          synthetic.push(input);
-        },
-      };
+    let blockWait = true;
+    let signalWaitStarted: () => void = () => {};
+    const waitStarted = new Promise<void>((resolve) => {
+      signalWaitStarted = resolve;
+    });
+    await withReloadHarness("agy-reload-rapid-", async ({ storage, synthetic, makeBridge, persistTurn }) => {
+      await persistTurn("ses_rapid");
 
-      const owner = createReloadTestBridge({ directory, storage, session });
-      markInterruptedTurn(owner, "ses_rapid");
-      await owner.disposeAll({ allowHandover: false });
-
-      const reloading = createReloadTestBridge({ directory, storage, session });
+      const reloading = makeBridge();
       const resume = reloading.resumeInterruptedTurns({ jitterMaxMs: 0 });
       await Promise.race([waitStarted, delay(50)]);
       await reloading.disposeAll({ allowHandover: false });
@@ -361,38 +647,26 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(storage.data.size).toBe(1);
 
       blockWait = false;
-      const third = createReloadTestBridge({ directory, storage, session });
+      const third = makeBridge();
       await third.resumeInterruptedTurns({ jitterMaxMs: 0 });
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_rapid"]);
       expect(storage.data.size).toBe(0);
-      await third.disposeAll({ allowHandover: false });
+    }, {
+      wait: async () => {
+        if (!blockWait) return;
+        signalWaitStarted();
+        await new Promise<void>(() => {});
+      },
     });
   });
 
   test("waits for the session to settle before queueing the synthetic resume", async () => {
-    await withTempDir("agy-reload-order-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const events: string[] = [];
-      const synthetic: any[] = [];
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {
-          await delay(5);
-          events.push("wait:resolved");
-        },
-        synthetic: async (input: any) => {
-          events.push(`synthetic:${input.delivery ?? "none"}`);
-          synthetic.push(input);
-        },
-      };
+    const events: string[] = [];
+    const synthetic: any[] = [];
+    await withReloadHarness("agy-reload-order-", async ({ storage, makeBridge, persistTurn }) => {
+      await persistTurn("ses_idle");
 
-      const owner = createReloadTestBridge({ directory, storage, session });
-      markInterruptedTurn(owner, "ses_idle");
-      await owner.disposeAll({ allowHandover: false });
-
-      const reloading = createReloadTestBridge({ directory, storage, session });
+      const reloading = makeBridge();
       await reloading.resumeInterruptedTurns({ jitterMaxMs: 0 });
       expect(events).toEqual(["wait:resolved", "synthetic:queue"]);
       expect(synthetic[0]).toEqual({
@@ -403,61 +677,47 @@ describe("AgySessionBridge reload auto-resume", () => {
         resume: true,
       });
       expect(storage.data.size).toBe(0);
-      await reloading.disposeAll({ allowHandover: false });
+    }, {
+      synthetic,
+      wait: async () => {
+        await delay(5);
+        events.push("wait:resolved");
+      },
+      onSynthetic: async (input: any) => {
+        events.push(`synthetic:${input.delivery ?? "none"}`);
+        synthetic.push(input);
+      },
     });
   });
 
   test("retries a transient synthetic failure and clears the record on success", async () => {
-    await withTempDir("agy-reload-retry-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      let attempts = 0;
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          attempts += 1;
-          if (attempts === 1) throw new Error("transient delivery failure");
-          synthetic.push(input);
-        },
-      };
+    let attempts = 0;
+    const synthetic: any[] = [];
+    await withReloadHarness("agy-reload-retry-", async ({ storage, makeBridge, persistTurn }) => {
+      await persistTurn("ses_retry");
 
-      const owner = createReloadTestBridge({ directory, storage, session });
-      markInterruptedTurn(owner, "ses_retry");
-      await owner.disposeAll({ allowHandover: false });
-
-      const reloading = createReloadTestBridge({ directory, storage, session });
+      const reloading = makeBridge();
       await reloading.resumeInterruptedTurns({ retryDelaysMs: [5], jitterMaxMs: 0 });
       expect(attempts).toBe(2);
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_retry"]);
       expect(storage.data.size).toBe(0);
       expect(reloading.getStartupWarnings()).toHaveLength(0);
-      await reloading.disposeAll({ allowHandover: false });
+    }, {
+      synthetic,
+      onSynthetic: async (input: any) => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("transient delivery failure");
+        synthetic.push(input);
+      },
     });
   });
 
   test("records a startup warning and clears the record when retries are exhausted", async () => {
-    await withTempDir("agy-reload-exhausted-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      let attempts = 0;
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        synthetic: async () => {
-          attempts += 1;
-          throw new Error("permanent delivery failure");
-        },
-      };
+    let attempts = 0;
+    await withReloadHarness("agy-reload-exhausted-", async ({ storage, makeBridge, persistTurn }) => {
+      await persistTurn("ses_exhaust");
 
-      const owner = createReloadTestBridge({ directory, storage, session });
-      markInterruptedTurn(owner, "ses_exhaust");
-      await owner.disposeAll({ allowHandover: false });
-
-      const reloading = createReloadTestBridge({ directory, storage, session });
+      const reloading = makeBridge();
       await reloading.resumeInterruptedTurns({ retryDelaysMs: [1, 1], jitterMaxMs: 0 });
       expect(attempts).toBe(3);
       const warnings = reloading.getStartupWarnings();
@@ -467,34 +727,22 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(warnings[0].message).toContain("permanent delivery failure");
       expect(storage.data.size).toBe(0);
       expect(reloading.getStatusSummary()).toContain("reload resume");
-      await reloading.disposeAll({ allowHandover: false });
+    }, {
+      onSynthetic: async () => {
+        attempts += 1;
+        throw new Error("permanent delivery failure");
+      },
     });
   });
 
   test("resumes an agent-inherited agy-client session that has no model field", async () => {
-    await withTempDir("agy-reload-agent-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      const resolved: string[] = [];
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, agent: "build" }),
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          synthetic.push(input);
-        },
-      };
+    const resolved: string[] = [];
+    const synthetic: any[] = [];
+    await withReloadHarness("agy-reload-agent-", async ({ storage, makeBridge, persistTurn }) => {
+      await persistTurn("ses_agent");
 
-      const owner = createReloadTestBridge({ directory, storage, session });
-      markInterruptedTurn(owner, "ses_agent");
-      await owner.disposeAll({ allowHandover: false });
-
-      const reloading = createReloadTestBridge({
-        directory,
-        storage,
-        session,
-        resolveSessionProviderID: async (sessionID) => {
+      const reloading = makeBridge({
+        resolveSessionProviderID: async (sessionID: string) => {
           resolved.push(sessionID);
           return "agy-client";
         },
@@ -503,26 +751,16 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(resolved).toEqual(["ses_agent"]);
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_agent"]);
       expect(storage.data.size).toBe(0);
-      await reloading.disposeAll({ allowHandover: false });
+    }, {
+      synthetic,
+      get: async ({ sessionID }: any) => ({ id: sessionID, agent: "build" }),
     });
   });
 
   test("shutdown disposal persists reason=shutdown without emitting finish=stop and honors 10m TTL", async () => {
-    await withTempDir("agy-shutdown-resume-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      const enqueued: any[] = [];
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          synthetic.push(input);
-        },
-      };
-
-      const owner = createReloadTestBridge({ directory, storage, session });
+    const enqueued: any[] = [];
+    await withReloadHarness("agy-shutdown-resume-", async ({ storage, synthetic, makeBridge }) => {
+      const owner = makeBridge();
       markInterruptedTurn(owner, "ses_shutdown");
       (owner as any).getOrCreateSession("ses_shutdown").activeTurn.controller = {
         enqueue(chunk: any) {
@@ -538,132 +776,80 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(stored.reason).toBe("shutdown");
       storage.data.set(key, { ...stored, savedAt: Date.now() - 5 * 60_000 });
 
-      const rebooted = createReloadTestBridge({ directory, storage, session });
+      const rebooted = makeBridge();
       await rebooted.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_shutdown"]);
       expect(storage.data.size).toBe(0);
-      await rebooted.disposeAll({ allowHandover: false });
     });
   });
 
   test("skips duplicate resume when session context already recorded activity after savedAt", async () => {
-    await withTempDir("agy-reload-dedup-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      let idx = 0;
-      for (const buildMsg of [
-        (savedAt: number) => ({ type: "user", text: "follow-up", time: { created: savedAt + 100 } }),
-        (savedAt: number) => ({ type: "assistant", time: { created: savedAt + 100 } }),
-        (savedAt: number) => ({
-          type: "synthetic",
-          text: "The server restarted while you were working. Continue from where you left off without repeating completed work.",
-          time: { created: savedAt + 100 },
-        }),
-        (savedAt: number) => ({
-          type: "synthetic",
-          description: "opencode-agy-client reload resume",
-          text: "[OpenCode plugin reloaded; continue from where you left off.]",
-          time: { created: savedAt + 100 },
-        }),
-      ]) {
-        idx += 1;
-        const locDir = path.join(directory, `case_${idx}`);
-        fs.mkdirSync(locDir);
-        const storage = createReloadTestStorage();
-        const synthetic: any[] = [];
-        let msgTime = 0;
-        const session = {
-          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-          wait: async () => {},
-          context: async () => [buildMsg(msgTime)],
-          synthetic: async (input: any) => {
-            synthetic.push(input);
-          },
-        };
-
-        const owner = createReloadTestBridge({ directory: locDir, storage, session });
-        markInterruptedTurn(owner, `ses_already_resumed_${idx}`);
-        await owner.disposeAll({ allowHandover: false });
+    for (const [index, buildMsg] of [
+      (savedAt: number) => ({ type: "user", text: "follow-up", time: { created: savedAt + 100 } }),
+      (savedAt: number) => ({ type: "assistant", time: { created: savedAt + 100 } }),
+      (savedAt: number) => ({
+        type: "synthetic",
+        text: "The server restarted while you were working. Continue from where you left off without repeating completed work.",
+        time: { created: savedAt + 100 },
+      }),
+      (savedAt: number) => ({
+        type: "synthetic",
+        description: "opencode-agy-client reload resume",
+        text: "[OpenCode plugin reloaded; continue from where you left off.]",
+        time: { created: savedAt + 100 },
+      }),
+    ].entries()) {
+      const idx = index + 1;
+      let msgTime = 0;
+      await withReloadHarness("agy-reload-dedup-", async ({ storage, synthetic, makeBridge, persistTurn }) => {
+        const owner = await persistTurn(`ses_already_resumed_${idx}`);
         const key = (owner as any).interruptedTurnsStorageKey() as string;
         msgTime = (storage.data.get(key) as any).savedAt as number;
 
-        const reloaded = createReloadTestBridge({ directory: locDir, storage, session });
+        const reloaded = makeBridge();
         await reloaded.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
         expect(synthetic).toHaveLength(0);
         expect(storage.data.size).toBe(0);
-        await reloaded.disposeAll({ allowHandover: false });
-      }
-    });
+      }, { context: async () => [buildMsg(msgTime)] });
+    }
   });
 
   test("ignores idle, system, and non-resume synthetic rows written after savedAt during reload resume", async () => {
-    await withTempDir("agy-reload-idle-after-save-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      let savedAt = 0;
-      const messages: any[] = [];
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {
-          messages.push(
-            { type: "idle", outcome: "succeeded", time: { created: savedAt + 500 } },
-            { type: "system", text: "<system-update>catalog</system-update>", time: { created: savedAt + 600 } },
-            { type: "agent-switched", agent: "build", time: { created: savedAt + 650 } },
-            { type: "synthetic", text: '<background-result kind="shell">lost</background-result>', time: { created: savedAt + 700 } },
-          );
-        },
-        context: async () => [...messages],
-        synthetic: async (input: any) => {
-          synthetic.push(input);
-        },
-      };
-
-      const owner = createReloadTestBridge({ directory, storage, session });
-      markInterruptedTurn(owner, "ses_idle_after_save");
-      await owner.disposeAll({ allowHandover: false });
+    let savedAt = 0;
+    const messages: any[] = [];
+    await withReloadHarness("agy-reload-idle-after-save-", async ({ storage, synthetic, makeBridge, persistTurn }) => {
+      const owner = await persistTurn("ses_idle_after_save");
       const key = (owner as any).interruptedTurnsStorageKey() as string;
       savedAt = (storage.data.get(key) as any).savedAt as number;
       messages.push({ type: "assistant", time: { created: savedAt - 5_000 } });
 
-      const reloaded = createReloadTestBridge({ directory, storage, session });
+      const reloaded = makeBridge();
       await reloaded.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_idle_after_save"]);
       expect(storage.data.size).toBe(0);
-      await reloaded.disposeAll({ allowHandover: false });
+    }, {
+      wait: async () => {
+        messages.push(
+          { type: "idle", outcome: "succeeded", time: { created: savedAt + 500 } },
+          { type: "system", text: "<system-update>catalog</system-update>", time: { created: savedAt + 600 } },
+          { type: "agent-switched", agent: "build", time: { created: savedAt + 650 } },
+          { type: "synthetic", text: '<background-result kind="shell">lost</background-result>', time: { created: savedAt + 700 } },
+        );
+      },
+      context: async () => [...messages],
     });
   });
 
   test("retries transient session.get failures and warns if lookup exhausts", async () => {
-    await withTempDir("agy-reload-lookup-retry-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      let getAttempts = 0;
-      const session = {
-        get: async ({ sessionID }: any) => {
-          getAttempts += 1;
-          if (getAttempts === 1) throw new Error("SQLITE_BUSY: database locked");
-          return { id: sessionID, model: { providerID: "agy-client" } };
-        },
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          synthetic.push(input);
-        },
-      };
+    let getAttempts = 0;
+    await withReloadHarness("agy-reload-lookup-retry-", async ({ storage, synthetic, makeBridge, persistTurn }) => {
+      await persistTurn("ses_transient_get");
 
-      const owner = createReloadTestBridge({ directory, storage, session });
-      markInterruptedTurn(owner, "ses_transient_get");
-      await owner.disposeAll({ allowHandover: false });
-
-      const reloaded = createReloadTestBridge({ directory, storage, session });
+      const reloaded = makeBridge();
       await reloaded.resumeInterruptedTurns({ retryDelaysMs: [1], jitterMaxMs: 0 });
       expect(getAttempts).toBe(2);
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_transient_get"]);
       expect(storage.data.size).toBe(0);
-      await reloaded.disposeAll({ allowHandover: false });
 
       getAttempts = 0;
       const alwaysFailingSession = {
@@ -674,84 +860,59 @@ describe("AgySessionBridge reload auto-resume", () => {
         wait: async () => {},
         synthetic: async () => {},
       };
-      const owner2 = createReloadTestBridge({ directory, storage, session: alwaysFailingSession });
-      markInterruptedTurn(owner2, "ses_fail_get");
-      await owner2.disposeAll({ allowHandover: false });
+      await persistTurn("ses_fail_get", { session: alwaysFailingSession });
 
-      const reloaded2 = createReloadTestBridge({ directory, storage, session: alwaysFailingSession });
+      const reloaded2 = makeBridge({ session: alwaysFailingSession });
       await reloaded2.resumeInterruptedTurns({ retryDelaysMs: [1, 1], jitterMaxMs: 0 });
       expect(getAttempts).toBe(3);
       expect(reloaded2.getStartupWarnings().some((w) => w.category === "reload resume" && w.message.includes("ses_fail_get"))).toBe(true);
-      await reloaded2.disposeAll({ allowHandover: false });
+    }, {
+      get: async ({ sessionID }: any) => {
+        getAttempts += 1;
+        if (getAttempts === 1) throw new Error("SQLITE_BUSY: database locked");
+        return { id: sessionID, model: { providerID: "agy-client" } };
+      },
     });
   });
 
   test("persistInterruptedTurns persists non-broker child sessions and excludes broker-owned child sessions", async () => {
-    await withTempDir("agy-persist-child-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const brokerChildIds = new Set(["ses_broker_child_active", "ses_broker_child_extra"]);
-      const fakeBroker: any = {
-        isEnabled: true,
-        isChildSession: (sid: string) => brokerChildIds.has(sid),
-        revokeSession: async () => {},
-      };
-      const ctx = {
-        location: { directory, project: { id: "proj_reload" } },
-        storage,
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
-        session: {},
-      } as any;
-      const bridge = new AgySessionBridge(ctx, directory, {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        subagentBroker: fakeBroker,
-      } as any);
-      try {
-        markInterruptedTurn(bridge, "ses_native_child_active");
-        (bridge as any).getOrCreateSession("ses_native_child_active").isChildSession = true;
-        markInterruptedTurn(bridge, "ses_broker_child_active");
-        (bridge as any).getOrCreateSession("ses_broker_child_active").isChildSession = true;
-        (bridge as any).getOrCreateSession("ses_native_child_extra").isChildSession = true;
-        (bridge as any).getOrCreateSession("ses_broker_child_extra").isChildSession = true;
+    const storage = createReloadTestStorage();
+    const brokerChildIds = new Set(["ses_broker_child_active", "ses_broker_child_extra"]);
+    const fakeBroker: any = {
+      isEnabled: true,
+      isChildSession: (sid: string) => brokerChildIds.has(sid),
+      revokeSession: async () => {},
+    };
+    await withBridge("agy-persist-child-", (directory) => new AgySessionBridge(
+      makeBridgeContext({ directory, projectID: "proj_reload", storage, session: {} }) as Loose,
+      directory,
+      { ...DISABLED_BRIDGE_OPTIONS, subagentBroker: fakeBroker } as Loose,
+    ), async (bridge) => {
+      markInterruptedTurn(bridge, "ses_native_child_active");
+      (bridge as Loose).getOrCreateSession("ses_native_child_active").isChildSession = true;
+      markInterruptedTurn(bridge, "ses_broker_child_active");
+      (bridge as Loose).getOrCreateSession("ses_broker_child_active").isChildSession = true;
+      (bridge as Loose).getOrCreateSession("ses_native_child_extra").isChildSession = true;
+      (bridge as Loose).getOrCreateSession("ses_broker_child_extra").isChildSession = true;
 
-        await bridge.persistInterruptedTurns({
-          reason: "reload",
-          extraSessionIds: ["ses_native_child_extra", "ses_broker_child_extra"],
-        });
+      await bridge.persistInterruptedTurns({
+        reason: "reload",
+        extraSessionIds: ["ses_native_child_extra", "ses_broker_child_extra"],
+      });
 
-        const key = (bridge as any).interruptedTurnsStorageKey() as string;
-        expect((storage.data.get(key) as any)?.sessions).toEqual([
-          "ses_native_child_active",
-          "ses_native_child_extra",
-        ]);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+      const key = (bridge as Loose).interruptedTurnsStorageKey() as string;
+      expect((storage.data.get(key) as Loose)?.sessions).toEqual([
+        "ses_native_child_active",
+        "ses_native_child_extra",
+      ]);
     });
   });
 
   test("user-cancelled turns are excluded from reload auto-resume while steer pivots remain eligible", async () => {
-    await withTempDir("agy-stop-no-resume-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      const enqueuedStopped: any[] = [];
-      const enqueuedSteered: any[] = [];
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          synthetic.push(input);
-        },
-      };
-
-      const ownerStopped = createReloadTestBridge({ directory, storage, session });
+    const enqueuedStopped: any[] = [];
+    const enqueuedSteered: any[] = [];
+    await withReloadHarness("agy-stop-no-resume-", async ({ storage, synthetic, makeBridge }) => {
+      const ownerStopped = makeBridge();
       markInterruptedTurn(ownerStopped, "ses_user_stopped");
       const stoppedTurn = (ownerStopped as any).getOrCreateSession("ses_user_stopped").activeTurn;
       stoppedTurn.cancelled = true;
@@ -768,12 +929,12 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(enqueuedStopped.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `stopped`\n> Plugin unloaded; this session stopped.")).toBe(true);
       expect(enqueuedStopped.some((c) => c?.type === "text-delta" && String(c.delta).includes("will resume automatically"))).toBe(false);
 
-      const reloadedStopped = createReloadTestBridge({ directory, storage, session });
+      const reloadedStopped = makeBridge();
       await reloadedStopped.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
       expect(synthetic).toHaveLength(0);
       await reloadedStopped.disposeAll({ allowHandover: false });
 
-      const ownerSteered = createReloadTestBridge({ directory, storage, session });
+      const ownerSteered = makeBridge();
       markInterruptedTurn(ownerSteered, "ses_steered_pivot");
       const steeredSession = (ownerSteered as any).getOrCreateSession("ses_steered_pivot");
       const steeredTurn = steeredSession.activeTurn;
@@ -802,30 +963,17 @@ describe("AgySessionBridge reload auto-resume", () => {
       await ownerSteered.disposeAll({ allowHandover: false, reason: "reload" });
       expect(enqueuedSteered.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.")).toBe(true);
 
-      const reloadedSteered = createReloadTestBridge({ directory, storage, session });
+      const reloadedSteered = makeBridge();
       await reloadedSteered.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_steered_pivot"]);
       expect(storage.data.size).toBe(0);
-      await reloadedSteered.disposeAll({ allowHandover: false });
     });
   });
 
   test("defers shutdown stream close until replacement boot and closes via fallback timer without replacement", async () => {
-    await withTempDir("agy-reload-shutdown-defer-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          synthetic.push(input);
-        },
-      };
-
+    await withReloadHarness("agy-reload-shutdown-defer-", async ({ directory, storage, synthetic, makeBridge }) => {
       try {
-        const owner = createReloadTestBridge({ directory, storage, session });
+        const owner = makeBridge();
         markInterruptedTurn(owner, "ses_loc_reload");
         const enqueued: any[] = [];
         let closed = false;
@@ -842,14 +990,14 @@ describe("AgySessionBridge reload auto-resume", () => {
         expect(enqueued).toHaveLength(0);
         expect(closed).toBe(false);
 
-        const replacement = createReloadTestBridge({ directory, storage, session });
+        const replacement = makeBridge();
         expect(enqueued.some((c) => c?.type === "finish" && c?.finishReason?.unified === "stop")).toBe(true);
         expect(closed).toBe(true);
         await replacement.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
         expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_loc_reload"]);
         await replacement.disposeAll({ allowHandover: false });
 
-        const evicted = createReloadTestBridge({ directory, storage, session, deferredShutdownCloseMs: 40 });
+        const evicted = makeBridge({ deferredShutdownCloseMs: 40 });
         markInterruptedTurn(evicted, "ses_loc_evict");
         const enqueuedEvict: any[] = [];
         let closedEvict = false;
@@ -875,21 +1023,9 @@ describe("AgySessionBridge reload auto-resume", () => {
   });
 
   test("handleShutdownInterrupt aborts the turn controller with AbortError without finish=stop on shutdown or reload disposal", async () => {
-    await withTempDir("agy-shutdown-detach-", async (root) => {
-      for (const reason of ["shutdown", "reload"] as const) {
-        const directory = path.join(root, reason);
-        fs.mkdirSync(directory);
-        const storage = createReloadTestStorage();
-        const synthetic: any[] = [];
-        const session = {
-          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-          wait: async () => {},
-          synthetic: async (input: any) => {
-            synthetic.push(input);
-          },
-        };
-
-        const owner = createReloadTestBridge({ directory, storage, session, deferredShutdownCloseMs: 40 });
+    for (const reason of ["shutdown", "reload"] as const) {
+      await withReloadHarness("agy-shutdown-detach-", async ({ directory, storage, makeBridge }) => {
+        const owner = makeBridge({ deferredShutdownCloseMs: 40 });
         const sid = reason === "shutdown" ? "ses_shutdown_detach" : "ses_shutdown_race_reload";
         markInterruptedTurn(owner, sid);
         const turn = (owner as any).getOrCreateSession(sid).activeTurn;
@@ -929,7 +1065,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         expect((errored as Error)?.name).toBe("AbortError");
         expect(closed).toBe(false);
 
-        const replacement = createReloadTestBridge({ directory, storage, session, deferredShutdownCloseMs: 40 });
+        const replacement = makeBridge({ deferredShutdownCloseMs: 40 });
         expect(enqueued).toHaveLength(0);
         expect((errored as Error)?.name).toBe("AbortError");
         expect(closed).toBe(false);
@@ -938,64 +1074,55 @@ describe("AgySessionBridge reload auto-resume", () => {
         expect(closed).toBe(false);
         expect((storage.data.get(key) as any)?.sessions).toContain(sid);
         clearDeferredShutdownTurns(directory);
-      }
-    });
+      });
+    }
   });
 
   test("handleInterrupt Aborted after a shutdown interrupt aborts with AbortError without finish=stop and preserves the persisted entry", async () => {
-    await withTempDir("agy-shutdown-aborted-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({ directory, storage, session: {} });
-      try {
-        markInterruptedTurn(bridge, "ses_shutdown_aborted");
-        const sess = (bridge as any).getOrCreateSession("ses_shutdown_aborted");
-        const turn = sess.activeTurn;
-        const enqueued: any[] = [];
-        let closed = false;
-        let cleanupCalls = 0;
-        let errored: unknown;
-        turn.controller = {
-          enqueue(chunk: any) {
-            enqueued.push(chunk);
-          },
-          error(err: unknown) {
-            errored = err;
-          },
-          close() {
-            closed = true;
-          },
-        };
-        turn.controllerCleanup = () => {
-          cleanupCalls += 1;
-        };
-        await bridge.handleShutdownInterrupt("ses_shutdown_aborted");
-        const key = (bridge as any).interruptedTurnsStorageKey() as string;
-        expect((storage.data.get(key) as any).reason).toBe("shutdown");
-        await bridge.handleInterrupt("ses_shutdown_aborted", "Aborted");
-        expect(enqueued).toHaveLength(0);
-        expect(enqueued.filter((c) => c?.type === "finish" && c?.finishReason?.unified === "stop")).toHaveLength(0);
-        expect((errored as Error)?.name).toBe("AbortError");
-        expect(closed).toBe(false);
-        expect(cleanupCalls).toBe(1);
-        expect(turn.controller).toBeUndefined();
-        expect(turn.controllerCleanup).toBeUndefined();
-        expect(sess.activeTurn).toBeUndefined();
-        expect((storage.data.get(key) as any).reason).toBe("shutdown");
-        expect((storage.data.get(key) as any).sessions).toEqual(["ses_shutdown_aborted"]);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false, reason: "shutdown" });
-      }
-    });
+    await withReloadHarness("agy-shutdown-aborted-", async ({ storage, makeBridge }) => {
+      const bridge = makeBridge();
+      markInterruptedTurn(bridge, "ses_shutdown_aborted");
+      const sess = (bridge as Loose).getOrCreateSession("ses_shutdown_aborted");
+      const turn = sess.activeTurn;
+      const enqueued: any[] = [];
+      let closed = false;
+      let cleanupCalls = 0;
+      let errored: unknown;
+      turn.controller = {
+        enqueue(chunk: any) {
+          enqueued.push(chunk);
+        },
+        error(err: unknown) {
+          errored = err;
+        },
+        close() {
+          closed = true;
+        },
+      };
+      turn.controllerCleanup = () => {
+        cleanupCalls += 1;
+      };
+      await bridge.handleShutdownInterrupt("ses_shutdown_aborted");
+      const key = (bridge as Loose).interruptedTurnsStorageKey() as string;
+      expect((storage.data.get(key) as Loose).reason).toBe("shutdown");
+      await bridge.handleInterrupt("ses_shutdown_aborted", "Aborted");
+      expect(enqueued).toHaveLength(0);
+      expect(enqueued.filter((c) => c?.type === "finish" && c?.finishReason?.unified === "stop")).toHaveLength(0);
+      expect((errored as Error)?.name).toBe("AbortError");
+      expect(closed).toBe(false);
+      expect(cleanupCalls).toBe(1);
+      expect(turn.controller).toBeUndefined();
+      expect(turn.controllerCleanup).toBeUndefined();
+      expect(sess.activeTurn).toBeUndefined();
+      expect((storage.data.get(key) as Loose).reason).toBe("shutdown");
+      expect((storage.data.get(key) as Loose).sessions).toEqual(["ses_shutdown_aborted"]);
+      await bridge.disposeAll({ allowHandover: false, reason: "shutdown" });
+    }, { session: {} });
   });
 
   test("disposeAll shutdown without a prior shutdown interrupt keeps the deferred controller when the ACP prompt rejects and settles on replacement boot", async () => {
-    await withTempDir("agy-shutdown-deferred-reject-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({ directory, storage, session: {}, deferredShutdownCloseMs: 60_000 });
+    await withReloadHarness("agy-shutdown-deferred-reject-", async ({ directory, makeBridge }) => {
+      const bridge = makeBridge({ deferredShutdownCloseMs: 60_000 });
       let promptCalled = false;
       let rejectPrompt: ((err: Error) => void) | undefined;
       const fakeProc: any = {
@@ -1035,7 +1162,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       expect(turn.deferredShutdownCloser).toBe(true);
       expect(turn.controller).toBeDefined();
       expect(settled).toBe(false);
-      const replacement = createReloadTestBridge({ directory, storage, session: {}, deferredShutdownCloseMs: 60_000 });
+      const replacement = makeBridge({ deferredShutdownCloseMs: 60_000 });
       try {
         const result = await Promise.race([resultPromise, delay(2_000).then(() => null)]);
         expect(result).not.toBeNull();
@@ -1047,105 +1174,42 @@ describe("AgySessionBridge reload auto-resume", () => {
         await replacement.disposeAll({ allowHandover: false });
         clearDeferredShutdownTurns(directory);
       }
-    });
+    }, { session: {} });
   });
 
   test("resumeInterruptedTurns emits the native restart synthetic for shutdown entries, the reload synthetic for reload entries, and suppresses duplicates core already emitted", async () => {
-    await withTempDir("agy-shutdown-resume-text-", async (root) => {
-      const nativeText = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+    const nativeText = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+    const resumeCase = (reason: "shutdown" | "reload", sessionID: string, text: string, description: string) =>
+      withReloadHarness("agy-shutdown-resume-text-", async ({ storage, synthetic, makeBridge }) => {
+        const bridge = makeBridge();
+        storage.data.set((bridge as Loose).interruptedTurnsStorageKey(), { savedAt: Date.now(), reason, sessions: [sessionID] });
+        await bridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+        expect(synthetic).toEqual([{ sessionID, text, description, delivery: "queue", resume: true }]);
+        expect(storage.data.size).toBe(0);
+      });
+    await resumeCase("shutdown", "ses_native_restart", nativeText, "Continuing after restart");
+    await resumeCase("reload", "ses_reload_restart", RELOAD_RESUME_PROMPT, "opencode-agy-client reload resume");
 
-      const shutdownDir = path.join(root, "shutdown");
-      fs.mkdirSync(shutdownDir);
-      const shutdownStorage = createReloadTestStorage();
-      const shutdownSynthetic: any[] = [];
-      const shutdownSession = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          shutdownSynthetic.push(input);
-        },
-      };
-      const shutdownBridge = createReloadTestBridge({ directory: shutdownDir, storage: shutdownStorage, session: shutdownSession });
-      const shutdownKey = (shutdownBridge as any).interruptedTurnsStorageKey() as string;
-      shutdownStorage.data.set(shutdownKey, { savedAt: Date.now(), reason: "shutdown", sessions: ["ses_native_restart"] });
-      await shutdownBridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
-      expect(shutdownSynthetic).toEqual([{
-        sessionID: "ses_native_restart",
+    const dedupSavedAt = Date.now();
+    await withReloadHarness("agy-shutdown-resume-text-", async ({ storage, synthetic, makeBridge }) => {
+      const bridge = makeBridge();
+      const key = (bridge as Loose).interruptedTurnsStorageKey() as string;
+      storage.data.set(key, { savedAt: dedupSavedAt, reason: "shutdown", sessions: ["ses_core_resumed"] });
+      await bridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
+      expect(synthetic).toHaveLength(0);
+      expect(storage.data.size).toBe(0);
+    }, {
+      context: async () => [{
+        type: "synthetic",
         text: nativeText,
         description: "Continuing after restart",
-        delivery: "queue",
-        resume: true,
-      }]);
-      expect(shutdownStorage.data.size).toBe(0);
-      await shutdownBridge.disposeAll({ allowHandover: false });
-
-      const reloadDir = path.join(root, "reload");
-      fs.mkdirSync(reloadDir);
-      const reloadStorage = createReloadTestStorage();
-      const reloadSynthetic: any[] = [];
-      const reloadSession = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          reloadSynthetic.push(input);
-        },
-      };
-      const reloadBridge = createReloadTestBridge({ directory: reloadDir, storage: reloadStorage, session: reloadSession });
-      const reloadKey = (reloadBridge as any).interruptedTurnsStorageKey() as string;
-      reloadStorage.data.set(reloadKey, { savedAt: Date.now(), reason: "reload", sessions: ["ses_reload_restart"] });
-      await reloadBridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
-      expect(reloadSynthetic).toEqual([{
-        sessionID: "ses_reload_restart",
-        text: RELOAD_RESUME_PROMPT,
-        description: "opencode-agy-client reload resume",
-        delivery: "queue",
-        resume: true,
-      }]);
-      expect(reloadStorage.data.size).toBe(0);
-      await reloadBridge.disposeAll({ allowHandover: false });
-
-      const dedupDir = path.join(root, "dedup");
-      fs.mkdirSync(dedupDir);
-      const dedupStorage = createReloadTestStorage();
-      const dedupSynthetic: any[] = [];
-      const dedupSavedAt = Date.now();
-      const dedupSession = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        context: async () => [{
-          type: "synthetic",
-          text: nativeText,
-          description: "Continuing after restart",
-          time: { created: dedupSavedAt + 100 },
-        }],
-        synthetic: async (input: any) => {
-          dedupSynthetic.push(input);
-        },
-      };
-      const dedupBridge = createReloadTestBridge({ directory: dedupDir, storage: dedupStorage, session: dedupSession });
-      const dedupKey = (dedupBridge as any).interruptedTurnsStorageKey() as string;
-      dedupStorage.data.set(dedupKey, { savedAt: dedupSavedAt, reason: "shutdown", sessions: ["ses_core_resumed"] });
-      await dedupBridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
-      expect(dedupSynthetic).toHaveLength(0);
-      expect(dedupStorage.data.size).toBe(0);
-      await dedupBridge.disposeAll({ allowHandover: false });
+        time: { created: dedupSavedAt + 100 },
+      }],
     });
   });
 
   test("persists and resumes turns interrupted during pre-stream setup or arriving on an already-disposed bridge", async () => {
-    await withTempDir("agy-reload-prestream-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          synthetic.push(input);
-        },
-      };
-
+    await withReloadHarness("agy-reload-prestream-", async ({ synthetic, makeBridge }) => {
       const readAllChunks = async (stream: ReadableStream<any>): Promise<any[]> => {
         const reader = stream.getReader();
         const chunks: any[] = [];
@@ -1157,7 +1221,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         return chunks;
       };
 
-      const owner = createReloadTestBridge({ directory, storage, session });
+      const owner = makeBridge();
       let signalEnsureStarted!: () => void;
       const ensureStarted = new Promise<void>((resolve) => { signalEnsureStarted = resolve; });
       let rejectEnsure!: (err: Error) => void;
@@ -1177,7 +1241,7 @@ describe("AgySessionBridge reload auto-resume", () => {
       const prepChunks = await readAllChunks(prepResult.stream);
       expect(prepChunks.some((c) => c?.type === "text-delta" && c.delta === "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.")).toBe(true);
 
-      const replacement = createReloadTestBridge({ directory, storage, session });
+      const replacement = makeBridge();
       await replacement.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_prestream"]);
 
@@ -1190,56 +1254,30 @@ describe("AgySessionBridge reload auto-resume", () => {
 
       await delay(50);
       expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_prestream", "ses_late_disposed"]);
-      await replacement.disposeAll({ allowHandover: false });
     });
   });
 
   test("merges interrupted sessions across cascading reloads before resume runs", async () => {
-    await withTempDir("agy-reload-cascade-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          synthetic.push(input);
-        },
-      };
-
-      const bridgeA = createReloadTestBridge({ directory, storage, session });
+    await withReloadHarness("agy-reload-cascade-", async ({ storage, synthetic, makeBridge }) => {
+      const bridgeA = makeBridge();
       markInterruptedTurn(bridgeA, "ses_a");
       await bridgeA.disposeAll({ allowHandover: false, reason: "reload" });
 
-      const bridgeB = createReloadTestBridge({ directory, storage, session });
+      const bridgeB = makeBridge();
       markInterruptedTurn(bridgeB, "ses_b");
       await bridgeB.disposeAll({ allowHandover: false, reason: "reload" });
 
-      const bridgeC = createReloadTestBridge({ directory, storage, session });
+      const bridgeC = makeBridge();
       await bridgeC.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
       expect(synthetic.map((input) => input.sessionID).sort()).toEqual(["ses_a", "ses_b"]);
       expect(storage.data.size).toBe(0);
-      await bridgeC.disposeAll({ allowHandover: false });
     });
   });
 
   test("preserves deliberate user-stop fidelity across steer pivots, reload-window stops, and shutdown interrupts", async () => {
-    await withTempDir("agy-reload-user-stop-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        synthetic: async (input: any) => {
-          synthetic.push(input);
-        },
-      };
-
+    await withReloadHarness("agy-reload-user-stop-", async ({ directory, storage, synthetic, makeBridge }) => {
       try {
-        const bridge1 = createReloadTestBridge({ directory, storage, session });
+        const bridge1 = makeBridge();
         markInterruptedTurn(bridge1, "ses_steer_then_stop");
         const steerSession = (bridge1 as any).getOrCreateSession("ses_steer_then_stop");
         const steerTurn = steerSession.activeTurn;
@@ -1268,7 +1306,7 @@ describe("AgySessionBridge reload auto-resume", () => {
         expect(prepSession.preparingTurn.cancelled).toBe(false);
         await bridge1.disposeAll({ allowHandover: false, reason: "reload" });
 
-        const bridge2 = createReloadTestBridge({ directory, storage, session });
+        const bridge2 = makeBridge();
         await bridge2.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
         expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_internal_interrupt_prep"]);
         synthetic.length = 0;
@@ -1279,10 +1317,9 @@ describe("AgySessionBridge reload auto-resume", () => {
         await bridge2.persistInterruptedTurns({ reason: "shutdown", extraSessionIds: ["ses_shutdown_keep"] });
         await bridge2.disposeAll({ allowHandover: false, reason: "shutdown" });
 
-        const bridge3 = createReloadTestBridge({ directory, storage, session });
+        const bridge3 = makeBridge();
         await bridge3.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0 });
         expect(synthetic.map((input) => input.sessionID)).toEqual(["ses_shutdown_keep"]);
-        await bridge3.disposeAll({ allowHandover: false });
       } finally {
         clearDeferredShutdownTurns(directory);
       }
@@ -1290,66 +1327,53 @@ describe("AgySessionBridge reload auto-resume", () => {
   });
 
   test("ignores post-save reload notice assistant messages while suppressing resume on real assistant or user activity", async () => {
-    await withTempDir("agy-reload-notice-filter-", async (root) => {
-      const directory = path.join(root, "loc");
-      fs.mkdirSync(directory);
-      const storage = createReloadTestStorage();
-      const synthetic: any[] = [];
-      const savedAt = Date.now() - 1_000;
-      const contextBySession: Record<string, any[]> = {
-        ses_notice_only: [
-          {
-            type: "assistant",
-            time: { created: savedAt + 50 },
-            content: [{ type: "text", text: "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically." }],
-          },
-        ],
-        ses_reloaded_notice_only: [
-          {
-            type: "assistant",
-            time: { created: savedAt + 50 },
-            content: [{ type: "text", text: "> **Antigravity** · `reloaded`\n> Plugin reloaded. Send a new message to continue." }],
-          },
-        ],
-        ses_legacy_reloading_notice_only: [
-          {
-            type: "assistant",
-            time: { created: savedAt + 50 },
-            content: [{ type: "text", text: "Plugin reloading; Antigravity session will resume automatically." }],
-          },
-        ],
-        ses_legacy_reloaded_notice_only: [
-          {
-            type: "assistant",
-            time: { created: savedAt + 50 },
-            content: [{ type: "text", text: "Antigravity plugin reloaded. Send a new message to continue." }],
-          },
-        ],
-        ses_real_assistant: [
-          {
-            type: "assistant",
-            time: { created: savedAt + 50 },
-            content: [{ type: "text", text: "Real assistant reply." }],
-          },
-        ],
-        ses_real_user: [
-          {
-            type: "user",
-            time: { created: savedAt + 50 },
-            content: [{ type: "text", text: "Follow-up user message." }],
-          },
-        ],
-      };
-      const session = {
-        get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-        wait: async () => {},
-        context: async ({ sessionID }: any) => contextBySession[sessionID] ?? [],
-        synthetic: async (input: any) => {
-          synthetic.push(input);
+    const savedAt = Date.now() - 1_000;
+    const contextBySession: Record<string, any[]> = {
+      ses_notice_only: [
+        {
+          type: "assistant",
+          time: { created: savedAt + 50 },
+          content: [{ type: "text", text: "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically." }],
         },
-      };
-
-      const bridge = createReloadTestBridge({ directory, storage, session });
+      ],
+      ses_reloaded_notice_only: [
+        {
+          type: "assistant",
+          time: { created: savedAt + 50 },
+          content: [{ type: "text", text: "> **Antigravity** · `reloaded`\n> Plugin reloaded. Send a new message to continue." }],
+        },
+      ],
+      ses_legacy_reloading_notice_only: [
+        {
+          type: "assistant",
+          time: { created: savedAt + 50 },
+          content: [{ type: "text", text: "Plugin reloading; Antigravity session will resume automatically." }],
+        },
+      ],
+      ses_legacy_reloaded_notice_only: [
+        {
+          type: "assistant",
+          time: { created: savedAt + 50 },
+          content: [{ type: "text", text: "Antigravity plugin reloaded. Send a new message to continue." }],
+        },
+      ],
+      ses_real_assistant: [
+        {
+          type: "assistant",
+          time: { created: savedAt + 50 },
+          content: [{ type: "text", text: "Real assistant reply." }],
+        },
+      ],
+      ses_real_user: [
+        {
+          type: "user",
+          time: { created: savedAt + 50 },
+          content: [{ type: "text", text: "Follow-up user message." }],
+        },
+      ],
+    };
+    await withReloadHarness("agy-reload-notice-filter-", async ({ storage, synthetic, makeBridge }) => {
+      const bridge = makeBridge();
       storage.data.set((bridge as any).interruptedTurnsStorageKey(), {
         savedAt,
         reason: "reload",
@@ -1369,52 +1393,23 @@ describe("AgySessionBridge reload auto-resume", () => {
         "ses_legacy_reloading_notice_only",
         "ses_legacy_reloaded_notice_only",
       ]);
-      await bridge.disposeAll({ allowHandover: false });
-    });
+    }, { context: async ({ sessionID }: any) => contextBySession[sessionID] ?? [] });
   });
 });
 
 describe("ACP MCP server hash-suffix normalization and reload handover", () => {
     test("strips 8-hex disambiguation suffixes from plugin MCP tool names and preserves third-party names", () => {
-      expect(
-        unwrapLazyMcpToolCall("call_mcp_tool", {
-          ServerName: "code_f5437ac6",
-          ToolName: "execute",
-          Arguments: { code: "return 1;" },
-        }),
-      ).toEqual({
+      const unwrapCall = (ServerName: string, ToolName: string, Arguments: Record<string, unknown>) =>
+        unwrapLazyMcpToolCall("call_mcp_tool", { ServerName, ToolName, Arguments });
+      expect(unwrapCall("code_f5437ac6", "execute", { code: "return 1;" })).toEqual({
         effectiveName: "mcp_code_execute",
         effectiveInput: { code: "return 1;" },
         unwrapped: true,
       });
-      expect(
-        unwrapLazyMcpToolCall("call_mcp_tool", {
-          ServerName: "opencode-subagent_ddd60268",
-          ToolName: "run",
-          Arguments: { agent: "explore" },
-        }).effectiveName,
-      ).toBe("mcp_opencode-subagent_run");
-      expect(
-        unwrapLazyMcpToolCall("call_mcp_tool", {
-          ServerName: "opencode-skill_9a5aebfa",
-          ToolName: "load",
-          Arguments: { id: "commit" },
-        }).effectiveName,
-      ).toBe("mcp_opencode-skill_load");
-      expect(
-        unwrapLazyMcpToolCall("call_mcp_tool", {
-          ServerName: "opencode-worktree_31d11329",
-          ToolName: "worktree_create",
-          Arguments: { name: "feat" },
-        }).effectiveName,
-      ).toBe("mcp_opencode-worktree_worktree_create");
-      expect(
-        unwrapLazyMcpToolCall("call_mcp_tool", {
-          ServerName: "custom_deadbeef",
-          ToolName: "query",
-          Arguments: {},
-        }).effectiveName,
-      ).toBe("mcp_custom_deadbeef_query");
+      expect(unwrapCall("opencode-subagent_ddd60268", "run", { agent: "explore" }).effectiveName).toBe("mcp_opencode-subagent_run");
+      expect(unwrapCall("opencode-skill_9a5aebfa", "load", { id: "commit" }).effectiveName).toBe("mcp_opencode-skill_load");
+      expect(unwrapCall("opencode-worktree_31d11329", "worktree_create", { name: "feat" }).effectiveName).toBe("mcp_opencode-worktree_worktree_create");
+      expect(unwrapCall("custom_deadbeef", "query", {}).effectiveName).toBe("mcp_custom_deadbeef_query");
 
       expect(normalizeToolDisplayName("mcp_code_f5437ac6_execute")).toBe("execute");
       expect(normalizeToolDisplayName("mcp_opencode-subagent_ddd60268_run")).toBe("subagent");
@@ -1469,19 +1464,18 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
       const asserted: any[] = [];
       const directory = process.cwd();
       const bridge = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_perm" } },
-          storage: createReloadTestStorage(),
+        makeBridgeContext({
+          directory,
+          projectID: "proj_perm",
           permission: {
             assert: async (req: any) => {
               asserted.push(req);
             },
           },
-          provider: { reload: async () => {} },
           session: { get: async () => ({ data: { id: "ses_perm" } }) },
-        } as any,
+        }) as unknown as Loose,
         directory,
-        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
+        DISABLED_BRIDGE_OPTIONS,
       );
 
       try {
@@ -1490,10 +1484,8 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
         s.agent = "build";
         const permOpts = [{ optionId: "allow_once", kind: "allow_once", name: "Allow" }];
 
-        await (bridge as any).handlePermissionRequest(s, {
-          sessionId: "acp-1",
-          options: permOpts,
-          toolCall: {
+        for (const toolCall of [
+          {
             toolCallId: "c1",
             name: "call_mcp_tool",
             title: "Run call_mcp_tool",
@@ -1503,11 +1495,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
               Arguments: { code: "return tools.read({ path: 'secret.txt' });" },
             },
           },
-        });
-        await (bridge as any).handlePermissionRequest(s, {
-          sessionId: "acp-1",
-          options: permOpts,
-          toolCall: {
+          {
             toolCallId: "c2",
             name: "call_mcp_tool",
             title: "Run call_mcp_tool",
@@ -1517,11 +1505,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
               Arguments: { id: "commit" },
             },
           },
-        });
-        await (bridge as any).handlePermissionRequest(s, {
-          sessionId: "acp-1",
-          options: permOpts,
-          toolCall: {
+          {
             toolCallId: "c3",
             name: "call_mcp_tool",
             title: "Run call_mcp_tool",
@@ -1531,7 +1515,9 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
               Arguments: { name: "feat-hash" },
             },
           },
-        });
+        ]) {
+          await (bridge as Loose).handlePermissionRequest(s, { sessionId: "acp-1", options: permOpts, toolCall });
+        }
 
         expect(asserted[0].action).toBe("antigravity.opencode_execute");
         expect(asserted[0].save).toEqual([directory]);
@@ -1552,94 +1538,33 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
       await clearReloadHandoverRegistry();
       const directory = process.cwd();
       const storage = createReloadTestStorage();
-      const procs: Array<{ id: number; disposed: boolean; resumedIds: string[] }> = [];
-      let nextProcId = 0;
-
-      const makeProc = (options: any): any => {
-        const id = ++nextProcId;
-        const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
-        const rec = { id, disposed: false, resumedIds: [] as string[] };
-        procs.push(rec);
-        const proc: any = makeFakeAcpProc({
-          id,
-          newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
-          resumeSession: async (sid: string) => {
-            rec.resumedIds.push(sid);
-            return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
-          },
-          prompt: async () => {
-            handlers.onUpdate?.("acp-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
-            return { stopReason: "end_turn" };
-          },
-          rebindHandlers: (next: any) => Object.assign(handlers, next),
-          dispose: async () => {
-            if (rec.disposed) return;
-            rec.disposed = true;
-            proc.isClosed = true;
-            handlers.onExit?.(0, null, "");
-          }
-        });
-        return proc;
-      };
+      const { procs, makeProc } = makeHandoverProcFactory();
 
       const makeBridge = (port: number, token: string) =>
-        new AgySessionBridge(
-          {
-            location: { directory, project: { id: "proj_handover" } },
-            storage,
-            permission: { assert: async () => {} },
-            provider: { reload: async () => {} },
-            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }) },
-          } as any,
-          directory,
-          {
-            codeMode: { enabled: false },
-            skills: false,
-            worktrees: false,
-            subagentBroker: {
-              isEnabled: true,
-              hasActiveRuns: () => false,
-              buildMcpServer: async () => ({
-                type: "http",
-                name: "opencode-subagent",
-                url: `http://127.0.0.1:${port}/mcp`,
-                headers: [{ name: "Authorization", value: `Bearer ${token}` }],
-              }),
-              revokeSession: async () => {},
-            } as any,
-            createProc: makeProc,
-          },
-        );
-
-      const runTurn = async (bridge: AgySessionBridge, historyTurns: number) => {
-        const prompt: any[] = [];
-        for (let i = 0; i < historyTurns; i++) {
-          prompt.push({ role: "user", content: [{ type: "text", text: `turn-${i}` }] });
-          prompt.push({ role: "assistant", content: [{ type: "text", text: "ok" }] });
-        }
-        prompt.push({ role: "user", content: [{ type: "text", text: `turn-${historyTurns}` }] });
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt,
-          headers: { "x-opencode-session-id": "ses_rot", "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-        } as any);
-        const reader = stream.getReader();
-        for (;;) {
-          const { done } = await reader.read();
-          if (done) break;
-        }
-      };
+        makeHandoverBridge(directory, storage, makeProc, "proj_handover", {
+          subagentBroker: {
+            isEnabled: true,
+            hasActiveRuns: () => false,
+            buildMcpServer: async () => ({
+              type: "http",
+              name: "opencode-subagent",
+              url: `http://127.0.0.1:${port}/mcp`,
+              headers: [{ name: "Authorization", value: `Bearer ${token}` }],
+            }),
+            revokeSession: async () => {},
+          } as Loose,
+        });
 
       const b1 = makeBridge(41001, "tok-1");
       let b2: AgySessionBridge | undefined;
       try {
-        await runTurn(b1, 0);
+        await runBridgeTurn(b1, "ses_rot", 0);
         expect(procs.length).toBe(1);
         await b1.disposeAll({ allowHandover: true });
         expect(procs[0].disposed).toBe(true);
 
         b2 = makeBridge(41002, "tok-2");
-        await runTurn(b2, 1);
+        await runBridgeTurn(b2, "ses_rot", 1);
         expect(procs.length).toBe(2);
         expect(procs[1].resumedIds).toEqual(["acp-1"]);
       } finally {
@@ -1652,88 +1577,27 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
       await clearReloadHandoverRegistry();
       const directory = process.cwd();
       const storage = createReloadTestStorage();
-      const procs: Array<{ id: number; disposed: boolean; resumedIds: string[] }> = [];
-      let nextProcId = 0;
-
-      const makeProc = (options: any): any => {
-        const id = ++nextProcId;
-        const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
-        const rec = { id, disposed: false, resumedIds: [] as string[] };
-        procs.push(rec);
-        const proc: any = makeFakeAcpProc({
-          id,
-          newSession: async () => ({ sessionId: `acp-${id}`, models: { currentModelId: "gemini-4-neon" } }),
-          resumeSession: async (sid: string) => {
-            rec.resumedIds.push(sid);
-            return { sessionId: sid, models: { currentModelId: "gemini-4-neon" } };
-          },
-          prompt: async () => {
-            handlers.onUpdate?.("acp-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
-            return { stopReason: "end_turn" };
-          },
-          rebindHandlers: (next: any) => Object.assign(handlers, next),
-          dispose: async () => {
-            if (rec.disposed) return;
-            rec.disposed = true;
-            proc.isClosed = true;
-            handlers.onExit?.(0, null, "");
-          }
-        });
-        return proc;
-      };
+      const { procs, makeProc } = makeHandoverProcFactory();
 
       const makeBridge = (argVersion: string) =>
-        new AgySessionBridge(
-          {
-            location: { directory, project: { id: "proj_handover_fwd" } },
-            storage,
-            permission: { assert: async () => {} },
-            provider: { reload: async () => {} },
-            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }) },
-          } as any,
-          directory,
-          {
-            codeMode: { enabled: false },
-            skills: false,
-            worktrees: false,
-            mcpForward: { enabled: true, allow: ["browse"], deny: [] },
-            getOpenCodeMcpServers: () =>
-              new Map([["browse", { type: "local", command: ["node", "browse.mjs", argVersion] }]]),
-            createProc: makeProc,
-          },
-        );
-
-      const runTurn = async (bridge: AgySessionBridge, historyTurns: number) => {
-        const prompt: any[] = [];
-        for (let i = 0; i < historyTurns; i++) {
-          prompt.push({ role: "user", content: [{ type: "text", text: `turn-${i}` }] });
-          prompt.push({ role: "assistant", content: [{ type: "text", text: "ok" }] });
-        }
-        prompt.push({ role: "user", content: [{ type: "text", text: `turn-${historyTurns}` }] });
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt,
-          headers: { "x-opencode-session-id": "ses_fwd", "x-opencode-request-kind": "primary", "x-opencode-agent": "build" },
-        } as any);
-        const reader = stream.getReader();
-        for (;;) {
-          const { done } = await reader.read();
-          if (done) break;
-        }
-      };
+        makeHandoverBridge(directory, storage, makeProc, "proj_handover_fwd", {
+          mcpForward: { enabled: true, allow: ["browse"], deny: [] },
+          getOpenCodeMcpServers: () =>
+            new Map([["browse", { type: "local", command: ["node", "browse.mjs", argVersion] }]]),
+        });
 
       const b1 = makeBridge("--v1");
       let b2: AgySessionBridge | undefined;
       let b3: AgySessionBridge | undefined;
       try {
-        await runTurn(b1, 0);
+        await runBridgeTurn(b1, "ses_fwd", 0);
         expect(procs.length).toBe(1);
         await b1.disposeAll({ allowHandover: true });
         expect(procs[0].disposed).toBe(false);
 
         // Unchanged forwarded MCP config reuses parked proc 1.
         b2 = makeBridge("--v1");
-        await runTurn(b2, 1);
+        await runBridgeTurn(b2, "ses_fwd", 1);
         expect(procs.length).toBe(1);
         expect(procs[0].resumedIds).toEqual(["acp-1"]);
         await b2.disposeAll({ allowHandover: true });
@@ -1741,7 +1605,7 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
 
         // Changed forwarded MCP config discards parked proc 1 and cold-spawns proc 2.
         b3 = makeBridge("--v2");
-        await runTurn(b3, 2);
+        await runBridgeTurn(b3, "ses_fwd", 2);
         expect(procs[0].disposed).toBe(true);
         expect(procs.length).toBe(2);
         expect(procs[1].resumedIds).toEqual(["acp-1"]);
@@ -1754,23 +1618,14 @@ describe("ACP MCP server hash-suffix normalization and reload handover", () => {
 
 describe("extractOpenCodeInstructions filtering and deduplication", () => {
   test("skips core/codemode-agents and core/secrets while preserving non-core and allowed core entries", async () => {
-    const system = [
-      { text: "base harness prompt" },
-      {
-        metadata: {
-          experimental: {
-            instructions: [
-              { key: "core/date", text: "Today is 2026-12-12" },
-              { key: "core/codemode", text: "Code Mode catalog" },
-              { key: "core/codemode-agents", text: "## llm() in Code Mode\nUse await llm(...)" },
-              { key: "core/secrets", text: "<env-secrets>\n  - MY_SECRET (project)\n</env-secrets>" },
-              { key: "core/reference-guidance", text: "Project reference: docs/arch.md" },
-              { key: "plugin/custom", text: "Custom plugin note" },
-            ],
-          },
-        },
-      },
-    ];
+    const system = instructionSystem([
+      { key: "core/date", text: "Today is 2026-12-12" },
+      { key: "core/codemode", text: "Code Mode catalog" },
+      { key: "core/codemode-agents", text: "## llm() in Code Mode\nUse await llm(...)" },
+      { key: "core/secrets", text: "<env-secrets>\n  - MY_SECRET (project)\n</env-secrets>" },
+      { key: "core/reference-guidance", text: "Project reference: docs/arch.md" },
+      { key: "plugin/custom", text: "Custom plugin note" },
+    ], "base harness prompt");
 
     const extracted = await extractOpenCodeInstructionsAsync(system);
     expect(extracted).toBe("Custom plugin note\n\nProject reference: docs/arch.md");
@@ -1785,19 +1640,10 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       fs.mkdirSync(homeDir, { recursive: true });
       fs.writeFileSync(extraRules, "Extra workspace rule", "utf8");
       const mcpText = '<mcp_instructions><server name="darkline">Use darkline for PDF annotations.</server></mcp_instructions>';
-      const system = [
-        { text: "base harness prompt" },
-        {
-          metadata: {
-            experimental: {
-              instructions: [
-                { key: "core/mcp-guidance", text: mcpText },
-                { key: "core/instructions", text: `Instructions from: ${extraRules}\nExtra workspace rule` },
-              ],
-            },
-          },
-        },
-      ];
+      const system = instructionSystem([
+        { key: "core/mcp-guidance", text: mcpText },
+        { key: "core/instructions", text: `Instructions from: ${extraRules}\nExtra workspace rule` },
+      ], "base harness prompt");
 
       expect(await extractOpenCodeInstructionsAsync(system, { cwd: root, homeDir })).toContain(mcpText);
       expect(await extractOpenCodeInstructionsAsync(system, { cwd: root, homeDir, includeMcpGuidance: true })).toContain(mcpText);
@@ -1820,18 +1666,12 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
         },
       ];
       const ctx = {
-        location: { directory: root, project: { id: "proj_mcp_refresh" } },
-        storage: createReloadTestStorage(),
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
+        ...makeBridgeContext({ directory: root, projectID: "proj_mcp_refresh", session: {} }),
         tool: { list: async () => registeredTools },
-        session: {},
       } as any;
       const bridge = new AgySessionBridge(ctx, root, {
-        disableHandover: true,
+        ...DISABLED_BRIDGE_OPTIONS,
         codeMode: { enabled: true },
-        skills: false,
-        worktrees: false,
       } as any);
       try {
         const host = (bridge as any).ensureCodeModeHost();
@@ -1863,10 +1703,8 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("deduplicates workspace, ancestor, always-on rules, global, and symlinked native Antigravity rules while keeping OpenCode-only files", async () => {
     await withTempDir("agy-instr-dedup-", async (root) => {
-      const repoRoot = path.join(root, "repo");
+      const { repoRoot, homeDir } = makeInstructionsFixture(root);
       const subDir = path.join(repoRoot, "packages", "app");
-      const homeDir = path.join(root, "home");
-      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
       fs.mkdirSync(subDir, { recursive: true });
       fs.mkdirSync(path.join(repoRoot, ".agents", "rules"), { recursive: true });
       fs.mkdirSync(path.join(homeDir, ".gemini", "config", "rules"), { recursive: true });
@@ -1902,19 +1740,10 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
       const cwdInstructionsText = `Instructions from: AGENTS.md\nsub agents rule`;
 
-      const system = [
-        { text: "base" },
-        {
-          metadata: {
-            experimental: {
-              instructions: [
-                { key: "core/instructions", text: coreInstructionsText },
-                { key: "core/cwd-instructions", text: cwdInstructionsText },
-              ],
-            },
-          },
-        },
-      ];
+      const system = instructionSystem([
+        { key: "core/instructions", text: coreInstructionsText },
+        { key: "core/cwd-instructions", text: cwdInstructionsText },
+      ]);
 
       const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: subDir, homeDir });
       expect(extracted).toBeDefined();
@@ -1930,27 +1759,15 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("returns undefined when every core/instructions file is natively loaded by Antigravity", async () => {
     await withTempDir("agy-instr-empty-", async (root) => {
-      const repoRoot = path.join(root, "repo");
-      const homeDir = path.join(root, "home");
-      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-      fs.mkdirSync(homeDir, { recursive: true });
+      const { repoRoot, homeDir } = makeInstructionsFixture(root);
       const rootAgents = path.join(repoRoot, "AGENTS.md");
       fs.writeFileSync(rootAgents, "only native rule", "utf8");
 
-      const system = [
-        { text: "base" },
-        {
-          metadata: {
-            experimental: {
-              instructions: [
-                { key: "core/instructions", text: `Instructions from: ${rootAgents}\nonly native rule` },
-                { key: "core/codemode-agents", text: "## llm() in Code Mode" },
-                { key: "core/secrets", text: "<env-secrets>\n  - TOKEN (global)\n</env-secrets>" },
-              ],
-            },
-          },
-        },
-      ];
+      const system = instructionSystem([
+        { key: "core/instructions", text: `Instructions from: ${rootAgents}\nonly native rule` },
+        { key: "core/codemode-agents", text: "## llm() in Code Mode" },
+        { key: "core/secrets", text: "<env-secrets>\n  - TOKEN (global)\n</env-secrets>" },
+      ]);
 
       expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
     });
@@ -1968,24 +1785,13 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       fs.writeFileSync(parentAgents, "parent rule outside git", "utf8");
       fs.writeFileSync(childAgents, "child rule", "utf8");
 
-      const system = [
-        { text: "base" },
-        {
-          metadata: {
-            experimental: {
-              instructions: [
-                {
-                  key: "core/instructions",
-                  text: [
-                    `Instructions from: ${parentAgents}\nparent rule outside git`,
-                    `Instructions from: ${childAgents}\nchild rule`,
-                  ].join("\n\n"),
-                },
-              ],
-            },
-          },
-        },
-      ];
+      const system = instructionSystem([{
+        key: "core/instructions",
+        text: [
+          `Instructions from: ${parentAgents}\nparent rule outside git`,
+          `Instructions from: ${childAgents}\nchild rule`,
+        ].join("\n\n"),
+      }]);
 
       const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: childDir, homeDir });
       expect(extracted).toContain("parent rule outside git");
@@ -1995,26 +1801,12 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("deduplicates a native AGENTS.md at or below ANTIGRAVITY_NATIVE_RULE_MAX_BYTES", async () => {
     await withTempDir("agy-instr-at-max-", async (root) => {
-      const repoRoot = path.join(root, "repo");
-      const homeDir = path.join(root, "home");
-      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-      fs.mkdirSync(homeDir, { recursive: true });
+      const { repoRoot, homeDir } = makeInstructionsFixture(root);
       const rootAgents = path.join(repoRoot, "AGENTS.md");
       const body = "x".repeat(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES);
       fs.writeFileSync(rootAgents, body, "utf8");
 
-      const system = [
-        { text: "base" },
-        {
-          metadata: {
-            experimental: {
-              instructions: [
-                { key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` },
-              ],
-            },
-          },
-        },
-      ];
+      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` }]);
 
       expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
     });
@@ -2022,10 +1814,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("forwards a line-aligned tail continuation when a native AGENTS.md exceeds ANTIGRAVITY_NATIVE_RULE_MAX_BYTES", async () => {
     await withTempDir("agy-instr-tail-", async (root) => {
-      const repoRoot = path.join(root, "repo");
-      const homeDir = path.join(root, "home");
-      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-      fs.mkdirSync(homeDir, { recursive: true });
+      const { repoRoot, homeDir } = makeInstructionsFixture(root);
       const rootAgents = path.join(repoRoot, "AGENTS.md");
       const overlapStart = ANTIGRAVITY_NATIVE_RULE_MAX_BYTES - ANTIGRAVITY_NATIVE_RULE_OVERLAP_BYTES;
       const prefix = `EARLY_MARKER\n${"a".repeat(overlapStart - 20)}\n`;
@@ -2036,18 +1825,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES);
       fs.writeFileSync(rootAgents, body, "utf8");
 
-      const system = [
-        { text: "base" },
-        {
-          metadata: {
-            experimental: {
-              instructions: [
-                { key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` },
-              ],
-            },
-          },
-        },
-      ];
+      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` }]);
 
       const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
       expect(extracted).toBeDefined();
@@ -2060,10 +1838,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("slices a single-line oversized multibyte UTF-8 native rule file on a valid code-point boundary", async () => {
     await withTempDir("agy-instr-utf8-", async (root) => {
-      const repoRoot = path.join(root, "repo");
-      const homeDir = path.join(root, "home");
-      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-      fs.mkdirSync(homeDir, { recursive: true });
+      const { repoRoot, homeDir } = makeInstructionsFixture(root);
       const rootAgents = path.join(repoRoot, "AGENTS.md");
       const body = "界".repeat(8_500);
       expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(ANTIGRAVITY_NATIVE_RULE_MAX_BYTES);
@@ -2071,18 +1846,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       expect((Buffer.from(body, "utf8")[rawStart]! & 0xc0)).toBe(0x80);
       fs.writeFileSync(rootAgents, body, "utf8");
 
-      const system = [
-        { text: "base" },
-        {
-          metadata: {
-            experimental: {
-              instructions: [
-                { key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` },
-              ],
-            },
-          },
-        },
-      ];
+      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${rootAgents}\n${body}` }]);
 
       const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
       const header = `Continuation of ${rootAgents} (truncated by Antigravity native rule loader):\n`;
@@ -2095,10 +1859,8 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("deduplicates always-on and frontmatter-free plugin rules while keeping manual plugin rules", async () => {
     await withTempDir("agy-instr-plugins-", async (root) => {
-      const repoRoot = path.join(root, "repo");
-      const homeDir = path.join(root, "home");
+      const { repoRoot, homeDir } = makeInstructionsFixture(root);
       const pluginRulesDir = path.join(homeDir, ".gemini", "config", "plugins", "sample-plugin", "rules");
-      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
       fs.mkdirSync(pluginRulesDir, { recursive: true });
 
       const alwaysOnRule = path.join(pluginRulesDir, "always.md");
@@ -2108,25 +1870,14 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       fs.writeFileSync(plainRule, "Plugin frontmatter-free rule", "utf8");
       fs.writeFileSync(manualRule, "---\ntrigger: manual\n---\nPlugin manual rule", "utf8");
 
-      const system = [
-        { text: "base" },
-        {
-          metadata: {
-            experimental: {
-              instructions: [
-                {
-                  key: "core/instructions",
-                  text: [
-                    `Instructions from: ${alwaysOnRule}\nPlugin always-on rule`,
-                    `Instructions from: ${plainRule}\nPlugin frontmatter-free rule`,
-                    `Instructions from: ${manualRule}\nPlugin manual rule`,
-                  ].join("\n\n"),
-                },
-              ],
-            },
-          },
-        },
-      ];
+      const system = instructionSystem([{
+        key: "core/instructions",
+        text: [
+          `Instructions from: ${alwaysOnRule}\nPlugin always-on rule`,
+          `Instructions from: ${plainRule}\nPlugin frontmatter-free rule`,
+          `Instructions from: ${manualRule}\nPlugin manual rule`,
+        ].join("\n\n"),
+      }]);
 
       const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
       expect(extracted).toBeDefined();
@@ -2138,10 +1889,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("deduplicates matching Markdown sections across different paths without splitting fenced code blocks", async () => {
     await withTempDir("agy-instr-sec-dedup-", async (root) => {
-      const repoRoot = path.join(root, "repo");
-      const homeDir = path.join(root, "home");
-      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-      fs.mkdirSync(homeDir, { recursive: true });
+      const { repoRoot, homeDir } = makeInstructionsFixture(root);
 
       const sharedSection = "## Shared Rules\n```bash\n# comment inside fence\necho ok\n```\nAfter fence line.";
       const nativeAgents = path.join(repoRoot, "AGENTS.md");
@@ -2161,18 +1909,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       ].join("\n\n");
       fs.writeFileSync(mirroredFile, mirroredBody, "utf8");
 
-      const system = [
-        { text: "base" },
-        {
-          metadata: {
-            experimental: {
-              instructions: [
-                { key: "core/instructions", text: `Instructions from: ${mirroredFile}\n${mirroredBody}` },
-              ],
-            },
-          },
-        },
-      ];
+      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${mirroredFile}\n${mirroredBody}` }]);
 
       const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
       expect(extracted).toBeDefined();
@@ -2187,10 +1924,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("drops an exact mirror file at a different path completely", async () => {
     await withTempDir("agy-instr-mirror-exact-", async (root) => {
-      const repoRoot = path.join(root, "repo");
-      const homeDir = path.join(root, "home");
-      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-      fs.mkdirSync(homeDir, { recursive: true });
+      const { repoRoot, homeDir } = makeInstructionsFixture(root);
 
       const nativeAgents = path.join(repoRoot, "AGENTS.md");
       const mirroredFile = path.join(root, "mirror", "AGENTS.md");
@@ -2199,18 +1933,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       fs.writeFileSync(nativeAgents, `---\ntrigger: always_on\n---\n${body}`, "utf8");
       fs.writeFileSync(mirroredFile, body, "utf8");
 
-      const system = [
-        { text: "base" },
-        {
-          metadata: {
-            experimental: {
-              instructions: [
-                { key: "core/instructions", text: `Instructions from: ${mirroredFile}\n${body}` },
-              ],
-            },
-          },
-        },
-      ];
+      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${mirroredFile}\n${body}` }]);
 
       expect(await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir })).toBeUndefined();
     });
@@ -2218,10 +1941,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("preserves a mirrored section that only appears after ANTIGRAVITY_NATIVE_RULE_MAX_BYTES in a native rule file", async () => {
     await withTempDir("agy-instr-sec-after-max-", async (root) => {
-      const repoRoot = path.join(root, "repo");
-      const homeDir = path.join(root, "home");
-      fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
-      fs.mkdirSync(homeDir, { recursive: true });
+      const { repoRoot, homeDir } = makeInstructionsFixture(root);
 
       const nativeAgents = path.join(repoRoot, "AGENTS.md");
       const otherFile = path.join(root, "other", "EXTRA.md");
@@ -2235,18 +1955,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
       const otherBody = `${earlySection}\n\n${lateSection}`;
       fs.writeFileSync(otherFile, otherBody, "utf8");
 
-      const system = [
-        { text: "base" },
-        {
-          metadata: {
-            experimental: {
-              instructions: [
-                { key: "core/instructions", text: `Instructions from: ${otherFile}\n${otherBody}` },
-              ],
-            },
-          },
-        },
-      ];
+      const system = instructionSystem([{ key: "core/instructions", text: `Instructions from: ${otherFile}\n${otherBody}` }]);
 
       const extracted = await extractOpenCodeInstructionsAsync(system, { cwd: repoRoot, homeDir });
       expect(extracted).toBeDefined();
@@ -2257,18 +1966,7 @@ describe("extractOpenCodeInstructions filtering and deduplication", () => {
 
   test("appends an explicit truncation notice within OPENCODE_INSTRUCTIONS_MAX_CHARS when output overflows", async () => {
     const oversized = "x".repeat(OPENCODE_INSTRUCTIONS_MAX_CHARS + 500);
-    const system = [
-      { text: "base" },
-      {
-        metadata: {
-          experimental: {
-            instructions: [
-              { key: "plugin/oversized", text: oversized },
-            ],
-          },
-        },
-      },
-    ];
+    const system = instructionSystem([{ key: "plugin/oversized", text: oversized }]);
 
     const extracted = await extractOpenCodeInstructionsAsync(system);
     expect(extracted).toBeDefined();
@@ -2519,45 +2217,33 @@ describe("status formatting and diagnostics", () => {
   });
 
   test("getStatusSnapshot marks Code Mode unavailable before any turn when runtime is incompatible", async () => {
-    await withTempDir("agy-status-cm-runtime-", async (directory) => {
-      const runtimeError = "Node.js v22.12.0 at C:\\node\\node.exe is below the required version (Node.js 24+ or Bun 1.4+). Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.";
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory, project: { id: "proj_status" } },
-          storage: createReloadTestStorage(),
-        } as any,
-        directory,
-        {
-          disableHandover: true,
-          codeMode: { enabled: true },
-          skills: false,
-          worktrees: false,
-          resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
-          resolveCodeModeRuntimeDiagnostic: () => ({ path: null, runtime: "node", version: "22.12.0", error: runtimeError }),
-        },
-      );
-      try {
-        const snap = bridge.getStatusSnapshot();
-        expect(snap.bridges.codeMode).toEqual({ state: "unavailable", warning: runtimeError });
-        expect(formatStatusMarkdown(snap)).toContain(`Setup (\`code-mode\`): ${runtimeError}`);
-        expect(formatStatusPlain(snap)).toContain(`Setup [code-mode]: ${runtimeError}`);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+    const runtimeError = "Node.js v22.12.0 at C:\\node\\node.exe is below the required version (Node.js 24+ or Bun 1.4+). Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.";
+    await withBridge("agy-status-cm-runtime-", (directory) => new AgySessionBridge(
+      makeBridgeContext({ directory, projectID: "proj_status" }) as Loose,
+      directory,
+      {
+        ...DISABLED_BRIDGE_OPTIONS,
+        codeMode: { enabled: true },
+        resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+        resolveCodeModeRuntimeDiagnostic: () => ({ path: null, runtime: "node", version: "22.12.0", error: runtimeError }),
+      },
+    ), (bridge) => {
+      const snap = bridge.getStatusSnapshot();
+      expect(snap.bridges.codeMode).toEqual({ state: "unavailable", warning: runtimeError });
+      expect(formatStatusMarkdown(snap)).toContain(`Setup (\`code-mode\`): ${runtimeError}`);
+      expect(formatStatusPlain(snap)).toContain(`Setup [code-mode]: ${runtimeError}`);
     });
   });
 });
 
 describe("ToS fail-stop hardening", () => {
   test("latches mid-turn ToS error beyond 60s, publishes connection status, blocks turns and quota, and clears on credential change", async () => {
-    await withTempDir("agy-tos-latch-", async (root) => {
-      const storage = createReloadTestStorage();
-      const publishedStatuses: Array<{ readonly connection: any; readonly status: any }> = [];
-      let activeMethod: "oauth-personal" | "agent-platform" = "oauth-personal";
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_tos" } },
-        storage,
-        provider: { reload: async () => {} },
+    const publishedStatuses: Array<{ readonly connection: any; readonly status: any }> = [];
+    let activeMethod: "oauth-personal" | "agent-platform" = "oauth-personal";
+    await withBridge("agy-tos-latch-", (root) => new AgySessionBridge(
+      makeBridgeContext({
+        directory: root,
+        projectID: "proj_tos",
         integration: {
           connection: {
             active: async () => ({ id: `conn_${activeMethod}`, label: activeMethod }),
@@ -2568,80 +2254,71 @@ describe("ToS fail-stop hardening", () => {
           },
         },
         session: { get: async () => ({}) },
-      };
+      }) as unknown as Loose,
+      root,
+      { ...DISABLED_BRIDGE_OPTIONS, probeRunner: async () => undefined },
+    ), async (bridge) => {
+      const auth = await bridge.resolveAuth();
+      const session = (bridge as Loose).getOrCreateSession("ses_tos_1");
+      session.authIdentity = auth.identity;
+      const turn: any = makeTestActiveTurn({ modelID: "gemini-4-hydrogen-low" });
+      session.activeTurn = turn;
 
-      const bridge = new AgySessionBridge(ctx, root, {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        probeRunner: async () => undefined,
-      });
-      try {
-        const auth = await bridge.resolveAuth();
-        const session = (bridge as any).getOrCreateSession("ses_tos_1");
-        session.authIdentity = auth.identity;
-        const turn: any = makeTestActiveTurn({ modelID: "gemini-4-hydrogen-low" });
-        session.activeTurn = turn;
+      (bridge as Loose).handleUpstreamApiError(
+        session,
+        turn,
+        "Antigravity is disabled in this account for violation of Terms of Service.",
+        undefined,
+        undefined,
+        "gemini-4-hydrogen-low",
+        true,
+      );
+      await new Promise((r) => setTimeout(r, 15));
 
-        (bridge as any).handleUpstreamApiError(
-          session,
-          turn,
-          "Antigravity is disabled in this account for violation of Terms of Service.",
-          undefined,
-          undefined,
-          "gemini-4-hydrogen-low",
-          true,
-        );
-        await new Promise((r) => setTimeout(r, 15));
+      expect(publishedStatuses.length).toBeGreaterThanOrEqual(1);
+      const latestPublished = publishedStatuses[publishedStatuses.length - 1];
+      expect(latestPublished.status?.status).toBe("needs_auth");
+      expect(latestPublished.status?.url).toBe("https://antigravity.google/terms");
+      expect(latestPublished.status?.message).toContain("Terms of Service");
 
-        expect(publishedStatuses.length).toBeGreaterThanOrEqual(1);
-        const latestPublished = publishedStatuses[publishedStatuses.length - 1];
-        expect(latestPublished.status?.status).toBe("needs_auth");
-        expect(latestPublished.status?.url).toBe("https://antigravity.google/terms");
-        expect(latestPublished.status?.message).toContain("Terms of Service");
+      // Expire the 60s cooldown bucket and verify the ToS latch still blocks turns, status, and quota.
+      (bridge as Loose).cooldownsByBucket.clear();
+      expect(await bridge.checkGlobalBlockReason(auth.identity)).toContain("Terms of Service");
+      expect(bridge.getStatusMarkdown("ses_tos_1")).toContain("Account disabled (`tos`)");
+      expect(bridge.getStatusSummary("ses_tos_1")).toContain("Account disabled [tos]");
 
-        // Expire the 60s cooldown bucket and verify the ToS latch still blocks turns, status, and quota.
-        (bridge as any).cooldownsByBucket.clear();
-        expect(await bridge.checkGlobalBlockReason(auth.identity)).toContain("Terms of Service");
-        expect(bridge.getStatusMarkdown("ses_tos_1")).toContain("Account disabled (`tos`)");
-        expect(bridge.getStatusSummary("ses_tos_1")).toContain("Account disabled [tos]");
-
-        const model = bridge.createLanguageModel("gemini-4-hydrogen-low");
-        const streamRes = await model.doStream({
-          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-          headers: { "x-opencode-session-id": "ses_tos_1", "x-opencode-request-kind": "primary" },
-        } as any);
-        const chunks: any[] = [];
-        const reader = streamRes.stream.getReader();
-        while (true) {
-          const next = await reader.read();
-          if (next.done) break;
-          chunks.push(next.value);
-        }
-        expect(chunks.some((c) => c.type === "text-delta")).toBe(false);
-        const errorChunk = chunks.find((c) => c.type === "error");
-        expect(errorChunk).toBeDefined();
-        expect(APICallError.isInstance(errorChunk.error)).toBe(true);
-        expect(errorChunk.error.statusCode).toBe(403);
-        expect(errorChunk.error.isRetryable).toBe(false);
-        expect(errorChunk.error.message).toContain("Terms of Service");
-        expect(errorChunk.error.responseHeaders?.["retry-after"]).toBeUndefined();
-        expect(
-          chunks.some(
-            (c) => c.type === "finish" && c.finishReason?.unified === "error" && c.finishReason?.raw === "tos_disabled",
-          ),
-        ).toBe(true);
-
-        // Switching credentials clears both the ToS latch and the global block.
-        activeMethod = "agent-platform";
-        await bridge.handleCredentialChanged("agy-client");
-        const nextAuth = await bridge.resolveAuth();
-        expect(await bridge.checkGlobalBlockReason(nextAuth.identity)).toBeUndefined();
-        expect(bridge.getStatusSummary("ses_tos_1")).not.toContain("Account disabled [tos]");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
+      const model = bridge.createLanguageModel("gemini-4-hydrogen-low");
+      const streamRes = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        headers: { "x-opencode-session-id": "ses_tos_1", "x-opencode-request-kind": "primary" },
+      } as Loose);
+      const chunks: any[] = [];
+      const reader = streamRes.stream.getReader();
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        chunks.push(next.value);
       }
+      expect(chunks.some((c) => c.type === "text-delta")).toBe(false);
+      const errorChunk = chunks.find((c) => c.type === "error");
+      expect(errorChunk).toBeDefined();
+      expect(APICallError.isInstance(errorChunk.error)).toBe(true);
+      expect(errorChunk.error.statusCode).toBe(403);
+      expect(errorChunk.error.isRetryable).toBe(false);
+      expect(errorChunk.error.message).toContain("Terms of Service");
+      expect(errorChunk.error.responseHeaders?.["retry-after"]).toBeUndefined();
+      expect(
+        chunks.some(
+          (c) => c.type === "finish" && c.finishReason?.unified === "error" && c.finishReason?.raw === "tos_disabled",
+        ),
+      ).toBe(true);
+
+      // Switching credentials clears both the ToS latch and the global block.
+      activeMethod = "agent-platform";
+      await bridge.handleCredentialChanged("agy-client");
+      const nextAuth = await bridge.resolveAuth();
+      expect(await bridge.checkGlobalBlockReason(nextAuth.identity)).toBeUndefined();
+      expect(bridge.getStatusSummary("ses_tos_1")).not.toContain("Account disabled [tos]");
     });
   });
 
@@ -2669,23 +2346,6 @@ describe("ToS fail-stop hardening", () => {
 
 
 describe("Code Mode tool result wire format", () => {
-  function createCodeModeResultBridge(directory: string): AgySessionBridge {
-    const ctx = {
-      location: { directory, project: { id: "proj_code_mode_result" } },
-      storage: createReloadTestStorage(),
-      permission: { assert: async () => {} },
-      provider: { reload: async () => {} },
-      session: { get: async () => ({}) },
-    } as any;
-    return new AgySessionBridge(ctx, directory, {
-      disableHandover: true,
-      codeMode: { enabled: false },
-      skills: false,
-      worktrees: false,
-      isTodoToolEnabled: () => false,
-    });
-  }
-
   function collectToolResultParts(bridge: AgySessionBridge, sessionID: string, updates: any[]): any[] {
     const session = (bridge as any).getOrCreateSession(sessionID);
     const parts: any[] = [];
@@ -2698,27 +2358,17 @@ describe("Code Mode tool result wire format", () => {
   function collectLiveInnerParts(bridge: AgySessionBridge, sessionID: string, events: any[], turnPatch: Record<string, unknown> = {}): { readonly parts: any[]; readonly session: any } {
     const session = (bridge as any).getOrCreateSession(sessionID);
     const parts: any[] = [];
-    session.activeTurn = {
+    session.activeTurn = makeTestActiveTurn({
       modelID: "gemini-4-neon",
       controller: { enqueue: (part: any) => parts.push(part) },
-      partSeq: 0,
-      activeNativeTools: new Map(),
-      codeModeExecutions: new Map(),
-      emittedStepCallIds: new Set(),
-      pendingStepCallIds: new Set(),
-      resolvedQuestionsByCallId: new Map(),
-      resolvedQuestionQueue: [],
-      hasStreamedContent: false,
       ...turnPatch,
-    };
+    });
     for (const ev of events) (bridge as any).handleCodeModeToolEvent(ev);
     return { parts, session };
   }
 
   test("wraps non-error Code Mode string results as text so OpenCode dev does not JSON-stringify them twice", async () => {
-    await withTempDir("agy-code-mode-result-", async (root) => {
-      const bridge = createCodeModeResultBridge(root);
-      try {
+    await withCodeModeBridge("agy-code-mode-result-", async (bridge) => {
         const parts = collectToolResultParts(bridge, "ses_cm_text", [
           {
             sessionUpdate: "tool_call",
@@ -2739,16 +2389,11 @@ describe("Code Mode tool result wire format", () => {
         expect(result.toolName).toBe("execute");
         expect(result.isError).toBe(false);
         expect(result.result).toEqual({ type: "text", value: "plain result\n\nLogs:\nlog line" });
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("passes failed Code Mode results through as error strings so OpenCode core emits type error", async () => {
-    await withTempDir("agy-code-mode-error-", async (root) => {
-      const bridge = createCodeModeResultBridge(root);
-      try {
+    await withCodeModeBridge("agy-code-mode-error-", async (bridge) => {
         const parts = collectToolResultParts(bridge, "ses_cm_error", [
           {
             sessionUpdate: "tool_call",
@@ -2767,16 +2412,11 @@ describe("Code Mode tool result wire format", () => {
         expect(result.toolName).toBe("execute");
         expect(result.isError).toBe(true);
         expect(result.result).toBe("[error] boom\nSuggestions: read");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("streams live inner Code Mode tool parts and settles open calls on background detach", async () => {
-    await withTempDir("agy-cm-live-inner-", async (root) => {
-      const bridge = createCodeModeResultBridge(root);
-      try {
+    await withCodeModeBridge("agy-cm-live-inner-", async (bridge) => {
         const { parts } = collectLiveInnerParts(bridge, "ses_cm_live", [
           { sessionID: "ses_cm_live", executionId: "exec-1", event: "start", callId: 1, tool: "read", status: "running", input: { path: "README.md" } },
           { sessionID: "ses_cm_live", executionId: "exec-1", event: "end", callId: 1, tool: "read", status: "completed", input: { path: "README.md" }, durationMs: 12 },
@@ -2794,16 +2434,11 @@ describe("Code Mode tool result wire format", () => {
         expect(results[0].result).toEqual({ type: "text", value: "Completed in 12ms" });
         expect(results[1].isError).toBe(false);
         expect(results[1].result).toEqual({ type: "text", value: "Continued in background" });
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("settles open inner calls as errors on error detach and failed ends", async () => {
-    await withTempDir("agy-cm-live-detach-error-", async (root) => {
-      const bridge = createCodeModeResultBridge(root);
-      try {
+    await withCodeModeBridge("agy-cm-live-detach-error-", async (bridge) => {
         const { parts } = collectLiveInnerParts(bridge, "ses_cm_live_err", [
           { sessionID: "ses_cm_live_err", executionId: "exec-2", event: "start", callId: 1, tool: "grep", status: "running", input: { pattern: "x" } },
           { sessionID: "ses_cm_live_err", executionId: "exec-2", event: "end", callId: 1, tool: "grep", status: "error", input: { pattern: "x" }, error: "grep exploded" },
@@ -2816,16 +2451,11 @@ describe("Code Mode tool result wire format", () => {
         expect(results[0].result).toBe("grep exploded");
         expect(results[1].isError).toBe(true);
         expect(results[1].result).toBe("worker crashed");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("caps streamed inner calls at 10 per execution and ignores duplicate starts and late ends", async () => {
-    await withTempDir("agy-cm-live-cap-", async (root) => {
-      const bridge = createCodeModeResultBridge(root);
-      try {
+    await withCodeModeBridge("agy-cm-live-cap-", async (bridge) => {
         const events: any[] = [];
         for (let callId = 1; callId <= 12; callId += 1) {
           events.push({ sessionID: "ses_cm_cap", executionId: "exec-3", event: "start", callId, tool: "read", status: "running", input: { path: `f${callId}.txt` } });
@@ -2839,16 +2469,11 @@ describe("Code Mode tool result wire format", () => {
         expect(calls).toHaveLength(10);
         expect(calls.map((part) => part.toolCallId)).toEqual(Array.from({ length: 10 }, (_, i) => `cm_exec-3_${i + 1}`));
         expect(parts.filter((part) => part.type === "tool-result")).toHaveLength(10);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("ignores live inner events with no active turn or a cancelled turn", async () => {
-    await withTempDir("agy-cm-live-noturn-", async (root) => {
-      const bridge = createCodeModeResultBridge(root);
-      try {
+    await withCodeModeBridge("agy-cm-live-noturn-", async (bridge) => {
         const session = (bridge as any).getOrCreateSession("ses_cm_noturn");
         session.activeTurn = undefined;
         expect(() => (bridge as any).handleCodeModeToolEvent({ sessionID: "ses_cm_noturn", executionId: "exec-4", event: "start", callId: 1, tool: "read", status: "running", input: {} })).not.toThrow();
@@ -2857,16 +2482,11 @@ describe("Code Mode tool result wire format", () => {
           { sessionID: "ses_cm_cancelled", executionId: "exec-5", event: "start", callId: 1, tool: "read", status: "running", input: { path: "a.txt" } },
         ], { cancelled: true });
         expect(parts).toEqual([]);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("leaves non-error object tool results unwrapped", async () => {
-    await withTempDir("agy-object-result-", async (root) => {
-      const bridge = createCodeModeResultBridge(root);
-      try {
+    await withCodeModeBridge("agy-object-result-", async (bridge) => {
         const expected = { file: "README.md", lines: 3 };
         const parts = collectToolResultParts(bridge, "ses_obj_result", [
           { sessionUpdate: "tool_call", toolCallId: "tc_obj_result", name: "read", rawInput: { path: "README.md" } },
@@ -2876,16 +2496,11 @@ describe("Code Mode tool result wire format", () => {
         expect(result.toolName).toBe("read");
         expect(result.isError).toBe(false);
         expect(result.result).toEqual(expected);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("preserves head and tail while scrubbing secrets in both halves of 200 KB non-Code-Mode string and JSON tool outputs", async () => {
-    await withTempDir("agy-huge-non-cm-result-", async (root) => {
-      const bridge = createCodeModeResultBridge(root);
-      try {
+    await withCodeModeBridge("agy-huge-non-cm-result-", async (bridge) => {
         const headSecret = `ghp_${"A".repeat(20)}`;
         const tailSecret = `ghp_${"B".repeat(20)}`;
         const hugeString = `HEAD_MARKER ${headSecret} ${"x".repeat(200_000)} ${tailSecret} TAIL_MARKER`;
@@ -2921,9 +2536,6 @@ describe("Code Mode tool result wire format", () => {
         expect(objOut).not.toContain(headSecret);
         expect(objOut).not.toContain(tailSecret);
         expect(objOut).toMatch(/\n\.\.\.\[truncated \d+ chars by agy-client at 65536 chars\]\.\.\.\n/);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -2953,33 +2565,14 @@ describe("provider model registration", () => {
         contextLimits: {},
       });
       const addedProviders: any[] = [];
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_warming" } },
-        options: {
-          quotaBridge: { enabled: false },
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
-        },
+      const ctx: any = makePluginTestCtx({
+        root,
         storage,
-        provider: {
-          transform: async (fn: (editor: any) => void) => {
-            fn({
-              get: () => undefined,
-              remove: () => {},
-              add: (entry: any) => {
-                addedProviders.push(entry);
-              },
-            });
-          },
-          reload: async () => {},
+        projectID: "proj_warming",
+        transform: async (fn) => {
+          fn({ get: () => undefined, remove: () => {}, add: (entry: any) => { addedProviders.push(entry); } });
         },
-        aisdk: { hook: async () => {} },
-        session: {
-          hook: async () => {},
-          get: async () => ({}),
-        },
-      };
+      });
 
       const cleanup = await plugin.setup(withPluginServices(ctx));
       try {
@@ -3011,37 +2604,17 @@ describe("provider model registration", () => {
       const storage = createReloadTestStorage();
       const addedProviders: any[] = [];
       let compactionHook: ((input: any) => Promise<void> | void) | undefined;
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_compaction" } },
-        options: {
-          quotaBridge: { enabled: false },
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
-        },
+      const ctx: any = makePluginTestCtx({
+        root,
         storage,
-        provider: {
-          transform: async (fn: (editor: any) => void) => {
-            fn({
-              get: () => undefined,
-              remove: () => {},
-              add: (entry: any) => {
-                addedProviders.push(entry);
-              },
-            });
-          },
-          reload: async () => {},
+        projectID: "proj_compaction",
+        transform: async (fn) => {
+          fn({ get: () => undefined, remove: () => {}, add: (entry: any) => { addedProviders.push(entry); } });
         },
-        aisdk: { hook: async () => {} },
-        session: {
-          hook: async (name: string, fn: any, filter?: any) => {
-            if (name === "compaction" && filter?.providerID === "agy-client") {
-              compactionHook = fn;
-            }
-          },
-          get: async () => ({}),
+        sessionHook: async (name, fn, filter) => {
+          if (name === "compaction" && filter?.providerID === "agy-client") compactionHook = fn;
         },
-      };
+      });
 
       const cleanup = await plugin.setup(withPluginServices(ctx));
       try {
@@ -3074,29 +2647,14 @@ describe("provider model registration", () => {
     await withTempDir("agy-cross-provider-hooks-", async (root) => {
       const storage = createReloadTestStorage();
       const hooks: Record<string, ((input: any) => Promise<void> | void) | undefined> = {};
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_cross_provider" } },
-        options: {
-          quotaBridge: { enabled: false },
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
-        },
+      const ctx: any = makePluginTestCtx({
+        root,
         storage,
-        provider: {
-          transform: async () => {},
-          reload: async () => {},
+        projectID: "proj_cross_provider",
+        sessionHook: async (name, fn, filter) => {
+          if (!filter?.providerID && (name === "compaction" || name === "generate" || name === "title")) hooks[name] = fn;
         },
-        aisdk: { hook: async () => {} },
-        session: {
-          hook: async (name: string, fn: any, filter?: any) => {
-            if (!filter?.providerID && (name === "compaction" || name === "generate" || name === "title")) {
-              hooks[name] = fn;
-            }
-          },
-          get: async () => ({}),
-        },
-      };
+      });
 
       const cleanup = await plugin.setup(withPluginServices(ctx));
       try {
@@ -3300,13 +2858,7 @@ describe("synchronous session fork hook", () => {
         eventQueue,
       });
 
-      let capturedBridge: AgySessionBridge | undefined;
-      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
-        capturedBridge = this;
-      });
-      let dispose: (() => Promise<void>) | undefined;
-      try {
-        dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
+      await withCapturedBridge(ctx, async (capturedBridge) => {
         expect(capturedBridge).toBeDefined();
         const forkHooks = sessionHooks.get("fork") ?? [];
         expect(forkHooks.length).toBe(1);
@@ -3357,11 +2909,7 @@ describe("synchronous session fork hook", () => {
 
         expect(forkCalls).toHaveLength(1);
         expect(closeCalls).toEqual(["acp_fork_1"]);
-      } finally {
-        hydrateSpy.mockRestore();
-        eventQueue.close();
-        await dispose?.();
-      }
+      }, () => eventQueue.close());
     });
   });
 
@@ -3395,14 +2943,8 @@ describe("synchronous session fork hook", () => {
         sessionsById,
       });
 
-      let capturedBridge: AgySessionBridge | undefined;
-      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
-        capturedBridge = this;
-      });
-      let dispose: (() => Promise<void>) | undefined;
       let disposeThrowing: (() => Promise<void>) | undefined;
-      try {
-        dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
+      await withCapturedBridge(ctx, async (capturedBridge) => {
         const forkHook = (sessionHooks.get("fork") ?? [])[0];
         expect(forkHook).toBeDefined();
 
@@ -3447,11 +2989,7 @@ describe("synchronous session fork hook", () => {
           onForkHookRegister: () => Promise.reject(new Error("unsupported fork hook")),
         });
         disposeThrowing = (await plugin.setup(withPluginServices(throwingFixture.ctx))) as () => Promise<void>;
-      } finally {
-        hydrateSpy.mockRestore();
-        await disposeThrowing?.();
-        await dispose?.();
-      }
+      }, async () => { await disposeThrowing?.(); });
     });
   });
 
@@ -3460,19 +2998,12 @@ describe("synchronous session fork hook", () => {
       const storage = createReloadTestStorage();
       const eventQueue = createMockEventQueue();
       const { ctx } = createPluginSetupFixture({ root, storage, sessionsById: {}, eventQueue });
-      let capturedBridge: AgySessionBridge | undefined;
-      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
-        capturedBridge = this;
-      });
       const brokerSpy = spyOn(SubagentBroker.prototype, "handleEvent");
       let releaseBlocked!: () => void;
       const blockedGate = new Promise<void>((resolve) => { releaseBlocked = resolve; });
       const order: string[] = [];
       const deleted: string[] = [];
-      let dispose: (() => Promise<void>) | undefined;
-      try {
-        dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
-        const bridge = capturedBridge!;
+      await withCapturedBridge(ctx, async (bridge) => {
         brokerSpy.mockImplementation(async function (this: unknown, evt: any) {
           const sid = evt?.data?.sessionID;
           order.push(`broker:${sid}`);
@@ -3505,27 +3036,21 @@ describe("synchronous session fork hook", () => {
         expect(deleted).toContain("ses_shard_slow");
         expect(deleted).toHaveLength(3);
         expect(order.indexOf("broker:ses_shard_slow")).toBeLessThan(order.indexOf("bridge:ses_shard_slow"));
-      } finally {
+      }, () => {
         releaseBlocked();
         brokerSpy.mockRestore();
-        hydrateSpy.mockRestore();
         eventQueue.close();
-        await dispose?.();
-      }
+      });
     });
   });
 
   test("concurrent handleSessionForked and ensureLazyForkFromParent coalesce via pendingForks with one forkSession RPC", async () => {
-    await withTempDir("agy-sync-fork-race-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({
-        directory: root,
-        storage,
-        session: {
-          get: async () => ({ location: { directory: root } }),
-        },
-      });
-      try {
+    const storage = createReloadTestStorage();
+    await withBridge("agy-sync-fork-race-", (root) => createReloadTestBridge({
+      directory: root,
+      storage,
+      session: { get: async () => ({ location: { directory: root } }) },
+    }), async (bridge, root) => {
         let releaseFork!: () => void;
         const forkGate = new Promise<void>((resolve) => {
           releaseFork = resolve;
@@ -3580,9 +3105,6 @@ describe("synchronous session fork hook", () => {
         expect(closeCalls).toEqual(["acp_fork_coalesced"]);
         expect(storage.data.get("opencode-agy-client:session:ses_race")).toBe("acp_fork_coalesced");
         expect(storage.data.get("opencode-agy-client:agent:ses_race")).toBe("build");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -3598,19 +3120,12 @@ describe("synchronous session fork hook", () => {
         interruptCalls.push(input);
       };
 
-      let capturedBridge: AgySessionBridge | undefined;
-      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
-        capturedBridge = this;
-      });
       const brokerEvents: string[] = [];
       const brokerSpy = spyOn(SubagentBroker.prototype, "handleEvent").mockImplementation(async function (this: unknown, evt: any) {
         brokerEvents.push(String(evt?.type ?? ""));
       });
-      let dispose: (() => Promise<void>) | undefined;
-      try {
-        dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
-        expect(capturedBridge).toBeDefined();
-        const bridge = capturedBridge!;
+      await withCapturedBridge(ctx, async (bridge) => {
+        expect(bridge).toBeDefined();
         const sid = "ses_steer_index";
         let resolveCurrentPrompt: (value: any) => void = () => {};
         const notifyCalls: string[] = [];
@@ -3674,12 +3189,10 @@ describe("synchronous session fork hook", () => {
         expect(turn2.cancelReason).toBe("Interrupted by user");
         expect(interruptCalls).toEqual([]);
         expect(notifyCalls.length).toBeGreaterThanOrEqual(2);
-      } finally {
-        hydrateSpy.mockRestore();
+      }, () => {
         brokerSpy.mockRestore();
         eventQueue.close();
-        await dispose?.();
-      }
+      });
     });
   });
 
@@ -3695,15 +3208,8 @@ describe("synchronous session fork hook", () => {
         interruptCalls.push(input);
       };
 
-      let capturedBridge: AgySessionBridge | undefined;
-      const hydrateSpy = spyOn(AgySessionBridge.prototype, "hydrateCatalog").mockImplementation(async function (this: AgySessionBridge) {
-        capturedBridge = this;
-      });
-      let dispose: (() => Promise<void>) | undefined;
-      try {
-        dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
-        expect(capturedBridge).toBeDefined();
-        const bridge = capturedBridge!;
+      await withCapturedBridge(ctx, async (bridge) => {
+        expect(bridge).toBeDefined();
         const promptHooks = sessionHooks.get("prompt") ?? [];
         expect(promptHooks).toHaveLength(1);
         const promptHook = promptHooks[0];
@@ -3786,11 +3292,7 @@ describe("synchronous session fork hook", () => {
         expect(interruptCalls).toHaveLength(0);
         expect(s.pendingSteerInboxIds?.has("MX") ?? false).toBe(false);
         expect(s.ignoredInboxIds?.has("MX") ?? false).toBe(false);
-      } finally {
-        hydrateSpy.mockRestore();
-        eventQueue.close();
-        await dispose?.();
-      }
+      }, () => eventQueue.close());
     });
   });
 });
@@ -3804,10 +3306,10 @@ describe("Provider model limits and pricing lookup", () => {
         const storage = createReloadTestStorage();
         let activeConnection: any;
         let resolvedCredential: any;
-        const ctx: any = {
-          location: { directory: root, project: { id: "proj_pricing" } },
+        const ctx: any = makeBridgeContext({
+          directory: root,
+          projectID: "proj_pricing",
           storage,
-          provider: { reload: async () => {} },
           integration: {
             connection: {
               active: async () => activeConnection,
@@ -3816,54 +3318,32 @@ describe("Provider model limits and pricing lookup", () => {
             },
           },
           session: { get: async () => ({}) },
-        };
-
-        const bridge = new AgySessionBridge(ctx, root, {
-          disableHandover: true,
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
         });
+
+        const bridge = new AgySessionBridge(ctx, root, DISABLED_BRIDGE_OPTIONS);
         try {
           expect(bridge.getPricingProviderId()).toBeUndefined();
-
-          activeConnection = { id: "conn_key", label: "API Key" };
-          resolvedCredential = { type: "key", key: "test-gemini-key" };
-          await bridge.resolveAuth();
-          expect(bridge.getPricingProviderId()).toBe("google");
-
-          activeConnection = { id: "conn_vertex", label: "Vertex AI" };
-          resolvedCredential = { type: "external", methodID: "agent-platform" };
-          bridge.invalidateAuthCache();
-          await bridge.resolveAuth();
-          expect(bridge.getPricingProviderId()).toBe("google-vertex");
-
-          activeConnection = { id: "conn_oauth_personal", label: "Personal" };
-          resolvedCredential = { type: "external", methodID: "oauth-personal" };
-          bridge.invalidateAuthCache();
-          await bridge.resolveAuth();
-          expect(bridge.getPricingProviderId()).toBeUndefined();
-
-          activeConnection = { id: "conn_oauth_business", label: "Business" };
-          resolvedCredential = { type: "external", methodID: "oauth-business" };
-          bridge.invalidateAuthCache();
-          expect((await bridge.resolveAuth()).method).toBe("oauth-personal");
-          expect(bridge.getPricingProviderId()).toBeUndefined();
-
-          activeConnection = undefined;
-          resolvedCredential = undefined;
-          await bridge.resolveAuth();
-          expect(bridge.getPricingProviderId()).toBeUndefined();
+          for (const testCase of [
+            { connection: { id: "conn_key", label: "API Key" }, credential: { type: "key", key: "test-gemini-key" }, expected: "google" },
+            { connection: { id: "conn_vertex", label: "Vertex AI" }, credential: { type: "external", methodID: "agent-platform" }, expected: "google-vertex", clearCache: true },
+            { connection: { id: "conn_oauth_personal", label: "Personal" }, credential: { type: "external", methodID: "oauth-personal" }, expected: undefined, clearCache: true },
+            { connection: { id: "conn_oauth_business", label: "Business" }, credential: { type: "external", methodID: "oauth-business" }, expected: undefined, clearCache: true, expectedMethod: "oauth-personal" },
+            { connection: undefined, credential: undefined, expected: undefined },
+          ] as Array<{ connection?: any; credential?: any; expected?: string; clearCache?: boolean; expectedMethod?: string }>) {
+            activeConnection = testCase.connection;
+            resolvedCredential = testCase.credential;
+            if (testCase.clearCache) bridge.invalidateAuthCache();
+            const auth = await bridge.resolveAuth();
+            if (testCase.expectedMethod) expect(auth.method).toBe(testCase.expectedMethod);
+            expect(bridge.getPricingProviderId()).toBe(testCase.expected);
+          }
         } finally {
           await bridge.disposeAll({ allowHandover: false });
         }
 
         const optionVertexBridge = new AgySessionBridge(ctx, root, {
+          ...DISABLED_BRIDGE_OPTIONS,
           authMethod: "agent-platform",
-          disableHandover: true,
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
         });
         try {
           await optionVertexBridge.resolveAuth();
@@ -3885,94 +3365,48 @@ describe("Provider model limits and pricing lookup", () => {
     const vertexProCost = [{ input: 1.5, output: 12, cache: { read: 0.375, write: 0 } }];
     const googleOnlyCost = [{ input: 0.5, output: 3, cache: { read: 0.1, write: 0 } }];
 
-    const runTransformForAuth = async (authCase: {
-      readonly connection?: any;
-      readonly credential?: any;
-    }): Promise<any[]> =>
-      withTempDir("agy-provider-transform-", async (root) => {
-        const storage = createReloadTestStorage();
-        await storage.set("opencode-agy-client:catalog:v1", {
-          version: 1,
-          models: [
-            {
-              id: "gemini-2.5-pro",
-              name: "Gemini 2.5 Pro",
-              variants: [{ id: "high", acpModelId: "gemini-2.5-pro-high", thoughtLevel: "high" }],
-              defaultAcpModelId: "gemini-2.5-pro",
-              contextLimit: 200_000,
-            },
-            {
-              id: "gemini-google-only",
-              name: "Gemini Google Only",
-              variants: [],
-              defaultAcpModelId: "gemini-google-only",
-            },
-          ],
-          probed: {},
-          contextLimits: {},
-        });
-        await storage.set("opencode-agy-client:integration-migrated:v1", true);
-
-        const catalogByProvider: Record<string, { readonly models: Map<string, any> }> = {
-          google: {
-            models: new Map([
-              ["gemini-2.5-pro", { family: "gemini-pro-google", cost: googleProCost }],
-              ["gemini-google-only", { family: "gemini-special-family", cost: googleOnlyCost }],
-            ]),
-          },
-          "google-vertex": {
-            models: new Map([
-              // Vertex omits `family` for gemini-2.5-pro to verify family falls back to `google`,
-              // and omits `gemini-google-only` to verify Vertex does not borrow `google` pricing.
-              ["gemini-2.5-pro", { cost: vertexProCost }],
-            ]),
-          },
-        };
-
-        let addedProvider: any;
-        const ctx: any = {
-          options: {
-            quotaBridge: { enabled: false },
-            codeMode: { enabled: false },
-            skills: false,
-            worktrees: false,
-          },
-          location: { directory: root, project: { id: "proj_transform" } },
-          storage,
-          integration: {
-            transform: async () => {},
-            connection: {
-              active: async () => authCase.connection,
-              resolve: async () => (authCase.credential ? { credential: authCase.credential } : undefined),
-              status: async () => {},
-            },
-          },
-          provider: {
-            reload: async () => {},
-            transform: async (fn: (editor: any) => void) => {
-              fn({
-                get: (id: string) => catalogByProvider[id],
-                remove: () => {},
-                add: (entry: any) => {
-                  addedProvider = entry;
-                },
-              });
-            },
-          },
-          aisdk: { hook: async () => {} },
-          session: {
-            hook: async () => {},
-            get: async () => ({}),
-          },
-        };
-
-        const dispose = await (plugin as any).setup(withPluginServices(ctx));
-        try {
-          expect(addedProvider).toBeDefined();
-          return addedProvider.models as any[];
-        } finally {
-          if (typeof dispose === "function") await dispose();
-        }
+    const catalog = {
+      version: 1,
+      models: [
+        {
+          id: "gemini-2.5-pro",
+          name: "Gemini 2.5 Pro",
+          variants: [{ id: "high", acpModelId: "gemini-2.5-pro-high", thoughtLevel: "high" }],
+          defaultAcpModelId: "gemini-2.5-pro",
+          contextLimit: 200_000,
+        },
+        {
+          id: "gemini-google-only",
+          name: "Gemini Google Only",
+          variants: [],
+          defaultAcpModelId: "gemini-google-only",
+        },
+      ],
+      probed: {},
+      contextLimits: {},
+    };
+    const catalogByProvider: Record<string, { readonly models: Map<string, any> }> = {
+      google: {
+        models: new Map([
+          ["gemini-2.5-pro", { family: "gemini-pro-google", cost: googleProCost }],
+          ["gemini-google-only", { family: "gemini-special-family", cost: googleOnlyCost }],
+        ]),
+      },
+      "google-vertex": {
+        models: new Map([
+          // Vertex omits `family` for gemini-2.5-pro to verify family falls back to `google`,
+          // and omits `gemini-google-only` to verify Vertex does not borrow `google` pricing.
+          ["gemini-2.5-pro", { cost: vertexProCost }],
+        ]),
+      },
+    };
+    const runTransformForAuth = (authCase: { readonly connection?: any; readonly credential?: any }): Promise<any[]> =>
+      runTransformFixture({
+        prefix: "agy-provider-transform-",
+        catalog,
+        projectID: "proj_transform",
+        authCase,
+        catalogByProvider,
       });
 
     try {
@@ -3991,9 +3425,7 @@ describe("Provider model limits and pricing lookup", () => {
       expect(Object.hasOwn(apiKeyOnly.limit, "input")).toBe(false);
       expect(apiKeyOnly.cost).toEqual(googleOnlyCost);
       expect(apiKeyOnly.family).toBe("gemini-special-family");
-      for (const entry of apiKeyModels) {
-        expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
-      }
+      expectValidModels(apiKeyModels);
 
       // 2. agent-platform -> google-vertex pricing + google family fallback (no google cost bleed)
       const vertexModels = await runTransformForAuth({
@@ -4009,9 +3441,7 @@ describe("Provider model limits and pricing lookup", () => {
       expect(vertexOnly.limit).toEqual({ context: 1_048_576, output: 0 });
       expect(vertexOnly.cost).toEqual([]);
       expect(vertexOnly.family).toBe("gemini-special-family");
-      for (const entry of vertexModels) {
-        expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
-      }
+      expectValidModels(vertexModels);
 
       // 3. OAuth personal / business / cached -> cost: [] with google family inference preserved
       for (const oauthCase of [
@@ -4051,104 +3481,62 @@ describe("Provider model limits and pricing lookup", () => {
     const vertexDefaultCost = [{ input: 3, output: 15, cache: { read: 0.3, write: 3.75 } }];
     const googleDefaultOnlyCost = [{ input: 9, output: 9, cache: { read: 0, write: 0 } }];
 
-    const runTransform = async (
+    const catalog = {
+      version: 1,
+      models: [
+        {
+          id: "gemini-2.5-pro",
+          name: "Gemini 2.5 Pro",
+          variants: [
+            { id: "low", acpModelId: "gemini-2.5-pro-low", thoughtLevel: "low" },
+            { id: "high", acpModelId: "gemini-2.5-pro-high", thoughtLevel: " high " },
+            { id: "custom-no-effort", acpModelId: "gemini-2.5-pro-custom" },
+            { id: "blank-effort", acpModelId: "gemini-2.5-pro-blank", thoughtLevel: "   " },
+          ],
+          defaultAcpModelId: "gemini-2.5-pro",
+          contextLimit: 200_000,
+        },
+        {
+          id: "claude-sonnet-4-5",
+          name: "Claude Sonnet 4.5",
+          variants: [{ id: "xhigh", acpModelId: "claude-sonnet-4-5-xhigh", thoughtLevel: "xhigh" }],
+          defaultAcpModelId: "claude-sonnet-4-5",
+        },
+        {
+          id: "gemini-vertex-fallback-date",
+          name: "Gemini Vertex Fallback Date",
+          variants: [],
+          defaultAcpModelId: "gemini-vertex-fallback-date",
+        },
+        {
+          id: "gemini-uncataloged",
+          name: "Gemini Uncataloged",
+          variants: [],
+          defaultAcpModelId: "gemini-uncataloged",
+        },
+        {
+          id: "gemini-2.5-flash",
+          name: "Gemini 2.5 Flash",
+          variants: [
+            { id: "low", acpModelId: "gemini-2.5-flash-low", thoughtLevel: "low" },
+            { id: "high", acpModelId: "gemini-2.5-flash-high", thoughtLevel: "high" },
+          ],
+          defaultAcpModelId: "gemini-2.5-flash-high",
+        },
+      ],
+      probed: {},
+      contextLimits: {},
+    };
+    const runTransform = (
       authCase: { readonly connection?: any; readonly credential?: any },
       catalogByProvider: Record<string, { readonly models: unknown }>,
     ): Promise<any[]> =>
-      withTempDir("agy-catalog-metadata-", async (root) => {
-        const storage = createReloadTestStorage();
-        await storage.set("opencode-agy-client:catalog:v1", {
-          version: 1,
-          models: [
-            {
-              id: "gemini-2.5-pro",
-              name: "Gemini 2.5 Pro",
-              variants: [
-                { id: "low", acpModelId: "gemini-2.5-pro-low", thoughtLevel: "low" },
-                { id: "high", acpModelId: "gemini-2.5-pro-high", thoughtLevel: " high " },
-                { id: "custom-no-effort", acpModelId: "gemini-2.5-pro-custom" },
-                { id: "blank-effort", acpModelId: "gemini-2.5-pro-blank", thoughtLevel: "   " },
-              ],
-              defaultAcpModelId: "gemini-2.5-pro",
-              contextLimit: 200_000,
-            },
-            {
-              id: "claude-sonnet-4-5",
-              name: "Claude Sonnet 4.5",
-              variants: [{ id: "xhigh", acpModelId: "claude-sonnet-4-5-xhigh", thoughtLevel: "xhigh" }],
-              defaultAcpModelId: "claude-sonnet-4-5",
-            },
-            {
-              id: "gemini-vertex-fallback-date",
-              name: "Gemini Vertex Fallback Date",
-              variants: [],
-              defaultAcpModelId: "gemini-vertex-fallback-date",
-            },
-            {
-              id: "gemini-uncataloged",
-              name: "Gemini Uncataloged",
-              variants: [],
-              defaultAcpModelId: "gemini-uncataloged",
-            },
-            {
-              id: "gemini-2.5-flash",
-              name: "Gemini 2.5 Flash",
-              variants: [
-                { id: "low", acpModelId: "gemini-2.5-flash-low", thoughtLevel: "low" },
-                { id: "high", acpModelId: "gemini-2.5-flash-high", thoughtLevel: "high" },
-              ],
-              defaultAcpModelId: "gemini-2.5-flash-high",
-            },
-          ],
-          probed: {},
-          contextLimits: {},
-        });
-        await storage.set("opencode-agy-client:integration-migrated:v1", true);
-
-        let addedProvider: any;
-        const ctx: any = {
-          options: {
-            quotaBridge: { enabled: false },
-            codeMode: { enabled: false },
-            skills: false,
-            worktrees: false,
-          },
-          location: { directory: root, project: { id: "proj_catalog_meta" } },
-          storage,
-          integration: {
-            transform: async () => {},
-            connection: {
-              active: async () => authCase.connection,
-              resolve: async () => (authCase.credential ? { credential: authCase.credential } : undefined),
-              status: async () => {},
-            },
-          },
-          provider: {
-            reload: async () => {},
-            transform: async (fn: (editor: any) => void) => {
-              fn({
-                get: (id: string) => catalogByProvider[id],
-                remove: () => {},
-                add: (entry: any) => {
-                  addedProvider = entry;
-                },
-              });
-            },
-          },
-          aisdk: { hook: async () => {} },
-          session: {
-            hook: async () => {},
-            get: async () => ({}),
-          },
-        };
-
-        const dispose = await (plugin as any).setup(withPluginServices(ctx));
-        try {
-          expect(addedProvider).toBeDefined();
-          return addedProvider.models as any[];
-        } finally {
-          if (typeof dispose === "function") await dispose();
-        }
+      runTransformFixture({
+        prefix: "agy-catalog-metadata-",
+        catalog,
+        projectID: "proj_catalog_meta",
+        authCase,
+        catalogByProvider,
       });
 
     const catalogsWithMaps = {
@@ -4215,9 +3603,7 @@ describe("Provider model limits and pricing lookup", () => {
       expect(vertexFallbackDate.time).toEqual({ released: 1_745_000_000_000 });
       expect(vertexFallbackDate.cost).toEqual(vertexExactCost);
       expect(vertexUncataloged.time).toEqual({ released: 0 });
-      for (const entry of vertexModels) {
-        expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
-      }
+      expectValidModels(vertexModels);
 
       // 2. agent-platform with plain-object catalog records also supports @default lookup
       const vertexRecordModels = await runTransform(
@@ -4261,9 +3647,7 @@ describe("Provider model limits and pricing lookup", () => {
       expect(googleClaude.cost).toEqual([]);
       expect(googleClaude.family).toBe("claude-sonnet-4-5");
       expect(googleClaude.time).toEqual({ released: 0 });
-      for (const entry of googleModels) {
-        expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
-      }
+      expectValidModels(googleModels);
 
       // 4. OAuth personal: inherits google reference time.released while keeping cost: [] and no @default lookup
       const oauthModels = await runTransform(
@@ -4279,9 +3663,7 @@ describe("Provider model limits and pricing lookup", () => {
       expect(oauthPro.cost).toEqual([]);
       expect(oauthClaude.time).toEqual({ released: 0 });
       expect(oauthClaude.cost).toEqual([]);
-      for (const entry of oauthModels) {
-        expect(() => Schema.decodeUnknownSync(Model.Info)(entry)).not.toThrow();
-      }
+      expectValidModels(oauthModels);
     } finally {
       if (prevEnvAuth === undefined) delete process.env.AGY_AUTH_METHOD;
       else process.env.AGY_AUTH_METHOD = prevEnvAuth;
@@ -4308,14 +3690,11 @@ function makeFakeTurn(
 
 describe("quota error classification and bucket cooldown policy", () => {
   test("enforces 60s minimum floor for short burst and unavailable errors and surfaces model/API-key guidance", async () => {
-    await withTempDir("agy-quota-floor-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({
-        directory: root,
-        storage,
-        session: { get: async () => ({}) },
-      });
-      try {
+    await withBridge("agy-quota-floor-", (root) => createReloadTestBridge({
+      directory: root,
+      storage: createReloadTestStorage(),
+      session: { get: async () => ({}) },
+    }), async (bridge) => {
         const session = (bridge as any).getOrCreateSession("ses_floor");
 
         // Short burst retry (15s) must still observe the 60s minimum floor.
@@ -4378,14 +3757,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(unavailErr.message).toContain("model is unavailable or out of quota");
         expect(unavailErr.message).toContain("/connect");
 
-        const blocked = await drainStream(
-          (
-            await bridge.createLanguageModel("claude-sonnet-4-6").doStream({
-              prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-              headers: { "x-opencode-session-id": "ses_floor", "x-opencode-request-kind": "primary" },
-            } as any)
-          ).stream,
-        );
+        const blocked = await runModelStream(bridge, "claude-sonnet-4-6", "ses_floor", "hi");
         expect(blocked.text).toBe("");
         expect(blocked.unifiedFinish).toBe("error");
         expect(blocked.rawFinish).toBe("circuit_open");
@@ -4396,22 +3768,16 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(Number(blockedErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(1);
         expect(blockedErr.message).toContain("model unavailable or out of quota");
         expect(blockedErr.message).toContain("/connect");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("extends allowance bucket cooldown to parsed reset duration, caps at 24h, leaves sibling buckets usable, and formats status", async () => {
-    await withTempDir("agy-quota-extend-", async (root) => {
-      const storage = createReloadTestStorage();
-      let activeMethod: "oauth-personal" | "agent-platform" = "oauth-personal";
-      const procSpawns: string[] = [];
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_quota" } },
-        storage,
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
+    let activeMethod: "oauth-personal" | "agent-platform" = "oauth-personal";
+    const procSpawns: string[] = [];
+    await withBridge("agy-quota-extend-", (root) => new AgySessionBridge(
+      makeBridgeContext({
+        directory: root,
+        projectID: "proj_quota",
         integration: {
           connection: {
             active: async () => ({ id: `conn_${activeMethod}`, label: activeMethod }),
@@ -4420,12 +3786,10 @@ describe("quota error classification and bucket cooldown policy", () => {
           },
         },
         session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory: root } }) },
-      };
-      const bridge = new AgySessionBridge(ctx, root, {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
+      }) as unknown as Loose,
+      root,
+      {
+        ...DISABLED_BRIDGE_OPTIONS,
         createProc: (options: any): any => {
           procSpawns.push(options?.env?.OPENCODE_SESSION_ID ?? "unknown");
           const handlers = { onUpdate: options?.onUpdate, onExit: options?.onExit };
@@ -4438,9 +3802,8 @@ describe("quota error classification and bucket cooldown policy", () => {
             rebindHandlers: (next: any) => Object.assign(handlers, next)
           });
         },
-      });
-
-      try {
+      },
+    ), async (bridge) => {
         await bridge.resolveAuth();
         const session = (bridge as any).getOrCreateSession("ses_ext");
         const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
@@ -4479,14 +3842,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(bridge.getStatusSummary("ses_ext")).toContain("Cooldown [gemini allowance]: 5h 18m remaining");
 
         // Covered gemini model is blocked by circuit_open with human-readable duration.
-        const blocked = await drainStream(
-          (
-            await bridge.createLanguageModel("gemini-4-neon").doStream({
-              prompt: [{ role: "user", content: [{ type: "text", text: "blocked?" }] }],
-              headers: { "x-opencode-session-id": "ses_ext", "x-opencode-request-kind": "primary" },
-            } as any)
-          ).stream,
-        );
+        const blocked = await runModelStream(bridge, "gemini-4-neon", "ses_ext", "blocked?");
         expect(blocked.text).toBe("");
         expect(blocked.unifiedFinish).toBe("error");
         expect(blocked.rawFinish).toBe("circuit_open");
@@ -4499,14 +3855,7 @@ describe("quota error classification and bucket cooldown policy", () => {
 
         // Sibling claude-gpt bucket remains usable without tripping circuit_open.
         expect((bridge as any).cooldownForModel("claude-sonnet-4-6")).toBeUndefined();
-        const sibling = await drainStream(
-          (
-            await bridge.createLanguageModel("claude-sonnet-4-6").doStream({
-              prompt: [{ role: "user", content: [{ type: "text", text: "sibling works" }] }],
-              headers: { "x-opencode-session-id": "ses_sib", "x-opencode-request-kind": "primary" },
-            } as any)
-          ).stream,
-        );
+        const sibling = await runModelStream(bridge, "claude-sonnet-4-6", "ses_sib", "sibling works");
         expect(sibling.error).toBeUndefined();
         expect(sibling.unifiedFinish).toBe("stop");
         expect(sibling.rawFinish).toBe("end_turn");
@@ -4534,14 +3883,7 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(APICallError.isInstance(capCaptured.error)).toBe(true);
         expect((capCaptured.error as APICallError).message).toContain("cooldown 1d");
 
-        const cappedBlocked = await drainStream(
-          (
-            await bridge.createLanguageModel("gemini-4-hydrogen-low").doStream({
-              prompt: [{ role: "user", content: [{ type: "text", text: "still capped?" }] }],
-              headers: { "x-opencode-session-id": "ses_ext", "x-opencode-request-kind": "primary" },
-            } as any)
-          ).stream,
-        );
+        const cappedBlocked = await runModelStream(bridge, "gemini-4-hydrogen-low", "ses_ext", "still capped?");
         expect(cappedBlocked.text).toBe("");
         expect(cappedBlocked.unifiedFinish).toBe("error");
         expect(cappedBlocked.rawFinish).toBe("circuit_open");
@@ -4583,9 +3925,6 @@ describe("quota error classification and bucket cooldown policy", () => {
         expect(globalErr.statusCode).toBe(403);
         expect(globalErr.isRetryable).toBe(false);
         expect(Number(globalErr.responseHeaders?.["retry-after"])).toBeGreaterThanOrEqual(59);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -4628,12 +3967,8 @@ describe("catalog and health probe", () => {
   }) {
     const directory = options?.directory ?? process.cwd();
     const storage = createReloadTestStorage();
-    if (options?.storedCatalog !== undefined) {
-      void storage.set("opencode-agy-client:catalog:v1", options.storedCatalog);
-    }
-    if (options?.storedCooldowns !== undefined) {
-      void storage.set("opencode-agy-client:cooldowns:v1", options.storedCooldowns);
-    }
+    if (options?.storedCatalog !== undefined) void storage.set("opencode-agy-client:catalog:v1", options.storedCatalog);
+    if (options?.storedCooldowns !== undefined) void storage.set("opencode-agy-client:cooldowns:v1", options.storedCooldowns);
     const publishedStatuses: Array<{ readonly connection: any; readonly status: any }> = [];
     let reloadCount = 0;
     let hasConnection = options?.hasConnection ?? true;
@@ -4667,10 +4002,7 @@ describe("catalog and health probe", () => {
     };
 
     const bridge = new AgySessionBridge(ctx, directory, {
-      disableHandover: true,
-      codeMode: { enabled: false },
-      skills: false,
-      worktrees: false,
+      ...DISABLED_BRIDGE_OPTIONS,
       ...(options?.bridgeAuthMethod !== undefined ? { authMethod: options.bridgeAuthMethod } : {}),
       resolveBinaryDiagnostic: () => ({
         path: options?.binaryPath === undefined ? "/mock/bin/agy" : options.binaryPath,
