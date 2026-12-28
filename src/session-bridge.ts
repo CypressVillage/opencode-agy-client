@@ -1682,7 +1682,7 @@ function filterSettledBackgroundPrompt(
   return {
     suppressTurn,
     ...(suppressedReason ? { suppressedReason } : {}),
-    prompt: suppressTurn ? prompt : filtered,
+    prompt: filtered,
     nextSuppressedCounts: nextCounts,
     suppressedTasks,
   };
@@ -2640,8 +2640,12 @@ export class AgySessionBridge {
       input.signal.removeEventListener("abort", onAbort);
       let closeOk = !acpSid;
       if (acpSid && !proc.isClosed && proc.supportsCloseSession() && !this.disposed && !input.signal.aborted) {
-        await proc.closeSession(acpSid, TEARDOWN_CLOSE_SESSION_TIMEOUT_MS).catch(() => {});
-        closeOk = !proc.isClosed;
+        try {
+          const closeRes = await proc.closeSession(acpSid, TEARDOWN_CLOSE_SESSION_TIMEOUT_MS);
+          closeOk = !proc.isClosed && closeRes !== false;
+        } catch {
+          closeOk = false;
+        }
       }
       const canPark = probeOk && closeOk && !this.disposed && !input.signal.aborted && !proc.isClosed && this.getGlobalBlockState(input.auth.identity).kind === "none";
       if (canPark) {
@@ -4130,9 +4134,9 @@ export class AgySessionBridge {
     if (disposedByBridge || this.disposed || this.intentionallyDisposed.has(proc) || (s.proc && s.proc !== proc)) return;
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`;
     this.resetSessionProcFields(s, proc); void this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true });
-    const hadPendingPermissions = [...this.pendingPermissions.values()].some((e) => e.sessionID === s.sessionID);
+    const ownedPermissionIds = [...this.pendingPermissions.values()].filter((e) => e.sessionID === s.sessionID).map((e) => e.acpPermissionId);
     this.cancelPendingPermissions(s.sessionID); void this.cancelPendingForms(s.sessionID);
-    if (hadPendingPermissions) void this.rejectPendingPermissions(s.sessionID, "Antigravity process exited");
+    if (ownedPermissionIds.length > 0) void this.rejectPendingPermissions(s.sessionID, "Antigravity process exited", ownedPermissionIds);
     if (s.activeTurn) { this.finishControllerWithError(s, s.activeTurn, new Error(s.lastError)); s.activeTurn = undefined; }
   }
 
@@ -6199,8 +6203,8 @@ export class AgySessionBridge {
               let closeOk = !acpSessionId;
               try {
                 if (acpSessionId && !proc.isClosed && proc.supportsCloseSession()) {
-                  await proc.closeSession(acpSessionId);
-                  closeOk = !proc.isClosed;
+                  const closeRes = await proc.closeSession(acpSessionId);
+                  closeOk = !proc.isClosed && closeRes !== false;
                 } else if (acpSessionId) closeOk = false;
               } catch { closeOk = false; }
               const canParkBtw = btwOk && closeOk && !this.disposed && !this.disposeAbort.signal.aborted && !combinedAbort.signal.aborted && !proc.isClosed && btwAuthIdentity !== undefined && this.getGlobalBlockState(btwAuthIdentity).kind === "none";

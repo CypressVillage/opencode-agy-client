@@ -11436,3 +11436,118 @@ describe("session bridge regression fixes B24 B25 B26", () => {
     });
   });
 });
+
+describe("session bridge regression fixes B27 B28 B29", () => {
+  const settleMs = (ms = 15) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  test("Bugs 27-29 B27: handleProcExit rejects only the exited turn's acpPermissionId and not a newly opened permission", async () => {
+    await withTempDir("agy-b27-proc-exit-perm-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      // SAFETY: test invokes private exit and permission paths and inspects the permission list.
+      const anyBridge = bridge as any;
+      const sid = "ses_b27_exit_perm";
+      const proc = makeFakeAcpProc({ dispose: async () => {} });
+      try {
+        harness.permissionControl.assertImpl = () => new Promise<void>(() => {});
+        const s = anyBridge.getOrCreateSession(sid);
+        s.cwd = directory;
+        s.agent = "build";
+        s.proc = proc;
+        void anyBridge.handlePermissionRequest(s, {
+          sessionId: "acp_b27_exit_perm",
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+          toolCall: { toolCallId: "tc_b27_old", kind: "edit", name: "edit", title: "Edit old.ts" },
+        });
+        await settleMs(5);
+        const owned = [...anyBridge.pendingPermissions.values()][0];
+        expect(owned?.sessionID).toBe(sid);
+        harness.permissionControl.listResult = [
+          { id: "req-old-turn", metadata: { acpPermissionId: owned.acpPermissionId } },
+          { id: "perm-new-turn", metadata: { acpPermissionId: "acp-perm-new-turn" } },
+        ];
+        anyBridge.handleProcExit(s, proc, 0, null, "", false);
+        await settleMs(10);
+        expect(harness.permissionControl.replyCalls.map((call: any) => call.requestID)).toEqual(["req-old-turn"]);
+        expect(harness.permissionControl.replyCalls[0]?.decision).toBe("reject");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("Bugs 27-29 B28: rejected or false closeSession drops the probe proc instead of parking warmProc", async () => {
+    await withTempDir("agy-b28-probe-close-", async (directory) => {
+      for (const mode of ["reject", "false"] as const) {
+        const harness = createBridgeHarness(directory);
+        const { bridge } = harness;
+        // SAFETY: test wraps the fake ACP proc factory and inspects the warm proc slot.
+        const anyBridge = bridge as any;
+        const procs: any[] = [];
+        const original = anyBridge.createProcFn.bind(anyBridge);
+        anyBridge.createProcFn = (opts: any) => {
+          const proc = original(opts);
+          procs.push(proc);
+          proc.closeSession = async () => {
+            if (mode === "reject") throw new Error("close failed");
+            return false;
+          };
+          proc.dispose = async () => {
+            proc.disposed = true;
+            proc.isClosed = true;
+          };
+          return proc;
+        };
+        anyBridge.bridgeOptions = {
+          ...anyBridge.bridgeOptions,
+          resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+        };
+        anyBridge.cachedBinaryDiagnostic = undefined;
+        anyBridge.binaryDiagnosticPromise = undefined;
+        try {
+          expect(await bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
+          expect(procs).toHaveLength(1);
+          expect(anyBridge.warmProc).toBeUndefined();
+          expect(procs[0].disposed).toBe(true);
+        } finally {
+          await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+        }
+      }
+    });
+  });
+
+  test("Bugs 27-29 B29: suppressed-turn filtering omits stripped historical background-result blocks from the prompt", async () => {
+    await withTempDir("agy-b29-bg-suppressed-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      // SAFETY: test calls private loadPriorMessagesFromContext to inspect filterSettledBackgroundPrompt().prompt.
+      const anyBridge = bridge as any;
+      try {
+        const prior = await anyBridge.loadPriorMessagesFromContext(
+          "ses_b29_suppressed",
+          [
+            {
+              type: "user",
+              text: 'Earlier question <background-result kind="subagent" sessionID="ses_child_b29" state="completed">historical-bg-payload</background-result>',
+            },
+            { type: "assistant", content: [{ type: "text", text: "Earlier reply" }] },
+            {
+              type: "user",
+              text: '<background-result kind="subagent" sessionID="ses_child_b29" state="completed">trailing-bg-payload</background-result>',
+            },
+          ],
+          new Map([["ses_child_b29:completed", 2]]),
+        );
+        const serialized = JSON.stringify(prior);
+        expect(serialized).toContain("Earlier question");
+        expect(serialized).not.toContain("background-result");
+        expect(serialized).not.toContain("historical-bg-payload");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+});
