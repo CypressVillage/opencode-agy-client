@@ -99,6 +99,8 @@ module.exports = plugin.defineWindow((ctx) => {
     let quotaStateVersion = 0;
     let lastLoadedPort = -1;
     let lastSnapshotSignature = "";
+    let settingsSeq = 0;
+    let settingsLoadingSeq = 0;
     let manualRefreshSeq = 0;
     let quotaRefreshFlight = /** @type {any} */ (null);
     let modelsChangedGeneration = 0;
@@ -394,6 +396,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @param {any} result */
     function commitSnapshot(result) {
+        settingsSeq += 1;
         const hadSnapshot = state.snapshot !== undefined;
         if (hadSnapshot && result === state.snapshot) return;
         const signature = snapshotContentSignature(result);
@@ -431,23 +434,43 @@ module.exports = plugin.defineWindow((ctx) => {
         const retryAttempt = typeof attempt === "number" ? attempt : 0;
         const requestServerKey = currentServerKey();
         cancelRetry("settings");
+        const requestSeq = ++settingsSeq;
+        settingsLoadingSeq = requestSeq;
         state.loading = true;
         if (!state.snapshot) fireSettings();
         try {
             const snapshot = helpers.parseSettingsSnapshot(await callAgyRpc("getSettings", {}, undefined));
             if (disposed || isStaleServerKey(requestServerKey)) return;
+            if (requestSeq !== settingsSeq) {
+                if (settingsLoadingSeq === requestSeq) {
+                    settingsLoadingSeq = 0;
+                    state.loading = false;
+                    fireSettings();
+                }
+                return;
+            }
             if (snapshot) { state.settingsError = ""; commitSnapshot(snapshot); }
             else state.settingsError = "Could not read Antigravity settings.";
         } catch (err) {
             if (disposed || isStaleServerKey(requestServerKey)) return;
+            if (requestSeq !== settingsSeq) {
+                if (settingsLoadingSeq === requestSeq) {
+                    settingsLoadingSeq = 0;
+                    state.loading = false;
+                    fireSettings();
+                }
+                return;
+            }
             if (isTransientRpcUnavailable(err) && retryAttempt < RPC_RETRY_MAX_ATTEMPTS) {
                 scheduleRetry("settings", retryAttempt, loadSettings);
+                if (settingsLoadingSeq === requestSeq) settingsLoadingSeq = 0;
                 state.loading = false;
                 fireSettings();
                 return;
             }
             state.settingsError = helpers.formatSettingsError(err);
         }
+        if (settingsLoadingSeq === requestSeq) settingsLoadingSeq = 0;
         state.loading = false;
         fireSettings();
     }
@@ -1276,6 +1299,8 @@ module.exports = plugin.defineWindow((ctx) => {
                 const targetsRouted = resetId === "" || resetId === (session ? session.id : "");
                 if (!targetsRouted && !(resetId !== "" && resetId === state.quotaSessionId)) return;
                 applyBlockEventCore({ kind: "session_reset" });
+                quotaRefreshFlight = null;
+                quotaSeq.next();
                 state.quotaEntries = [];
                 state.quotaUpdatedAt = 0;
                 state.quotaLoading = false;
@@ -1368,15 +1393,32 @@ module.exports = plugin.defineWindow((ctx) => {
         const nextKey = routedKeyFor(updated);
         if (nextKey === lastRoutedKey) return;
         const prevProvider = providerFromRoutedKey(lastRoutedKey);
+        const nextServerKey = currentServerKey();
         lastRoutedKey = nextKey;
-        fireQuota();
-        if (updated.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID && isQuotaStale()) {
-            refreshStaleQuotaFor(currentServerKey(), updated.id);
+        const enteredProvider = updated.providerId === PROVIDER_ID && prevProvider !== PROVIDER_ID;
+        if (!enteredProvider) {
+            fireQuota();
+            return;
         }
+        if (isQuotaStale()) {
+            fireQuota();
+            refreshStaleQuotaFor(nextServerKey, updated.id);
+            return;
+        }
+        if (state.quotaSessionId !== updated.id) {
+            state.quotaSessionId = updated.id;
+            state.quotaServerKey = nextServerKey || state.quotaServerKey;
+            persistQuotaMemory();
+        }
+        fireQuota();
+        publishModelBadges();
     }) : null;
     /** @param {string} nextKey */
     function handleServerSwitch(nextKey) {
         activeServerKey = nextKey;
+        settingsSeq += 1;
+        settingsLoadingSeq = 0;
+        state.loading = false;
         quotaSeq.invalidate();
         quotaRefreshFlight = null;
         modelsChangedGeneration += 1;

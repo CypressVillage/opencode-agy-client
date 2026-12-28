@@ -4909,3 +4909,95 @@ describe("Rune host runtime", () => {
     }
   });
 });
+
+describe("Rune runtime regressions", () => {
+  test("loadSettings discards out-of-order and SSE-superseded responses on the same server", async () => {
+    const pending: Array<(value: any) => void> = [];
+    const harness = createRuneHarness({ serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", () => new Promise((resolve) => pending.push(resolve)));
+    harness.boot();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+
+    findByKey(harness.settingsPages[0].renderActions(harness.view), "agy-settings-refresh").props.onPress();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(2);
+
+    pending[1]!(rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "always" } } })));
+    await flushMicrotasks();
+    pending[0]!(rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "off" } } })));
+    await flushMicrotasks();
+    expect(findByKey(harness.settingsPages[0].render(harness.view), "agy-gui-quota-pill-select").props.value).toBe("always");
+
+    findByKey(harness.settingsPages[0].renderActions(harness.view), "agy-settings-refresh").props.onPress();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(3);
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { gui: { quotaPill: "off" } } }));
+    pending[2]!(rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "always" } } })));
+    await flushMicrotasks();
+    expect(findByKey(harness.settingsPages[0].render(harness.view), "agy-gui-quota-pill-select").props.value).toBe("off");
+  });
+
+  test("session_reset starts a new quota flight after an invalidated in-flight request", async () => {
+    const pending: Array<(value: any) => void> = [];
+    const harness = createRuneHarness();
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", () => new Promise((resolve) => pending.push(resolve)));
+    harness.sessions.routed = { id: "s2", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s2", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+
+    harness.emit("rpc.agy-client.quota_updated", {
+      entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 64 }],
+      updatedAt: NOW + 1_000,
+    });
+    harness.emit("rpc.agy-client.session_reset", { sessionID: "s2" });
+    await flushMicrotasks();
+    expect(pending).toHaveLength(2);
+
+    pending[0]!(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 11 }], text: "" }));
+    await flushMicrotasks();
+    const pill = harness.composerPills[0];
+    expect(pill.show({ sessionId: "s2" }).label).not.toBe("AGY 11%");
+    pending[1]!(rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 41 }], text: "" }));
+    await flushMicrotasks();
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 41%");
+  });
+
+  test("Sessions.Changed provider switch onto agy-client rebinds fresh quota and updates the pill", async () => {
+    const harness = createRuneHarness({ serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({ entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 82 }], text: "" }),
+    );
+    const agySession = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    const nonAgy = { id: "s2", providerId: "opencode", modelId: "gpt-5", directory: "C:\\ws" };
+    const switched = { ...nonAgy, providerId: PROVIDER_ID, modelId: "gemini-2.5-pro" };
+    harness.sessions.routed = agySession;
+    harness.sessions.byId.set("s1", agySession);
+    harness.sessions.byId.set("s2", nonAgy);
+    harness.boot();
+    await flushMicrotasks();
+    const pill = harness.composerPills[0];
+    expect(pill.show({ sessionId: "s1" }).label).toBe("AGY 82%");
+    const quotaCalls = () => harness.rpcCalls.filter((call) => call.method === "quota").length;
+    expect(quotaCalls()).toBe(1);
+
+    harness.sessions.routed = nonAgy;
+    harness.emitRoutedChanged();
+    await flushMicrotasks();
+    expect(pill.show({ sessionId: "s2" })).toBeNull();
+
+    harness.sessions.routed = switched;
+    harness.sessions.byId.set("s2", switched);
+    harness.setNow(NOW + 10_000);
+    const firesBefore = harness.signalFires();
+    harness.emitSessionChanged(switched);
+    expect(harness.signalFires()).toBeGreaterThan(firesBefore);
+    expect(pill.show({ sessionId: "s2" }).label).toBe("AGY 82%");
+    expect(harness.storeMemory("agy-quota-state-v1").quotaSessionId).toBe("s2");
+    expect(quotaCalls()).toBe(1);
+  });
+});
