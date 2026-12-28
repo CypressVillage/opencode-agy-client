@@ -1867,6 +1867,7 @@ export class AgySessionBridge {
   private orphanSweepTimer?: ReturnType<typeof setTimeout>;
   private lastEmittedBlockKey = "none||";
   private lastAuthIdentity?: string;
+  private authGeneration = 0;
   private cachedAuth?: { readonly value: ResolvedBridgeAuth; readonly at: number };
   private cooldownLoadPromise?: Promise<void>;
   private cooldownLoadIdentity?: string;
@@ -2151,6 +2152,7 @@ export class AgySessionBridge {
   }
 
   invalidateAuthCache(): void {
+    this.authGeneration += 1;
     this.cachedAuth = undefined;
   }
 
@@ -2158,9 +2160,16 @@ export class AgySessionBridge {
     if (!options?.bypassCache && this.cachedAuth && Date.now() - this.cachedAuth.at < AUTH_CACHE_TTL_MS) {
       return this.cachedAuth.value;
     }
+    const generation = ++this.authGeneration;
     const cache = (resolved: ResolvedBridgeAuth): ResolvedBridgeAuth => {
-      this.cachedAuth = { value: resolved, at: Date.now() };
+      if (generation === this.authGeneration) this.cachedAuth = { value: resolved, at: Date.now() };
       return resolved;
+    };
+    const commit = (identity: string, connection: unknown, summary: { readonly method?: string; readonly source: ResolvedBridgeAuth["source"]; readonly connectionLabel?: string; readonly warning?: string; readonly apiKeyFingerprint?: string }): void => {
+      if (generation !== this.authGeneration) return;
+      this.recordAuthIdentity(identity);
+      this.activeSourceConnection = connection;
+      this.lastAuthSummary = summary;
     };
     let conn: any;
     if (options && "activeConnection" in options) conn = options.activeConnection;
@@ -2171,22 +2180,18 @@ export class AgySessionBridge {
       const label = typeof conn?.label === "string" && conn.label.trim() ? conn.label.trim() : undefined;
       if (cred?.type === "key" && typeof cred.key === "string" && cred.key.trim()) {
         const key = cred.key.trim(), fp = createHash("sha256").update(key).digest("hex").slice(0, 16), identity = `conn:${String(conn.id ?? conn.name ?? "key")}#key:${fp}`;
-        this.recordAuthIdentity(identity); this.activeSourceConnection = conn;
-        this.lastAuthSummary = { method: "gemini-api-key", source: "connection", apiKeyFingerprint: fp, ...(label ? { connectionLabel: label } : {}) };
+        commit(identity, conn, { method: "gemini-api-key", source: "connection", apiKeyFingerprint: fp, ...(label ? { connectionLabel: label } : {}) });
         return cache({ method: "gemini-api-key", source: "connection", apiKey: key, identity, connection: conn, ...(label ? { connectionLabel: label } : {}) });
       }
       const connMethod = cred?.type === "external" && typeof cred.methodID === "string" ? normalizeAcpAuthMethod(cred.methodID) : "";
       if (isKnownAcpAuthMethod(connMethod)) {
         const identity = `conn:${String(conn.id ?? conn.name ?? connMethod)}:${connMethod}`;
-        this.recordAuthIdentity(identity); this.activeSourceConnection = conn;
-        this.lastAuthSummary = { method: connMethod, source: "connection", ...(label ? { connectionLabel: label } : {}) };
+        commit(identity, conn, { method: connMethod, source: "connection", ...(label ? { connectionLabel: label } : {}) });
         return cache({ method: connMethod, source: "connection", identity, connection: conn, ...(label ? { connectionLabel: label } : {}) });
       }
     }
-    this.activeSourceConnection = undefined;
     const d = resolveAuthMethodDetailed(this.bridgeOptions.authMethod), identity = `${d.source}:${d.method ?? "cached"}`;
-    this.recordAuthIdentity(identity);
-    this.lastAuthSummary = { ...(d.method ? { method: d.method } : {}), source: d.source, ...(d.warning ? { warning: d.warning } : {}) };
+    commit(identity, undefined, { ...(d.method ? { method: d.method } : {}), source: d.source, ...(d.warning ? { warning: d.warning } : {}) });
     return cache({ ...(d.method ? { method: d.method } : {}), source: d.source, identity, ...(d.warning ? { warning: d.warning } : {}) });
   }
 
@@ -2325,6 +2330,7 @@ export class AgySessionBridge {
 
   async handleCredentialChanged(integrationID?: string): Promise<boolean> {
     if (integrationID && integrationID !== ACP_PROVIDER_ID) return false;
+    this.authGeneration += 1;
     await this.loadPersistedCooldown();
     const prevId = this.lastAuthIdentity, prevKey = this.activeConnectionKey(), hadBlock = this.getGlobalBlockState(prevId).kind !== "none";
     const auth = await this.resolveAuth({ bypassCache: true });
@@ -2332,7 +2338,7 @@ export class AgySessionBridge {
     if (this.warmProc && this.warmProc.authKey !== this.warmProcAuthKey(auth, warmBinaryPath)) void this.disposeWarmProc();
     if (this.btwWarmProc && this.btwWarmProc.authKey !== this.warmProcAuthKey(auth, warmBinaryPath)) void this.disposeBtwWarmProc();
     await this.refreshDuplicateConnectionWarning().catch(() => {});
-    this.tosDisabledState = undefined;
+    if (!this.tosDisabledState || this.tosDisabledState.identity !== auth.identity) this.tosDisabledState = undefined;
     const effectivePrevId = prevId ?? this.persistedCooldownIdentity;
     if (effectivePrevId !== undefined && auth.identity !== effectivePrevId) this.clearAllBreakers(); else this.clearGlobalBreaker();
     await this.loadPersistedCooldown();
@@ -3270,8 +3276,8 @@ export class AgySessionBridge {
   async checkGlobalBlockState(identity?: string) { await this.loadPersistedCooldown(); return this.getGlobalBlockState(identity); }
   getGlobalBlockReason = (identity?: string) => this.getGlobalBlockState(identity).message;
   async checkGlobalBlockReason(identity?: string) { return (await this.checkGlobalBlockState(identity)).message; }
-  recordUsageFailure = (err: unknown, auth?: { readonly authMethod?: string; readonly apiKey?: string }) =>
-    this.recordUpstreamFailure(err instanceof Error ? err.message : String(err ?? ""), { quotaBucket: "global", secrets: auth?.apiKey ? [auth.apiKey] : undefined });
+  recordUsageFailure = (err: unknown, auth?: { readonly authMethod?: string; readonly apiKey?: string; readonly identity?: string }) =>
+    this.recordUpstreamFailure(err instanceof Error ? err.message : String(err ?? ""), { quotaBucket: "global", secrets: auth?.apiKey ? [auth.apiKey] : undefined, identity: auth?.identity });
 
   private recordUpstreamFailure(errorText: string, options?: { readonly modelID?: string; readonly quotaBucket?: CooldownBucket; readonly secrets?: readonly string[]; readonly identity?: string }): AgyBlockState {
     const text = scrubSecrets(errorText ?? "", options?.secrets).trim();
@@ -3386,7 +3392,7 @@ export class AgySessionBridge {
           this.reconcileCooldownsFromQuota(snap.buckets, { fetchedAtMs: snap.fetchedAtMs ?? Date.now() });
         } catch (err) {
           if (this.disposed || this.disposeAbort.signal.aborted || isAbortError(err)) return;
-          this.recordUsageFailure(err, { authMethod: auth?.method, apiKey: auth?.apiKey });
+          this.recordUsageFailure(err, { authMethod: auth?.method, apiKey: auth?.apiKey, identity: auth?.identity });
         }
       } finally {
         if (this.quotaRecoveryProbeByBucket.get(bucket) === probe) {
@@ -3848,8 +3854,10 @@ export class AgySessionBridge {
           const aborted = Boolean(options?.signal?.aborted) || isAbortError(err);
           if (!aborted && (err instanceof AgyNotFoundError || acpCode === -32000 || isTosDisabledError(msg) || isGlobalBreakerError(msg) || isQuotaFailureError(msg) || /not found|unauthenticated|sign in|log in|login|gemini_api_key|api key|permission_denied|terms of service/i.test(msg))) {
             const secrets = auth.apiKey ? [auth.apiKey] : undefined;
-            this.recordUpstreamFailure(msg, { modelID: knownModelId ?? infoModelId ?? s.lastModelId, secrets });
-            void this.publishConnectionStatus({ message: msg, url: statusUrlForMessage(msg) }, secrets);
+            this.recordUpstreamFailure(msg, { modelID: knownModelId ?? infoModelId ?? s.lastModelId, secrets, identity: auth.identity });
+            if (!this.lastAuthIdentity || this.lastAuthIdentity === auth.identity) {
+              void this.publishConnectionStatus({ message: msg, url: statusUrlForMessage(msg) }, secrets);
+            }
           }
           if (!aborted && acpCode === -32000) this.invalidateAuthCache();
           await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true });
@@ -5424,24 +5432,30 @@ export class AgySessionBridge {
 
   private handleUpstreamApiError(s: BridgeSession, t: ActiveTurn, errorText: string, proc: AcpProcess | undefined, acpSid: string | undefined, fallbackModelID: string, fromStreamNotice: boolean): void {
     t.abortedOnApiError = true;
+    const errorIdentity = s.authIdentity ?? this.lastAuthIdentity;
+    const staleIdentity = Boolean(this.lastAuthIdentity && errorIdentity && errorIdentity !== this.lastAuthIdentity);
     if (isGlobalBreakerError(errorText)) {
       const tosDisabled = isTosDisabledError(errorText);
-      if (tosDisabled) this.latchTosDisabled(s.authIdentity ?? this.lastAuthIdentity, errorText);
-      const entry = this.tripCircuitBreaker(errorText, "global"); s.lastError = entry.reason;
-      if (tosDisabled) void this.publishConnectionStatus({ message: s.lastError, url: ANTIGRAVITY_TERMS_URL });
+      let entry: CooldownEntry | undefined;
+      if (!staleIdentity) {
+        if (tosDisabled) this.latchTosDisabled(s.authIdentity ?? this.lastAuthIdentity, errorText);
+        entry = this.tripCircuitBreaker(errorText, "global"); s.lastError = entry.reason;
+        if (tosDisabled) void this.publishConnectionStatus({ message: s.lastError, url: ANTIGRAVITY_TERMS_URL });
+      }
       void this.storeDel(`${KEY_PREFIX.session}${s.sessionID}`);
       if (proc && !proc.isClosed && acpSid) proc.notifyCancel(acpSid);
       void this.clearSessionProc(s, proc, { graceMs: 0 }); s.lastModelId = undefined;
       const prefix = tosDisabled ? 'Google disabled Antigravity on this account for a Terms of Service violation. Appeal to Google, or switch accounts or API keys with /connect:' : "Antigravity stopped after an upstream error:";
-      const cdSec = Math.max(1, Math.ceil((entry.until - Date.now()) / 1000));
-      this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${prefix}\n${errorText.trim()}`, statusCode: 403, errorCode: "permission_denied", ...(tosDisabled ? {} : { retryAfterSeconds: cdSec }) }), { rawFinish: "api_error_halted", local: true, contextUsed: s.lastContextUsed });
+      const cdSec = entry ? Math.max(1, Math.ceil((entry.until - Date.now()) / 1000)) : undefined;
+      this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${prefix}\n${errorText.trim()}`, statusCode: 403, errorCode: "permission_denied", ...(tosDisabled || cdSec === undefined ? {} : { retryAfterSeconds: cdSec }) }), { rawFinish: "api_error_halted", local: true, contextUsed: s.lastContextUsed });
       if (s.activeTurn === t) s.activeTurn = undefined;
       return;
     }
-    const bucket = quotaBucketForModel(t.modelID || s.lastModelId || fallbackModelID), cls = classifyQuotaError(errorText), entry = this.tripCircuitBreaker(errorText, bucket, cls);
-    s.lastError = entry.reason;
+    const bucket = quotaBucketForModel(t.modelID || s.lastModelId || fallbackModelID), cls = classifyQuotaError(errorText);
+    const entry = staleIdentity ? undefined : this.tripCircuitBreaker(errorText, bucket, cls);
+    if (entry) s.lastError = entry.reason;
     if (proc && !proc.isClosed && acpSid) proc.notifyCancel(acpSid);
-    const cdSec = Math.max(1, Math.ceil((entry.until - Date.now()) / 1000));
+    const cdSec = entry ? Math.max(1, Math.ceil((entry.until - Date.now()) / 1000)) : Math.max(1, Math.ceil(COOLDOWN_MIN_MS / 1000));
     this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${formatQuotaHaltedPrefix({ bucket, fromStreamNotice, classification: cls, cooldownSec: cdSec })}\n${errorText.trim()}`, statusCode: 429, retryAfterSeconds: cdSec, errorCode: cls.kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota" }), { rawFinish: "quota_cooldown", local: true, contextUsed: s.lastContextUsed });
     if (s.activeTurn === t) s.activeTurn = undefined;
     const promptPromise = t.promptPromise;

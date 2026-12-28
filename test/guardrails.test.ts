@@ -5646,7 +5646,9 @@ describe("TUI options and sidebar formatting", () => {
       integration: {
         connection: {
           active: async () => activeConn,
-          resolve: async () => undefined,
+          resolve: async () => activeConn.method === "key"
+            ? { credential: { type: "key", key: "fixture-api-key-123456" } }
+            : { credential: { type: "external", methodID: activeConn.method } },
           status: async () => {},
         },
       },
@@ -5658,6 +5660,7 @@ describe("TUI options and sidebar formatting", () => {
       skills: false,
       worktrees: false,
       disableHandover: true,
+      resolveBinaryDiagnostic: () => ({ path: null, error: null }),
       onBlockStateChanged: (state) => emitted.push(state),
     });
 
@@ -14049,6 +14052,269 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         expect(b.lastAuthIdentity).toBe("conn:acct-a:oauth-personal");
         expect(bridge.getModelBlockReason("gemini-4-neon")).toContain("gemini");
         expect((await storage.get("opencode-agy-client:cooldowns:v1") as { gemini?: unknown } | undefined)?.gemini).toBeDefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("B19 stale resolveAuth does not overwrite auth cache or identity fields after invalidation", async () => {
+    await withTempDir("agy-fix-b19-", async (root) => {
+      const makeGate = () => {
+        let release!: () => void;
+        const promise = new Promise<void>((resolve) => { release = resolve; });
+        return { promise, release };
+      };
+      let activeConn: any = { id: "acct-a", label: "Account A" };
+      let gate: ReturnType<typeof makeGate> | undefined;
+      let onResolveStart: (() => void) | undefined;
+      const bridge = makeRegressionBridge(
+        root,
+        {
+          location: { directory: root, project: { id: "proj_fix_b19" } },
+          integration: {
+            connection: {
+              active: async () => activeConn,
+              resolve: async () => {
+                const started = onResolveStart, hold = gate;
+                onResolveStart = undefined; gate = undefined;
+                started?.();
+                if (hold) await hold.promise;
+                return { credential: { type: "external", methodID: "oauth-personal" } };
+              },
+              status: async () => {},
+            },
+          },
+        },
+        {
+          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+          probeRunner: async () => undefined,
+        },
+      );
+      try {
+        const b = bridge as unknown as Loose;
+        const gate1 = makeGate();
+        gate = gate1;
+        const started1 = new Promise<void>((resolve) => { onResolveStart = resolve; });
+        const first = bridge.resolveAuth();
+        await started1;
+        activeConn = { id: "acct-b", label: "Account B" };
+        const second = await bridge.resolveAuth({ bypassCache: true });
+        expect(second.identity).toBe("conn:acct-b:oauth-personal");
+        gate1.release();
+        const firstResolved = await first;
+        expect(firstResolved.identity).toBe("conn:acct-a:oauth-personal");
+        expect(b.lastAuthIdentity).toBe("conn:acct-b:oauth-personal");
+        expect(b.lastAuthSummary?.connectionLabel).toBe("Account B");
+        expect((bridge.getSourceConnection() as { id?: string } | undefined)?.id).toBe("acct-b");
+        expect(b.cachedAuth?.value?.identity).toBe("conn:acct-b:oauth-personal");
+
+        activeConn = { id: "acct-c", label: "Account C" };
+        const gate3 = makeGate();
+        gate = gate3;
+        const started3 = new Promise<void>((resolve) => { onResolveStart = resolve; });
+        const third = bridge.resolveAuth({ bypassCache: true });
+        await started3;
+        bridge.invalidateAuthCache();
+        gate3.release();
+        const thirdResolved = await third;
+        expect(thirdResolved.identity).toBe("conn:acct-c:oauth-personal");
+        expect(b.cachedAuth).toBeUndefined();
+        expect(b.lastAuthIdentity).toBe("conn:acct-b:oauth-personal");
+        expect(b.lastAuthSummary?.connectionLabel).toBe("Account B");
+        expect((bridge.getSourceConnection() as { id?: string } | undefined)?.id).toBe("acct-b");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("B20a quota recovery probe error after credential switch does not record failure for new identity", async () => {
+    await withTempDir("agy-fix-b20a-", async (root) => {
+      let activeConn: any = { id: "acct-old", label: "Old" };
+      const bridge = makeRegressionBridge(
+        root,
+        {
+          location: { directory: root, project: { id: "proj_fix_b20a" } },
+          integration: {
+            connection: {
+              active: async () => activeConn,
+              resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+              status: async () => {},
+            },
+          },
+        },
+        {
+          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+          quotaRecoveryCheckIntervalMs: 60_000,
+          fetchQuotaForRecovery: async () => {
+            activeConn = { id: "acct-new", label: "New" };
+            await bridge.resolveAuth({ bypassCache: true });
+            throw new Error("RESOURCE_EXHAUSTED (code 429): Retry in 30s.");
+          },
+        },
+      );
+      try {
+        const b = bridge as unknown as Loose;
+        await bridge.resolveAuth();
+        b.cooldownsByBucket.set("gemini", {
+          until: Date.now() + 3_600_000,
+          reason: "5h limit",
+          kind: "allowance",
+          startedAt: Date.now() - 65_000,
+        });
+        const cooldown = await b.maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
+        expect(cooldown?.bucket).toBe("gemini");
+        expect(b.lastAuthIdentity).toBe("conn:acct-new:oauth-personal");
+        expect(bridge.getGlobalBlockState("conn:acct-new:oauth-personal")).toEqual({ kind: "none" });
+        expect(b.cooldownsByBucket.has("global")).toBe(false);
+        expect(bridge.getActiveCooldowns().some((c) => c.bucket === "global")).toBe(false);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("B20b session setup failure after credential switch skips stale attribution and status publish", async () => {
+    await withTempDir("agy-fix-b20b-", async (root) => {
+      let activeConn: any = { id: "acct-old", label: "Old" };
+      let statusCalls = 0;
+      const bridge = makeRegressionBridge(
+        root,
+        {
+          location: { directory: root, project: { id: "proj_fix_b20b" } },
+          integration: {
+            connection: {
+              active: async () => activeConn,
+              resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+              status: async () => { statusCalls += 1; },
+            },
+          },
+        },
+        {
+          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+          createProc: () => makeFakeAcpProc({
+            newSession: async () => {
+              activeConn = { id: "acct-new", label: "New" };
+              await bridge.resolveAuth({ bypassCache: true });
+              throw new Error("Antigravity is disabled in this account for violation of Terms of Service.");
+            },
+          }),
+        },
+      );
+      try {
+        const b = bridge as unknown as Loose;
+        const oldAuth = await bridge.resolveAuth();
+        expect(oldAuth.identity).toBe("conn:acct-old:oauth-personal");
+        const s = b.getOrCreateSession("ses_fix_b20b");
+        await expect(b.ensureAcpSession(s, "gemini-4-hydrogen-low")).rejects.toThrow(/Terms of Service/);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(b.lastAuthIdentity).toBe("conn:acct-new:oauth-personal");
+        expect(bridge.getTosDisabledState("conn:acct-new:oauth-personal")).toBeUndefined();
+        expect(bridge.getGlobalBlockState("conn:acct-new:oauth-personal")).toEqual({ kind: "none" });
+        expect(bridge.getActiveCooldowns()).toEqual([]);
+        expect(statusCalls).toBe(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("B20c handleUpstreamApiError after credential switch does not latch, trip, or publish for new identity", async () => {
+    await withTempDir("agy-fix-b20c-", async (root) => {
+      let activeConn: any = { id: "acct-old", label: "Old" };
+      let statusCalls = 0;
+      const bridge = makeRegressionBridge(
+        root,
+        {
+          location: { directory: root, project: { id: "proj_fix_b20c" } },
+          integration: {
+            connection: {
+              active: async () => activeConn,
+              resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+              status: async () => { statusCalls += 1; },
+            },
+          },
+        },
+        { resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }) },
+      );
+      try {
+        const b = bridge as unknown as Loose;
+        const oldAuth = await bridge.resolveAuth();
+        activeConn = { id: "acct-new", label: "New" };
+        const newAuth = await bridge.resolveAuth({ bypassCache: true });
+        const s = b.getOrCreateSession("ses_fix_b20c");
+        s.authIdentity = oldAuth.identity;
+        const cases = [
+          { errorText: "Antigravity is disabled in this account for violation of Terms of Service.", rawFinish: "api_error_halted", statusCode: 403 },
+          { errorText: "RESOURCE_EXHAUSTED (code 429): Retry in 15s.", rawFinish: "quota_cooldown", statusCode: 429 },
+        ];
+        for (const tc of cases) {
+          const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
+          const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+          s.authIdentity = oldAuth.identity;
+          s.activeTurn = turn;
+          b.handleUpstreamApiError(s, turn, tc.errorText, undefined, undefined, "gemini-4-hydrogen-low", false);
+          expect(captured.unifiedFinish).toBe("error");
+          expect(captured.rawFinish).toBe(tc.rawFinish);
+          expect(APICallError.isInstance(captured.error)).toBe(true);
+          expect((captured.error as APICallError).statusCode).toBe(tc.statusCode);
+          expect(s.activeTurn).toBeUndefined();
+          expect(bridge.getTosDisabledState(newAuth.identity)).toBeUndefined();
+          expect(bridge.getGlobalBlockState(newAuth.identity)).toEqual({ kind: "none" });
+          expect(bridge.getActiveCooldowns()).toEqual([]);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(statusCalls).toBe(0);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("B21 handleCredentialChanged preserves ToS latch on same identity and clears it on identity switch", async () => {
+    await withTempDir("agy-fix-b21-", async (root) => {
+      let activeConn: any = { id: "acct-a", label: "Account A" };
+      const bridge = makeRegressionBridge(
+        root,
+        {
+          location: { directory: root, project: { id: "proj_fix_b21" } },
+          integration: {
+            connection: {
+              active: async () => activeConn,
+              resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+              status: async () => {},
+            },
+          },
+        },
+        {
+          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+          probeRunner: async () => undefined,
+        },
+      );
+      try {
+        const b = bridge as unknown as Loose;
+        const auth = await bridge.resolveAuth();
+        expect(auth.identity).toBe("conn:acct-a:oauth-personal");
+        b.latchTosDisabled(auth.identity, "Terms of Service disabled");
+        expect(bridge.getGlobalBlockState(auth.identity).kind).toBe("tos_disabled");
+
+        await bridge.handleCredentialChanged("agy-client");
+        await bridge.waitForCatalogProbe();
+        expect(bridge.getTosDisabledState(auth.identity)?.reason).toContain("Terms of Service");
+        expect(bridge.getGlobalBlockState(auth.identity).kind).toBe("tos_disabled");
+
+        await bridge.handleCredentialChanged();
+        await bridge.waitForCatalogProbe();
+        expect(bridge.getTosDisabledState(auth.identity)?.reason).toContain("Terms of Service");
+
+        activeConn = { id: "acct-b", label: "Account B" };
+        await bridge.handleCredentialChanged("agy-client");
+        await bridge.waitForCatalogProbe();
+        const switched = await bridge.resolveAuth();
+        expect(switched.identity).toBe("conn:acct-b:oauth-personal");
+        expect(bridge.getTosDisabledState(switched.identity)).toBeUndefined();
+        expect(bridge.getGlobalBlockState(switched.identity)).toEqual({ kind: "none" });
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
