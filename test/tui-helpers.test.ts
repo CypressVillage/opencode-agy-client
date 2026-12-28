@@ -44,6 +44,7 @@ import {
   hasOpencodeQuotaPlugin,
   isBlockActive,
   nextBlockAlertState,
+  normalizeQuotaEntries,
   parseBlockState,
   parseQuotaUpdatedEventData,
   parseQuotaResponse,
@@ -2568,5 +2569,39 @@ describe("shared pure UI state helpers", () => {
       ok: false,
       events: ["status:updating", "spinner", "update:opencode-agy-client", "stop-spinner", "status:idle"],
     });
+  });
+
+  test("B54: non-positive cooldown untilMs expires instead of creating an indefinite block", () => {
+    const now = 1_000_000;
+    const zero = extractBlockStateFromRpcError({ data: { kind: "cooldown", untilMs: 0, message: "cooldown finished" } });
+    expect(zero).toEqual({ kind: "cooldown", untilMs: 0, message: "cooldown finished" });
+    expect(isBlockActive(zero, now)).toBe(false);
+    const negative = extractBlockStateFromRpcError({ data: { kind: "cooldown", untilMs: -5, message: "cooldown finished" } });
+    expect(negative).toEqual({ kind: "cooldown", untilMs: -5, message: "cooldown finished" });
+    expect(isBlockActive(negative, now)).toBe(false);
+  });
+
+  test("B54: stableStringify renders empty objects as {}", () => {
+    expect(stableStringify({})).toBe("{}");
+    expect(stableStringify({ nested: {}, empty: [] })).toBe('{"empty":[],"nested":{}}');
+  });
+
+  test("B54: normalizeQuotaEntries trims label and name with whitespace fallbacks", () => {
+    const normalized = normalizeQuotaEntries([
+      { name: "gemini-pro", label: "   ", percentRemaining: 70 },
+      { name: "  gemini-flash  ", label: "  Gemini Flash  ", percentRemaining: 50 },
+      { name: "   ", label: "   ", percentRemaining: 25 },
+    ]);
+    expect(normalized[0]).toMatchObject({ label: "gemini-pro", key: "gemini-pro#0" });
+    expect(normalized[1]).toMatchObject({ label: "Gemini Flash", key: "gemini-flash#1" });
+    expect(normalized[2]).toMatchObject({ label: "Quota", key: "Quota#2" });
+  });
+
+  test("B54: truncateText preserves surrogate pairs and handles limits at or below one", () => {
+    expect(truncateText("abc😀def", 5)).toBe("abc…");
+    expect(truncateText("abc😀def", 6)).toBe("abc😀…");
+    expect(truncateText("abc", 1)).toBe("…");
+    expect(truncateText("abc", 0)).toBe("");
+    expect(truncateText("abc", -1)).toBe("");
   });
 });

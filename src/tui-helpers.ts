@@ -142,7 +142,7 @@ export function extractBlockStateFromRpcError(err: unknown): AgyBlockState {
   const message = formatRpcError(err);
   if (isRecord(err) && isRecord(err.data) && isBlockKind(err.data.kind) && err.data.kind !== "none") {
     const u = err.data.untilMs;
-    return { kind: err.data.kind, ...(typeof u === "number" && Number.isFinite(u) && u > 0 ? { untilMs: u } : {}), message };
+    return { kind: err.data.kind, ...(typeof u === "number" && Number.isFinite(u) ? { untilMs: u } : {}), message };
   }
   const severity = classifyAlertText(message);
   return severity === "other" ? { kind: "none", message } : { kind: severity, message };
@@ -341,8 +341,9 @@ export function normalizeQuotaEntries(entries: readonly QuotaEntryLike[] | undef
     const entry = entries[index];
     if (!entry || typeof entry.percentRemaining !== "number" || !Number.isFinite(entry.percentRemaining)) continue;
     const remaining = Math.min(100, Math.max(0, entry.percentRemaining));
-    const label = (entry.label || entry.name || "Quota").trim() || "Quota";
-    out.push({ index, key: `${entry.name || label}#${index}`, label, pct: Math.round(remaining), remaining, entry });
+    const name = entry.name?.trim();
+    const label = entry.label?.trim() || name || "Quota";
+    out.push({ index, key: `${name || label}#${index}`, label, pct: Math.round(remaining), remaining, entry });
   }
   return out;
 }
@@ -406,7 +407,13 @@ export function formatQuotaDialogMessage(entries: readonly QuotaEntryLike[], fal
 }
 
 export function truncateText(text: string, maxLength = 160): string {
-  return text.length > maxLength ? `${text.slice(0, maxLength - 1).trimEnd()}…` : text;
+  if (text.length <= maxLength) return text;
+  if (maxLength <= 0) return "";
+  if (maxLength === 1) return "…";
+  let end = maxLength - 1;
+  const lastCode = text.charCodeAt(end - 1), nextCode = text.charCodeAt(end);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) end -= 1;
+  return `${text.slice(0, end).trimEnd()}…`;
 }
 
 export function formatSidebarAlert(rawAlert?: string, block?: AgyBlockState, nowMs = Date.now()): QuotaSidebarAlert | undefined {
@@ -491,7 +498,7 @@ export function stableStringify(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map((entry) => stableStringify(entry)).join(",")}]`;
   if (typeof value === "object") {
     const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    if (entries.length > 0) return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableStringify(entry)}`).join(",")}}`;
+    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableStringify(entry)}`).join(",")}}`;
   }
   return JSON.stringify(String(value));
 }
