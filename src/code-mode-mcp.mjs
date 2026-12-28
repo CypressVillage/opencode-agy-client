@@ -132,12 +132,9 @@ async function resolveAccessiblePath(root, candidate, context) {
   const tool = context?.tool ?? "read";
   const pattern = context?.pattern;
   const requestExternalApproval = async (targetPath, boundaryDir) => {
-    assertReadablePath(boundaryDir, toPosixPath(boundaryDir), true);
-    assertReadablePath(targetPath, toPosixPath(targetPath), true);
+    for (const p of [boundaryDir, targetPath]) assertReadablePath(p, toPosixPath(p), true);
     const approved = await checkExternalPath({ tool, targetPath, boundaryDir, ...(pattern !== undefined ? { pattern } : {}) });
-    if (!approved || typeof approved.boundary !== "string" || !path.isAbsolute(approved.boundary)) {
-      throw new Error(`External path permission returned an invalid boundary for: ${candidate}`);
-    }
+    if (!approved || typeof approved.boundary !== "string" || !path.isAbsolute(approved.boundary)) throw new Error(`External path permission returned an invalid boundary for: ${candidate}`);
     const approvedBoundary = await fs.realpath(approved.boundary);
     assertReadablePath(approvedBoundary, toPosixPath(approvedBoundary), true);
     return approvedBoundary;
@@ -146,38 +143,26 @@ async function resolveAccessiblePath(root, candidate, context) {
   let real;
   if (isPathInsideRoot(root, lexical)) {
     assertReadablePath(lexical, root);
-    try {
-      real = await fs.realpath(lexical);
-    } catch (error) {
-      if (error && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
-        const recovered = await recoverCanonicalPath(root, lexical);
-        if (!recovered) throw await buildMissingReadError(root, candidate, lexical);
-        real = recovered;
-      } else throw error;
+    try { real = await fs.realpath(lexical); } catch (error) {
+      if (!error || typeof error !== "object" || (error.code !== "ENOENT" && error.code !== "ENOTDIR")) throw error;
+      const recovered = await recoverCanonicalPath(root, lexical);
+      if (!recovered) throw await buildMissingReadError(root, candidate, lexical);
+      real = recovered;
     }
-    if (isPathInsideRoot(root, real)) {
-      assertReadablePath(real, root);
-      return { real, boundary: root, isExternal: false, stat: undefined };
-    }
+    if (isPathInsideRoot(root, real)) { assertReadablePath(real, root); return { real, boundary: root, isExternal: false, stat: undefined }; }
   } else {
     assertReadablePath(lexical, toPosixPath(lexical), true);
     if (typeof checkExternalPath !== "function") throw new Error(`Path is outside the workspace: ${candidate}`);
-    try {
-      real = await fs.realpath(lexical);
-    } catch (error) {
-      if (!(error && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR"))) throw error;
-      let cursor = lexical;
+    try { real = await fs.realpath(lexical); } catch (error) {
+      if (!error || typeof error !== "object" || (error.code !== "ENOENT" && error.code !== "ENOTDIR")) throw error;
+      let cursor = lexical, ancestorReal;
       const suffixSegments = [];
-      let ancestorReal;
       for (;;) {
         const parent = path.dirname(cursor);
         if (parent === cursor) break;
         suffixSegments.unshift(path.basename(cursor));
         cursor = parent;
-        try {
-          const candidateReal = await fs.realpath(cursor);
-          if ((await fs.stat(candidateReal)).isDirectory()) { ancestorReal = candidateReal; break; }
-        } catch {}
+        try { const candidateReal = await fs.realpath(cursor); if ((await fs.stat(candidateReal)).isDirectory()) { ancestorReal = candidateReal; break; } } catch {}
       }
       if (!ancestorReal) throw new Error(`Path not found: ${toPosixPath(lexical)}`);
       const syntheticTarget = suffixSegments.length > 0 ? path.join(ancestorReal, ...suffixSegments) : ancestorReal;
@@ -187,8 +172,7 @@ async function resolveAccessiblePath(root, candidate, context) {
         if (recovered) return { real: recovered, boundary: root, isExternal: false, stat: undefined };
         throw await buildMissingReadError(root, candidate, syntheticTarget);
       }
-      assertReadablePath(ancestorReal, toPosixPath(ancestorReal), true);
-      assertReadablePath(syntheticTarget, toPosixPath(syntheticTarget), true);
+      assertReadablePath(ancestorReal, toPosixPath(ancestorReal), true); assertReadablePath(syntheticTarget, toPosixPath(syntheticTarget), true);
       const approvedBoundary = await requestExternalApproval(syntheticTarget, ancestorReal);
       if (!isPathInsideRoot(approvedBoundary, syntheticTarget)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
       const recovered = await recoverCanonicalPath(approvedBoundary, syntheticTarget, { external: true });
@@ -202,14 +186,11 @@ async function resolveAccessiblePath(root, candidate, context) {
   }
   assertReadablePath(real, toPosixPath(real), true);
   if (typeof checkExternalPath !== "function") throw new Error(`Path resolves outside the workspace: ${candidate}`);
-  const stat = await fs.stat(real);
-  const boundaryDir = stat.isDirectory() ? real : path.dirname(real);
-  const approvedBoundary = await requestExternalApproval(real, boundaryDir);
-  const finalReal = await fs.realpath(real);
+  const stat = await fs.stat(real), boundaryDir = stat.isDirectory() ? real : path.dirname(real);
+  const approvedBoundary = await requestExternalApproval(real, boundaryDir), finalReal = await fs.realpath(real);
   if (!isPathInsideRoot(approvedBoundary, finalReal)) throw new Error(`Path resolves outside the approved directory: ${candidate}`);
   assertReadablePath(finalReal, toPosixPath(finalReal), true);
-  const finalStat = await fs.stat(finalReal);
-  return { real: finalReal, boundary: approvedBoundary, isExternal: true, stat: finalStat };
+  return { real: finalReal, boundary: approvedBoundary, isExternal: true, stat: await fs.stat(finalReal) };
 }
 
 // Path.matchesGlob dot-segment behavior differs between Node and Bun, so calibrate it once at module load.
@@ -250,47 +231,32 @@ export function createGlobPrecheck(pattern) {
 
 function extractStaticGlobPrefix(pattern) {
   if (typeof pattern !== "string" || !pattern) return "";
-  const segments = pattern.split("/");
   const prefix = [];
-  for (let index = 0; index < segments.length - 1; index += 1) {
-    const segment = segments[index];
-    if (!segment || segment === "." || segment === "..") break;
-    if (/[*?\[{!]/.test(segment)) break;
+  for (const segment of pattern.split("/").slice(0, -1)) {
+    if (!segment || segment === "." || segment === ".." || /[*?\[{!]/.test(segment)) break;
     prefix.push(segment);
   }
   return prefix.join("/");
 }
 
 function expandSimpleGlobBraces(pattern) {
-  let inClass = false;
-  let start = -1;
+  let inClass = false, start = -1, end = -1;
   for (let index = 0; index < pattern.length; index += 1) {
     const ch = pattern[index];
     if (ch === "\\") { index += 1; continue; }
     if (inClass) { if (ch === "]") inClass = false; continue; }
     if (ch === "[") { inClass = true; continue; }
-    if (ch === "{") { start = index; break; }
-    if (ch === "}") return null;
+    if (start === -1) { if (ch === "}") return null; if (ch === "{") start = index; }
+    else if (ch === "{") return null;
+    else if (ch === "}") { end = index; break; }
   }
   if (start === -1) return inClass ? null : [pattern];
-  let inClassInner = false;
-  let end = -1;
-  for (let index = start + 1; index < pattern.length; index += 1) {
-    const ch = pattern[index];
-    if (ch === "\\") { index += 1; continue; }
-    if (inClassInner) { if (ch === "]") inClassInner = false; continue; }
-    if (ch === "[") { inClassInner = true; continue; }
-    if (ch === "{") return null;
-    if (ch === "}") { end = index; break; }
-  }
   if (end === -1) return null;
   const inner = pattern.slice(start + 1, end);
   if (!inner.includes(",")) return null;
   const alternatives = inner.split(",");
   if (alternatives.some((alt) => alt.includes("{") || alt.includes("}"))) return null;
-  const head = pattern.slice(0, start);
-  const tail = pattern.slice(end + 1);
-  const expanded = [];
+  const head = pattern.slice(0, start), tail = pattern.slice(end + 1), expanded = [];
   for (const alt of alternatives) {
     const rest = expandSimpleGlobBraces(`${head}${alt}${tail}`);
     if (rest === null) return null;
@@ -320,9 +286,7 @@ function globPatternToRegExpSource(pattern) {
     }
     if (ch === "?") {
       if (pattern[index + 1] === "(") return null;
-      source += "[^/]";
-      index += 1;
-      continue;
+      source += "[^/]"; index += 1; continue;
     }
     if (ch === "[") {
       let close = index + 1;
@@ -351,21 +315,16 @@ function compileGlobMatcher(pattern) {
   if (typeof pattern !== "string" || !pattern) return null;
   const expanded = expandSimpleGlobBraces(pattern);
   if (expanded === null || expanded.length === 0) return null;
-  const regexes = [];
-  const insensitiveRegexes = [];
+  const regexes = [], insensitiveRegexes = [];
   for (const item of expanded) {
     const source = globPatternToRegExpSource(collapseRedundantGlobstarSegments(item));
     if (source === null) return null;
-    try {
-      regexes.push(new RegExp(source));
-      if (GLOB_CASE_VARIANT_MATCHES) insensitiveRegexes.push(new RegExp(source, "i"));
-    } catch { return null; }
+    try { regexes.push(new RegExp(source)); if (GLOB_CASE_VARIANT_MATCHES) insensitiveRegexes.push(new RegExp(source, "i")); } catch { return null; }
   }
   return (relToStart) => {
     if (DOT_SEGMENT_RE.test(relToStart)) return path.matchesGlob(relToStart, pattern);
     if (regexes.some((regex) => regex.test(relToStart))) return true;
-    if (insensitiveRegexes.length > 0 && insensitiveRegexes.some((regex) => regex.test(relToStart))) return path.matchesGlob(relToStart, pattern);
-    return false;
+    return insensitiveRegexes.length > 0 && insensitiveRegexes.some((regex) => regex.test(relToStart)) ? path.matchesGlob(relToStart, pattern) : false;
   };
 }
 
@@ -1048,69 +1007,30 @@ async function grepTool(input, root, limits, checkExternalPath) {
 function decodeHtmlEntities(text) {
   if (!text.includes("&") && !text.includes("\u00a0")) return text;
   const entity = (n) => Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "";
-  let decoded = text;
-  if (decoded.includes("&")) {
-    decoded = decoded
-      .replace(/&(?:nbsp|amp|lt|gt|quot|#39|apos|ndash|mdash|hellip|copy|rarr|larr);/gi, (m) => NAMED_HTML_ENTITIES[m.toLowerCase()] ?? m)
-      .replace(/&#(\d+);/g, (_m, c) => entity(Number(c)))
-      .replace(/&#x([0-9a-f]+);/gi, (_m, h) => entity(Number.parseInt(h, 16)));
-  }
+  const decoded = !text.includes("&") ? text : text.replace(/&(?:nbsp|amp|lt|gt|quot|#39|apos|ndash|mdash|hellip|copy|rarr|larr);/gi, (m) => NAMED_HTML_ENTITIES[m.toLowerCase()] ?? m)
+    .replace(/&#(\d+);/g, (_m, c) => entity(Number(c)))
+    .replace(/&#x([0-9a-f]+);/gi, (_m, h) => entity(Number.parseInt(h, 16)));
   return decoded.includes("\u00a0") ? decoded.replace(/\u00a0/g, " ") : decoded;
 }
 
 const HTML_ATTR_RE_CACHE = new Map();
-const HTML_TAG_RE = /<[^>]+>/g;
-const HTML_WS_RE = /\s+/g;
-const HTML_CODE_RE = /<code\b[^>]*>([\s\S]*?)<\/code>/gi;
-const HTML_BACKTICK_RUN_RE = /`+/g;
-const HTML_IMG_RE = /<img\b([^>]*)>/gi;
-const HTML_ALT_BRACKET_RE = /[\[\]]/g;
-const HTML_A_RE = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
-const HTML_LABEL_OPEN_BRACKET_RE = /\[/g;
-const HTML_LABEL_CLOSE_BRACKET_RE = /\]/g;
-const HTML_STRONG_RE = /<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi;
-const HTML_EM_RE = /<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi;
-const HTML_DEL_RE = /<(?:del|s)\b[^>]*>([\s\S]*?)<\/(?:del|s)>/gi;
-const HTML_BR_RE = /<br\s*\/?>/gi;
-const HTML_IC_RE = /\u0000IC(\d+)\u0000/g;
-const HTML_TR_RE = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
-const HTML_CELL_RE = /<(t[hd])\b[^>]*>([\s\S]*?)<\/\1>/gi;
-const HTML_CRLF_RE = /\r?\n/g;
-const HTML_PIPE_RE = /\|/g;
-const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
-const HTML_CRLF_ANY_RE = /\r\n?/g;
-const HTML_HIDDEN_BLOCK_RE = /<(script|style|noscript|template|svg|head)\b[^>]*>[\s\S]*?<\/\1>/gi;
-const HTML_PRE_RE = /<pre\b[^>]*>\s*(?:<code\b([^>]*)>([\s\S]*?)<\/code>|([\s\S]*?))\s*<\/pre>/gi;
-const HTML_PRE_LANG_RE = /(?:^|\s)(?:language|lang)-([a-z0-9_+#.-]+)/i;
-const HTML_FENCE_RUN_RE = /`{3,}/g;
-const HTML_LANG_STRIP_RE = /[^a-z0-9_+#.-]/gi;
-const HTML_LEADING_NL_RE = /^\r?\n/;
-const HTML_TRAILING_NL_RE = /\r?\n$/;
-const HTML_TABLE_RE = /<table\b[^>]*>([\s\S]*?)<\/table>/gi;
-const HTML_HEADING_RE = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
-const HTML_BLOCKQUOTE_RE = /<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi;
-const HTML_LIST_RE = /<(ol|ul)\b[^>]*>([\s\S]*?)<\/\1>/gi;
-const HTML_LI_RE = /<li\b[^>]*>([\s\S]*?)<\/li>/gi;
-const HTML_TRAILING_SPACE_NL_RE = /[ \t]+\n/g;
-const HTML_LEADING_SPACE_NL_RE = /\n[ \t]+/g;
-const HTML_MULTI_NL_RE = /\n+/g;
-const HTML_HR_RE = /<hr\b[^>]*\/?>/gi;
-const HTML_BLOCK_CLOSE_RE = /<\/(?:p|div|section|article|main|header|footer|nav|aside|figure|figcaption|dl|dt|dd)>/gi;
-const HTML_BLOCK_OPEN_RE = /<(?:p|div|section|article|main|header|footer|nav|aside)\b[^>]*>/gi;
-const HTML_TWO_SPACE_RE = /[ \t]{2,}/g;
-const HTML_MULTI_NL3_RE = /\n{3,}/g;
-const HTML_TEXT_SCRIPT_STYLE_RE = /<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi;
-const HTML_TEXT_LI_OPEN_RE = /<li\b[^>]*>/gi;
-const HTML_TEXT_BLOCK_CLOSE_RE = /<\/(?:p|div|h[1-6]|li|tr|section|article)>/gi;
-const HTML_MD_RE = /\u0000MD(\d+)\u0000/g;
+const HTML_TAG_RE = /<[^>]+>/g, HTML_WS_RE = /\s+/g, HTML_CODE_RE = /<code\b[^>]*>([\s\S]*?)<\/code>/gi, HTML_BACKTICK_RUN_RE = /`+/g;
+const HTML_IMG_RE = /<img\b([^>]*)>/gi, HTML_ALT_BRACKET_RE = /[\[\]]/g, HTML_A_RE = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi, HTML_LABEL_OPEN_BRACKET_RE = /\[/g;
+const HTML_LABEL_CLOSE_BRACKET_RE = /\]/g, HTML_STRONG_RE = /<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, HTML_EM_RE = /<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, HTML_DEL_RE = /<(?:del|s)\b[^>]*>([\s\S]*?)<\/(?:del|s)>/gi;
+const HTML_BR_RE = /<br\s*\/?>/gi, HTML_IC_RE = /\u0000IC(\d+)\u0000/g, HTML_TR_RE = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi, HTML_CELL_RE = /<(t[hd])\b[^>]*>([\s\S]*?)<\/\1>/gi;
+const HTML_CRLF_RE = /\r?\n/g, HTML_PIPE_RE = /\|/g, HTML_COMMENT_RE = /<!--[\s\S]*?-->/g, HTML_CRLF_ANY_RE = /\r\n?/g;
+const HTML_HIDDEN_BLOCK_RE = /<(script|style|noscript|template|svg|head)\b[^>]*>[\s\S]*?<\/\1>/gi, HTML_PRE_RE = /<pre\b[^>]*>\s*(?:<code\b([^>]*)>([\s\S]*?)<\/code>|([\s\S]*?))\s*<\/pre>/gi;
+const HTML_PRE_LANG_RE = /(?:^|\s)(?:language|lang)-([a-z0-9_+#.-]+)/i, HTML_FENCE_RUN_RE = /`{3,}/g, HTML_LANG_STRIP_RE = /[^a-z0-9_+#.-]/gi, HTML_LEADING_NL_RE = /^\r?\n/;
+const HTML_TRAILING_NL_RE = /\r?\n$/, HTML_TABLE_RE = /<table\b[^>]*>([\s\S]*?)<\/table>/gi, HTML_HEADING_RE = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, HTML_BLOCKQUOTE_RE = /<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi;
+const HTML_LIST_RE = /<(ol|ul)\b[^>]*>([\s\S]*?)<\/\1>/gi, HTML_LI_RE = /<li\b[^>]*>([\s\S]*?)<\/li>/gi, HTML_TRAILING_SPACE_NL_RE = /[ \t]+\n/g, HTML_LEADING_SPACE_NL_RE = /\n[ \t]+/g;
+const HTML_MULTI_NL_RE = /\n+/g, HTML_HR_RE = /<hr\b[^>]*\/?>/gi, HTML_BLOCK_CLOSE_RE = /<\/(?:p|div|section|article|main|header|footer|nav|aside|figure|figcaption|dl|dt|dd)>/gi, HTML_BLOCK_OPEN_RE = /<(?:p|div|section|article|main|header|footer|nav|aside)\b[^>]*>/gi;
+const HTML_TWO_SPACE_RE = /[ \t]{2,}/g, HTML_MULTI_NL3_RE = /\n{3,}/g, HTML_TEXT_SCRIPT_STYLE_RE = /<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, HTML_TEXT_LI_OPEN_RE = /<li\b[^>]*>/gi;
+const HTML_TEXT_BLOCK_CLOSE_RE = /<\/(?:p|div|h[1-6]|li|tr|section|article)>/gi, HTML_MD_RE = /\u0000MD(\d+)\u0000/g;
 
 function getHtmlAttr(attrs, name) {
   const cacheKey = name.toLowerCase();
   let re = HTML_ATTR_RE_CACHE.get(cacheKey);
-  if (!re) {
-    re = new RegExp(`(?:^|\\s)${cacheKey}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i");
-    HTML_ATTR_RE_CACHE.set(cacheKey, re);
-  }
+  if (!re) { re = new RegExp(`(?:^|\\s)${cacheKey}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i"); HTML_ATTR_RE_CACHE.set(cacheKey, re); }
   const m = re.exec(attrs);
   return m ? decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? "").trim() : undefined;
 }
@@ -1124,13 +1044,7 @@ function resolveSafeMarkdownUrl(rawHref, baseUrl) {
 
 function createHtmlPlaceholderContext() {
   const token = randomBytes(6).toString("hex");
-  return {
-    token,
-    md: [],
-    ic: [],
-    mdRe: new RegExp(`\u0000MD_${token}_(\\d+)\u0000`, "g"),
-    icRe: new RegExp(`\u0000IC_${token}_(\\d+)\u0000`, "g"),
-  };
+  return { token, md: [], ic: [], mdRe: new RegExp(`\u0000MD_${token}_(\\d+)\u0000`, "g"), icRe: new RegExp(`\u0000IC_${token}_(\\d+)\u0000`, "g") };
 }
 
 function convertInlineHtmlToMarkdown(fragment, baseUrl, context) {
@@ -1155,9 +1069,7 @@ function convertInlineHtmlToMarkdown(fragment, baseUrl, context) {
       if (!href) return label;
       return !label || label === href ? href : `[${label.replace(HTML_LABEL_OPEN_BRACKET_RE, "\\[").replace(HTML_LABEL_CLOSE_BRACKET_RE, "\\]")}](${href})`;
     });
-    for (const [re, wrap] of [[HTML_STRONG_RE, "**"], [HTML_EM_RE, "*"], [HTML_DEL_RE, "~~"]]) {
-      s = s.replace(re, (_m, inner) => { const t = convertInlineHtmlToMarkdown(inner, baseUrl, ctx).trim(); return t ? `${wrap}${t}${wrap}` : ""; });
-    }
+    for (const [re, wrap] of [[HTML_STRONG_RE, "**"], [HTML_EM_RE, "*"], [HTML_DEL_RE, "~~"]]) s = s.replace(re, (_m, inner) => { const t = convertInlineHtmlToMarkdown(inner, baseUrl, ctx).trim(); return t ? `${wrap}${t}${wrap}` : ""; });
     s = s.replace(HTML_BR_RE, "\n").replace(HTML_TAG_RE, "");
   }
   s = decodeHtmlEntities(s);
@@ -1306,20 +1218,12 @@ function destroyPinnedAgentEntry(entry) {
   entry.agent.destroy();
 }
 
-function releasePinnedAgent(entry) {
-  entry.active -= 1;
-  if (entry.evicted && entry.active === 0) destroyPinnedAgentEntry(entry);
-}
+function releasePinnedAgent(entry) { entry.active -= 1; if (entry.evicted && entry.active === 0) destroyPinnedAgentEntry(entry); }
 
 function getPinnedAgent(isHttps, key) {
   const existing = pinnedAgents.get(key);
   if (existing) { pinnedAgents.delete(key); pinnedAgents.set(key, existing); return existing; }
-  const entry = {
-    agent: new (isHttps ? https.Agent : http.Agent)({ keepAlive: true, maxSockets: 4 }),
-    active: 0,
-    evicted: false,
-    destroyed: false,
-  };
+  const entry = { agent: new (isHttps ? https.Agent : http.Agent)({ keepAlive: true, maxSockets: 4 }), active: 0, evicted: false, destroyed: false };
   pinnedAgents.set(key, entry);
   while (pinnedAgents.size > PINNED_AGENT_MAX_ENTRIES) {
     const oldestKey = pinnedAgents.keys().next().value;
@@ -1534,14 +1438,12 @@ const isAbortSignalLike = (value) => Boolean(value) && typeof value === "object"
 
 function mergeAbortSignals(first, second) {
   const signals = [first, second].filter(isAbortSignalLike);
-  if (signals.length === 0) return { signal: undefined, dispose: () => {} };
-  if (signals.length === 1) return { signal: signals[0], dispose: () => {} };
+  if (signals.length < 2) return { signal: signals[0], dispose: () => {} };
   const controller = new AbortController(), cleanups = [];
   for (const s of signals) {
     if (s.aborted) { controller.abort(); break; }
     const onAbort = () => controller.abort();
-    s.addEventListener("abort", onAbort, { once: true });
-    cleanups.push(() => s.removeEventListener("abort", onAbort));
+    s.addEventListener("abort", onAbort, { once: true }); cleanups.push(() => s.removeEventListener("abort", onAbort));
   }
   return { signal: controller.signal, dispose: () => cleanups.forEach((fn) => fn()) };
 }
@@ -1551,47 +1453,25 @@ export async function fetchTool(rawUrl, init, limits, callSignal) {
   if (init !== undefined && !isPlainRecord(init)) throw new TypeError("fetch init must be a plain object");
   const options = init ?? {};
   const userSignal = options.signal === undefined || options.signal === null ? undefined : options.signal;
-  if (userSignal !== undefined && !(userSignal instanceof AbortSignal) && !isAbortSignalLike(userSignal)) {
-    throw new TypeError("fetch signal must be an AbortSignal");
-  }
-  const rawMethod = options.method === undefined ? "GET" : options.method;
-  if (typeof rawMethod !== "string") throw new TypeError("fetch method must be a string");
-  const method = rawMethod.toUpperCase();
-  if (method !== "GET" && method !== "HEAD") throw new TypeError("fetch only supports GET and HEAD methods");
+  if (userSignal !== undefined && !(userSignal instanceof AbortSignal) && !isAbortSignalLike(userSignal)) throw new TypeError("fetch signal must be an AbortSignal");
+  const rawMethod = options.method === undefined ? "GET" : options.method; if (typeof rawMethod !== "string") throw new TypeError("fetch method must be a string");
+  const method = rawMethod.toUpperCase(); if (method !== "GET" && method !== "HEAD") throw new TypeError("fetch only supports GET and HEAD methods");
   if (options.body !== undefined && options.body !== null) throw new TypeError("fetch does not support a request body");
-  const timeoutMs = userSignal !== undefined && options.timeoutMs === undefined
-    ? boundedNumber(limits.timeoutMs, 120_000, 1_000, 120_000)
-    : boundedNumber(options.timeoutMs, 30_000, 1_000, 120_000);
+  const timeoutMs = userSignal !== undefined && options.timeoutMs === undefined ? boundedNumber(limits.timeoutMs, 120_000, 1_000, 120_000) : boundedNumber(options.timeoutMs, 30_000, 1_000, 120_000);
   const redirect = options.redirect === undefined ? "follow" : options.redirect;
   if (redirect !== "follow" && redirect !== "manual" && redirect !== "error") throw new TypeError("fetch redirect must be 'follow', 'manual', or 'error'");
   const headers = sanitizeFetchHeaders(options.headers);
   const mergedSignal = mergeAbortSignals(userSignal, callSignal);
   let responseData;
-  try {
-    responseData = await fetchPinnedResponse({
-      url: rawUrl.trim(), method, headers, timeoutMs, signal: mergedSignal.signal, redirect, maxFileBytes: limits.maxFileBytes, errorPrefix: "fetch",
-      readBody: method === "HEAD" ? undefined : readLimitedResponseBytes,
-    });
-  } finally {
-    mergedSignal.dispose();
-  }
+  try { responseData = await fetchPinnedResponse({ url: rawUrl.trim(), method, headers, timeoutMs, signal: mergedSignal.signal, redirect, maxFileBytes: limits.maxFileBytes, errorPrefix: "fetch", readBody: method === "HEAD" ? undefined : readLimitedResponseBytes }); }
+  finally { mergedSignal.dispose(); }
   const { target, status, statusText, redirectCount, responseHeaders, bytes, truncated } = responseData;
   const rawBytes = method === "HEAD" || !bytes ? Buffer.alloc(0) : Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
   const scrubbedHeaders = {};
-  for (const [name, value] of Object.entries(responseHeaders)) {
-    if (value === undefined) continue;
-    scrubbedHeaders[name.toLowerCase()] = scrubSecrets(Array.isArray(value) ? value.join(", ") : String(value));
-  }
-  let rawTextCache;
-  let bodyTextCache;
-  const getRawText = () => {
-    if (rawTextCache === undefined) rawTextCache = method === "HEAD" ? "" : rawBytes.toString("utf8");
-    return rawTextCache;
-  };
-  const getBodyText = () => {
-    if (bodyTextCache === undefined) bodyTextCache = method === "HEAD" ? "" : scrubSecrets(getRawText());
-    return bodyTextCache;
-  };
+  for (const [name, value] of Object.entries(responseHeaders)) if (value !== undefined) scrubbedHeaders[name.toLowerCase()] = scrubSecrets(Array.isArray(value) ? value.join(", ") : String(value));
+  let rawTextCache, bodyTextCache;
+  const getRawText = () => (rawTextCache ??= method === "HEAD" ? "" : rawBytes.toString("utf8"));
+  const getBodyText = () => (bodyTextCache ??= method === "HEAD" ? "" : scrubSecrets(getRawText()));
   return {
     ok: status >= 200 && status < 300,
     status,
@@ -1615,13 +1495,10 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   const capSummaryObject = (obj, maxChars = 200) => {
     const json = JSON.stringify(obj) ?? "{}";
     if (json.length <= maxChars) return obj;
-    let preview = json.slice(0, Math.max(0, maxChars - 32)), out = { truncated: true, preview };
-    let len = JSON.stringify(out)?.length ?? 0;
+    let preview = json.slice(0, Math.max(0, maxChars - 32)), out = { truncated: true, preview }, len = JSON.stringify(out)?.length ?? 0;
     while (len > maxChars && preview.length > 0) {
-      const overflow = len - maxChars;
-      preview = preview.slice(0, Math.max(0, preview.length - Math.max(1, overflow)));
-      out = { truncated: true, preview };
-      len = JSON.stringify(out)?.length ?? 0;
+      preview = preview.slice(0, Math.max(0, preview.length - Math.max(1, len - maxChars)));
+      len = JSON.stringify(out = { truncated: true, preview })?.length ?? 0;
     }
     return out;
   };
@@ -1644,8 +1521,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
         else if (typeof value === "object") summarized = "[object]";
         else if (value === undefined) continue;
         else summarized = scrubSecrets(String(value)).slice(0, 80);
-        out[scrubSecrets(key).slice(0, 60)] = summarized;
-        count += 1;
+        out[scrubSecrets(key).slice(0, 60)] = summarized; count += 1;
       }
     }
     return capSummaryObject(out, 500);
@@ -1672,14 +1548,12 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
   }));
   const beginCall = (tool, input) => {
     const callId = ++nextCallId, record = { tool, status: "running", input };
-    recordedCalls.push(record);
-    if (recordedCalls.length > MAX_RECORDED_CALLS) recordedCalls.shift();
+    recordedCalls.push(record); if (recordedCalls.length > MAX_RECORDED_CALLS) recordedCalls.shift();
     try { onToolEvent?.({ event: "start", callId, tool, status: "running", input }); } catch {}
     return { callId, tool, input, record, startedAt: Date.now() };
   };
   const endCall = (tracked, status, error) => {
-    const durationMs = Math.max(0, Date.now() - tracked.startedAt);
-    tracked.record.status = status; tracked.record.durationMs = durationMs;
+    const durationMs = Math.max(0, Date.now() - tracked.startedAt); tracked.record.status = status; tracked.record.durationMs = durationMs;
     if (error !== undefined) tracked.record.error = error;
     try { onToolEvent?.({ event: "end", callId: tracked.callId, tool: tracked.tool, status, input: tracked.input, durationMs, ...(error !== undefined ? { error } : {}) }); } catch {}
   };
@@ -1692,22 +1566,15 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     if (t === "string") return value.length * 6 + 2;
     if (t === "boolean") return 5;
     if (t === "number") return Number.isFinite(value) ? 24 : 4;
-    if (t !== "object") return Number.POSITIVE_INFINITY;
-    if (typeof value.toJSON === "function") return Number.POSITIVE_INFINITY;
+    if (t !== "object" || typeof value.toJSON === "function") return Number.POSITIVE_INFINITY;
     if (Array.isArray(value)) {
       let total = 2 + value.length;
-      for (let i = 0; i < value.length; i += 1) {
-        total += estimateMaxJsonBytes(value[i], budget - total, depth + 1);
-        if (total > budget) return total;
-      }
+      for (let i = 0; i < value.length; i += 1) { total += estimateMaxJsonBytes(value[i], budget - total, depth + 1); if (total > budget) return total; }
       return total;
     }
     if (!isPlainRecord(value)) return Number.POSITIVE_INFINITY;
     let total = 2;
-    for (const k of Object.keys(value)) {
-      total += k.length * 6 + 4 + estimateMaxJsonBytes(value[k], budget - total, depth + 1);
-      if (total > budget) return total;
-    }
+    for (const k of Object.keys(value)) { total += k.length * 6 + 4 + estimateMaxJsonBytes(value[k], budget - total, depth + 1); if (total > budget) return total; }
     return total;
   };
 
@@ -1737,9 +1604,7 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
         : (() => { throw new Error("Unknown tool: " + name); })();
       if (20 + estimateMaxJsonBytes(value, limits.maxFileBytes - 20) > limits.maxFileBytes) {
         const serialized = JSON.stringify({ ok: true, value });
-        if (serialized.length > limits.maxFileBytes || (serialized.length * 3 > limits.maxFileBytes && Buffer.byteLength(serialized, "utf8") > limits.maxFileBytes)) {
-          return failResult(tracked, "Truncated", "Tool result exceeds the " + limits.maxFileBytes + "-byte intermediate limit");
-        }
+        if (serialized.length > limits.maxFileBytes || (serialized.length * 3 > limits.maxFileBytes && Buffer.byteLength(serialized, "utf8") > limits.maxFileBytes)) return failResult(tracked, "Truncated", "Tool result exceeds the " + limits.maxFileBytes + "-byte intermediate limit");
       }
       endCall(tracked, "completed");
       return { ok: true, value };
