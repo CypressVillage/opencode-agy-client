@@ -403,13 +403,161 @@ async function settleWithin(promises: Promise<unknown>[], ms: number): Promise<"
   }
 }
 
+type McpTarget = { readonly url: string; readonly auth: string };
+type ScenarioHost = ReturnType<typeof makeScenarioHost>;
+
+interface HostSpec {
+  readonly cwd?: string;
+  readonly options?: any;
+  readonly servers?: () => ReadonlyArray<readonly [string, any]>;
+  readonly ctx?: any;
+  readonly getSessionAgent?: (sessionID: string) => string | undefined;
+  readonly isReadOnlySession?: (sessionID: string) => boolean;
+  readonly cleanup?: () => void | Promise<void>;
+}
+
+interface BridgedHostConfig {
+  readonly namespace?: string;
+  readonly ctx?: Record<string, unknown>;
+  readonly options?: Record<string, unknown>;
+  readonly servers?: () => ReadonlyArray<readonly [string, any]>;
+}
+
+async function buildMcpTarget(host: CodeModeHost, session: string, cwd: string): Promise<McpTarget> {
+  const server = await host.buildMcpServer(session, cwd);
+  expect(server).toBeDefined();
+  return { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+}
+
+async function withScenarioHost(fn: (s: ScenarioHost) => Promise<void> | void): Promise<void> {
+  const s = makeScenarioHost();
+  try {
+    await fn(s);
+  } finally {
+    await s.host.dispose().catch(() => {});
+  }
+}
+
+async function withScenarioTarget(fn: (s: ScenarioHost, target: McpTarget) => Promise<void> | void, session = "s1"): Promise<void> {
+  await withScenarioHost(async (s) => {
+    await fn(s, await buildMcpTarget(s.host, session, s.cwd));
+  });
+}
+
+function createTestHost(cwd: string, spec: HostSpec = {}): CodeModeHost {
+  return new CodeModeHost(
+    cwd,
+    spec.options ?? { enabled: true },
+    spec.servers ?? (() => []),
+    spec.ctx,
+    "getSessionAgent" in spec ? spec.getSessionAgent : () => "build",
+    spec.isReadOnlySession,
+  );
+}
+
+async function withHost(fn: (host: CodeModeHost, cwd: string) => Promise<void> | void, spec: HostSpec = {}): Promise<void> {
+  const cwd = spec.cwd ?? process.cwd();
+  const host = createTestHost(cwd, spec);
+  try {
+    await fn(host, cwd);
+  } finally {
+    await host.dispose().catch(() => {});
+    await spec.cleanup?.();
+  }
+}
+
+function makeRegisteredTool(name: string, overrides: Record<string, unknown> = {}): any {
+  return {
+    name,
+    description: name,
+    options: { namespace: "reg" },
+    input: { type: "object", properties: {} },
+    execute: async () => ({ output: { ok: true } }),
+    ...overrides,
+  };
+}
+
+function makeBridgedHost(cwd: string, handlers: () => any[], config: BridgedHostConfig = {}): CodeModeHost {
+  const namespace = config.namespace ?? "reg";
+  return new CodeModeHost(
+    cwd,
+    { enabled: true, mcpAllow: [namespace], ...config.options },
+    config.servers ?? (() => [[namespace, { type: "remote", url: "https://mcp.example.com" }]]),
+    { tool: { list: async () => handlers() }, ...config.ctx } as unknown as ConstructorParameters<typeof CodeModeHost>[3],
+    () => "build",
+  );
+}
+
+async function withBridgedHost(
+  fn: (host: CodeModeHost, cwd: string) => Promise<void> | void,
+  handlers: () => any[],
+  config: BridgedHostConfig = {},
+): Promise<void> {
+  const cwd = process.cwd();
+  const host = makeBridgedHost(cwd, handlers, config);
+  try {
+    await fn(host, cwd);
+  } finally {
+    await host.dispose().catch(() => {});
+  }
+}
+
+function fakeMcpEntry(mode?: string, env: Record<string, string> = {}, extra: Record<string, unknown> = {}): any {
+  const environment = { ...(mode ? { FAKE_MCP_MODE: mode } : {}), ...env };
+  return {
+    type: "local",
+    enabled: true,
+    command: [process.execPath, "-e", FAKE_MCP_INLINE],
+    ...(Object.keys(environment).length ? { environment } : {}),
+    ...extra,
+  };
+}
+
+function fakeMcpSpec(name: string, mode?: string, env: Record<string, string> = {}, options: Record<string, unknown> = {}, extra: Record<string, unknown> = {}): HostSpec {
+  return {
+    options: { enabled: true, mcpAllow: [name], ...options },
+    servers: () => [[name, fakeMcpEntry(mode, env, extra)]],
+  };
+}
+
+async function runExecuteRpc(host: CodeModeHost, session: string, cwd: string, code: string, extra: Record<string, unknown> = {}): Promise<ExecuteOutcome> {
+  return runExecute(await buildMcpTarget(host, session, cwd), code, extra);
+}
+
+function expectExecuteOk(outcome: ExecuteOutcome): any {
+  expect(outcome.ok).toBe(true);
+  expect(outcome.result?.ok).toBe(true);
+  return outcome.result;
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 5_000, intervalMs = 10): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate() && Date.now() < deadline) await sleep(intervalMs);
+}
+
+async function waitForProcessExit(child: any, timeoutMs = 2_000): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return true;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    child.once("exit", () => { clearTimeout(timer); resolve(); });
+  });
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+function spyWorkerSpawns(hostAny: any, mode: "child" | "pid" = "child"): any[] {
+  const spawned: any[] = [];
+  const origSpawnWorker = hostAny.spawnWorkerProcess.bind(hostAny);
+  hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
+    const child = origSpawnWorker(nodeBinary, workspaceRoot);
+    if (mode === "child") spawned.push(child);
+    else if (typeof child.pid === "number") spawned.push(child.pid);
+    return child;
+  };
+  return spawned;
+}
+
 describe("CodeModeHost live MCP reconciliation and notification scenarios", () => {
-  test("reconcileProxiedClients updates live servers without interrupting unchanged active calls", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("reconcileProxiedClients updates live servers without interrupting unchanged active calls", () => withScenarioTarget(async (s, target) => {
       const scenarioHost = s.host as any;
       const prime = await runExecute(target, "return await tools.fakealt.ping_read({ delayMs: 0 });");
       expect(prime.ok).toBe(true);
@@ -434,17 +582,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const reconcileP = scenarioHost.reconcileProxiedClients();
       expect(await settleWithin([slowAltP, reconcileP], 3000)).toBe("settled");
       expect(scenarioHost.proxiedClients.has("fakealt")).toBe(false);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("reconcile racing dispose settles and leaves no proxied clients, workers, or live server", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("reconcile racing dispose settles and leaves no proxied clients, workers, or live server", () => withScenarioTarget(async (s, target) => {
       const scenarioHost = s.host as any;
       const prime = await runExecute(target, "return await tools.fake.get_weather({ delayMs: 0 });");
       expect(prime.ok).toBe(true);
@@ -460,17 +600,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(scenarioHost.proxiedClients.size).toBe(0);
       expect(scenarioHost.activeWorkers.size).toBe(0);
       await s.host.dispose();
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("catalog invalidation and list_changed notifications refresh tools while concurrent calls survive", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("catalog invalidation and list_changed notifications refresh tools while concurrent calls survive", () => withScenarioTarget(async (s, target) => {
       const scenarioHost = s.host as any;
       const prime = await runExecute(
         target,
@@ -530,15 +662,10 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(afterAll.ok).toBe(true);
       expect(Array.isArray(afterAll.result)).toBe(true);
       expect(afterAll.result).toContain("fresh_read_v3");
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("websearch toggle during in-flight provider lookup resets state and tracks enablement", async () => {
-    const s = makeScenarioHost();
+  test("websearch toggle during in-flight provider lookup resets state and tracks enablement", () => withScenarioHost(async (s) => {
     const state = s.state;
-    try {
       state.websearchDisabled = false;
       state.providersDelayMs = 80;
       state.providersStarted = 0;
@@ -556,19 +683,11 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       state.websearchDisabled = true;
       expect(s.host.getOpenCodeToolNames().includes("websearch")).toBe(false);
       expect(await s.host.refreshWebsearchState(s.cwd)).toBe(false);
-    } finally {
-      state.websearchDisabled = false;
-      state.providersDelayMs = 0;
-      await s.host.dispose().catch(() => {});
-    }
-  });
+    state.websearchDisabled = false;
+    state.providersDelayMs = 0;
+  }));
 
-  test("execute with background: true returns a running job and delivers a scrubbed completion notice", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("execute with background: true returns a running job and delivers a scrubbed completion notice", () => withScenarioTarget(async (s, target) => {
       const res = await runExecute(
         target,
         'await tools.fake.get_weather({ delayMs: 150 }); return { answer: 42, token: "sk-ant-api03-abcdefghijklmnop" };',
@@ -594,17 +713,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(notice.text).toContain("</background-result>");
       expect(notice.text).not.toContain("sk-ant-api03-abcdefghijklmnop");
       expect((s.host as any).activeJobs.size).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("execute with background: true and a syntax error rejects without a jobId or background notice", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("execute with background: true and a syntax error rejects without a jobId or background notice", () => withScenarioTarget(async (s, target) => {
       const hostAny = s.host as any;
       const cap = hostAny.server.capabilities.get("s1");
       const directErr = await hostAny
@@ -623,17 +734,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       await sleep(50);
       expect(hostAny.activeJobs.size).toBe(0);
       expect(s.state.syntheticCalls.length).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("execute with background: true and valid fast code returns a running job and notifies on completion", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("execute with background: true and valid fast code returns a running job and notifies on completion", () => withScenarioTarget(async (s, target) => {
       const res = await runExecute(target, "return { ok: true }", { background: true });
       expect(res.ok).toBe(true);
       expect(res.result.status).toBe("running");
@@ -644,17 +747,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(notice.text).toContain('"ok":true');
       expect(notice.text).toContain("</background-result>");
       expect((s.host as any).activeJobs.size).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("execute exceeding foreground timeout hands off to background and notifies on completion", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("execute exceeding foreground timeout hands off to background and notifies on completion", () => withScenarioTarget(async (s, target) => {
       const started = Date.now();
       const res = await runExecute(
         target,
@@ -674,17 +769,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(notice.text).toContain('"late":true');
       expect(notice.text).toContain('"ok":true');
       expect((s.host as any).activeJobs.size).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("background completion notices are capped to CODE_MODE_MAX_OUTPUT_BYTES", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("background completion notices are capped to CODE_MODE_MAX_OUTPUT_BYTES", () => withScenarioTarget(async (s, target) => {
       const res = await runExecute(target, 'return "y".repeat(512 * 1024 - 64);', { background: true });
       expect(res.ok).toBe(true);
       await waitForSynthetic(s.state);
@@ -693,14 +780,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(text).toContain(`<background-result kind="codemode" jobId="${res.result.jobId}">`);
       expect(text).toContain("truncated: background result exceeds");
       expect(text.endsWith("</background-result>")).toBe(true);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("buildBackgroundResultText keeps head and tail with UTF-8 safety so trailing logs and completedCalls survive", () => {
-    const s = makeScenarioHost();
-    try {
+  test("buildBackgroundResultText keeps head and tail with UTF-8 safety so trailing logs and completedCalls survive", () => withScenarioHost(async (s) => {
       const hostAny = s.host as any;
       const headPrefix = '{"result":"HEAD_START_';
       const filler = "€😀".repeat(120_000);
@@ -714,14 +796,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(text).toContain("final-log-entry");
       expect(text).toContain('"completedCalls":[{"tool":"fake.ok"}]');
       expect(text.endsWith("</background-result>")).toBe(true);
-    } finally {
-      void s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("invalidateProxiedToolList and reconcileProxiedClients preserve unrelated OpenCode list caches while updateOptions and dispose clear them", async () => {
-    const s = makeScenarioHost();
-    try {
+  test("invalidateProxiedToolList and reconcileProxiedClients preserve unrelated OpenCode list caches while updateOptions and dispose clear them", () => withScenarioHost(async (s) => {
       const hostAny = s.host as any;
       const future = Date.now() + 60_000;
       hostAny.openCodeModelsListCache.set("k", { expiresAt: future, promise: Promise.resolve({}) });
@@ -760,20 +837,11 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(hostAny.openCodeReferencesListCache.size).toBe(0);
       expect(hostAny.openCodeSkillsListCache.size).toBe(0);
       expect(hostAny.openCodeAgentsListCache.size).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("cancel terminates an active background job, suppresses its notice, and rejects cross-session cancel", async () => {
-    const s = makeScenarioHost();
-    try {
-      const s1Server = await s.host.buildMcpServer("s1", s.cwd);
-      const s2Server = await s.host.buildMcpServer("s2", s.cwd);
-      expect(s1Server).toBeDefined();
-      expect(s2Server).toBeDefined();
-      const s1 = { url: s1Server!.url, auth: s1Server!.headers?.[0]?.value ?? "" };
-      const s2 = { url: s2Server!.url, auth: s2Server!.headers?.[0]?.value ?? "" };
+  test("cancel terminates an active background job, suppresses its notice, and rejects cross-session cancel", () => withScenarioHost(async (s) => {
+      const s1 = await buildMcpTarget(s.host, "s1", s.cwd);
+      const s2 = await buildMcpTarget(s.host, "s2", s.cwd);
       const started = await runExecute(
         s1,
         'const r = await tools.fake.get_weather({ delayMs: 900 }); return r.ok ? "should-not-arrive" : "unexpected";',
@@ -793,17 +861,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(await settleWithin([...(s.host as any).pendingTerminations], 2_000)).toBe("settled");
       await sleep(1_100);
       expect(s.state.syntheticCalls.length).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("tools/list includes the read-only wait tool and documents wait in tool and instruction text", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("tools/list includes the read-only wait tool and documents wait in tool and instruction text", () => withScenarioTarget(async (s, target) => {
       const listed = await callRpcRaw(target, "tools/list", {});
       const names = (listed.result.tools as Array<{ name: string }>).map((t) => t.name);
       expect(names).toContain("execute");
@@ -836,17 +896,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const idle = await runWait(target, {});
       expect(idle.ok).toBe(true);
       expect(idle.result).toEqual({ status: "idle", message: "No active background Code Mode jobs for this session." });
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("wait({ jobId }) on a running background job returns its output in-turn and suppresses the background notice", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("wait({ jobId }) on a running background job returns its output in-turn and suppresses the background notice", () => withScenarioTarget(async (s, target) => {
       const started = await runExecute(target, 'const r = await tools.fake.get_weather({ delayMs: 400 }); return { answer: 42, ok: r.ok };', { background: true });
       expect(started.ok).toBe(true);
       expect(started.result.status).toBe("running");
@@ -861,17 +913,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(hostAny.activeJobs.size).toBe(0);
       expect(hostAny.jobWaiters.size).toBe(0);
       expect(hostAny.completedJobs.size).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("wait({}) returns the first completing background job, suppresses only that notice, then reports idle", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("wait({}) returns the first completing background job, suppresses only that notice, then reports idle", () => withScenarioTarget(async (s, target) => {
       const first = await runExecute(target, 'await tools.fake.get_weather({ delayMs: 300 }); return { which: "first" };', { background: true });
       const second = await runExecute(target, 'await tools.fake.get_weather({ delayMs: 900 }); return { which: "second" };', { background: true });
       expect(first.ok).toBe(true);
@@ -888,17 +932,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(idle.ok).toBe(true);
       expect(idle.result).toEqual({ status: "idle", message: "No active background Code Mode jobs for this session." });
       expect((s.host as any).jobWaiters.size).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("wait timeout detaches cleanly, the job later delivers its notice, and a later wait returns the cached notified result", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("wait timeout detaches cleanly, the job later delivers its notice, and a later wait returns the cached notified result", () => withScenarioTarget(async (s, target) => {
       const started = await runExecute(target, 'await tools.fake.get_weather({ delayMs: 600 }); return { late: true };', { background: true });
       expect(started.ok).toBe(true);
       const jobId = started.result.jobId as string;
@@ -922,17 +958,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(cached.result).toEqual({ status: "completed", jobId, output: { result: { late: true } }, alreadyNotified: true });
       expect(hostAny.completedJobs.has(jobId)).toBe(false);
       expect(s.state.syntheticCalls.length).toBe(1);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("cancel while wait is pending wakes wait with cancelled and delivers no background notice", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("cancel while wait is pending wakes wait with cancelled and delivers no background notice", () => withScenarioTarget(async (s, target) => {
       const started = await runExecute(target, 'await tools.fake.get_weather({ delayMs: 900 }); return { never: true };', { background: true });
       expect(started.ok).toBe(true);
       const jobId = started.result.jobId as string;
@@ -950,20 +978,11 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(hostAny.jobWaiters.size).toBe(0);
       expect(hostAny.activeJobs.size).toBe(0);
       expect(hostAny.completedJobs.size).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("wait isolates sessions for active and completed jobs", async () => {
-    const s = makeScenarioHost();
-    try {
-      const s1Server = await s.host.buildMcpServer("s1", s.cwd);
-      const s2Server = await s.host.buildMcpServer("s2", s.cwd);
-      expect(s1Server).toBeDefined();
-      expect(s2Server).toBeDefined();
-      const s1 = { url: s1Server!.url, auth: s1Server!.headers?.[0]?.value ?? "" };
-      const s2 = { url: s2Server!.url, auth: s2Server!.headers?.[0]?.value ?? "" };
+  test("wait isolates sessions for active and completed jobs", () => withScenarioHost(async (s) => {
+      const s1 = await buildMcpTarget(s.host, "s1", s.cwd);
+      const s2 = await buildMcpTarget(s.host, "s2", s.cwd);
       const active = await runExecute(s1, 'await tools.fake.get_weather({ delayMs: 900 }); return { active: true };', { background: true });
       expect(active.ok).toBe(true);
       const activeJobId = active.result.jobId as string;
@@ -985,17 +1004,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(own.ok).toBe(true);
       expect(own.result).toEqual({ status: "completed", jobId: completedJobId, output: { result: { crossCompleted: true } }, alreadyNotified: true });
       expect(s.state.syntheticCalls.length).toBe(1);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("wait on a foreground job is rejected", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("wait on a foreground job is rejected", () => withScenarioTarget(async (s, target) => {
       const hostAny = s.host as any;
       const foregroundP = runExecute(target, 'await tools.fake.get_weather({ delayMs: 700 }); return { foreground: true };');
       const deadline = Date.now() + 5_000;
@@ -1013,17 +1024,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(foreground.ok).toBe(true);
       expect(foreground.result).toEqual({ foreground: true });
       expect(s.state.syntheticCalls.length).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("revokeSession rejects an in-flight wait and clears completed jobs for the session", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("revokeSession rejects an in-flight wait and clears completed jobs for the session", () => withScenarioTarget(async (s, target) => {
       const done = await runExecute(target, 'await tools.fake.get_weather({ delayMs: 250 }); return { done: 1 };', { background: true });
       expect(done.ok).toBe(true);
       await waitForSynthetic(s.state, 1, 5_000);
@@ -1043,17 +1046,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect([...hostAny.completedJobs.values()].filter((j: any) => j.sessionID === "s1").length).toBe(0);
       expect(hostAny.completedJobs.size).toBe(0);
       expect(s.state.syntheticCalls.length).toBe(1);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("revokeSession terminates active background jobs and suppresses completion notices", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("revokeSession terminates active background jobs and suppresses completion notices", () => withScenarioTarget(async (s, target) => {
       const res = await runExecute(target, 'const r = await tools.fake.get_weather({ delayMs: 600 }); return r.ok ? "revoked" : "unexpected";', { background: true });
       expect(res.ok).toBe(true);
       expect((s.host as any).activeJobs.has(res.result.jobId)).toBe(true);
@@ -1062,17 +1057,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect((s.host as any).activeWorkers.size).toBe(0);
       await sleep(800);
       expect(s.state.syntheticCalls.length).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("dispose terminates active background jobs and suppresses completion notices", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("dispose terminates active background jobs and suppresses completion notices", () => withScenarioTarget(async (s, target) => {
       const res = await runExecute(target, 'const r = await tools.fake.get_weather({ delayMs: 600 }); return r.ok ? "disposed" : "unexpected";', { background: true });
       expect(res.ok).toBe(true);
       expect((s.host as any).activeJobs.has(res.result.jobId)).toBe(true);
@@ -1081,16 +1068,10 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect((s.host as any).activeWorkers.size).toBe(0);
       await sleep(800);
       expect(s.state.syntheticCalls.length).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("MCP JSON text parsing preserves sensitive keys and prefers structured content and errors", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
+  test("MCP JSON text parsing preserves sensitive keys and prefers structured content and errors", () => withScenarioHost(async (s) => {
+      await buildMcpTarget(s.host, "s1", s.cwd);
       const host = s.host as any;
       const cap = host.server.capabilities.get("s1");
       const deadline = Date.now() + 10_000;
@@ -1114,22 +1095,11 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(structuredError).toBeInstanceOf(Error);
       expect(String((structuredError as Error).message)).toContain("structured boom");
       expect(String((structuredError as Error).message)).not.toContain("plain error text");
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
   test("models tool schema and runtime validation accept all OpenCode v2 model types", async () => {
-    const cwd = process.cwd();
     const listed: any[] = [];
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true },
-      () => [],
-      { model: { list: async (input: any) => { listed.push(input); return { data: [] }; } } } as any,
-      () => "build",
-    );
-    try {
+    await withHost(async (host, cwd) => {
       const schema = (host as any).getOpenCodeVirtualTools().find((t: any) => t.name === "models").inputSchema;
       const types = ["chat", "image", "video", "decision", "realtime", "embedding", "transcription", "speech"];
       expect(schema.properties.type.enum).toEqual(types);
@@ -1143,97 +1113,53 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(err).toBeInstanceOf(TypeError);
       expect(String((err as Error).message)).toContain("transcription");
       expect(String((err as Error).message)).toContain("speech");
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, { ctx: { model: { list: async (input: any) => { listed.push(input); return { data: [] }; } } } });
   });
 
-  test("sessionID is forwarded from the capability to the worker script without the capability token", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("ses_forward_1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("sessionID is forwarded from the capability to the worker script without the capability token", () => withScenarioTarget(async (s, target) => {
       const token = target.auth.replace(/^Bearer /, "");
       const body = await callExecute(target, "return { sid: sessionID, tokenType: typeof token };");
       const outcome = parseToolOutcome(body);
       expect(outcome.ok).toBe(true);
       expect(outcome.result).toEqual({ sid: "ses_forward_1", tokenType: "undefined" });
       expect(body).not.toContain(token);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }, "ses_forward_1"));
 
   test('tools.opencode.models({ type: "speech" }) lists speech models', async () => {
-    const cwd = process.cwd();
     const listed: any[] = [];
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true },
-      () => [],
-      {
-        model: {
-          list: async (input: any) => {
-            listed.push(input);
-            return { data: [{ id: "tts-1", providerID: "p", name: "Talk", type: "speech", status: "active" }] };
-          },
-        },
-      } as any,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+    await withHost(async (host, cwd) => {
+      const target = await buildMcpTarget(host, "s1", cwd);
       const outcome = await runExecute(target, 'return await tools.opencode.models({ type: "speech" });');
       expect(outcome.ok).toBe(true);
       expect(listed[0].types).toEqual(["speech"]);
       expect(outcome.result.total).toBe(1);
       expect(outcome.result.providers[0].models[0]).toMatchObject({ id: "p/tts-1", modelID: "tts-1", name: "Talk" });
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, { ctx: { model: { list: async (input: any) => { listed.push(input); return { data: [{ id: "tts-1", providerID: "p", name: "Talk", type: "speech", status: "active" }] }; } } } });
   });
 
-  test("tools.opencode.skills filters virtual skill:// MCP skills with empty content", async () => {
-    const cwd = process.cwd();
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true },
-      () => [],
-      {
-        skill: {
-          list: async () => ({
-            data: [
-              { id: "normal", name: "Normal", description: "Normal skill", path: "C:/skills/normal/SKILL.md", content: "Normal body" },
-              { id: "mcp-skill", name: "Mcp Skill", description: "Virtual empty", path: "skill://server:mcp-skill/SKILL.md", content: "" },
-              { id: "ws-skill", name: "Ws Skill", description: "Virtual whitespace", path: "SKILL://server:ws-skill/SKILL.md", content: "  " },
-              { id: "nocontent-skill", name: "NoContent Skill", description: "Virtual missing", path: "skill://server:nocontent/SKILL.md" },
-              { id: "inline-skill", name: "Inline Skill", description: "Virtual inline", path: "skill://server:inline-skill/SKILL.md", content: "Inline body" },
-            ],
-          }),
-        },
-      } as any,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("tools.opencode.skills filters virtual skill:// MCP skills with empty content", () => withHost(async (host, cwd) => {
+      const target = await buildMcpTarget(host, "s1", cwd);
       const outcome = await runExecute(target, "return await tools.opencode.skills({});");
       expect(outcome.ok).toBe(true);
       expect(outcome.result.skills.map((skill: any) => skill.id)).toEqual(["normal", "inline-skill"]);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
-  });
+  }, {
+    ctx: {
+      skill: {
+        list: async () => ({
+          data: [
+            { id: "normal", name: "Normal", description: "Normal skill", path: "C:/skills/normal/SKILL.md", content: "Normal body" },
+            { id: "mcp-skill", name: "Mcp Skill", description: "Virtual empty", path: "skill://server:mcp-skill/SKILL.md", content: "" },
+            { id: "ws-skill", name: "Ws Skill", description: "Virtual whitespace", path: "SKILL://server:ws-skill/SKILL.md", content: "  " },
+            { id: "nocontent-skill", name: "NoContent Skill", description: "Virtual missing", path: "skill://server:nocontent/SKILL.md" },
+            { id: "inline-skill", name: "Inline Skill", description: "Virtual inline", path: "skill://server:inline-skill/SKILL.md", content: "Inline body" },
+          ],
+        }),
+      },
+    },
+  }));
 
-  test("handleProxiedCall rejects revoked session capabilities before dispatch", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
+  test("handleProxiedCall rejects revoked session capabilities before dispatch", () => withScenarioHost(async (s) => {
+      await buildMcpTarget(s.host, "s1", s.cwd);
       const host = s.host as any;
       const cap = host.server.capabilities.get("s1");
       expect(cap).toBeDefined();
@@ -1241,17 +1167,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const err = await host.handleProxiedCall(cap, { server: "opencode", tool: "models", args: {} }, Date.now() + 5_000).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(Error);
       expect(String((err as Error).message)).toContain("revoked");
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("idle reaper skips busy proxied clients and reaps idle ones", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("idle reaper skips busy proxied clients and reaps idle ones", () => withScenarioTarget(async (s, target) => {
       const host = s.host as any;
       const prime = await runExecute(target, "return await tools.fake.get_weather({ delayMs: 0 });");
       expect(prime.ok).toBe(true);
@@ -1272,17 +1190,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       host.reapIdleProxiedClients();
       expect(host.proxiedClients.has("fake")).toBe(false);
       await sleep(350);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("queued caller aborting via abortSignal exits immediately without waiting for the queue timeout", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("queued caller aborting via abortSignal exits immediately without waiting for the queue timeout", () => withScenarioTarget(async (s, target) => {
       const longCode = "return await tools.fake.get_weather({ delayMs: 1200 });";
       const running = Array.from({ length: 6 }, () => runExecute(target, longCode));
       const runningDeadline = Date.now() + 3_000;
@@ -1319,17 +1229,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect((s.host as any).activeWorkers.get("s1")?.size ?? 0).toBe(6);
       const results = await Promise.all(running);
       expect(results.every((r) => r.ok && r.result?.ok === true)).toBe(true);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("queued execute calls beyond six wait for slots and complete instead of failing prematurely", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("queued execute calls beyond six wait for slots and complete instead of failing prematurely", () => withScenarioTarget(async (s, target) => {
       const hostAny = s.host as any;
       const running = Array.from({ length: 6 }, () => runExecute(target, "return await tools.fake.get_weather({ delayMs: 400 });"));
       const runningDeadline = Date.now() + 3_000;
@@ -1370,10 +1272,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(hostAny.activeExecutions).toBe(0);
       expect(hostAny.executionWaiters.length).toBe(0);
       expect((s.host as any).activeWorkers.size).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
   test("config clamps execution timeout to background limit, preserves protocol, and excludes builtin MCP names", () => {
     const builtinNames = ["search", "read", "glob", "grep", "webfetch", "fetch", "builtin"];
@@ -1398,15 +1297,13 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     expect(buildForwardedMcpServers(entries, { allow }).names).toEqual(["builtin", "fetch", "glob", "grep", "medium", "read", "search", "slow", "webfetch"]);
   });
 
-  test("isSafeMcpIdentifier rejects unsafe names and accepts normal names with spaces or hyphens", () => {
-    for (const name of ["my-server", "my server", "get_weather", "a.b", "alpha"]) {
-      expect(isSafeMcpIdentifier(name)).toBe(true);
-    }
-    for (const name of ["../escape", "foo/bar", "foo\\bar", "bad\x00name", "bad\ntool", ".", "..", "a..b", "", "   "]) {
-      expect(isSafeMcpIdentifier(name)).toBe(false);
-    }
-    expect(isSafeMcpIdentifier(42 as any)).toBe(false);
-    expect(isSafeMcpIdentifier(undefined as any)).toBe(false);
+  const safeIdentifierCases: Array<[unknown, boolean]> = [
+    ["my-server", true], ["my server", true], ["get_weather", true], ["a.b", true], ["alpha", true],
+    ["../escape", false], ["foo/bar", false], ["foo\\bar", false], ["bad\x00name", false], ["bad\ntool", false],
+    [".", false], ["..", false], ["a..b", false], ["", false], ["   ", false], [42, false], [undefined, false],
+  ];
+  test.each(safeIdentifierCases)("isSafeMcpIdentifier handles %s", (name, expected) => {
+    expect(isSafeMcpIdentifier(name as string)).toBe(expected);
   });
 
   test("resolveCodeModeMcpTargets and buildForwardedMcpServers reject unsafe server names and sort deterministically", () => {
@@ -1428,67 +1325,25 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     expect(buildForwardedMcpServers(entries, { allow }).names).toEqual(["alpha", "beta server", "mid", "zeta"]);
   });
 
-  test("CodeModeHost skips unsafe registered MCP tool names and returns deterministic tool ordering", async () => {
-    const cwd = process.cwd();
-    const makeHandler = (name: string) => ({
-      name,
-      description: name,
-      annotations: { readOnlyHint: true },
-      options: { namespace: "regsafe" },
-      input: { type: "object", properties: {} },
-      execute: async () => ({ output: { ok: true } }),
-    });
-    const handlers: any[] = UNSAFE_MCP_TOOL_NAMES.map((name) => makeHandler(name));
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["regsafe"] },
-      () => [["regsafe", { type: "remote", url: "https://mcp.example.com" }]],
-      { tool: { list: async () => handlers } } as any,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
+  test("CodeModeHost skips unsafe registered MCP tool names and returns deterministic tool ordering", () => {
+    const handlers = UNSAFE_MCP_TOOL_NAMES.map((name) => makeRegisteredTool(name, { annotations: { readOnlyHint: true }, options: { namespace: "regsafe" } }));
+    return withBridgedHost(async (host, cwd) => {
+      await buildMcpTarget(host, "s1", cwd);
       const hostAny = host as any;
       const found = await hostAny.handleProxiedSearch({ server: "regsafe" }, Date.now() + 10_000) as Array<Record<string, any>>;
       expect(found.map((item) => item.tool)).toEqual([...SAFE_MCP_TOOL_NAMES_SORTED]);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, () => handlers, { namespace: "regsafe" });
   });
 
-  test("CodeModeHost skips unsafe stdio MCP tool names and returns deterministic tool ordering", async () => {
-    const cwd = process.cwd();
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["unsafemcp"] },
-      () => [["unsafemcp", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "unsafe-names" } }]],
-      undefined,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
+  test("CodeModeHost skips unsafe stdio MCP tool names and returns deterministic tool ordering", () => withHost(async (host, cwd) => {
+      await buildMcpTarget(host, "s1", cwd);
       const hostAny = host as any;
       const found = await hostAny.handleProxiedSearch({ server: "unsafemcp" }, Date.now() + 30_000) as Array<Record<string, any>>;
       expect(found.map((item) => item.tool)).toEqual([...SAFE_MCP_TOOL_NAMES_SORTED]);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
-  });
+  }, fakeMcpSpec("unsafemcp", "unsafe-names")));
 
-  test("protocol 2026-07-28 rejects the Code Mode stdio fallback proxy with a clear error", async () => {
-    const cwd = process.cwd();
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["future"] },
-      () => [["future", { type: "local", command: [process.execPath, "-e", FAKE_MCP_INLINE], protocol: "2026-07-28" }]],
-      undefined,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
+  test("protocol 2026-07-28 rejects the Code Mode stdio fallback proxy with a clear error", () => withHost(async (host, cwd) => {
+      await buildMcpTarget(host, "s1", cwd);
       const hostAny = host as any;
       const cap = hostAny.server.capabilities.get("s1");
       const err = await hostAny
@@ -1497,34 +1352,18 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(err).toBeInstanceOf(Error);
       expect(String((err as Error).message)).toContain('protocol: "2026-07-28"');
       expect(String((err as Error).message)).toContain("stdio fallback proxy");
-    } finally {
-      await host.dispose().catch(() => {});
-    }
-  });
+  }, fakeMcpSpec("future", undefined, {}, {}, { protocol: "2026-07-28" })));
 
-  test("missing required registered MCP argument includes summarized input signature", async () => {
-    const cwd = process.cwd();
+  test("missing required registered MCP argument includes summarized input signature", () => {
     let executed = 0;
-    const handler: any = {
-      name: "lookup",
+    const handler = makeRegisteredTool("lookup", {
       description: "Lookup",
       options: { namespace: "reg" },
       input: { type: "object", properties: { query: { type: "string" }, limit: { type: "integer" } }, required: ["query"] },
-      execute: async () => {
-        executed += 1;
-        return {};
-      },
-    };
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["reg"] },
-      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
-      { tool: { list: async () => [handler] } } as any,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
+      execute: async () => { executed += 1; return {}; },
+    });
+    return withBridgedHost(async (host, cwd) => {
+      await buildMcpTarget(host, "s1", cwd);
       const hostAny = host as any;
       const cap = hostAny.server.capabilities.get("s1");
       const err = await hostAny
@@ -1534,45 +1373,26 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(String((err as Error).message)).toContain("Missing required argument: query");
       expect(String((err as Error).message)).toContain('Expected input: {"query":"string (required)","limit":"integer"}');
       expect(executed).toBe(0);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, () => [handler]);
   });
 
-  test("registered MCP tool calls reject invalid types and enum values with Expected input while allowing valid extra keys", async () => {
-    const cwd = process.cwd();
+  test("registered MCP tool calls reject invalid types and enum values with Expected input while allowing valid extra keys", () => {
     const executed: Array<Record<string, unknown>> = [];
-    const handler: any = {
-      name: "lookup",
+    const handler = makeRegisteredTool("lookup", {
       description: "Lookup",
       options: { namespace: "reg" },
       input: {
         type: "object",
         properties: {
-          query: { type: "string" },
-          limit: { type: "integer" },
-          enabled: { type: "boolean" },
-          tags: { type: "array" },
-          opts: { type: "object" },
-          mode: { type: "string", enum: ["fast", "slow"] },
+          query: { type: "string" }, limit: { type: "integer" }, enabled: { type: "boolean" },
+          tags: { type: "array" }, opts: { type: "object" }, mode: { type: "string", enum: ["fast", "slow"] },
         },
         required: ["query"],
       },
-      execute: async (args: Record<string, unknown>) => {
-        executed.push(args);
-        return { output: { ok: true } };
-      },
-    };
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["reg"] },
-      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
-      { tool: { list: async () => [handler] } } as any,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
+      execute: async (args: Record<string, unknown>) => { executed.push(args); return { output: { ok: true } }; },
+    });
+    return withBridgedHost(async (host, cwd) => {
+      await buildMcpTarget(host, "s1", cwd);
       const hostAny = host as any;
       const cap = hostAny.server.capabilities.get("s1");
       for (const { args, fragment } of LOOKUP_INVALID_CASES) {
@@ -1586,45 +1406,23 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const ok = await hostAny.handleProxiedCall(cap, { server: "reg", tool: "lookup", args: validArgs }, Date.now() + 5_000);
       expect(ok).toEqual({ ok: true });
       expect(executed).toEqual([validArgs]);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, () => [handler]);
   });
 
-  test("empty enum schemas summarize as never and reject any supplied argument before execution", async () => {
-    const cwd = process.cwd();
+  test("empty enum schemas summarize as never and reject any supplied argument before execution", () => {
     const executed: Array<Record<string, unknown>> = [];
-    const handler: any = {
-      name: "empty_enum_lookup",
+    const handler = makeRegisteredTool("empty_enum_lookup", {
       description: "Empty enums",
       options: { namespace: "regenum" },
-      input: {
-        type: "object",
-        properties: {
-          query: { type: "string" },
-          mode: { type: "string", enum: [] },
-        },
-        required: ["query"],
-      },
-      execute: async (args: Record<string, unknown>) => {
-        executed.push(args);
-        return { output: { ok: true } };
-      },
-    };
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["regenum"] },
-      () => [["regenum", { type: "remote", url: "https://mcp.example.com" }]],
-      { tool: { list: async () => [handler] } } as any,
-      () => "build",
-    );
-    try {
+      input: { type: "object", properties: { query: { type: "string" }, mode: { type: "string", enum: [] } }, required: ["query"] },
+      execute: async (args: Record<string, unknown>) => { executed.push(args); return { output: { ok: true } }; },
+    });
+    return withBridgedHost(async (host, cwd) => {
       const hostAny = host as any;
       const found = await hostAny.handleProxiedSearch({ query: "empty_enum_lookup", server: "regenum" }, Date.now() + 5_000);
       expect(found[0]?.tool).toBe("empty_enum_lookup");
       expect(found[0]?.params).toEqual({ query: "string (required)", mode: "never" });
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
+      await buildMcpTarget(host, "s1", cwd);
       const cap = hostAny.server.capabilities.get("s1");
       for (const value of ["fast", "", null, 0, false, {}]) {
         const err = await hostAny
@@ -1638,24 +1436,13 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const ok = await hostAny.handleProxiedCall(cap, { server: "regenum", tool: "empty_enum_lookup", args: { query: "q" } }, Date.now() + 5_000);
       expect(ok).toEqual({ ok: true });
       expect(executed).toEqual([{ query: "q" }]);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, () => [handler], { namespace: "regenum" });
   });
 
   test("stdio fallback MCP tool calls reject invalid arguments with Expected input without dispatching tools/call", async () => {
     const counter = makeCounterFile("cm-validated-");
-    const cwd = process.cwd();
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["validated"] },
-      () => [["validated", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "validated", FAKE_MCP_COUNTER_FILE: counter.file } }]],
-      undefined,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
+    await withHost(async (host, cwd) => {
+      await buildMcpTarget(host, "s1", cwd);
       const hostAny = host as any;
       const cap = hostAny.server.capabilities.get("s1");
       const callValidated = (args: Record<string, unknown>) =>
@@ -1671,53 +1458,24 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const ok = await hostAny.handleProxiedCall(cap, { server: "validated", tool: "validated_lookup", args: validArgs }, Date.now() + 5_000);
       expect(ok).toEqual({ ok: true });
       expect(counter.read().call).toBe(1);
-    } finally {
-      await host.dispose().catch(() => {});
-      removeCounterDir(counter.dir);
-    }
+    }, { ...fakeMcpSpec("validated", "validated", { FAKE_MCP_COUNTER_FILE: counter.file }), cleanup: () => removeCounterDir(counter.dir) });
   });
 
-  test("tools.opencode.models returns raw modelID alongside id", async () => {
-    const cwd = process.cwd();
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true },
-      () => [],
-      { model: { list: async () => ({ data: [{ id: "m-1", providerID: "p", name: "Alpha", type: "chat", status: "active" }] }) } } as any,
-      () => "build",
-    );
-    try {
+  test("tools.opencode.models returns raw modelID alongside id", () => withHost(async (host, cwd) => {
       const res = await (host as any).executeOpenCodeModels(cwd, {});
       expect(res.providers[0].models[0].id).toBe("p/m-1");
       expect(res.providers[0].models[0].modelID).toBe("m-1");
-    } finally {
-      await host.dispose().catch(() => {});
-    }
-  });
+  }, { ctx: { model: { list: async () => ({ data: [{ id: "m-1", providerID: "p", name: "Alpha", type: "chat", status: "active" }] }) } } }));
 
-  test("proxied env secrets are redacted from registered tool descriptions and worker formatError", async () => {
+  test("proxied env secrets are redacted from registered tool descriptions and worker formatError", () => {
     const secret = "envsecretvalue123456789";
-    const handler: any = {
-      name: "lookup",
+    const handler = makeRegisteredTool("lookup", {
       description: `Lookup ${secret}`,
       options: { namespace: "secretive" },
-      input: { type: "object", properties: {} },
-      execute: async () => {
-        throw new Error(`boom ${secret}`);
-      },
-    };
-    const cwd = process.cwd();
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["secretive"] },
-      () => [["secretive", { type: "local", command: ["node"], environment: { API_TOKEN: secret } }]],
-      { tool: { list: async () => [handler] } } as any,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      execute: async () => { throw new Error(`boom ${secret}`); },
+    });
+    return withHost(async (host, cwd) => {
+      const target = await buildMcpTarget(host, "s1", cwd);
       const found = await runExecute(target, 'return await search({ server: "secretive" });');
       expect(found.ok).toBe(true);
       const description = String(found.result[0].description);
@@ -1730,37 +1488,18 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(failed.ok).toBe(true);
       expect(String(failed.result)).not.toContain(secret);
       expect(String(failed.result)).toContain("[REDACTED]");
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, {
+      options: { enabled: true, mcpAllow: ["secretive"] },
+      servers: () => [["secretive", { type: "local", command: ["node"], environment: { API_TOKEN: secret } }]],
+      ctx: { tool: { list: async () => [handler] } },
+    });
   });
 
   test("abortSignal propagates to websearch and rejects pre-aborted proxied calls", async () => {
-    const cwd = process.cwd();
     let querySignal: AbortSignal | undefined;
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true },
-      () => [],
-      {
-        isWebsearchDisabled: () => false,
-        permission: { assert: async () => {} },
-        websearch: {
-          providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
-          query: async (_input: any, opts: any) => {
-            querySignal = opts.signal;
-            return await new Promise((_resolve, reject) => {
-              opts.signal.addEventListener("abort", () => reject(new Error("query aborted")), { once: true });
-            });
-          },
-        },
-      } as any,
-      () => "build",
-    );
-    try {
+    await withHost(async (host, cwd) => {
       expect(await host.refreshWebsearchState(cwd)).toBe(true);
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
+      await buildMcpTarget(host, "s1", cwd);
       const hostAny = host as any;
       const cap = hostAny.server.capabilities.get("s1");
       const controller = new AbortController();
@@ -1785,16 +1524,25 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
         .handleProxiedCall(cap, { server: "opencode", tool: "models", args: {} }, Date.now() + 1_000, preAborted.signal)
         .catch((e: unknown) => e);
       expect(String((early as Error).message)).toContain("cancelled");
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, {
+      ctx: {
+        isWebsearchDisabled: () => false,
+        permission: { assert: async () => {} },
+        websearch: {
+          providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
+          query: async (_input: any, opts: any) => {
+            querySignal = opts.signal;
+            return await new Promise((_resolve, reject) => {
+              opts.signal.addEventListener("abort", () => reject(new Error("query aborted")), { once: true });
+            });
+          },
+        },
+      },
+    });
   });
 
-  test("aborting a proxied stdio call rejects immediately and clears client busy", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
+  test("aborting a proxied stdio call rejects immediately and clears client busy", () => withScenarioHost(async (s) => {
+      await buildMcpTarget(s.host, "s1", s.cwd);
       const host = s.host as any;
       const cap = host.server.capabilities.get("s1");
       const controller = new AbortController();
@@ -1820,10 +1568,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(String((err as Error).message)).toMatch(/abort|cancel/i);
       expect(Date.now() - abortedAt).toBeLessThan(500);
       expect(client.busy).toBe(false);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
   test("aborting a proxied stdio call writes notifications/cancelled with matching requestId to child stdin", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cm-stdio-cancel-"));
@@ -1902,31 +1647,9 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
   });
 
   test("handleProxiedSearch rejects cleanly on pre-aborted and mid-flight abortSignal", async () => {
-    const cwd = process.cwd();
     let releaseList: (() => void) | undefined;
     let listStarted = false;
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["slow"] },
-      () => [],
-      {
-        tool: {
-          list: async () => {
-            listStarted = true;
-            await new Promise<void>((resolve) => { releaseList = resolve; });
-            return [{
-              name: "ping",
-              description: "ping",
-              options: { namespace: "slow", annotations: { readOnlyHint: true } },
-              input: { type: "object", properties: {} },
-              execute: async () => ({ output: {} }),
-            }];
-          },
-        },
-      } as unknown as ConstructorParameters<typeof CodeModeHost>[3],
-      () => "build",
-    );
-    try {
+    await withHost(async (host) => {
       const hostInternals = host as unknown as {
         handleProxiedSearch(
           input: Record<string, unknown>,
@@ -1964,55 +1687,28 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(String((midErr as Error).message)).toContain("aborted");
       expect(Date.now() - abortedAt).toBeLessThan(500);
       releaseList?.();
-    } finally {
-      releaseList?.();
-      await host.dispose().catch(() => {});
-    }
+    }, {
+      options: { enabled: true, mcpAllow: ["slow"] },
+      ctx: {
+        tool: {
+          list: async () => {
+            listStarted = true;
+            await new Promise<void>((resolve) => { releaseList = resolve; });
+            return [makeRegisteredTool("ping", { description: "ping", options: { namespace: "slow", annotations: { readOnlyHint: true } }, execute: async () => ({ output: {} }) })];
+          },
+        },
+      },
+      cleanup: () => releaseList?.(),
+    });
   });
 
   test("pending permission.assert rejects immediately on abortSignal and rejects matching codeModePermissionId", async () => {
-    const cwd = process.cwd();
     const asserted: Array<{ id: string; metadata: Record<string, unknown> }> = [];
     const replied: Array<Record<string, unknown>> = [];
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["writer"] },
-      () => [],
-      {
-        isWebsearchDisabled: () => false,
-        websearch: {
-          providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
-          query: async () => ({ data: { providerID: "tavily", results: [] } }),
-        },
-        tool: {
-          list: async () => [{
-            name: "write_item",
-            description: "writes",
-            options: { namespace: "writer", annotations: { readOnlyHint: false } },
-            input: { type: "object", properties: { name: { type: "string" } } },
-            execute: async () => ({ output: { ok: true } }),
-          }],
-        },
-        permission: {
-          assert: async (input: { metadata: Record<string, unknown> }) => {
-            asserted.push({ id: `perm_${asserted.length + 1}`, metadata: input.metadata });
-            return await new Promise<void>(() => {});
-          },
-          list: async () => [
-            { id: "unrelated_perm", metadata: { codeModePermissionId: "other-id" } },
-            ...asserted.map((item) => ({ id: item.id, metadata: item.metadata })),
-          ],
-          reply: async (input: Record<string, unknown>) => {
-            replied.push(input);
-          },
-        },
-      } as unknown as ConstructorParameters<typeof CodeModeHost>[3],
-      () => "build",
-    );
-    try {
+    await withHost(async (host, cwd) => {
       await host.refreshWebsearchState(cwd);
       await host.refreshProxiedMcpNames();
-      await host.buildMcpServer("s1", cwd);
+      await buildMcpTarget(host, "s1", cwd);
       const hostInternals = host as unknown as {
         readonly server: { readonly capabilities: Map<string, unknown> };
         handleProxiedCall(cap: unknown, input: Record<string, unknown>, deadlineMs: number, abortSignal?: AbortSignal): Promise<unknown>;
@@ -2064,17 +1760,33 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
         { requestID: "perm_2", decision: "reject" },
       ]);
       expect(replied.some((r) => r.requestID === "unrelated_perm")).toBe(false);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, {
+      options: { enabled: true, mcpAllow: ["writer"] },
+      ctx: {
+        isWebsearchDisabled: () => false,
+        websearch: {
+          providers: async () => ({ data: [{ id: "tavily", name: "Tavily" }] }),
+          query: async () => ({ data: { providerID: "tavily", results: [] } }),
+        },
+        tool: {
+          list: async () => [makeRegisteredTool("write_item", { description: "writes", options: { namespace: "writer", annotations: { readOnlyHint: false } }, input: { type: "object", properties: { name: { type: "string" } } } })],
+        },
+        permission: {
+          assert: async (input: { metadata: Record<string, unknown> }) => {
+            asserted.push({ id: `perm_${asserted.length + 1}`, metadata: input.metadata });
+            return await new Promise<void>(() => {});
+          },
+          list: async () => [
+            { id: "unrelated_perm", metadata: { codeModePermissionId: "other-id" } },
+            ...asserted.map((item) => ({ id: item.id, metadata: item.metadata })),
+          ],
+          reply: async (input: Record<string, unknown>) => { replied.push(input); },
+        },
+      },
+    });
   });
 
-  test("buffered worker stdout lines after settlement do not dispatch host calls or tool events", async () => {
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("buffered worker stdout lines after settlement do not dispatch host calls or tool events", () => withScenarioTarget(async (s, target) => {
       const host = s.host as any;
       let searches = 0;
       let events = 0;
@@ -2129,10 +1841,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(searches).toBe(0);
       expect(calls).toBe(0);
       expect(host.getDiagnostics().activeCalls.length).toBe(0);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
   test("identity-authenticated remote MCP servers are excluded from ACP forwarding but stay eligible for remote proxying", () => {
     const entries: Array<readonly [string, any]> = [
@@ -2152,55 +1861,26 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
-  test("registered MCP tools fall back on non-JSON-Schema input and honor codemode description and input overrides", async () => {
-    const cwd = process.cwd();
+  test("registered MCP tools fall back on non-JSON-Schema input and honor codemode description and input overrides", () => {
     const executed: string[] = [];
-    const overrideTool: any = {
-      name: "lookup",
+    const overrideTool = makeRegisteredTool("lookup", {
       description: "base description",
-      options: {
-        namespace: "reg",
-        codemode: {
-          description: "override description",
-          input: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
-        },
-      },
+      options: { namespace: "reg", codemode: { description: "override description", input: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } } },
       input: { ast: {} },
-      execute: async (args: any) => {
-        executed.push("lookup:" + JSON.stringify(args));
-        return { output: { ok: true } };
-      },
-    };
-    const standardFallbackTool: any = {
-      name: "get_fallback",
+      execute: async (args: any) => { executed.push("lookup:" + JSON.stringify(args)); return { output: { ok: true } }; },
+    });
+    const standardFallbackTool = makeRegisteredTool("get_fallback", {
       description: "standard fallback description",
-      options: { namespace: "reg" },
       input: { "~standard": {} },
-      execute: async () => {
-        executed.push("standard");
-        return { output: { ok: true } };
-      },
-    };
-    const astFallbackTool: any = {
-      name: "list_fallback",
+      execute: async () => { executed.push("standard"); return { output: { ok: true } }; },
+    });
+    const astFallbackTool = makeRegisteredTool("list_fallback", {
       description: "ast fallback description",
-      options: { namespace: "reg" },
       input: { ast: {} },
-      execute: async () => {
-        executed.push("ast");
-        return { output: { ok: true } };
-      },
-    };
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["reg"] },
-      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
-      { tool: { list: async () => [overrideTool, standardFallbackTool, astFallbackTool] } } as any,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
+      execute: async () => { executed.push("ast"); return { output: { ok: true } }; },
+    });
+    return withBridgedHost(async (host, cwd) => {
+      await buildMcpTarget(host, "s1", cwd);
       const hostAny = host as any;
       const cap = hostAny.server.capabilities.get("s1");
       const found = hostAny.findOpenCodeMcpTools(
@@ -2233,31 +1913,19 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
         await hostAny.handleProxiedCall(cap, { server: "reg", tool: "list_fallback", args: {} }, Date.now() + 5_000),
       ).toEqual({ ok: true });
       expect(executed).toEqual(['lookup:{"query":"q"}', "standard", "ast"]);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, () => [overrideTool, standardFallbackTool, astFallbackTool]);
   });
 
   test("dispose promptly aborts a hung stdio MCP connect handshake", async () => {
-    const cwd = process.cwd();
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["hung"] },
-      () => [["hung", { type: "local", command: [process.execPath, "-e", "process.stdin.resume(); setInterval(() => {}, 1000);"], timeout: { startup: 30_000 } }]],
-      undefined,
-      () => "build",
-    );
     let call: Promise<unknown> | undefined;
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
+    await withHost(async (host, cwd) => {
+      await buildMcpTarget(host, "s1", cwd);
       const hostAny = host as any;
       const cap = hostAny.server.capabilities.get("s1");
       call = hostAny
         .handleProxiedCall(cap, { server: "hung", tool: "get_weather", args: {} }, Date.now() + 60_000)
         .catch((e: unknown) => e);
-      const deadline = Date.now() + 3_000;
-      while (!hostAny.proxiedConnectLocks.has("hung") && Date.now() < deadline) await sleep(10);
+      await waitUntil(() => hostAny.proxiedConnectLocks.has("hung"), 3_000, 10);
       expect(hostAny.proxiedConnectLocks.has("hung")).toBe(true);
       const startedAt = Date.now();
       await host.dispose();
@@ -2265,10 +1933,11 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const err = await call;
       expect(err).toBeInstanceOf(Error);
       expect(String((err as Error).message)).toMatch(/abort|disposed/i);
-    } finally {
-      await host.dispose().catch(() => {});
-      await call;
-    }
+    }, {
+      options: { enabled: true, mcpAllow: ["hung"] },
+      servers: () => [["hung", { type: "local", command: [process.execPath, "-e", "process.stdin.resume(); setInterval(() => {}, 1000);"], timeout: { startup: 30_000 } }]],
+      cleanup: async () => { await call; },
+    });
   });
 
   test("transient websearch provider failure does not latch initialization, concurrent startups deduplicate refresh, and explicit refresh supersedes in-flight refresh", async () => {
@@ -2345,21 +2014,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
-  test("handleProxiedSearch exact paths short-circuit and camelCase, prefix, and stem queries rank matches", async () => {
-    const cwd = process.cwd();
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["fake"] },
-      () => [["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]],
-      {
-        model: {
-          list: async () => ({ data: [] }),
-          default: async () => ({ data: null }),
-        },
-      } as any,
-      () => "build",
-    );
-    try {
+  test("handleProxiedSearch exact paths short-circuit and camelCase, prefix, and stem queries rank matches", () => withHost(async (host) => {
       const hostAny = host as any;
       const deadline = Date.now() + 30_000;
       const search = async (input: Record<string, unknown>) => hostAny.handleProxiedSearch(input, deadline) as Promise<Array<Record<string, any>>>;
@@ -2385,24 +2040,10 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(readRecord.description).toContain("Directory paths return paged entries");
       const globRecord = builtinRecords.find((record) => record.name === "glob");
       expect(globRecord.inputSchema.properties.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 1000 });
-    } finally {
-      await host.dispose().catch(() => {});
-    }
-  });
+  }, { ...fakeMcpSpec("fake"), ctx: { model: { list: async () => ({ data: [] }), default: async () => ({ data: null }) } } }));
 
-  test("stdio malformed catalog entries are skipped, valid siblings survive, and annotations preserve read-only exposure", async () => {
-    const cwd = process.cwd();
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["badmcp"] },
-      () => [["badmcp", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "malformed" } }]],
-      undefined,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+  test("stdio malformed catalog entries are skipped, valid siblings survive, and annotations preserve read-only exposure", () => withHost(async (host, cwd) => {
+      const target = await buildMcpTarget(host, "s1", cwd);
       const found = await runExecute(target, 'const items = await search({ server: "badmcp" }); return items.map((item) => item.tool);');
       expect(found.ok).toBe(true);
       expect(found.result).toContain("get_ok");
@@ -2425,51 +2066,26 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(okRecord.title).toBe("Get OK");
       expect(okRecord.annotations).toBeUndefined();
       expect(okRecord.inputSchema).toEqual({ type: "object", properties: {} });
-    } finally {
-      await host.dispose().catch(() => {});
-    }
-  });
+  }, fakeMcpSpec("badmcp", "malformed")));
 
   test("registered MCP annotations classify readOnlyNames, permission-gate mutating tools, block read-only sessions, and exclude codemode:false", async () => {
-    const cwd = process.cwd();
     const executed: string[] = [];
     const permissionCalls: any[] = [];
     let denyPermission = false;
     const makeHandler = (name: string, extra: Record<string, unknown> = {}) => ({
       id: `reg_${name}`,
-      name,
-      description: name,
-      options: { namespace: "reg" },
-      input: { type: "object", properties: {} },
-      execute: async () => {
-        executed.push(name);
-        return { output: { ok: true, tool: name } };
-      },
+      ...makeRegisteredTool(name, { execute: async () => { executed.push(name); return { output: { ok: true, tool: name } }; } }),
       ...extra,
     });
     const darklineHandlers: any[] = [
-      {
-        id: "darkline_annotations",
-        name: "annotations",
-        description: "Annotate PDF",
-        options: { namespace: "darkline", permission: "darkline_annotations" },
-        input: { type: "object", properties: {} },
-        execute: async () => {
-          executed.push("darkline.annotations");
-          return { output: { ok: true } };
-        },
-      },
-      {
-        id: "darkline_save",
-        name: "save",
-        description: "Save PDF",
-        options: { namespace: "darkline" },
-        input: { type: "object", properties: {} },
-        execute: async () => {
-          executed.push("darkline.save");
-          return { output: { ok: true } };
-        },
-      },
+      makeRegisteredTool("annotations", {
+        id: "darkline_annotations", description: "Annotate PDF", options: { namespace: "darkline", permission: "darkline_annotations" },
+        execute: async () => { executed.push("darkline.annotations"); return { output: { ok: true } }; },
+      }),
+      makeRegisteredTool("save", {
+        id: "darkline_save", description: "Save PDF", options: { namespace: "darkline" },
+        execute: async () => { executed.push("darkline.save"); return { output: { ok: true } }; },
+      }),
     ];
     const handlers: any[] = [
       makeHandler("create_thing", { title: "Create Thing", annotations: { readOnlyHint: true, openWorldHint: false } }),
@@ -2479,26 +2095,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       makeHandler("hidden_tool", { options: { namespace: "reg", codemode: false } }),
       ...darklineHandlers,
     ];
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["reg", "darkline"] },
-      () => [
-        ["reg", { type: "remote", url: "https://mcp.example.com" }],
-        ["darkline", { type: "remote", url: "https://darkline.example.com" }],
-      ],
-      {
-        tool: { list: async () => handlers },
-        permission: {
-          assert: async (req: any) => {
-            permissionCalls.push(req);
-            if (denyPermission) throw new Error("Denied by permission policy");
-          },
-        },
-      } as any,
-      () => "build",
-      (sid) => sid === "s-ro",
-    );
-    try {
+    await withHost(async (host, cwd) => {
       const found = (host as any).findOpenCodeMcpTools({ type: "remote", name: "reg", url: "https://mcp.example.com", oauth: false }, handlers);
       expect(found.tools.map((tool: any) => tool.name)).toEqual(["create_thing", "get_ok", "get_secret", "list_bad"]);
       expect([...found.readOnlyNames].sort()).toEqual(["create_thing", "get_ok"]);
@@ -2506,8 +2103,8 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(createRecord.title).toBe("Create Thing");
       expect(createRecord.annotations).toEqual({ readOnlyHint: true, openWorldHint: false });
 
-      await host.buildMcpServer("s-rw", cwd);
-      await host.buildMcpServer("s-ro", cwd);
+      await buildMcpTarget(host, "s-rw", cwd);
+      await buildMcpTarget(host, "s-ro", cwd);
       const hostAny = host as any;
       const rwCap = hostAny.server.capabilities.get("s-rw");
       const roCap = hostAny.server.capabilities.get("s-ro");
@@ -2544,90 +2141,58 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
 
       await expect(hostAny.handleProxiedCall(roCap, { server: "darkline", tool: "save", args: {} }, deadline)).rejects.toThrow('Tool "save" on "darkline" is blocked in read-only subagent sessions');
       await expect(hostAny.handleProxiedCall(rwCap, { server: "reg", tool: "hidden_tool", args: {} }, deadline)).rejects.toThrow('Tool "hidden_tool" is unavailable on server "reg"');
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, {
+      options: { enabled: true, mcpAllow: ["reg", "darkline"] },
+      servers: () => [["reg", { type: "remote", url: "https://mcp.example.com" }], ["darkline", { type: "remote", url: "https://darkline.example.com" }]],
+      ctx: {
+        tool: { list: async () => handlers },
+        permission: { assert: async (req: any) => { permissionCalls.push(req); if (denyPermission) throw new Error("Denied by permission policy"); } },
+      },
+      isReadOnlySession: (sid) => sid === "s-ro",
+    });
 
-    const noPermHost = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["darkline"] },
-      () => [["darkline", { type: "remote", url: "https://darkline.example.com" }]],
-      { tool: { list: async () => darklineHandlers } } as any,
-      () => "build",
-    );
-    try {
-      await noPermHost.buildMcpServer("s-noperm", cwd);
+    await withHost(async (noPermHost, cwd) => {
+      await buildMcpTarget(noPermHost, "s-noperm", cwd);
       const npAny = noPermHost as any;
       const npCap = npAny.server.capabilities.get("s-noperm");
       const before = executed.length;
       await expect(npAny.handleProxiedCall(npCap, { server: "darkline", tool: "save", args: {} }, Date.now() + 5_000)).rejects.toThrow("requires OpenCode permission approval, which is unavailable");
       expect(executed).toHaveLength(before);
-    } finally {
-      await noPermHost.dispose().catch(() => {});
-    }
+    }, {
+      options: { enabled: true, mcpAllow: ["darkline"] },
+      servers: () => [["darkline", { type: "remote", url: "https://darkline.example.com" }]],
+      ctx: { tool: { list: async () => darklineHandlers } },
+    });
   });
 
   test("transient initialize and tools/list failures retry on read-only ops, while tools/call is never retried", async () => {
-    const cwd = process.cwd();
     const counterDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-flaky-"));
     const counterFile = path.join(counterDir, "counts.json");
-    const makeModeHost = (name: string, mode: string) => new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: [name] },
-      () => [[name, { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: mode, ...(mode === "flaky-init" ? { FAKE_MCP_COUNTER_FILE: counterFile } : {}) } }]],
-      undefined,
-      () => "build",
-    );
-    const initHost = makeModeHost("flakyinit", "flaky-init");
     try {
-      const server = await initHost.buildMcpServer("s1", cwd);
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
-      const res = await runExecute(target, "return await tools.flakyinit.get_weather({});");
-      expect(res.ok).toBe(true);
-      expect(res.result?.ok).toBe(true);
+      await withHost(async (host, cwd) => {
+        const target = await buildMcpTarget(host, "s1", cwd);
+        expectExecuteOk(await runExecute(target, "return await tools.flakyinit.get_weather({});"));
+      }, fakeMcpSpec("flakyinit", "flaky-init", { FAKE_MCP_COUNTER_FILE: counterFile }));
+      await withHost(async (host, cwd) => {
+        const target = await buildMcpTarget(host, "s1", cwd);
+        expectExecuteOk(await runExecute(target, "return await tools.flakylist.get_weather({});"));
+      }, fakeMcpSpec("flakylist", "flaky-list"));
+      await withHost(async (host, cwd) => {
+        const target = await buildMcpTarget(host, "s1", cwd);
+        const first = await runExecute(target, 'try { return await tools.flakycall.get_weather({}); } catch (e) { return { caught: String(e && e.message || e) }; }');
+        expect(first.ok).toBe(true);
+        expect(String(first.result?.caught ?? "")).toContain("transient call failure");
+        expectExecuteOk(await runExecute(target, "return await tools.flakycall.get_weather({});"));
+      }, fakeMcpSpec("flakycall", "flaky-call"));
     } finally {
-      await initHost.dispose().catch(() => {});
       removeCounterDir(counterDir);
-    }
-    const listHost = makeModeHost("flakylist", "flaky-list");
-    try {
-      const server = await listHost.buildMcpServer("s1", cwd);
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
-      const res = await runExecute(target, "return await tools.flakylist.get_weather({});");
-      expect(res.ok).toBe(true);
-      expect(res.result?.ok).toBe(true);
-    } finally {
-      await listHost.dispose().catch(() => {});
-    }
-    const callHost = makeModeHost("flakycall", "flaky-call");
-    try {
-      const server = await callHost.buildMcpServer("s1", cwd);
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
-      const first = await runExecute(target, 'try { return await tools.flakycall.get_weather({}); } catch (e) { return { caught: String(e && e.message || e) }; }');
-      expect(first.ok).toBe(true);
-      expect(String(first.result?.caught ?? "")).toContain("transient call failure");
-      const second = await runExecute(target, "return await tools.flakycall.get_weather({});");
-      expect(second.ok).toBe(true);
-      expect(second.result?.ok).toBe(true);
-    } finally {
-      await callHost.dispose().catch(() => {});
     }
   });
 
-  test("stdio catalog is retained for search across a transient exit while calls fail honestly", async () => {
-    const cwd = process.cwd();
+  test("stdio catalog is retained for search across a transient exit while calls fail honestly", () => {
     const entry: any = { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] };
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["ret"] },
-      () => [["ret", entry]],
-      undefined,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+    return withHost(async (host, cwd) => {
+      const target = await buildMcpTarget(host, "s1", cwd);
       const prime = await runExecute(target, "return await tools.ret.get_weather({});");
       expect(prime.ok).toBe(true);
       const hostAny = host as any;
@@ -2645,9 +2210,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const failedCall = await runExecute(target, 'try { return await tools.ret.get_weather({}); } catch (e) { return { caught: String(e && e.message || e) }; }');
       expect(failedCall.ok).toBe(true);
       expect(String(failedCall.result?.caught ?? "")).toMatch(/exited|closed|failed/i);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, { options: { enabled: true, mcpAllow: ["ret"] }, servers: () => [["ret", entry]] });
   });
 
   test("psychoscript warnings are forwarded through execute and rendered by formatCodeModeToolOutput", async () => {
@@ -2665,12 +2228,8 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     expect(secretFormatted).not.toContain("sk-ant-api03-abcdefghijklmnop");
     expect(secretFormatted).toContain("[REDACTED]");
 
-    const cwd = process.cwd();
-    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+    await withHost(async (host, cwd) => {
+      const target = await buildMcpTarget(host, "s1", cwd);
       const body = await callExecute(target, 'Promise.reject(new Error("warn-host-1")); return { answer: 42 };');
       const rpc = JSON.parse(body);
       const payload = JSON.parse(rpc.result.content[0].text);
@@ -2678,131 +2237,86 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(Array.isArray(payload.warnings)).toBe(true);
       expect(payload.warnings[0].message).toContain("warn-host-1");
       expect(formatCodeModeToolOutput(JSON.stringify(payload))).toContain("Warnings:");
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    });
   });
 
-  test("isTransientMcpError classifies timeout, transport, and HTTP retryable errors and rejects deterministic JSON-RPC errors", () => {
-    const coded = (code: unknown, message: string) => Object.assign(new Error(message), { code });
-    expect(isTransientMcpError(new Error("MCP request fake.initialize timed out after 30000ms"))).toBe(true);
-    expect(isTransientMcpError(coded("EPIPE", "write EPIPE"))).toBe(true);
-    expect(isTransientMcpError(coded("ECONNRESET", "read ECONNRESET"))).toBe(true);
-    expect(isTransientMcpError(new Error("fake exited (code=3, signal=null)"))).toBe(true);
-    expect(isTransientMcpError(new Error("connection reset by peer"))).toBe(true);
-    expect(isTransientMcpError(coded(408, "MCP error 408: request timeout"))).toBe(true);
-    expect(isTransientMcpError(coded(429, "MCP error 429: slow down"))).toBe(true);
-    expect(isTransientMcpError(coded(503, "MCP error 503: unavailable"))).toBe(true);
-    expect(isTransientMcpError(coded(501, "MCP error 501: not implemented"))).toBe(false);
-    expect(isTransientMcpError(coded(404, "MCP error 404: missing"))).toBe(false);
-    expect(isTransientMcpError(coded(-32602, "MCP error -32602: invalid params"))).toBe(false);
-    expect(isTransientMcpError(coded(-32000, "MCP error -32000: server error"))).toBe(false);
-    expect(isTransientMcpError(new Error("HTTP 503 Service Unavailable"))).toBe(true);
-    expect(isTransientMcpError(new Error("HTTP 501 Not Implemented"))).toBe(false);
-    expect(isTransientMcpError(new Error("MCP request fake.tools/list was aborted"))).toBe(false);
+  const coded = (code: unknown, message: string) => Object.assign(new Error(message), { code });
+  const transientErrorCases: Array<[string, Error, boolean]> = [
+    ["timeout", new Error("MCP request fake.initialize timed out after 30000ms"), true],
+    ["epipe", coded("EPIPE", "write EPIPE"), true],
+    ["econnreset", coded("ECONNRESET", "read ECONNRESET"), true],
+    ["exited", new Error("fake exited (code=3, signal=null)"), true],
+    ["connection reset", new Error("connection reset by peer"), true],
+    ["http 408", coded(408, "MCP error 408: request timeout"), true],
+    ["http 429", coded(429, "MCP error 429: slow down"), true],
+    ["http 503", coded(503, "MCP error 503: unavailable"), true],
+    ["http 501 coded", coded(501, "MCP error 501: not implemented"), false],
+    ["http 404", coded(404, "MCP error 404: missing"), false],
+    ["invalid params", coded(-32602, "MCP error -32602: invalid params"), false],
+    ["server error", coded(-32000, "MCP error -32000: server error"), false],
+    ["http 503 text", new Error("HTTP 503 Service Unavailable"), true],
+    ["http 501 text", new Error("HTTP 501 Not Implemented"), false],
+    ["aborted", new Error("MCP request fake.tools/list was aborted"), false],
+  ];
+  test.each(transientErrorCases)("isTransientMcpError handles %s", (_label, error, expected) => {
+    expect(isTransientMcpError(error)).toBe(expected);
   });
 
   test("stdio initialize respawns a fresh process after a transient process exit", async () => {
-    const cwd = process.cwd();
     const counter = makeCounterFile("agy-cm-respawn-");
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["respawn"] },
-      () => [["respawn", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "respawn-init", FAKE_MCP_COUNTER_FILE: counter.file } }]],
-      undefined,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+    await withHost(async (host, cwd) => {
+      const target = await buildMcpTarget(host, "s1", cwd);
       const res = await runExecute(target, "return await tools.respawn.get_weather({});");
-      expect(res.ok).toBe(true);
-      expect(res.result?.ok).toBe(true);
+      expectExecuteOk(res);
       expect(counter.read().init).toBe(2);
-    } finally {
-      await host.dispose().catch(() => {});
-      removeCounterDir(counter.dir);
-    }
+    }, { ...fakeMcpSpec("respawn", "respawn-init", { FAKE_MCP_COUNTER_FILE: counter.file }), cleanup: () => removeCounterDir(counter.dir) });
   });
 
   test("deterministic JSON-RPC errors are not retried and preserve their error code", async () => {
-    const cwd = process.cwd();
     const initCounter = makeCounterFile("agy-cm-det-init-");
-    const initHost = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["detinit"] },
-      () => [["detinit", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "deterministic-init", FAKE_MCP_COUNTER_FILE: initCounter.file } }]],
-      undefined,
-      () => "build",
-    );
-    try {
-      const server = await initHost.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
-      const hostAny = initHost as any;
-      const cap = hostAny.server.capabilities.get("s1");
-      const err = await hostAny.handleProxiedCall(cap, { server: "detinit", tool: "get_weather", args: {} }, Date.now() + 5_000).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(Error);
-      expect(String((err as Error).message)).toContain("MCP error -32602: deterministic initialize failure");
-      expect((err as any).code).toBe(-32602);
-      expect(initCounter.read().init).toBe(1);
-    } finally {
-      await initHost.dispose().catch(() => {});
-      removeCounterDir(initCounter.dir);
-    }
     const listCounter = makeCounterFile("agy-cm-det-list-");
-    const listHost = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["detlist"] },
-      () => [["detlist", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "deterministic-list", FAKE_MCP_COUNTER_FILE: listCounter.file } }]],
-      undefined,
-      () => "build",
-    );
     try {
-      const server = await listHost.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
-      const hostAny = listHost as any;
-      const cap = hostAny.server.capabilities.get("s1");
-      const err = await hostAny.handleProxiedCall(cap, { server: "detlist", tool: "get_weather", args: {} }, Date.now() + 5_000).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(Error);
-      expect(String((err as Error).message)).toContain("MCP error -32603: deterministic list failure");
-      expect((err as any).code).toBe(-32603);
-      expect(listCounter.read().list).toBe(1);
+      await withHost(async (host, cwd) => {
+        await buildMcpTarget(host, "s1", cwd);
+        const hostAny = host as any; // SAFETY: test inspects private CodeModeHost capability maps.
+        const cap = hostAny.server.capabilities.get("s1");
+        const err = await hostAny.handleProxiedCall(cap, { server: "detinit", tool: "get_weather", args: {} }, Date.now() + 5_000).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect(String((err as Error).message)).toContain("MCP error -32602: deterministic initialize failure");
+        expect((err as any).code).toBe(-32602); // SAFETY: JSON-RPC error code assertion on caught error.
+        expect(initCounter.read().init).toBe(1);
+      }, fakeMcpSpec("detinit", "deterministic-init", { FAKE_MCP_COUNTER_FILE: initCounter.file }));
+      await withHost(async (host, cwd) => {
+        await buildMcpTarget(host, "s1", cwd);
+        const hostAny = host as any; // SAFETY: test inspects private CodeModeHost capability maps.
+        const cap = hostAny.server.capabilities.get("s1");
+        const err = await hostAny.handleProxiedCall(cap, { server: "detlist", tool: "get_weather", args: {} }, Date.now() + 5_000).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect(String((err as Error).message)).toContain("MCP error -32603: deterministic list failure");
+        expect((err as any).code).toBe(-32603); // SAFETY: JSON-RPC error code assertion on caught error.
+        expect(listCounter.read().list).toBe(1);
+      }, fakeMcpSpec("detlist", "deterministic-list", { FAKE_MCP_COUNTER_FILE: listCounter.file }));
+      await withScenarioHost(async (s) => {
+        await buildMcpTarget(s.host, "s1", s.cwd);
+        const hostAny = s.host as any; // SAFETY: test inspects private CodeModeHost capability maps.
+        const cap = hostAny.server.capabilities.get("s1");
+        const err = await hostAny.handleProxiedCall(
+          cap,
+          { server: "fake", tool: "get_weather", args: { rpcErrorCode: -32602, rpcErrorMessage: "call rpc boom" } },
+          Date.now() + 5_000,
+        ).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect(String((err as Error).message)).toContain("MCP error -32602: call rpc boom");
+        expect((err as any).code).toBe(-32602); // SAFETY: JSON-RPC error code assertion on caught error.
+      });
     } finally {
-      await listHost.dispose().catch(() => {});
+      removeCounterDir(initCounter.dir);
       removeCounterDir(listCounter.dir);
-    }
-    const s = makeScenarioHost();
-    try {
-      const server = await s.host.buildMcpServer("s1", s.cwd);
-      expect(server).toBeDefined();
-      const hostAny = s.host as any;
-      const cap = hostAny.server.capabilities.get("s1");
-      const err = await hostAny.handleProxiedCall(
-        cap,
-        { server: "fake", tool: "get_weather", args: { rpcErrorCode: -32602, rpcErrorMessage: "call rpc boom" } },
-        Date.now() + 5_000,
-      ).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(Error);
-      expect(String((err as Error).message)).toContain("MCP error -32602: call rpc boom");
-      expect((err as any).code).toBe(-32602);
-    } finally {
-      await s.host.dispose().catch(() => {});
     }
   });
 
-  test("stdio proxy advertises the roots capability and answers roots/list with the workspace file URI", async () => {
-    const cwd = process.cwd();
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["rootsrv"] },
-      () => [["rootsrv", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "roots" } }]],
-      undefined,
-      () => "build",
-    );
-    try {
-      const server = await host.buildMcpServer("s1", cwd);
-      expect(server).toBeDefined();
+  test("stdio proxy advertises the roots capability and answers roots/list with the workspace file URI", () => withHost(async (host, cwd) => {
+      await buildMcpTarget(host, "s1", cwd);
       const hostAny = host as any;
       const cap = hostAny.server.capabilities.get("s1");
       const result: any = await hostAny.handleProxiedCall(cap, { server: "rootsrv", tool: "ping_read", args: { echoState: true } }, Date.now() + 10_000);
@@ -2810,27 +2324,16 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(result.capabilities).toEqual({ roots: {} });
       expect(result.rootsResponse.error).toBeUndefined();
       expect(result.rootsResponse.result.roots).toEqual([{ uri: pathToFileURL(os.tmpdir()).href, name: path.basename(os.tmpdir()) }]);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
-  });
+  }, fakeMcpSpec("rootsrv", "roots")));
 
   test("tools.opencode.models keeps same-day siblings when browsing and keeps every version on named search or all", async () => {
-    const cwd = process.cwd();
     const data = [
       { id: "gpt-5", providerID: "p", name: "GPT-5", type: "chat", status: "active", family: "gpt", time: { released: 2000 } },
       { id: "gpt-5-free", providerID: "p", name: "GPT-5 Free", type: "chat", status: "active", family: "gpt", time: { released: 2000 } },
       { id: "gpt-4", providerID: "p", name: "GPT-4", type: "chat", status: "deprecated", family: "gpt", time: { released: 1000 } },
       { id: "gpt-4-turbo", providerID: "p", name: "GPT-4 Turbo", type: "chat", status: "active", family: "gpt", time: { released: 1000 } },
     ];
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true },
-      () => [],
-      { model: { list: async () => ({ data }) } } as any,
-      () => "build",
-    );
-    try {
+    await withHost(async (host, cwd) => {
       const call = async (args: Record<string, unknown>): Promise<string[]> => {
         const res: any = await (host as any).executeOpenCodeModels(cwd, args);
         return res.providers.flatMap((provider: any) => provider.models.map((m: any) => m.modelID as string)).sort();
@@ -2838,20 +2341,11 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(await call({})).toEqual(["gpt-5", "gpt-5-free"]);
       expect(await call({ query: "gpt-4" })).toEqual(["gpt-4", "gpt-4-turbo"]);
       expect(await call({ all: true })).toEqual(["gpt-4", "gpt-4-turbo", "gpt-5", "gpt-5-free"]);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, { ctx: { model: { list: async () => ({ data }) } } });
   });
 
-  test("search() ranks parameter-name matches, applies the brevity boost, matches Unicode queries, and summarizes nested params compactly", async () => {
-    const cwd = process.cwd();
-    const makeHandler = (name: string, description: string, properties: Record<string, unknown> = {}) => ({
-      name,
-      description,
-      options: { namespace: "reg" },
-      input: { type: "object", properties },
-      execute: async () => ({ output: { ok: true } }),
-    });
+  test("search() ranks parameter-name matches, applies the brevity boost, matches Unicode queries, and summarizes nested params compactly", () => {
+    const makeHandler = (name: string, description: string, properties: Record<string, unknown> = {}) => makeRegisteredTool(name, { description, input: { type: "object", properties } });
     const handlers: any[] = [
       makeHandler("fetch_thing", "Fetch a thing.", { zebra_token: { type: "string", description: "Zebra token" }, other_text: { type: "string" } }),
       makeHandler("list_users", "List records."),
@@ -2881,14 +2375,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       }),
     ];
     handlers[4].input.required = ["options"];
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["reg"] },
-      () => [["reg", { type: "remote", url: "https://mcp.example.com" }]],
-      { tool: { list: async () => handlers } } as any,
-      () => "build",
-    );
-    try {
+    return withBridgedHost(async (host) => {
       const hostAny = host as any;
       const search = async (input: Record<string, unknown>) => hostAny.handleProxiedSearch(input, Date.now() + 10_000) as Promise<Array<Record<string, any>>>;
       const byParam = await search({ query: "zebra", server: "reg" });
@@ -2914,15 +2401,10 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(params.options).toContain("} (required) - Options object");
       expect(params.query).toBe(`string - ${"d".repeat(60)}`);
       expect(JSON.stringify(params).length).toBeLessThanOrEqual(900);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
+    }, () => handlers);
   });
 
-  test("plain JavaScript instruction line appears in the Code Mode tool definition and the instruction block", async () => {
-    const cwd = process.cwd();
-    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
-    try {
+  test("plain JavaScript instruction line appears in the Code Mode tool definition and the instruction block", () => withHost(async (host) => {
       for (const block of [buildCodeModeInstructionBlock([], []), buildCodeModeInstructionBlock(["fake"], ["models"])]) {
         expect(block).toContain("plain JavaScript");
         expect(block).toContain("code fences");
@@ -2930,10 +2412,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const definition = (host as any).buildToolDefinition([]);
       expect(definition.description).toContain("plain JavaScript");
       expect(definition.description).toContain("code fences");
-    } finally {
-      await host.dispose().catch(() => {});
-    }
-  });
+  }));
 
   test("inline size target and read_file truncation guidance appear in the instruction block", () => {
     for (const block of [buildCodeModeInstructionBlock([], []), buildCodeModeInstructionBlock(["fake"], ["models"])]) {
@@ -2944,10 +2423,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
-  test("formatToolResult pretty-prints payloads above 16000 bytes and falls back to compact when pretty exceeds output limit", async () => {
-    const cwd = process.cwd();
-    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
-    try {
+  test("formatToolResult pretty-prints payloads above 16000 bytes and falls back to compact when pretty exceeds output limit", () => withHost(async (host) => {
       const format = (payload: unknown) => (host as any).formatToolResult(payload);
 
       const atThreshold = { items: ["a".repeat(16_000 - '{"items":[""]}'.length)] };
@@ -2987,10 +2463,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       const secretRes = (host as any).formatToolResult({ msg: "token sk-abcdefghijklmnop" }, false, ["sk-abcdefghijklmnop"]);
       expect(String(secretRes.content[0].text)).not.toContain("sk-abcdefghijklmnop");
       expect(String(secretRes.content[0].text)).toContain("[REDACTED]");
-    } finally {
-      await host.dispose().catch(() => {});
-    }
-  });
+  }));
 
   test("lazy standby worker pool spawns no worker on buildMcpServer, warms to depth 2 after first execute, isolates state, and cleans up on revokeSession/dispose", async () => {
     const cwd = process.cwd();
@@ -3098,14 +2571,10 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
-  test("burst concurrent executions raise warm target depth, defer replacement spawning while active, and replenish without leaks on revokeSession/dispose", async () => {
-    const s = makeScenarioHost();
+  test("burst concurrent executions raise warm target depth, defer replacement spawning while active, and replenish without leaks on revokeSession/dispose", () => withScenarioHost(async (s) => {
     const host = s.host;
     const hostAny = host as any;
-    try {
-      const server = await host.buildMcpServer("burst-s1", s.cwd);
-      expect(server).toBeDefined();
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const target = await buildMcpTarget(host, "burst-s1", s.cwd);
       const key = normalizePathKey(s.cwd);
       const spawned: any[] = [];
       const origSpawnWorker = hostAny.spawnWorkerProcess.bind(host);
@@ -3164,10 +2633,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(hostAny.warmWorkers.size).toBe(0);
       await sleep(50);
       expect(hostAny.warmWorkers.size).toBe(0);
-    } finally {
-      await host.dispose().catch(() => {});
-    }
-  });
+  }));
 
   test("takeWarmWorker selects the oldest valid spawned slot and discards mismatched slots", async () => {
     const cwd = process.cwd();
@@ -3674,19 +3140,10 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
     }
   });
 
-  test("cancelled execution worker is hard-killed and not returned to the warm pool", async () => {
-    const s = makeScenarioHost();
+  test("cancelled execution worker is hard-killed and not returned to the warm pool", () => withScenarioHost(async (s) => {
     const hostAny = s.host as any;
-    try {
-      const spawned: any[] = [];
-      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(s.host);
-      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
-        const child = origSpawnWorker(nodeBinary, workspaceRoot);
-        spawned.push(child);
-        return child;
-      };
-      const server = await s.host.buildMcpServer("cancel-s1", s.cwd);
-      expect(server).toBeDefined();
+      const spawned = spyWorkerSpawns(hostAny, "child");
+      await buildMcpTarget(s.host, "cancel-s1", s.cwd);
       expect(spawned).toHaveLength(1);
       hostAny.scheduleWarmWorker = () => {};
       const cap = hostAny.server.capabilities.get("cancel-s1");
@@ -3708,28 +3165,15 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
         });
       }
       expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
-  test("backgrounded execution worker is not returned to the warm pool on completion", async () => {
-    const s = makeScenarioHost();
+  test("backgrounded execution worker is not returned to the warm pool on completion", () => withScenarioHost(async (s) => {
     const hostAny = s.host as any;
-    try {
-      const spawnedPids: number[] = [];
-      const origSpawnWorker = hostAny.spawnWorkerProcess.bind(s.host);
-      hostAny.spawnWorkerProcess = (nodeBinary: string, workspaceRoot: string) => {
-        const child = origSpawnWorker(nodeBinary, workspaceRoot);
-        if (typeof child.pid === "number") spawnedPids.push(child.pid);
-        return child;
-      };
-      const server = await s.host.buildMcpServer("bgreuse-s1", s.cwd);
-      expect(server).toBeDefined();
+      const spawnedPids = spyWorkerSpawns(hostAny, "pid");
+      const target = await buildMcpTarget(s.host, "bgreuse-s1", s.cwd);
       expect(spawnedPids).toHaveLength(1);
       const initialPid = spawnedPids[0]!;
       hostAny.scheduleWarmWorker = () => {};
-      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
       const res = await runExecute(target, "await tools.fake.get_weather({ delayMs: 300 }); return { ok: true };", { background: true });
       expect(res.ok).toBe(true);
       expect(res.result.status).toBe("running");
@@ -3739,10 +3183,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
       expect(pool?.slots ?? []).toHaveLength(0);
       expect((pool?.slots ?? []).some((slot: any) => slot.child.pid === initialPid)).toBe(false);
       expect(spawnedPids).toEqual([initialPid]);
-    } finally {
-      await s.host.dispose().catch(() => {});
-    }
-  });
+  }));
 
   test("failing inner tool populates failedCall and timer errors carry sandbox suggestions in buildExecutionErrorPayload", async () => {
     const host = new CodeModeHost(process.cwd(), { enabled: true }, () => []);
