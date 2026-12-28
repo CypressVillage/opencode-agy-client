@@ -39,7 +39,7 @@ export function createAcpApiCallError(options: AcpApiCallErrorOptions): APICallE
 
 const CONTEXT_OVERFLOW_RE =
   /(?:prompt|input)\s+is\s+too\s+long|context[_\s-]?length[_\s-]?exceeded|context\s+window\s+exceeded|exceeds\s+(?:the\s+)?(?:model'?s?\s+)?(?:maximum\s+)?context\s+(?:length|window)|input\s+token\s+count.*exceeds|maximum\s+(?:prompt|context)\s+length|token\s+limit\s+exceeded|model_context_window_exceeded|too\s+many\s+tokens(?!\s*(?:per\s+day)?,\s*please\s+wait)|\[400001\]\s*Input tokens\s*\(\d+\)\s*(?:exceed|plus\s+max_tokens)|Input too long.*context limit\s+\d+\s+tokens\s+exceeded/i;
-const RATE_EXCLUSION_RE = /rate[_\s-]?limit|too\s+many\s+requests|throttling\s+error/i;
+const RATE_EXCLUSION_RE = /rate[_\s-]?limit|too\s+many\s+requests|throttling\s+error|too\s+many\s+tokens\s+per\s+(?:milliseconds?|seconds?|minutes?|hours?|days?|ms|secs?|mins?|hrs?)|tokens?\s+per\s+(?:milliseconds?|seconds?|minutes?|hours?|days?|ms|secs?|mins?|hrs?)|RESOURCE_EXHAUSTED|\(code\s+429\)|\b429\b/i;
 
 type ErrorMatch = { readonly statusCode: number; readonly errorCode: string; readonly retryAfter?: number };
 
@@ -81,6 +81,17 @@ function readStructuredAcpError(error: unknown): StructuredAcpError {
   };
 }
 
+const QUOTA_ALLOWANCE_RETRY_SECONDS = 300;
+
+function isAllowanceRetry(retryAfter?: number): boolean {
+  return typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= QUOTA_ALLOWANCE_RETRY_SECONDS;
+}
+
+function quota429Match(msg: string, retryAfter?: number): ErrorMatch {
+  const isRateLimit = !/NON_RETRYABLE_QUOTA_EXCEEDED/i.test(msg) && !isAllowanceRetry(retryAfter) && classifyQuotaError(msg).kind === "burst";
+  return { statusCode: 429, errorCode: isRateLimit ? "rate_limit_exceeded" : "insufficient_quota", ...(retryAfter !== undefined ? { retryAfter } : {}) };
+}
+
 function classifySpecificUpstreamError(msg: string, retryAfter?: number): ErrorMatch | undefined {
   if (CONTEXT_OVERFLOW_RE.test(msg) && !RATE_EXCLUSION_RE.test(msg)) {
     return { statusCode: 400, errorCode: "context_length_exceeded" };
@@ -100,11 +111,11 @@ function classifySpecificUpstreamError(msg: string, retryAfter?: number): ErrorM
   if (/\b403\b|\bforbidden\b/i.test(msg)) {
     return { statusCode: 403, errorCode: "permission_denied", ...(retryAfter !== undefined ? { retryAfter } : {}) };
   }
-  if (/\b401\b|\bunauthenticated\b|\bunauthorized\b|invalid\s+api\s+key|api_key_invalid|authentication\s+(?:failed|error|required)|invalid\s+credentials|not\s+logged\s+in|login\s+required/i.test(msg)) {
+  if (/\b401\b|\bunauthenticated\b|\bunauthorized\b|invalid\s+api\s+key|api_key_invalid|authentication\s+(?:failed|error|required)|invalid\s+credentials|not\s+logged\s+in|login\s+required|(?:gemini[_\s-]?)?api[_\s-]?key[^\n]{0,40}?\b(?:missing|unset|not\s+set|not\s+configured|required)\b|missing\s+(?:required\s+)?(?:gemini[_\s-]?)?api[_\s-]?key/i.test(msg)) {
     return { statusCode: 401, errorCode: "authentication_error" };
   }
-  if (/\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|too\s+many\s+requests|rate[_\s-]?limit|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i.test(msg)) {
-    return { statusCode: 429, errorCode: !/NON_RETRYABLE_QUOTA_EXCEEDED/i.test(msg) && classifyQuotaError(msg).kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota", ...(retryAfter !== undefined ? { retryAfter } : {}) };
+  if (/\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|too\s+many\s+requests|rate[_\s-]?limit|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i.test(msg) || RATE_EXCLUSION_RE.test(msg)) {
+    return quota429Match(msg, retryAfter);
   }
   if (/\b503\b|\b529\b|\bUNAVAILABLE\b|overloaded|at\s+capacity|service\s+unavailable|temporarily\s+unavailable/i.test(msg)) {
     return { statusCode: /\b529\b/.test(msg) ? 529 : 503, errorCode: "overloaded_error", ...(retryAfter !== undefined ? { retryAfter } : {}) };
@@ -124,7 +135,7 @@ function classifyStructuredStatus(statusCode: number, signal: string, retryAfter
   if (statusCode === 413) return { statusCode: 413, errorCode: "request_too_large" };
   if (statusCode === 403) return { statusCode: 403, errorCode: "permission_denied", ...(retryAfter !== undefined ? { retryAfter } : {}) };
   if (statusCode === 401) return { statusCode: 401, errorCode: "authentication_error" };
-  if (statusCode === 429) return { statusCode: 429, errorCode: classifyQuotaError(signal).kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota", ...(retryAfter !== undefined ? { retryAfter } : {}) };
+  if (statusCode === 429) return quota429Match(signal, retryAfter);
   if (statusCode === 503 || statusCode === 529) return { statusCode, errorCode: "overloaded_error", ...(retryAfter !== undefined ? { retryAfter } : {}) };
   if (statusCode === 408 || statusCode === 504) return { statusCode, errorCode: "server_error" };
   if (statusCode === 404) return { statusCode: 404, errorCode: "model_not_found" };
@@ -146,14 +157,17 @@ function classifyUpstreamError(msg: string, retryAfter?: number, structured?: St
 /** Converts a raw upstream/ACP error into a typed non-retryable `APICallError` with HTTP status classification. */
 export function toUpstreamApiCallError(error: unknown): APICallError {
   if (APICallError.isInstance(error)) {
-    if (error.isRetryable === false && typeof error.statusCode === "number" && error.statusCode >= 400) return error;
+    const message = scrubSecrets(error.message);
+    const responseBody = typeof error.responseBody === "string" ? scrubSecrets(error.responseBody) : error.responseBody;
+    const unchanged = message === error.message && responseBody === error.responseBody;
+    if (error.isRetryable === false && typeof error.statusCode === "number" && error.statusCode >= 400 && unchanged) return error;
     return new APICallError({
-      message: error.message,
+      message,
       url: error.url || ACP_API_ERROR_URL,
       requestBodyValues: error.requestBodyValues ?? {},
       statusCode: typeof error.statusCode === "number" && error.statusCode >= 400 ? error.statusCode : 500,
       responseHeaders: error.responseHeaders,
-      responseBody: error.responseBody,
+      responseBody,
       isRetryable: false,
       cause: error,
       data: error.data,

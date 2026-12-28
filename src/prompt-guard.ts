@@ -156,7 +156,7 @@ export function formatCooldownDuration(seconds: number): string {
 const MAX_EMBEDDED_TEXT_BYTES = 64 * 1024, BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 const MAX_EMBEDDED_MEDIA_BASE64_CHARS = 28_000_000;
 const MAX_TOTAL_INLINE_MEDIA_BASE64_CHARS = 42_000_000;
-const DATA_B64_RE = /^data:[^;]+;base64,(.*)$/s;
+const DATA_B64_RE = /^data:[^;,]*(?:;[^;,=]+=[^;,]+)*;base64,(.*)$/is;
 
 function fileDataToBase64(data: unknown): string | undefined {
   if (data instanceof Uint8Array) return Buffer.from(data).toString("base64");

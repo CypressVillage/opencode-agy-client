@@ -5528,3 +5528,122 @@ describe("session-tools secret key scrubbing and code mode summary hardening", (
     expect(deriveToolTitle({ sessionUpdate: "tool_call", rawInput: { code: `tools["${skSecret}"]()` } }, "execute", true)).toBe("[REDACTED]");
   });
 });
+
+describe("upstream error and data URL regressions (B16/B17/B18)", () => {
+  test("toUpstreamApiCallError scrubs existing APICallError message and responseBody while preserving clean non-retryable identity", () => {
+    const secret = `sk-proj-${"z".repeat(16)}`;
+    for (const retryable of [false, true]) {
+      const input = new APICallError({
+        message: `upstream failure ${secret}`,
+        url: "https://upstream.example/v1/chat",
+        requestBodyValues: { model: "test-model" },
+        statusCode: retryable ? 200 : 429,
+        responseHeaders: { "x-test": "1" },
+        responseBody: `body ${secret}`,
+        isRetryable: retryable,
+        data: { detail: "preserved" },
+      });
+      const out = toUpstreamApiCallError(input);
+      expect({
+        retryable,
+        isApiCallError: APICallError.isInstance(out),
+        statusCode: out.statusCode,
+        isRetryable: out.isRetryable,
+        hasSecretInMessage: out.message.includes(secret),
+        hasSecretInBody: (out.responseBody ?? "").includes(secret),
+        sameInstance: out === input,
+        causeIsInput: out.cause === input,
+        url: out.url,
+        requestBodyValues: out.requestBodyValues,
+        responseHeaders: out.responseHeaders,
+        data: out.data,
+      }).toEqual({
+        retryable,
+        isApiCallError: true,
+        statusCode: retryable ? 500 : 429,
+        isRetryable: false,
+        hasSecretInMessage: false,
+        hasSecretInBody: false,
+        sameInstance: false,
+        causeIsInput: true,
+        url: "https://upstream.example/v1/chat",
+        requestBodyValues: { model: "test-model" },
+        responseHeaders: { "x-test": "1" },
+        data: { detail: "preserved" },
+      });
+    }
+    const clean = new APICallError({
+      message: "clean non-retryable failure",
+      url: "acp://agy",
+      requestBodyValues: {},
+      statusCode: 400,
+      isRetryable: false,
+    });
+    expect(toUpstreamApiCallError(clean)).toBe(clean);
+  });
+
+  test("toUpstreamApiCallError classifies token-rate overflows, allowance retryAfter, and missing API keys", () => {
+    const responseErrorCode = (error: APICallError): unknown => {
+      const parsed: unknown = JSON.parse(error.responseBody ?? "{}");
+      if (!parsed || typeof parsed !== "object" || !("error" in parsed)) return undefined;
+      const bodyError = parsed.error;
+      return bodyError && typeof bodyError === "object" && "code" in bodyError ? bodyError.code : undefined;
+    };
+    const messageCases: ReadonlyArray<readonly [string, number, string]> = [
+      ["RESOURCE_EXHAUSTED (code 429): too many tokens per minute", 429, "rate_limit_exceeded"],
+      ["RESOURCE_EXHAUSTED (code 429): too many tokens per second", 429, "rate_limit_exceeded"],
+      ["RESOURCE_EXHAUSTED: too many tokens per hour", 429, "rate_limit_exceeded"],
+      ["too many tokens per day, please wait", 429, "rate_limit_exceeded"],
+      ["too many tokens per minute", 429, "rate_limit_exceeded"],
+      ["GEMINI_API_KEY is missing", 401, "authentication_error"],
+      ["API key is not set", 401, "authentication_error"],
+      ["API key required", 401, "authentication_error"],
+      ["Missing required API key", 401, "authentication_error"],
+    ];
+    for (const [message, statusCode, errorCode] of messageCases) {
+      const out = toUpstreamApiCallError(new Error(message));
+      expect({ message, statusCode: out.statusCode, errorCode: responseErrorCode(out) }).toEqual({ message, statusCode, errorCode });
+    }
+    const structuredCases: ReadonlyArray<readonly [string, number, number, string]> = [
+      ["Too many requests", 7200, 429, "insufficient_quota"],
+      ["upstream temporary failure", 300, 429, "insufficient_quota"],
+      ["Too many requests", 299, 429, "rate_limit_exceeded"],
+    ];
+    for (const [message, retryAfterSeconds, statusCode, errorCode] of structuredCases) {
+      const out = toUpstreamApiCallError(Object.assign(new Error(message), { acpData: { statusCode: 429, retryAfterSeconds } }));
+      expect({
+        message,
+        retryAfterSeconds,
+        statusCode: out.statusCode,
+        errorCode: responseErrorCode(out),
+        retryAfter: out.responseHeaders?.["retry-after"],
+      }).toEqual({ message, retryAfterSeconds, statusCode, errorCode, retryAfter: String(retryAfterSeconds) });
+    }
+  });
+
+  test("buildThinPromptBlocks decodes parameterized and bare-media base64 data URLs", () => {
+    const textCases: ReadonlyArray<readonly [string, string]> = [
+      ["hello.txt", "data:text/plain;charset=utf-8;base64,SGVsbG8="],
+      ["bare.txt", "data:;base64,SGVsbG8="],
+      ["upper.txt", "data:text/plain;charset=utf-8;BASE64,SGVsbG8="],
+    ];
+    for (const [filename, data] of textCases) {
+      const blocks = buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType: "text/plain", filename, data }] }]);
+      expect({ filename, data, blocks }).toEqual({
+        filename,
+        data,
+        blocks: [{ type: "resource", resource: { uri: `file:///${filename}`, mimeType: "text/plain", text: "Hello" } }],
+      });
+    }
+    const mediaCases: ReadonlyArray<readonly [string, string, string, { readonly audio?: boolean }, unknown]> = [
+      ["file.png", "image/png", "data:image/png;name=clip.png;base64,QUJDRA==", {}, { type: "image", data: "QUJDRA==", mimeType: "image/png" }],
+      ["file.png", "image/png", "data:image/png;charset=utf-8;BASE64,QUJDRA==", {}, { type: "image", data: "QUJDRA==", mimeType: "image/png" }],
+      ["clip.mp3", "audio/mpeg", "data:audio/mpeg;charset=utf-8;base64,QUJDRA==", { audio: true }, { type: "audio", data: "QUJDRA==", mimeType: "audio/mpeg" }],
+      ["doc.pdf", "application/pdf", "data:application/pdf;name=doc.pdf;base64,QUJDRA==", {}, { type: "resource", resource: { uri: "file:///doc.pdf", mimeType: "application/pdf", blob: "QUJDRA==" } }],
+    ];
+    for (const [filename, mediaType, data, options, expected] of mediaCases) {
+      const blocks = buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType, filename, data }] }], options);
+      expect({ filename, mediaType, data, blocks }).toEqual({ filename, mediaType, data, blocks: [expected] });
+    }
+  });
+});
