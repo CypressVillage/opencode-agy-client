@@ -261,22 +261,17 @@ export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = D
   const label = (entry?.label || entry?.name || "Quota").trim() || "Quota";
   let level: QuotaBadgeLevel = pct <= 15 ? "low" : pct <= 35 ? "warn" : "ok";
   let mode: QuotaPaceAssessment["mode"] = "static";
-  let expectedPct: number | undefined;
-  let delta: number | undefined;
-  let summary = "";
-  let tooltip = "";
+  let expectedPct: number | undefined, delta: number | undefined;
+  let summary = "", tooltip = "";
   const win = entry ? resolveQuotaWindow(entry) : undefined;
   const iso = entry ? optStr(entry.resetTimeIso) : undefined;
   const resetMs = iso ? Date.parse(iso) : Number.NaN;
+  const head = `${label}: ${pct}% left`;
   if (win && Number.isFinite(resetMs)) {
     mode = "pace";
     const remainingMs = resetMs - nowMs;
     if (remainingMs <= 0) {
-      level = "ok";
-      expectedPct = 0;
-      delta = pct;
-      summary = "resetting";
-      tooltip = `${label}: ${pct}% left, resetting now.`;
+      level = "ok"; expectedPct = 0; delta = pct; summary = "resetting"; tooltip = `${head}, resetting now.`;
     } else {
       const clampedRemainingMs = Math.max(0, Math.min(win.windowMs, remainingMs));
       const elapsedMs = win.windowMs - clampedRemainingMs;
@@ -286,41 +281,22 @@ export function describeQuotaPace(pct: number, entry?: QuotaEntryLike, nowMs = D
       const usedPct = Math.max(0, Math.min(100, 100 - pct));
       const resetText = formatDurationMinutes(Math.max(1, Math.floor(remainingMs / 60_000)), " ");
       const runwayMs = usedPct > 0 && elapsedMs >= win.windowMs * 0.05 ? elapsedMs * (pct / usedPct) : undefined;
-      if (pct >= 100) {
-        tooltip = `${label}: 100% left.`;
-      } else if (pct <= 0) {
-        summary = "empty";
-        tooltip = `${label}: 0% left, resets in ${resetText}.`;
-      } else if (level === "ok") {
-        if (runwayMs !== undefined && runwayMs < clampedRemainingMs) {
-          const runwayText = formatDurationMinutes(Math.max(1, Math.round(runwayMs / 60_000)), " ");
-          summary = `normal pace (~${runwayText} left)`;
-          tooltip = `${label}: ${pct}% left, resets in ${resetText} (normal pace, ~${runwayText} left).`;
-        } else {
-          summary = "normal pace (enough until reset)";
-          tooltip = `${label}: ${pct}% left, resets in ${resetText} (normal pace, enough until reset).`;
-        }
-      } else {
-        const paceTag = level === "low" ? "very fast pace" : "fast pace";
-        if (runwayMs !== undefined) {
-          const runwayText = formatDurationMinutes(Math.max(1, Math.round(runwayMs / 60_000)), " ");
-          summary = `${paceTag} (~${runwayText} left)`;
-          tooltip = `${label}: ${pct}% left, resets in ${resetText} (${paceTag}, ~${runwayText} left).`;
-        } else {
-          summary = `${paceTag} (${usedPct}% used early)`;
-          tooltip = `${label}: ${pct}% left, resets in ${resetText} (${paceTag}, ${usedPct}% used early).`;
-        }
+      const runwayText = runwayMs !== undefined ? formatDurationMinutes(Math.max(1, Math.round(runwayMs / 60_000)), " ") : undefined;
+      if (pct >= 100) tooltip = `${head}.`;
+      else if (pct <= 0) { summary = "empty"; tooltip = `${head}, resets in ${resetText}.`; }
+      else {
+        const paceTag = level === "low" ? "very fast pace" : level === "warn" ? "fast pace" : "normal pace";
+        const useRunway = runwayMs !== undefined && (level !== "ok" || runwayMs < clampedRemainingMs);
+        summary = level === "ok" ? (useRunway ? `normal pace (~${runwayText} left)` : "normal pace (enough until reset)") : useRunway ? `${paceTag} (~${runwayText} left)` : `${paceTag} (${usedPct}% used early)`;
+        const detail = useRunway ? `${paceTag}, ~${runwayText} left` : level === "ok" ? "normal pace, enough until reset" : `${paceTag}, ${usedPct}% used early`;
+        tooltip = `${head}, resets in ${resetText} (${detail}).`;
       }
     }
-  } else if (pct >= 100) {
-    tooltip = `${label}: 100% left.`;
-  } else if (pct <= 0) {
-    summary = "empty";
-    tooltip = `${label}: 0% left.`;
-  } else {
-    const tag = level === "low" ? "very low" : level === "warn" ? "low" : "good";
-    summary = tag;
-    tooltip = `${label}: ${pct}% left (${tag}).`;
+  } else if (pct >= 100) tooltip = `${head}.`;
+  else if (pct <= 0) { summary = "empty"; tooltip = `${head}.`; }
+  else {
+    summary = level === "low" ? "very low" : level === "warn" ? "low" : "good";
+    tooltip = `${head} (${summary}).`;
   }
   return { level, mode, ...(expectedPct !== undefined ? { expectedPct } : {}), ...(delta !== undefined ? { delta } : {}), summary, tooltip };
 }
@@ -727,21 +703,10 @@ function parseAvailableMcpServers(raw: unknown): AgyAvailableMcpServer[] {
   if (!Array.isArray(raw)) return [];
   const out: AgyAvailableMcpServer[] = [];
   for (const item of raw) {
-    if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim()) continue;
-    if (!isMcpServerType(item.type) || !isMcpServerStatus(item.status)) continue;
-    const codeModeEligible = item.codeModeEligible, forwardEligible = item.forwardEligible;
-    if (typeof codeModeEligible !== "boolean" || typeof forwardEligible !== "boolean") continue;
-    const disabled = item.disabled, codemode = item.codemode;
-    if (disabled !== undefined && typeof disabled !== "boolean") continue;
-    if (codemode !== undefined && typeof codemode !== "boolean") continue;
+    if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim() || !isMcpServerType(item.type) || !isMcpServerStatus(item.status) || typeof item.codeModeEligible !== "boolean" || typeof item.forwardEligible !== "boolean" || (item.disabled !== undefined && typeof item.disabled !== "boolean") || (item.codemode !== undefined && typeof item.codemode !== "boolean")) continue;
     out.push({
-      name: item.name,
-      type: item.type,
-      status: item.status,
-      ...(typeof disabled === "boolean" ? { disabled } : {}),
-      ...(typeof codemode === "boolean" ? { codemode } : {}),
-      codeModeEligible,
-      forwardEligible,
+      name: item.name, type: item.type, status: item.status, ...(typeof item.disabled === "boolean" ? { disabled: item.disabled } : {}), ...(typeof item.codemode === "boolean" ? { codemode: item.codemode } : {}),
+      codeModeEligible: item.codeModeEligible, forwardEligible: item.forwardEligible,
     });
   }
   return out;
@@ -753,29 +718,23 @@ function parseEffectiveSettings(raw: unknown): AgyEffectiveSettings | undefined 
   const tui = g("tui"), gui = g("gui"), upd = g("updates"), cm = g("codeMode"), qb = g("quotaBridge"), mf = g("mcpForward");
   return {
     tui: { quotaIndicator: isQuotaIndicatorSetting(tui.quotaIndicator) ? tui.quotaIndicator : "auto", sidebar: tui.sidebar !== false, commands: tui.commands !== false },
-    gui: { quotaPill: normalizeGuiQuotaPillSetting(gui.quotaPill), commands: gui.commands !== false },
-    updates: { autoCheck: upd.autoCheck !== false },
-    codeMode: { enabled: cm.enabled !== false, mcpAllow: strArr(cm.mcpAllow), mcpDeny: strArr(cm.mcpDeny) },
-    skills: raw.skills !== false, worktrees: raw.worktrees !== false,
-    quotaBridge: { enabled: qb.enabled !== false, port: typeof qb.port === "number" ? qb.port : 0 },
-    authMethod: isAuthMethodSetting(raw.authMethod) ? raw.authMethod : "",
+    gui: { quotaPill: normalizeGuiQuotaPillSetting(gui.quotaPill), commands: gui.commands !== false }, updates: { autoCheck: upd.autoCheck !== false },
+    codeMode: { enabled: cm.enabled !== false, mcpAllow: strArr(cm.mcpAllow), mcpDeny: strArr(cm.mcpDeny) }, skills: raw.skills !== false, worktrees: raw.worktrees !== false,
+    quotaBridge: { enabled: qb.enabled !== false, port: typeof qb.port === "number" ? qb.port : 0 }, authMethod: isAuthMethodSetting(raw.authMethod) ? raw.authMethod : "",
     mcpForward: { enabled: mf.enabled !== false, allow: strArr(mf.allow), deny: strArr(mf.deny) },
   };
 }
 
 export function parseSettingsSnapshot(raw: unknown): AgySettingsSnapshot | undefined {
-  const payload = unwrapData(raw, "effective");
-  const effective = payload ? parseEffectiveSettings(payload.effective) : undefined;
+  const payload = unwrapData(raw, "effective"), effective = payload ? parseEffectiveSettings(payload.effective) : undefined;
   if (!payload || !effective) return undefined;
   const tRaw = isRecord(payload.quotaBridgeToken) ? payload.quotaBridgeToken : {}, pRaw = isRecord(payload.quotaBridgePort) ? payload.quotaBridgePort : {};
-  const masked = optStr(tRaw.masked), legacy = optStr(payload.legacyOptionsNotice);
-  const dup = optStr(payload.duplicateConnectionsNotice);
+  const masked = optStr(tRaw.masked), legacy = optStr(payload.legacyOptionsNotice), dup = optStr(payload.duplicateConnectionsNotice);
   return {
     effective, overrides: isRecord(payload.overrides) ? (payload.overrides as unknown as AgySettingsOverrides) : {},
     quotaBridgeToken: { configured: tRaw.configured === true, source: isTokenSource(tRaw.source) ? tRaw.source : "none", readOnly: tRaw.readOnly === true, ...(masked ? { masked } : {}) },
     quotaBridgePort: { port: typeof pRaw.port === "number" ? pRaw.port : 0, source: isPortSource(pRaw.source) ? pRaw.source : "default", readOnly: pRaw.readOnly === true },
-    ...(legacy ? { legacyOptionsNotice: legacy } : {}),
-    ...(dup ? { duplicateConnectionsNotice: dup } : {}),
+    ...(legacy ? { legacyOptionsNotice: legacy } : {}), ...(dup ? { duplicateConnectionsNotice: dup } : {}),
     availableMcpServers: parseAvailableMcpServers(payload.availableMcpServers),
     updatedAt: typeof payload.updatedAt === "number" && Number.isFinite(payload.updatedAt) ? payload.updatedAt : Date.now(),
   };
@@ -885,61 +844,32 @@ export const resolveQuotaBridgeTokenState = (info: AgyQuotaBridgeTokenInfo) => {
 export const resolveQuotaBridgePortState = (info: AgyQuotaBridgePortInfo) =>
   info.readOnly ? ("env" as const) : info.source === "storage" ? ("stored" as const) : ("auto" as const);
 
-function formatQuotaBridgeStatusDescription(
-  field: "token" | "port",
-  state: "env" | "stored" | "auto",
-  surface: "tui" | "gui",
-  detail: { readonly masked?: string; readonly configured?: boolean; readonly port?: number } = {},
-): string {
+function formatQuotaBridgeStatusDescription(field: "token" | "port", state: "env" | "stored" | "auto", surface: "tui" | "gui", detail: { readonly masked?: string; readonly configured?: boolean; readonly port?: number } = {}): string {
   const gui = surface === "gui";
   if (field === "token") {
     const masked = gui && detail.masked ? ` (${detail.masked})` : "";
-    if (state === "env") {
-      return gui
-        ? `Read-only. Set by ${QUOTA_BRIDGE_TOKEN_ENV}${masked}. Remove that variable to edit it here.`
-        : `Read-only. Set by ${QUOTA_BRIDGE_TOKEN_ENV}. Remove that variable to edit it here.`;
-    }
-    if (state === "stored" && (!gui || detail.configured === true)) {
-      return gui
-        ? `Using a saved token${masked}. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to replace it, or click Clear.`
-        : `Using a saved token. Press Enter to replace it (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters) or clear it below.`;
-    }
-    return gui
-      ? `Using a temporary session token. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to set a fixed token.`
-      : `Using a temporary session token. Press Enter to set a fixed token (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters).`;
+    if (state === "env") return gui ? `Read-only. Set by ${QUOTA_BRIDGE_TOKEN_ENV}${masked}. Remove that variable to edit it here.` : `Read-only. Set by ${QUOTA_BRIDGE_TOKEN_ENV}. Remove that variable to edit it here.`;
+    if (state === "stored" && (!gui || detail.configured === true)) return gui ? `Using a saved token${masked}. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to replace it, or click Clear.` : `Using a saved token. Press Enter to replace it (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters) or clear it below.`;
+    return gui ? `Using a temporary session token. Enter ${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters to set a fixed token.` : `Using a temporary session token. Press Enter to set a fixed token (${QUOTA_BRIDGE_TOKEN_MIN_LENGTH}+ characters).`;
   }
   const shownPort = typeof detail.port === "number" && detail.port > 0 ? String(detail.port) : "Auto";
-  if (state === "env") {
-    return gui
-      ? `Read-only. Set by ${QUOTA_BRIDGE_PORT_ENV} (${shownPort}). Remove that variable to edit it here.`
-      : `Read-only. Set by ${QUOTA_BRIDGE_PORT_ENV}. Remove that variable to edit it here.`;
-  }
-  if (state === "stored") {
-    return gui
-      ? `Using fixed localhost port ${shownPort}. Enter 1 to 65535 to change it, or save an empty box for an automatic port.`
-      : "Using a saved port. Press Enter to change it (1 to 65535), or submit empty for an automatic port.";
-  }
-  return gui
-    ? "Using an automatic localhost port. Enter 1 to 65535 to set a fixed port."
-    : "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).";
+  if (state === "env") return gui ? `Read-only. Set by ${QUOTA_BRIDGE_PORT_ENV} (${shownPort}). Remove that variable to edit it here.` : `Read-only. Set by ${QUOTA_BRIDGE_PORT_ENV}. Remove that variable to edit it here.`;
+  if (state === "stored") return gui ? `Using fixed localhost port ${shownPort}. Enter 1 to 65535 to change it, or save an empty box for an automatic port.` : "Using a saved port. Press Enter to change it (1 to 65535), or submit empty for an automatic port.";
+  return gui ? "Using an automatic localhost port. Enter 1 to 65535 to set a fixed port." : "Using an automatic localhost port. Press Enter to set a fixed port (1 to 65535).";
 }
 
 export function formatQuotaBridgeTokenFieldStatus(info: AgyQuotaBridgeTokenInfo, surface: "tui" | "gui") {
   const st = resolveQuotaBridgeTokenState(info);
   const description = formatQuotaBridgeStatusDescription("token", st.kind, surface, { masked: info.masked, configured: info.configured });
   if (st.kind === "env") return { valueText: `${st.masked} (read-only)`, description, canEdit: false, canClear: false };
-  return st.kind === "stored"
-    ? { valueText: `${st.masked} (saved)`, description, canEdit: true, canClear: true }
-    : { valueText: "Temporary", description, canEdit: true, canClear: false };
+  return st.kind === "stored" ? { valueText: `${st.masked} (saved)`, description, canEdit: true, canClear: true } : { valueText: "Temporary", description, canEdit: true, canClear: false };
 }
 
 export function formatQuotaBridgePortFieldStatus(info: AgyQuotaBridgePortInfo, surface: "tui" | "gui") {
   const st = resolveQuotaBridgePortState(info);
   const description = formatQuotaBridgeStatusDescription("port", st, surface, { port: info.port });
   if (st === "env") return { valueText: `${info.port} (read-only)`, description, canEdit: false };
-  return st === "stored"
-    ? { valueText: `${info.port} (saved)`, description, canEdit: true }
-    : { valueText: "Automatic", description, canEdit: true };
+  return st === "stored" ? { valueText: `${info.port} (saved)`, description, canEdit: true } : { valueText: "Automatic", description, canEdit: true };
 }
 
 export const formatQuotaBridgeTokenStatus = (info: AgyQuotaBridgeTokenInfo) => formatQuotaBridgeTokenFieldStatus(info, "tui");
@@ -1007,44 +937,25 @@ const quotaIndicatorToSelectValue = (v: AgyQuotaIndicatorSetting): TuiQuotaIndic
 const selectValueToQuotaIndicator = (v: string): AgyQuotaIndicatorSetting => (v === "true" ? true : v === "false" ? false : "auto");
 
 const GUI_QUOTA_PILL_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyGuiQuotaPillSetting; readonly label: string; readonly description: string }> = [
-  { value: "auto", label: "Auto", description: "Show the quota pill only when using an Antigravity model." },
-  { value: "always", label: "Always", description: "Show the quota pill for all models." },
-  { value: "off", label: "Off", description: "Hide the quota pill." },
-];
+  { value: "auto", label: "Auto", description: "Show the quota pill only when using an Antigravity model." }, { value: "always", label: "Always", description: "Show the quota pill for all models." }, { value: "off", label: "Off", description: "Hide the quota pill." } ];
 const TUI_QUOTA_INDICATOR_SELECT_OPTIONS: ReadonlyArray<{ readonly value: TuiQuotaIndicatorSelectValue; readonly label: string; readonly description: string }> = [
-  { value: "auto", label: "Auto", description: "Show the quota badge in the footer, and hide it when opencode-quota is active." },
-  { value: "true", label: "Always", description: "Show the quota badge in the footer even when opencode-quota is active." },
-  { value: "false", label: "Off", description: "Hide the quota badge in the footer." },
-];
+  { value: "auto", label: "Auto", description: "Show the quota badge in the footer, and hide it when opencode-quota is active." }, { value: "true", label: "Always", description: "Show the quota badge in the footer even when opencode-quota is active." }, { value: "false", label: "Off", description: "Hide the quota badge in the footer." } ];
 const AUTH_METHOD_SELECT_OPTIONS: ReadonlyArray<{ readonly value: AgyAuthMethodSetting; readonly label: string; readonly description: string }> = [
-  { value: "", label: "Automatic", description: "Use your saved Antigravity sign-in automatically when no account is connected in OpenCode." },
-  { value: "oauth-personal", label: "Google login (personal, Work, or Enterprise)", description: "Sign in with a personal, Work, or Enterprise Google account when no account is connected in OpenCode." },
-  { value: "gemini-api-key", label: "Gemini API key", description: "Sign in with a Gemini API key when no account is connected in OpenCode." },
-  { value: "agent-platform", label: "Vertex AI / Agent Platform", description: "Sign in with Google Cloud Vertex AI / Agent Platform when no account is connected in OpenCode." },
-];
+  { value: "", label: "Automatic", description: "Use your saved Antigravity sign-in automatically when no account is connected in OpenCode." }, { value: "oauth-personal", label: "Google login (personal, Work, or Enterprise)", description: "Sign in with a personal, Work, or Enterprise Google account when no account is connected in OpenCode." }, { value: "gemini-api-key", label: "Gemini API key", description: "Sign in with a Gemini API key when no account is connected in OpenCode." }, { value: "agent-platform", label: "Vertex AI / Agent Platform", description: "Sign in with Google Cloud Vertex AI / Agent Platform when no account is connected in OpenCode." } ];
 
 interface RuneSettingsControlSpec<Id extends string = string> {
-  readonly section: GuiSectionKey; readonly id: Id; readonly title: string; readonly description: string; readonly kind: "switch" | "select";
-  readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string; readonly description?: string }>;
-  readonly read: (e: AgyEffectiveSettings) => any; readonly readSelect?: (e: AgyEffectiveSettings) => string;
-  readonly patch: (next: any) => AgyUpdateSettingsInput; readonly patchSelect?: (value: string) => AgyUpdateSettingsInput; readonly toastMessage?: (next: boolean) => string;
+  readonly section: GuiSectionKey; readonly id: Id; readonly title: string; readonly description: string; readonly kind: "switch" | "select"; readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string; readonly description?: string }>;
+  readonly read: (e: AgyEffectiveSettings) => any; readonly readSelect?: (e: AgyEffectiveSettings) => string; readonly patch: (next: any) => AgyUpdateSettingsInput; readonly patchSelect?: (value: string) => AgyUpdateSettingsInput; readonly toastMessage?: (next: boolean) => string;
 }
 interface AgySettingsControlSpec extends RuneSettingsControlSpec {
-  readonly rowId: SettingsRowId; readonly tuiLabel: string; readonly keywords: string; readonly searchDesc?: string;
-  readonly overridden: (o: AgySettingsOverrides) => boolean; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string;
+  readonly rowId: SettingsRowId; readonly tuiLabel: string; readonly keywords: string; readonly searchDesc?: string; readonly overridden: (o: AgySettingsOverrides) => boolean; readonly formatTuiValue?: (e: AgyEffectiveSettings) => string;
 }
 
 export function describeAgyControlValue(spec: Pick<AgySettingsControlSpec, "kind" | "options" | "readSelect" | "description">, effective: AgyEffectiveSettings): string {
   return spec.kind === "select" && spec.options && spec.readSelect ? spec.options.find((o) => o.value === spec.readSelect!(effective))?.description ?? spec.description : spec.description;
 }
-const splitRowId = (rowId: SettingsRowId): readonly [string, string | undefined] => {
-  const [sec, key] = rowId.split(".");
-  return [sec!, key];
-};
-const getRowValue = (obj: Record<string, any>, rowId: SettingsRowId): unknown => {
-  const [sec, key] = splitRowId(rowId);
-  return key ? (isRecord(obj[sec]) ? obj[sec][key] : undefined) : obj[sec];
-};
+const splitRowId = (rowId: SettingsRowId): readonly [string, string | undefined] => rowId.split(".") as [string, string | undefined];
+const getRowValue = (obj: Record<string, any>, rowId: SettingsRowId): unknown => { const [sec, key] = splitRowId(rowId); return key ? (isRecord(obj[sec]) ? obj[sec][key] : undefined) : obj[sec]; };
 const rsw = <const Id extends string>(section: GuiSectionKey, rowId: SettingsRowId, id: Id, title: string, description: string, toastMessage?: (next: boolean) => string): RuneSettingsControlSpec<Id> => {
   const [sec, key] = splitRowId(rowId);
   return { section, id, title, description, kind: "switch", ...(toastMessage ? { toastMessage } : {}), read: (e) => key ? (isRecord(e[sec]) ? e[sec][key] : undefined) : e[sec], patch: (next) => (key ? { [sec]: { [key]: next } } : { [sec]: next }) as AgyUpdateSettingsInput };
@@ -1053,14 +964,12 @@ const rsw = <const Id extends string>(section: GuiSectionKey, rowId: SettingsRow
 export const RUNE_SETTINGS_CONTROL_ROWS = [
   {
     section: "desktop-tui", id: "agy-gui-quota-pill", title: "Desktop quota pill", description: "Show the Antigravity quota pill above the chat input box in OpenCode Desktop.",
-    kind: "select", options: GUI_QUOTA_PILL_SELECT_OPTIONS, read: (e) => e.gui.quotaPill, readSelect: (e) => normalizeGuiQuotaPillSetting(e.gui.quotaPill),
-    patch: (next) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(next) } }), patchSelect: (v) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(v) } }),
+    kind: "select", options: GUI_QUOTA_PILL_SELECT_OPTIONS, read: (e) => e.gui.quotaPill, readSelect: (e) => normalizeGuiQuotaPillSetting(e.gui.quotaPill), patch: (next) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(next) } }), patchSelect: (v) => ({ gui: { quotaPill: normalizeGuiQuotaPillSetting(v) } }),
   },
   rsw("desktop-tui", "gui.commands", "agy-gui-commands", "Desktop command palette", "Show Antigravity commands in the OpenCode Desktop command palette."),
   {
     section: "desktop-tui", id: "agy-tui-quota-indicator", title: "TUI quota badge", description: "Show the Antigravity quota badge in the TUI footer.",
-    kind: "select", options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS, read: (e) => e.tui.quotaIndicator, readSelect: (e) => quotaIndicatorToSelectValue(e.tui.quotaIndicator),
-    patch: (next) => ({ tui: { quotaIndicator: next } }), patchSelect: (v) => ({ tui: { quotaIndicator: selectValueToQuotaIndicator(v) } }),
+    kind: "select", options: TUI_QUOTA_INDICATOR_SELECT_OPTIONS, read: (e) => e.tui.quotaIndicator, readSelect: (e) => quotaIndicatorToSelectValue(e.tui.quotaIndicator), patch: (next) => ({ tui: { quotaIndicator: next } }), patchSelect: (v) => ({ tui: { quotaIndicator: selectValueToQuotaIndicator(v) } }),
   },
   rsw("desktop-tui", "tui.sidebar", "agy-tui-sidebar", "TUI sidebar quota panel", "Show Antigravity quota and alerts in the TUI sidebar."),
   rsw("desktop-tui", "tui.commands", "agy-tui-commands", "TUI command palette", "Show status, quota, refresh, and update commands in the TUI palette. Settings stays available."),
@@ -1070,8 +979,7 @@ export const RUNE_SETTINGS_CONTROL_ROWS = [
   rsw("bridges", "worktrees", "agy-bridge-worktrees", "Git worktrees", "Allow Antigravity to list, create, remove, and switch Git worktrees."),
   {
     section: "bridges", id: "agy-bridge-auth-method", title: "Fallback sign-in method", description: "Choose how Antigravity signs in when no account is connected in OpenCode.",
-    kind: "select", options: AUTH_METHOD_SELECT_OPTIONS, read: (e) => e.authMethod, readSelect: (e) => e.authMethod,
-    patch: (next) => ({ authMethod: next }), patchSelect: (v) => ({ authMethod: v as AgyAuthMethodSetting }),
+    kind: "select", options: AUTH_METHOD_SELECT_OPTIONS, read: (e) => e.authMethod, readSelect: (e) => e.authMethod, patch: (next) => ({ authMethod: next }), patchSelect: (v) => ({ authMethod: v as AgyAuthMethodSetting }),
   },
   rsw("mcp-forward", "mcpForward.enabled", "agy-mcp-forward-enabled", "MCP forwarding", "Connect allowed OpenCode MCP servers directly to Antigravity sessions."),
   rsw("quota-bridge", "quotaBridge.enabled", "agy-quota-bridge-enabled", "Quota bridge", "Share Antigravity quota on localhost (127.0.0.1) for tools such as opencode-quota.", (next) => (next ? "Quota bridge is on." : "Quota bridge is off.")),
@@ -1096,17 +1004,12 @@ const TUI_CONTROL_META: Record<RuneSettingsControlId, TuiControlMeta> = {
 
 export const AGY_SETTINGS_CONTROL_ROWS: readonly AgySettingsControlSpec[] = /* @__PURE__ */ RUNE_SETTINGS_CONTROL_ROWS.map((row) => {
   const meta = TUI_CONTROL_META[row.id];
-  return {
-    ...row, rowId: meta.rowId, tuiLabel: row.title, keywords: meta.keywords, overridden: (o: AgySettingsOverrides) => getRowValue(o, meta.rowId) !== undefined,
-    ...(meta.searchDesc !== undefined ? { searchDesc: meta.searchDesc } : {}), ...(meta.formatTuiValue ? { formatTuiValue: meta.formatTuiValue } : {}),
-  };
+  return { ...row, rowId: meta.rowId, tuiLabel: row.title, keywords: meta.keywords, overridden: (o: AgySettingsOverrides) => getRowValue(o, meta.rowId) !== undefined, ...(meta.searchDesc !== undefined ? { searchDesc: meta.searchDesc } : {}), ...(meta.formatTuiValue ? { formatTuiValue: meta.formatTuiValue } : {}) };
 });
 
 let cachedControlByRowId: Map<SettingsRowId, AgySettingsControlSpec> | undefined;
-
 export function getAgyControlByRowId(id: SettingsRowId): AgySettingsControlSpec | undefined {
-  if (!cachedControlByRowId) cachedControlByRowId = new Map(AGY_SETTINGS_CONTROL_ROWS.map((c) => [c.rowId, c]));
-  return cachedControlByRowId.get(id);
+  return (cachedControlByRowId ??= new Map(AGY_SETTINGS_CONTROL_ROWS.map((c) => [c.rowId, c]))).get(id);
 }
 
 function classifyMcpServerNames(availableServers: readonly AgyAvailableMcpServer[], allow: readonly string[], deny: readonly string[], scope: "codeMode" | "mcpForward") {
