@@ -6590,7 +6590,7 @@ rl.on("line", (line) => {
 describe("Code Mode warm worker burst decay", () => {
   test("burst concurrency raises targetDepth above 2 then decays to 2 and trims excess idle slots when active executions drop to 0", () => withScenarioHost(async (s) => {
     const host = s.host;
-    const hostAny = host as any;
+    const hostAny = host as any; // SAFETY: inspects private warmWorkers and activeWorkspaceExecutions in test
     const target = await buildMcpTarget(host, "decay-s1", s.cwd);
     const key = normalizePathKey(s.cwd);
     const spawned = spyWorkerSpawns(hostAny, "child");
