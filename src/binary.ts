@@ -418,70 +418,47 @@ function formatQuotaReset(resetTime: string | undefined, pctStr: string, nowMs: 
 }
 
 function parseAgyUsageTsv(rawOutput: string): AgyQuotaBucket[] {
-  const trimmed = rawOutput.trim();
-  if (!trimmed) return [];
   const buckets: AgyQuotaBucket[] = [];
-  for (const line of trimmed.split(/\r?\n/)) {
-    const cols = line.split("\t");
-    if (cols.length < 3) continue;
-    const [group = "", win = "", pctText = "", resetTime] = cols;
+  for (const line of rawOutput.trim().split(/\r?\n/)) {
+    const [group = "", win = "", pctText = "", resetTime] = line.split("\t");
     const parsed = Number.parseFloat(pctText);
     if (!Number.isFinite(parsed)) continue;
     const resetTimeIso = parseResetTimeIso(resetTime);
-    buckets.push({
-      group: group.trim(),
-      window: stripRemainingSuffix(win.trim()),
-      percentRemaining: Math.round(Math.max(0, Math.min(100, parsed))),
-      ...(resetTimeIso ? { resetTimeIso } : {}),
-    });
+    buckets.push({ group: group.trim(), window: stripRemainingSuffix(win.trim()), percentRemaining: Math.round(Math.max(0, Math.min(100, parsed))), ...(resetTimeIso ? { resetTimeIso } : {}) });
   }
   return buckets;
 }
 
-const asRecord = (value: unknown): Record<string, unknown> | undefined =>
-  value !== null && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
+const asRecord = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
 
 function parseAgyUsageJson(rawJson: string): ParsedAgyUsage | undefined {
   let parsed: unknown;
   try { parsed = JSON.parse(rawJson); } catch { return undefined; }
-  const parsedRecord = asRecord(parsed);
-  const command = asRecord(parsedRecord?.command);
-  const data = asRecord(command?.data);
+  const root = asRecord(parsed), data = asRecord(asRecord(root?.command)?.data);
   const groups = data?.groups;
   if (Array.isArray(groups) && groups.length > 0) {
     const buckets: AgyQuotaBucket[] = [], textRows: AgyQuotaTextRow[] = [], info: AgyQuotaInfoSection[] = [];
-    for (const gRaw of groups) {
-      const g = asRecord(gRaw);
-      const groupNameRaw = g?.name;
-      const groupName = typeof groupNameRaw === "string" ? groupNameRaw.trim() : String(groupNameRaw ?? "");
-      const groupBucketsRaw = g?.buckets;
-      const groupBuckets: readonly unknown[] = Array.isArray(groupBucketsRaw) ? groupBucketsRaw : [];
-      for (const bRaw of groupBuckets) {
-        const b = asRecord(bRaw);
-        const bucketName = b?.name;
-        const bucketWindow = b?.window;
-        const win = typeof bucketName === "string" && bucketName.trim() ? stripRemainingSuffix(bucketName.trim()) : String(bucketWindow ?? "").trim();
-        const resetTime = b?.reset_time;
-        const resetTimeIso = typeof resetTime === "string" ? parseResetTimeIso(resetTime) : undefined;
+    for (const g of groups.map(asRecord)) {
+      const groupName = typeof g?.name === "string" ? g.name.trim() : String(g?.name ?? "");
+      const groupBuckets: readonly unknown[] = Array.isArray(g?.buckets) ? g.buckets : [];
+      for (const b of groupBuckets.map(asRecord)) {
+        const win = typeof b?.name === "string" && b.name.trim() ? stripRemainingSuffix(b.name.trim()) : String(b?.window ?? "").trim();
+        const resetTimeIso = typeof b?.reset_time === "string" ? parseResetTimeIso(b.reset_time) : undefined;
         const remainingFraction = b?.remaining_fraction;
         if (typeof remainingFraction === "number" && Number.isFinite(remainingFraction)) {
           buckets.push({ group: groupName, window: win, percentRemaining: Math.round(Math.max(0, Math.min(1, remainingFraction)) * 100), ...(resetTimeIso ? { resetTimeIso } : {}) });
         } else {
           const remainingAmount = b?.remaining_amount;
-          if (typeof remainingAmount === "number" && Number.isFinite(remainingAmount)) {
-            textRows.push({ group: groupName, window: win, remaining: `${remainingAmount} remaining`, ...(resetTimeIso ? { resetTimeIso } : {}) });
-          } else {
-            textRows.push({ group: groupName, window: win, remaining: "Unavailable", ...(resetTimeIso ? { resetTimeIso } : {}) });
-          }
+          const remaining = typeof remainingAmount === "number" && Number.isFinite(remainingAmount) ? `${remainingAmount} remaining` : "Unavailable";
+          textRows.push({ group: groupName, window: win, remaining, ...(resetTimeIso ? { resetTimeIso } : {}) });
         }
       }
-      const descriptionRaw = g?.description;
-      const description = typeof descriptionRaw === "string" ? descriptionRaw.trim() : "";
+      const description = typeof g?.description === "string" ? g.description.trim() : "";
       if (groupBuckets.length === 0 && description) info.push({ title: groupName, body: description });
     }
     if (buckets.length > 0 || textRows.length > 0 || info.length > 0) return { buckets, textRows, info };
   }
-  const responseRaw = parsedRecord?.response;
+  const responseRaw = root?.response;
   if (typeof responseRaw === "string" && responseRaw.trim()) {
     const response = responseRaw.trim(), tsvBuckets = parseAgyUsageTsv(responseRaw);
     if (tsvBuckets.length > 0) return { buckets: tsvBuckets, textRows: [], info: [] };

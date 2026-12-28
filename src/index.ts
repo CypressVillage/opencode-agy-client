@@ -78,6 +78,14 @@ const stripLocalReports = (input: any): boolean => {
 const extractCommandArgs = (input: any): string =>
   typeof input?.prompt?.text === "string" ? input.prompt.text : typeof input?.text === "string" ? input.text : typeof input?.arguments === "string" ? input.arguments : "";
 const errStr = (err: unknown) => scrubSecrets(err instanceof Error ? err.message : String(err));
+const optionalAsync = async <T>(fn: () => T | Promise<T>): Promise<T | undefined> => {
+  try { return await fn(); } catch { return undefined; }
+};
+const withTimeout = async (promise: Promise<unknown>, ms: number): Promise<void> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { await Promise.race([promise, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); timer.unref?.(); })]); }
+  finally { clearTimeout(timer); }
+};
 
 const QUOTA_RPC_SWR_MS = 300_000;
 const SUBAGENT_REFRESH_EVENT_TYPES = new Set(["agent.updated", "model.updated", "provider.updated", "config.updated"]);
@@ -110,21 +118,16 @@ export default Plugin.define({
     let stopped = false, bridgeReady = false, bridgeRef: AgySessionBridge | undefined, openCodeMcpServers: ReadonlyArray<readonly [string, any]> = [];
     let websearchDisabled = false, todoToolEnabled = false;
     const registrations: Array<{ dispose(): Promise<void> }> = [];
-    const trackRegistration = (reg: { dispose(): Promise<void> } | undefined | void) => {
-      if (reg && typeof reg.dispose === "function") registrations.push(reg);
-    };
+    const trackRegistration = (reg: { dispose(): Promise<void> } | undefined | void) => { if (reg && typeof reg.dispose === "function") registrations.push(reg); };
 
     const resolveSessionProviderID = async (sessionID: string): Promise<string | undefined> => {
-      const session = await ctx.session.get({ sessionID }).catch(() => undefined);
+      const session = await optionalAsync(() => ctx.session.get({ sessionID }));
       const fromSession = extractProviderID(session?.model);
       if (fromSession) return fromSession;
       const agentID = typeof session?.agent === "string" ? session.agent.trim() : "";
-      if (agentID) {
-        const agent = await ctx.agent.get({ agentID }).catch(() => undefined);
-        const fromAgent = extractProviderID(agent?.data?.model);
-        if (fromAgent) return fromAgent;
-      }
-      return extractProviderID((await ctx.model.default({ location: { directory: ctx.location.directory } }).catch(() => undefined))?.data);
+      const fromAgent = agentID ? extractProviderID((await optionalAsync(() => ctx.agent.get({ agentID })))?.data?.model) : undefined;
+      if (fromAgent) return fromAgent;
+      return extractProviderID((await optionalAsync(() => ctx.model.default({ location: { directory: ctx.location.directory } })))?.data);
     };
 
     let subagentBroker: SubagentBroker | undefined, subagentWarning: string | undefined;
@@ -139,12 +142,10 @@ export default Plugin.define({
     catch (err) { subagentWarning = err instanceof Error ? err.message : String(err); }
 
     let rpcRegistration: RpcRegistration<typeof AgyRpc> | undefined;
-    const mapQuotaEntries = (buckets: Parameters<typeof toQuotaV1Payload>[0]) => toQuotaV1Payload(buckets).entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) }));
-    const emitQuotaUpdated = (entries: readonly { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }[], text: string, updatedAt = Date.now()) =>
-      rpcRegistration?.events.emit("quota_updated", {
-        count: entries.length, text, updatedAt,
-        entries: entries.map((e) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) })),
-      }).catch(() => {}) ?? Promise.resolve();
+    const quotaEntry = (e: { readonly name: string; readonly percentRemaining: number; readonly label: string; readonly resetTimeIso?: string }) => ({ name: e.name, percentRemaining: e.percentRemaining, label: e.label, ...(e.resetTimeIso !== undefined ? { resetTimeIso: e.resetTimeIso } : {}) });
+    const mapQuotaEntries = (buckets: Parameters<typeof toQuotaV1Payload>[0]) => toQuotaV1Payload(buckets).entries.map(quotaEntry);
+    const emitQuotaUpdated = (entries: readonly Parameters<typeof quotaEntry>[0][], text: string, updatedAt = Date.now()) =>
+      rpcRegistration?.events.emit("quota_updated", { count: entries.length, text, updatedAt, entries: entries.map(quotaEntry) }).catch(() => {}) ?? Promise.resolve();
 
     const bridgeConfig = () => ({
       authMethod: effectiveSettings.authMethod || undefined,
@@ -236,12 +237,9 @@ export default Plugin.define({
           ? Promise.resolve(bridge.getDuplicateConnectionWarning())
           : bridge.refreshDuplicateConnectionWarning().catch(() => bridge.getDuplicateConnectionWarning()),
       ]);
-      const liveToolNamespaces = [...new Set(
-        (Array.isArray(liveTools) ? liveTools : [])
-          .filter((tool: any) => tool?.options?.codemode !== false && typeof tool?.options?.namespace === "string" && tool.options.namespace.trim())
-          .map((tool: any) => tool.options.namespace.trim())
-          .filter((ns: string) => ns !== CODE_MODE_PLUGIN_TOOL_TARGET),
-      )];
+      const liveToolNamespaces = [...new Set((Array.isArray(liveTools) ? liveTools : [])
+        .filter((tool: any) => tool?.options?.codemode !== false && typeof tool?.options?.namespace === "string" && tool.options.namespace.trim())
+        .map((tool: any) => tool.options.namespace.trim()).filter((ns: string) => ns !== CODE_MODE_PLUGIN_TOOL_TARGET))];
       if (signal?.aborted) throw abortError(signal);
       return {
         effective: mergeEffectiveSettings(storedOverrides, extPort),
@@ -414,29 +412,21 @@ export default Plugin.define({
         bridge.hydrateCatalog().catch((err) => bridge.addStartupWarning("model catalog", errStr(err))),
         subagentBroker ? subagentBroker.hydrateReloadCancelledChildren().catch(() => {}) : Promise.resolve(),
       ]),
-      (async () => {
-        try {
-          return await ctx.shell?.hook?.("create.before", async (invocation) => {
-            if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
-            const quotaBridge = quotaBridgeHandle;
-            const env = invocation?.env;
-            if (!env || typeof env !== "object") return;
-            const caseInsensitive = process.platform === "win32";
-            for (const key of Object.keys(env)) {
-              const matches = caseInsensitive ? key.toLowerCase() === QUOTA_BRIDGE_TOKEN_ENV.toLowerCase() : key === QUOTA_BRIDGE_TOKEN_ENV;
-              if (matches && ((quotaBridge?.wroteEnvToken === true && env[key] === quotaBridge.token) || isGeneratedQuotaBridgeToken(env[key]))) delete env[key];
-            }
-          });
-        } catch { return undefined; }
-      })(),
+      optionalAsync(() => ctx.shell?.hook?.("create.before", async (invocation) => {
+        if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
+        const quotaBridge = quotaBridgeHandle, env = invocation?.env;
+        if (!env || typeof env !== "object") return;
+        const caseInsensitive = process.platform === "win32";
+        for (const key of Object.keys(env)) {
+          const matches = caseInsensitive ? key.toLowerCase() === QUOTA_BRIDGE_TOKEN_ENV.toLowerCase() : key === QUOTA_BRIDGE_TOKEN_ENV;
+          if (matches && ((quotaBridge?.wroteEnvToken === true && env[key] === quotaBridge.token) || isGeneratedQuotaBridgeToken(env[key]))) delete env[key];
+        }
+      })),
       ctx.integration.transform((ed) => {
         ed.update(ACP_PROVIDER_ID, (intg) => { intg.name = "Antigravity Client (ACP)"; });
-        for (const method of AUTH_METHODS) {
-          if ("id" in method) ed.method.update({ integrationID: ACP_PROVIDER_ID, method: { id: method.id, type: "external", label: method.label } });
-          else ed.method.update({ integrationID: ACP_PROVIDER_ID, method: { type: "key", label: method.label } });
-        }
+        for (const method of AUTH_METHODS) if ("id" in method) ed.method.update({ integrationID: ACP_PROVIDER_ID, method: { id: method.id, type: "external", label: method.label } }); else ed.method.update({ integrationID: ACP_PROVIDER_ID, method: { type: "key", label: method.label } });
       }),
-      ctx.integration?.connection?.active?.(ACP_PROVIDER_ID).catch(() => undefined) ?? Promise.resolve(undefined),
+      optionalAsync(() => ctx.integration?.connection?.active?.(ACP_PROVIDER_ID)),
       Promise.all([
         ctx.aisdk.hook("sdk", (input) => { input.sdk = { languageModel: (id: string) => bridge.createLanguageModel(id) }; }, { providerID: ACP_PROVIDER_ID }),
         ctx.aisdk.hook("language", (input) => { input.language = bridge.createLanguageModel(String(input.model.modelID ?? input.model.id)); }, { providerID: ACP_PROVIDER_ID }),
@@ -461,14 +451,11 @@ export default Plugin.define({
           input.tools = {};
         }),
         ctx.session.hook("model.request", async (input) => {
-          input.headers["x-opencode-session-id"] = input.sessionID;
-          input.headers["x-opencode-request-kind"] = input.kind;
-          input.headers["x-opencode-agent"] = input.agent;
-          input.headers["x-opencode-variant"] = input.model?.variant ?? "";
+          Object.assign(input.headers, { "x-opencode-session-id": input.sessionID, "x-opencode-request-kind": input.kind, "x-opencode-agent": input.agent, "x-opencode-variant": input.model?.variant ?? "" });
           if (input.kind === "primary") {
             let forkID = forkSessionIdCache.get(input.sessionID);
             if (forkID === undefined) {
-              forkID = (await ctx.session.get({ sessionID: input.sessionID }).catch(() => undefined))?.fork?.sessionID?.trim() || null;
+              forkID = (await optionalAsync(() => ctx.session.get({ sessionID: input.sessionID })))?.fork?.sessionID?.trim() || null;
               setCachedForkSessionId(input.sessionID, forkID);
             }
             if (forkID) input.headers["x-opencode-fork-session-id"] = forkID;
@@ -522,32 +509,24 @@ export default Plugin.define({
           const ownBackground = Array.isArray(input?.background) ? input.background.filter((item) => item?.sessionID === sid).length : 0;
           await bridge.retireIdleChildSession(sid, ownBackground).catch(() => {});
         }).catch(() => {}),
-        (async () => {
-          try {
-            return await ctx.session.hook("fork", async (input) => {
-              const sid = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
-              if (!sid) return;
-              const sess = await ctx.session.get({ sessionID: sid }).catch(() => undefined);
-              const fork = sess?.fork;
-              const parentID = typeof fork?.sessionID === "string" && fork.sessionID.trim() ? fork.sessionID.trim() : typeof fork?.parentID === "string" ? fork.parentID.trim() : "";
-              if (!parentID) return;
-              const cwd = typeof sess?.location?.directory === "string" ? sess.location.directory.trim() : "";
-              await bridge.handleSessionForked(sid, { parentID, boundary: fork?.boundary && typeof fork.boundary === "object" ? fork.boundary : undefined, ...(cwd ? { cwd } : {}) }).catch(() => {});
-            }).catch(() => {});
-          } catch { return undefined; }
-        })(),
-        (async () => {
-          try {
-            return await ctx.experimental?.push?.hook?.("send", (input) => {
-              if (input?.type !== "turn" || input?.data?.outcome !== "failed") return;
-              const status = input.data?.error?.status;
-              if (status !== 401 && status !== 403) return;
-              const sessionID = input?.sessionID;
-              if (typeof sessionID !== "string" || !sessionID || !bridge.hasSession(sessionID)) return;
-              input.attention = true;
-            })?.catch(() => {});
-          } catch { return undefined; }
-        })(),
+        optionalAsync(() => ctx.session.hook("fork", async (input) => {
+          const sid = typeof input?.sessionID === "string" ? input.sessionID.trim() : "";
+          if (!sid) return;
+          const sess = await ctx.session.get({ sessionID: sid }).catch(() => undefined);
+          const fork = sess?.fork;
+          const parentID = typeof fork?.sessionID === "string" && fork.sessionID.trim() ? fork.sessionID.trim() : typeof fork?.parentID === "string" ? fork.parentID.trim() : "";
+          if (!parentID) return;
+          const cwd = typeof sess?.location?.directory === "string" ? sess.location.directory.trim() : "";
+          await bridge.handleSessionForked(sid, { parentID, boundary: fork?.boundary && typeof fork.boundary === "object" ? fork.boundary : undefined, ...(cwd ? { cwd } : {}) }).catch(() => {});
+        })),
+        optionalAsync(() => ctx.experimental?.push?.hook?.("send", (input) => {
+          if (input?.type !== "turn" || input?.data?.outcome !== "failed") return;
+          const status = input.data?.error?.status;
+          if (status !== 401 && status !== 403) return;
+          const sessionID = input?.sessionID;
+          if (typeof sessionID !== "string" || !sessionID || !bridge.hasSession(sessionID)) return;
+          input.attention = true;
+        })),
       ]),
       ctx.command.transform((ed) => {
         const addCmd = (name: string, description: string, execute: Parameters<typeof ed.add>[0]["execute"]) => ed.add({ name, description, execute });
@@ -586,12 +565,10 @@ export default Plugin.define({
               const agyVersion = bridge.getAgyVersion();
               const { summary, markdown } = bridge.getStatusFormatted(sid, { verbose });
               const result = {
-                summary, markdown,
-                ...(agyVersion ? { agyVersion } : {}), modelCount: bridge.getModels().length,
+                summary, markdown, ...(agyVersion ? { agyVersion } : {}), modelCount: bridge.getModels().length,
                 activeSessionCount: bridge.getActiveSessionCount(), apiKeyAuth: bridge.isApiKeyAuth(),
                 tui: { enabled: true, commands: effectiveSettings.tui.commands, quotaIndicator: effectiveSettings.tui.quotaIndicator, sidebar: effectiveSettings.tui.sidebar },
-                block,
-                cooldowns: bridge.getActiveCooldowns(),
+                block, cooldowns: bridge.getActiveCooldowns(),
               };
               if (rpcCtx?.signal?.aborted) throw abortError(rpcCtx.signal);
               return result;
@@ -620,10 +597,7 @@ export default Plugin.define({
     ]);
     bridgeReady = true;
     for (const reg of [mcpReg, websearchReg, toolReg, shellHookReg, integrationReg, commandReg]) trackRegistration(reg);
-    for (const item of hookRegs) {
-      if (Array.isArray(item)) for (const reg of item) trackRegistration(reg);
-      else trackRegistration(item);
-    }
+    for (const item of hookRegs) for (const reg of Array.isArray(item) ? item : [item]) trackRegistration(reg);
 
     const legacyMigration = await bridge.migrateLegacyIntegrationConnection({ activeConnection: initialActiveConnection }).catch(() => ({ fallbackEnabled: false }));
     const postMigrationConnOpt = initialActiveConnection !== undefined ? { activeConnection: initialActiveConnection } : undefined;
@@ -652,6 +626,8 @@ export default Plugin.define({
     const normLocDir = (d: unknown) => typeof d === "string" && d.trim() ? handoverLocationKey(d.trim()) : undefined;
     const normWsId = (loc: any) => typeof (loc?.workspaceID ?? loc?.workspace) === "string" && (loc?.workspaceID ?? loc?.workspace).trim() ? (loc.workspaceID ?? loc.workspace).trim() : undefined;
     const curDir = normLocDir(ctx.location?.directory), curWs = normWsId(ctx.location);
+    const interruptedTasks = (reason: "reload" | "shutdown") => [bridge.persistInterruptedTurns({ reason }).catch(() => {}), subagentBroker?.persistInterruptedRuns({ reason }).catch(() => {})];
+    const clearHandoverIfDir = () => typeof ctx.location?.directory === "string" ? clearReloadHandoverForLocation(ctx.location.directory).catch(() => {}) : undefined;
     const disposePlugin = (opts?: { readonly allowHandover?: boolean; readonly reason?: "reload" | "shutdown" }): Promise<void> => {
       const allowHandover = opts?.allowHandover === true && !isTempDirectory(ctx.location?.directory);
       const reason = opts?.reason ?? (allowHandover ? "reload" : "shutdown");
@@ -660,13 +636,7 @@ export default Plugin.define({
         if (allowHandover && reason !== "shutdown") return disposePromise;
         mode.allowHandover = false;
         if (reason === "shutdown") mode.reason = "shutdown";
-        escalatePromise ??= disposePromise.then(() => Promise.allSettled([
-          bridge.persistInterruptedTurns({ reason: mode.reason }).catch(() => {}),
-          subagentBroker?.persistInterruptedRuns({ reason: mode.reason }).catch(() => {}),
-          bridge.disposeAll({ allowHandover: false, reason: mode.reason }).catch(() => {}),
-        ])).then(() => {
-          if (typeof ctx.location?.directory === "string") return clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
-        });
+        escalatePromise ??= disposePromise.then(() => Promise.allSettled([...interruptedTasks(mode.reason), bridge.disposeAll({ allowHandover: false, reason: mode.reason }).catch(() => {})])).then(() => clearHandoverIfDir());
         return escalatePromise;
       }
       stopped = true;
@@ -676,20 +646,9 @@ export default Plugin.define({
       const mode = { allowHandover, reason };
       disposeMode = mode;
       disposePromise = (async () => {
-        await Promise.allSettled([
-          bridge.persistInterruptedTurns({ reason: mode.reason }).catch(() => {}),
-          subagentBroker?.persistInterruptedRuns({ reason: mode.reason }).catch(() => {}),
-        ]);
-        try {
-          let drainTimer: ReturnType<typeof setTimeout> | undefined;
-          await Promise.race([
-            settingsMutationQueue.drain(),
-            new Promise<void>((resolve) => {
-              drainTimer = setTimeout(resolve, 2_000);
-              drainTimer.unref?.();
-            }),
-          ]).finally(() => clearTimeout(drainTimer));
-        } finally {
+        await Promise.allSettled(interruptedTasks(mode.reason));
+        try { await withTimeout(settingsMutationQueue.drain(), 2_000); }
+        finally {
           if (quotaBridgeStartupPromise) await quotaBridgeStartupPromise.catch(() => {});
           await quotaBridgeHandle?.close().catch(() => {});
         }
@@ -699,7 +658,7 @@ export default Plugin.define({
         ]);
         await subagentBroker?.dispose({ reason: mode.reason }).catch(() => {});
         await bridge.disposeAll({ allowHandover: mode.allowHandover, reason: mode.reason }).catch(() => {});
-        if (!mode.allowHandover && typeof ctx.location?.directory === "string") await clearReloadHandoverForLocation(ctx.location.directory).catch(() => {});
+        if (!mode.allowHandover) await clearHandoverIfDir();
       })();
       return disposePromise;
     };
@@ -726,11 +685,7 @@ export default Plugin.define({
             received = true;
             if (evt.type === "location.shutdown") {
               if (normLocDir(evt?.location?.directory) === curDir && curDir && normWsId(evt?.location) === curWs) {
-                let drainTimer: ReturnType<typeof setTimeout> | undefined;
-                await Promise.race([
-                  Promise.allSettled([...eventChains.values()]).then(() => undefined),
-                  new Promise<void>((resolve) => { drainTimer = setTimeout(resolve, 2_000); drainTimer.unref?.(); }),
-                ]).finally(() => clearTimeout(drainTimer));
+                await withTimeout(Promise.allSettled([...eventChains.values()]).then(() => undefined), 2_000);
                 void disposePlugin({ allowHandover: false, reason: "shutdown" }).catch(() => {});
                 break;
               }
