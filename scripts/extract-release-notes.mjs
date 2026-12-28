@@ -10,21 +10,35 @@ import { escapeRegExp } from "./lib/isolated-opencode.mjs";
 const ALLOWED_AREAS = ["Provider", "Code Mode", "Subagents", "Commands"];
 const ALLOWED_SUBSECTIONS = ["Improvements", "Bug fixes"];
 const HIGHLIGHT_LIMITS = { maxItems: 5, maxTitle: 60, maxBody: 300 };
+const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const RELEASE_HEADING_RE = /^## \[?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\]?(?:\s.*)?$/;
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 function markFenceLines(lines) {
   const inFence = new Array(lines.length).fill(false);
+  const unclosedFenceLines = [];
   let open = false;
+  let openLine = -1;
   for (let i = 0; i < lines.length; i += 1) {
+    if (open && RELEASE_HEADING_RE.test(lines[i])) {
+      unclosedFenceLines.push(openLine);
+      open = false;
+    }
     if (lines[i].trim().startsWith("```")) {
       inFence[i] = true;
-      open = !open;
+      if (open) {
+        open = false;
+      } else {
+        open = true;
+        openLine = i;
+      }
     } else {
       inFence[i] = open;
     }
   }
-  return inFence;
+  if (open) unclosedFenceLines.push(openLine);
+  return { inFence, unclosedFenceLines };
 }
 
 function stripBold(value) {
@@ -51,8 +65,9 @@ function plainBody(value) {
 export function extractReleaseNotes(changelogText, version) {
   const text = String(changelogText ?? "").replace(/\r\n/g, "\n");
   const lines = text.split("\n");
-  const inFence = markFenceLines(lines);
-  const headingRe = new RegExp(`^## ${escapeRegExp(version)}(?:\\s.*)?$`);
+  const { inFence } = markFenceLines(lines);
+  const versionPattern = escapeRegExp(version);
+  const headingRe = new RegExp(`^## (?:\\[${versionPattern}\\]|${versionPattern})(?:\\s.*)?$`);
 
   let headingIndex = -1;
   let heading = null;
@@ -91,10 +106,13 @@ export function validateReleaseNotes(body) {
 
   const text = String(body ?? "").replace(/\r\n/g, "\n");
   const lines = text.split("\n");
-  const inFence = markFenceLines(lines);
+  const { inFence, unclosedFenceLines } = markFenceLines(lines);
 
   if (text.trim() === "") {
     errors.push("release notes body is empty");
+  }
+  for (const fenceLine of unclosedFenceLines) {
+    errors.push(`line ${fenceLine + 1}: unclosed code fence`);
   }
 
   const validSections = new Set(["Highlights", "Upgrade notes", ...ALLOWED_AREAS]);
@@ -287,6 +305,9 @@ function main() {
   }
   if (version === null) {
     version = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")).version;
+  }
+  if (typeof version !== "string" || !VERSION_RE.test(version)) {
+    fail(`invalid version "${version}"; expected plain semver like 0.3.0 or 0.13.0-rc.1`);
   }
 
   const changelogPath = join(repoRoot, "CHANGELOG.md");

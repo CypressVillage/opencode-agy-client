@@ -180,8 +180,9 @@ if (pkgVersion === null) {
 
 // --- 2. Version sync in src/ ---------------------------------------------------
 const srcDir = join(repoRoot, "src");
-const quotedRe = /"(\d+\.\d+\.\d+)"/g;
-const userAgentRe = /code\/(\d+\.\d+\.\d+)/g;
+const VERSION_LITERAL = "\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?";
+const quotedRe = new RegExp(`"(${VERSION_LITERAL})"`, "g");
+const userAgentRe = new RegExp(`code\\/(${VERSION_LITERAL})`, "g");
 const foundVersions = new Set();
 const sites = [];
 
@@ -221,7 +222,8 @@ if (!existsSync(readmePath)) {
   fail("version sync: README.md exists for opencode-agy-client@/#x.y.z scan");
 } else {
   const readmeText = readFileSync(readmePath, "utf8");
-  const readmeMatches = [...readmeText.matchAll(/opencode-agy-client[@#](\d+\.\d+\.\d+)/g)];
+  const readmeRe = new RegExp(`opencode-agy-client[@#](${VERSION_LITERAL})`, "g");
+  const readmeMatches = [...readmeText.matchAll(readmeRe)];
   const readmeVersions = [...new Set(readmeMatches.map((m) => m[1]))].sort();
   const mismatched = readmeVersions.filter((v) => v !== pkgVersion);
   if (readmeMatches.length > 0 && mismatched.length === 0) {
@@ -238,7 +240,8 @@ if (!existsSync(bugReportPath)) {
   fail("version sync: .github/ISSUE_TEMPLATE/bug_report.yml exists for opencode-agy-client literals scan");
 } else {
   const bugReportText = readFileSync(bugReportPath, "utf8");
-  const bugReportMatches = [...bugReportText.matchAll(/opencode-agy-client:[ \t]+(\d+\.\d+\.\d+)/g)];
+  const bugReportRe = new RegExp(`opencode-agy-client:[ \\t]+(${VERSION_LITERAL})`, "g");
+  const bugReportMatches = [...bugReportText.matchAll(bugReportRe)];
   const bugReportVersions = [...new Set(bugReportMatches.map((m) => m[1]))].sort();
   const mismatched = bugReportVersions.filter((v) => v !== pkgVersion);
   if (bugReportMatches.length > 0 && mismatched.length === 0) {
@@ -439,6 +442,9 @@ if (skipGit) {
   const status = run(gitCmd(), ["status", "--porcelain"]);
   if (status.error) {
     fail(`git status --porcelain runs (${status.error.message})`);
+  } else if (status.status !== 0) {
+    const out = `${status.stderr || ""}\n${status.stdout || ""}`.trim().split("\n").slice(0, 3).join(" ");
+    fail(`git status --porcelain succeeds (exit ${status.status}${out ? `: ${out}` : ""})`);
   } else if ((status.stdout || "").trim() === "") {
     pass("git working tree clean (git status --porcelain empty)");
   } else {

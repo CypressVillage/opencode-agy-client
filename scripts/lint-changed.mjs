@@ -141,9 +141,10 @@ export function lintSourceText(filePath, sourceText, options = undefined) {
   const visit = (node) => {
     if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
       if (node.type.kind === ts.SyntaxKind.AnyKeyword) {
-        const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
-        if (!hasSafetyJustification(line, lines, safetyLines)) {
-          report(node, "no-unjustified-any", "Avoid casting to `any` without a `SAFETY:` comment on the same or preceding non-blank line.");
+        const nodeLine = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+        const typeLine = sourceFile.getLineAndCharacterOfPosition(node.type.getStart(sourceFile)).line + 1;
+        if (!hasSafetyJustification(typeLine, lines, safetyLines) && !hasSafetyJustification(nodeLine, lines, safetyLines)) {
+          report(node.type, "no-unjustified-any", "Avoid casting to `any` without a `SAFETY:` comment on the same or preceding non-blank line.");
         }
       }
       if (isJsonParseCall(node.expression)) {
@@ -209,13 +210,15 @@ function canResolveRef(ref, cwd) {
 function parseUnifiedDiffLines(diffText) {
   const fileLines = new Map();
   let currentFile;
+  let inHunk = false;
 
   for (const line of diffText.split(/\r?\n/)) {
     if (line.startsWith("diff --git ")) {
       currentFile = undefined;
+      inHunk = false;
       continue;
     }
-    if (line.startsWith("+++ ")) {
+    if (!inHunk && line.startsWith("+++ ")) {
       const target = line.slice(4);
       if (target === "/dev/null") {
         currentFile = undefined;
@@ -228,7 +231,9 @@ function parseUnifiedDiffLines(diffText) {
       }
       continue;
     }
-    if (currentFile && line.startsWith("@@ ")) {
+    if (line.startsWith("@@ ")) {
+      inHunk = true;
+      if (!currentFile) continue;
       const match = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
       if (!match) continue;
       const start = Number(match[1]);
@@ -342,7 +347,7 @@ function collectTargets(opts, repoRoot) {
     diffTarget = "HEAD";
   }
 
-  const diffOut = runGit(["diff", "-U0", "--diff-filter=ACM", diffTarget], repoRoot);
+  const diffOut = runGit(["diff", "-U0", "--diff-filter=ACMR", diffTarget], repoRoot);
   const fileMap = parseUnifiedDiffLines(diffOut);
 
   if (!opts.committed) {
