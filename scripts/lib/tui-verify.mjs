@@ -73,10 +73,12 @@ function requireNonEmptyString(value, name) {
   return value;
 }
 
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function validateOptions(options) {
-  if (options === null || typeof options !== "object" || Array.isArray(options)) {
-    throw new TypeError("runTuiVerification requires an options object");
-  }
+  if (!isRecord(options)) throw new TypeError("runTuiVerification requires an options object");
   const opencodeExe = requireNonEmptyString(options.opencodeExe, "opencodeExe");
   const serverUrl = requireNonEmptyString(options.serverUrl, "serverUrl");
   let parsedUrl;
@@ -85,38 +87,20 @@ function validateOptions(options) {
   } catch {
     throw new TypeError("serverUrl must be a valid URL");
   }
-  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-    throw new TypeError("serverUrl must use http or https");
-  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") throw new TypeError("serverUrl must use http or https");
   const wsDir = requireNonEmptyString(options.wsDir, "wsDir");
   const probeRoot = requireNonEmptyString(options.probeRoot, "probeRoot");
   const { isolatedEnv } = options;
-  if (isolatedEnv === null || typeof isolatedEnv !== "object" || Array.isArray(isolatedEnv)) {
-    throw new TypeError("isolatedEnv must be an object");
-  }
+  if (!isRecord(isolatedEnv)) throw new TypeError("isolatedEnv must be an object");
   const envEntries = Object.entries(isolatedEnv);
   for (const [key, value] of envEntries) {
-    if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
-      throw new TypeError(`isolatedEnv.${key} must be a string, number, or boolean`);
-    }
+    if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") throw new TypeError(`isolatedEnv.${key} must be a string, number, or boolean`);
   }
   const timeoutMs = options.timeoutMs === undefined ? 45000 : options.timeoutMs;
-  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    throw new TypeError("timeoutMs must be a positive finite number");
-  }
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError("timeoutMs must be a positive finite number");
   const cleanupRunner = options.cleanupRunner === undefined ? true : options.cleanupRunner;
-  if (typeof cleanupRunner !== "boolean") {
-    throw new TypeError("cleanupRunner must be a boolean");
-  }
-  return {
-    opencodeExe,
-    serverUrl,
-    wsDir,
-    isolatedEnv: Object.fromEntries(envEntries),
-    probeRoot,
-    timeoutMs,
-    cleanupRunner,
-  };
+  if (typeof cleanupRunner !== "boolean") throw new TypeError("cleanupRunner must be a boolean");
+  return { opencodeExe, serverUrl, wsDir, isolatedEnv: Object.fromEntries(envEntries), probeRoot, timeoutMs, cleanupRunner };
 }
 
 function createRedactor(password) {
@@ -190,12 +174,10 @@ async function installTuiTest(tuiRunnerDir, redact) {
 
 function resolveExportsEntry(value) {
   if (typeof value === "string") return value;
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  if (!isRecord(value)) return undefined;
   for (const key of ["import", "node", "default"]) {
-    if (Object.prototype.hasOwnProperty.call(value, key)) {
-      const entry = resolveExportsEntry(value[key]);
-      if (entry) return entry;
-    }
+    const entry = Object.prototype.hasOwnProperty.call(value, key) ? resolveExportsEntry(value[key]) : undefined;
+    if (entry) return entry;
   }
   return undefined;
 }
@@ -203,9 +185,7 @@ function resolveExportsEntry(value) {
 function resolveTuiTestEntry(tuiRunnerDir) {
   const pkgDir = path.join(tuiRunnerDir, "node_modules", "@microsoft", "tui-test");
   const pkgPath = path.join(pkgDir, "package.json");
-  if (!existsSync(pkgPath)) {
-    throw new Error(`@microsoft/tui-test is not installed at ${pkgDir}`);
-  }
+  if (!existsSync(pkgPath)) throw new Error(`@microsoft/tui-test is not installed at ${pkgDir}`);
   let pkg;
   try {
     pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
@@ -213,12 +193,7 @@ function resolveTuiTestEntry(tuiRunnerDir) {
     throw new Error(`failed to read @microsoft/tui-test package.json: ${errorMessage(error)}`);
   }
   const exportsField = pkg.exports;
-  const rootExport = exportsField !== null
-    && typeof exportsField === "object"
-    && !Array.isArray(exportsField)
-    && Object.prototype.hasOwnProperty.call(exportsField, ".")
-    ? exportsField["."]
-    : exportsField;
+  const rootExport = isRecord(exportsField) && Object.prototype.hasOwnProperty.call(exportsField, ".") ? exportsField["."] : exportsField;
   const entry = resolveExportsEntry(rootExport)
     ?? (typeof pkg.main === "string" && pkg.main.trim() ? pkg.main.trim() : "index.js");
   return path.resolve(pkgDir, entry);
@@ -234,9 +209,7 @@ async function loadTuiTest(tuiRunnerDir) {
   return TuiTest;
 }
 
-async function readText(terminal, full = false) {
-  return full ? await terminal.text({ full: true }) : await terminal.text();
-}
+async function readText(terminal, full = false) { return full ? await terminal.text({ full: true }) : await terminal.text(); }
 
 async function readExitCode(terminal) {
   if (typeof terminal.getExitCode !== "function") return null;
@@ -279,28 +252,21 @@ function findExistingTuiTestDir(tuiRunnerDir) {
 
 async function waitForCommandScreen(terminal, beforeLength, predicate, timeoutMs) {
   const deadline = Date.now() + Math.max(0, timeoutMs);
-  let fullText = "";
-  let visibleText = "";
-  let deltaText = "";
-  let candidate = "";
   for (;;) {
-    fullText = await readText(terminal, true);
-    visibleText = await readText(terminal, false);
-    deltaText = fullText.length > beforeLength ? fullText.slice(beforeLength) : "";
-    candidate = `${deltaText}\n${visibleText}`;
-    if (predicate(candidate, fullText)) return { fullText, visibleText, deltaText, candidate };
-    if (Date.now() >= deadline) return { fullText, visibleText, deltaText, candidate };
+    const fullText = await readText(terminal, true);
+    const visibleText = await readText(terminal, false);
+    const deltaText = fullText.length > beforeLength ? fullText.slice(beforeLength) : "";
+    const candidate = `${deltaText}\n${visibleText}`;
+    if (predicate(candidate, fullText) || Date.now() >= deadline) return { fullText, visibleText, deltaText, candidate };
     await sleep(POLL_INTERVAL_MS);
   }
 }
 
 async function waitForScreen(terminal, predicate, timeoutMs) {
   const deadline = Date.now() + Math.max(0, timeoutMs);
-  let text = "";
   for (;;) {
-    text = await readText(terminal, true);
-    if (predicate(text)) return text;
-    if (Date.now() >= deadline) return text;
+    const text = await readText(terminal, true);
+    if (predicate(text) || Date.now() >= deadline) return text;
     await sleep(POLL_INTERVAL_MS);
   }
 }
@@ -378,40 +344,31 @@ async function runTuiVerification(options) {
         && (await readExitCode(terminal)) === null;
 
       const commandTimeoutMs = Math.min(timeoutMs, 20000);
-
-      if (checks.boot) {
-        const beforeStatusText = await readText(terminal, true);
-        await submitCommand(terminal, "/agy-status");
-        const statusScreen = await waitForCommandScreen(
-          terminal,
-          beforeStatusText.length,
-          (candidate, fullText) => matchesAny(FATAL_PATTERNS, fullText) || matchesAny(STATUS_PATTERNS, candidate),
-          commandTimeoutMs,
-        );
-        lastText = statusScreen.fullText;
-        checks.statusCommand = !matchesAny(FATAL_PATTERNS, statusScreen.fullText)
-          && matchesAny(STATUS_PATTERNS, statusScreen.candidate)
-          && (await readExitCode(terminal)) === null;
-        if (checks.statusCommand) await dismissDialogIfOpen(terminal, statusScreen.candidate);
-      }
-
-      if (checks.boot && !matchesAny(FATAL_PATTERNS, lastText) && (await readExitCode(terminal)) === null) {
-        const beforeQuotaText = await readText(terminal, true);
-        await submitCommand(terminal, "/agy-quota");
-        const quotaScreen = await waitForCommandScreen(
-          terminal,
-          beforeQuotaText.length,
-          (candidate, fullText) =>
-            matchesAny(FATAL_PATTERNS, fullText)
-            || matchesAny(QUOTA_FAILURE_PATTERNS, candidate)
-            || matchesAny(QUOTA_SUCCESS_PATTERNS, candidate),
-          commandTimeoutMs,
-        );
-        lastText = quotaScreen.fullText;
-        checks.quotaCommand = !matchesAny(FATAL_PATTERNS, quotaScreen.fullText)
-          && !matchesAny(QUOTA_FAILURE_PATTERNS, quotaScreen.candidate)
-          && matchesAny(QUOTA_SUCCESS_PATTERNS, quotaScreen.candidate)
-          && (await readExitCode(terminal)) === null;
+      const commandChecks = [
+        {
+          key: "statusCommand",
+          command: "/agy-status",
+          gate: () => checks.boot,
+          ready: (candidate, fullText) => matchesAny(FATAL_PATTERNS, fullText) || matchesAny(STATUS_PATTERNS, candidate),
+          ok: async (screen) => !matchesAny(FATAL_PATTERNS, screen.fullText) && matchesAny(STATUS_PATTERNS, screen.candidate) && (await readExitCode(terminal)) === null,
+          dismiss: true,
+        },
+        {
+          key: "quotaCommand",
+          command: "/agy-quota",
+          gate: async () => checks.boot && !matchesAny(FATAL_PATTERNS, lastText) && (await readExitCode(terminal)) === null,
+          ready: (candidate, fullText) => matchesAny(FATAL_PATTERNS, fullText) || matchesAny(QUOTA_FAILURE_PATTERNS, candidate) || matchesAny(QUOTA_SUCCESS_PATTERNS, candidate),
+          ok: async (screen) => !matchesAny(FATAL_PATTERNS, screen.fullText) && !matchesAny(QUOTA_FAILURE_PATTERNS, screen.candidate) && matchesAny(QUOTA_SUCCESS_PATTERNS, screen.candidate) && (await readExitCode(terminal)) === null,
+        },
+      ];
+      for (const check of commandChecks) {
+        if (!(await check.gate())) continue;
+        const before = await readText(terminal, true);
+        await submitCommand(terminal, check.command);
+        const screen = await waitForCommandScreen(terminal, before.length, check.ready, commandTimeoutMs);
+        lastText = screen.fullText;
+        checks[check.key] = await check.ok(screen);
+        if (check.dismiss && checks[check.key]) await dismissDialogIfOpen(terminal, screen.candidate);
       }
     } catch (error) {
       verificationError = redact(errorMessage(error));

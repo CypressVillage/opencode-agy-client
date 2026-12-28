@@ -148,6 +148,20 @@ function normalizeVariantIds(variants) {
     .filter(Boolean);
 }
 
+function normalizeCleanup(report = {}) {
+  return {
+    sessionDeleted: report.sessionDeleted ?? null,
+    sessionDeleteStatus: report.sessionDeleteStatus ?? null,
+    locationEvicted: report.locationEvicted ?? null,
+    locationEvictStatus: report.locationEvictStatus ?? null,
+    serverStarted: Boolean(report.serverStarted),
+    serverPid: report.serverPid ?? null,
+    serverStopped: Boolean(report.serverStopped),
+    probeRootRemoved: Boolean(report.probeRootRemoved),
+    errors: Array.isArray(report.errors) ? report.errors : [],
+  };
+}
+
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
@@ -200,17 +214,7 @@ async function main() {
     settings: null,
     models: null,
     rpcStatus: null,
-    cleanup: {
-      sessionDeleted: null,
-      sessionDeleteStatus: null,
-      locationEvicted: null,
-      locationEvictStatus: null,
-      serverStarted: false,
-      serverPid: null,
-      serverStopped: false,
-      probeRootRemoved: false,
-      errors: [],
-    },
+    cleanup: normalizeCleanup(),
     scenarios: [],
   };
 
@@ -325,23 +329,11 @@ async function main() {
         const normalized = rawResult && typeof rawResult === "object" && !Array.isArray(rawResult)
           ? { id: name, name, ...rawResult }
           : { id: name, name, result: rawResult === undefined ? null : rawResult };
-        if (normalized.id === undefined) normalized.id = name;
-        if (normalized.name === undefined) normalized.name = name;
-        if (normalized.status === undefined) {
-          normalized.status = normalized.ok === false || normalized.passed === false || rawResult === false ? "failed" : "ok";
-        }
-        if (normalized.startedAt === undefined) normalized.startedAt = startedAt;
-        if (normalized.finishedAt === undefined) normalized.finishedAt = new Date().toISOString();
+        const defaults = { id: name, name, status: normalized.ok === false || normalized.passed === false || rawResult === false ? "failed" : "ok", startedAt, finishedAt: new Date().toISOString() };
+        for (const [key, value] of Object.entries(defaults)) if (normalized[key] === undefined) normalized[key] = value;
         results.push(normalized);
       } catch (error) {
-        results.push({
-          id: name,
-          name,
-          status: "failed",
-          error: harness.redact(errorMessage(error)),
-          startedAt,
-          finishedAt: new Date().toISOString(),
-        });
+        results.push({ id: name, name, status: "failed", error: harness.redact(errorMessage(error)), startedAt, finishedAt: new Date().toISOString() });
       }
     }
     summary.scenarios = results;
@@ -395,29 +387,9 @@ async function main() {
     try {
       cleanupReport = await harness.cleanup();
     } catch (error) {
-      cleanupReport = {
-        sessionDeleted: null,
-        sessionDeleteStatus: null,
-        locationEvicted: null,
-        locationEvictStatus: null,
-        serverStarted: harness.serverStarted,
-        serverPid: harness.serverPid ?? null,
-        serverStopped: false,
-        probeRootRemoved: false,
-        errors: [errorMessage(error)],
-      };
+      cleanupReport = normalizeCleanup({ serverStarted: harness.serverStarted, serverPid: harness.serverPid ?? null, errors: [errorMessage(error)] });
     }
-    summary.cleanup = {
-      sessionDeleted: cleanupReport.sessionDeleted ?? null,
-      sessionDeleteStatus: cleanupReport.sessionDeleteStatus ?? null,
-      locationEvicted: cleanupReport.locationEvicted ?? null,
-      locationEvictStatus: cleanupReport.locationEvictStatus ?? null,
-      serverStarted: Boolean(cleanupReport.serverStarted),
-      serverPid: cleanupReport.serverPid ?? null,
-      serverStopped: Boolean(cleanupReport.serverStopped),
-      probeRootRemoved: Boolean(cleanupReport.probeRootRemoved),
-      errors: Array.isArray(cleanupReport.errors) ? cleanupReport.errors : [],
-    };
+    summary.cleanup = normalizeCleanup(cleanupReport);
 
     const cleanupOk = isCleanupOk(summary);
 

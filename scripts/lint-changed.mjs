@@ -263,89 +263,55 @@ function walkDirEligible(dirPath, repoRoot, out) {
 
 function parseCliArgs(argv) {
   let base;
-  let committed = false;
-  let all = false;
-  let wholeFile = false;
+  const flags = new Map([["--committed", "committed"], ["--all", "all"], ["--whole-file", "wholeFile"]]);
+  const opts = { committed: false, all: false, wholeFile: false };
   const files = [];
-
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--base") {
-      if (i + 1 >= argv.length || !argv[i + 1]) {
-        throw new Error("Missing value for --base");
-      }
-      base = argv[++i];
-    } else if (arg.startsWith("--base=")) {
-      const val = arg.slice("--base=".length);
+    if (arg === "--base" || arg.startsWith("--base=")) {
+      const val = arg === "--base" ? argv[++i] : arg.slice("--base=".length);
       if (!val) throw new Error("Missing value for --base");
       base = val;
-    } else if (arg === "--committed") {
-      committed = true;
-    } else if (arg === "--all") {
-      all = true;
-    } else if (arg === "--whole-file") {
-      wholeFile = true;
-    } else if (arg.startsWith("--")) {
-      throw new Error(`Unknown flag: ${arg}`);
-    } else {
-      files.push(arg);
-    }
+    } else if (flags.has(arg)) opts[flags.get(arg)] = true;
+    else if (arg.startsWith("--")) throw new Error(`Unknown flag: ${arg}`);
+    else files.push(arg);
   }
+  return { base, ...opts, files };
+}
 
-  return { base, committed, all, wholeFile, files };
+function skipDiff(message) {
+  console.warn(`lint-changed: warning: ${message}`);
+  return [];
 }
 
 function collectTargets(opts, repoRoot) {
   if (opts.files.length > 0) {
-    const targets = [];
-    for (const fileArg of opts.files) {
+    return opts.files.map((fileArg) => {
       const abs = path.resolve(process.cwd(), fileArg);
-      if (!fs.existsSync(abs)) {
-        throw new Error(`File not found: ${fileArg}`);
-      }
-      targets.push({ relPath: normalizeRepoPath(abs, repoRoot), absPath: abs, changedLines: undefined });
-    }
-    return targets;
+      if (!fs.existsSync(abs)) throw new Error(`File not found: ${fileArg}`);
+      return { relPath: normalizeRepoPath(abs, repoRoot), absPath: abs, changedLines: undefined };
+    });
   }
 
   if (opts.all) {
     const relPaths = [];
-    for (const rootDir of ["src", "test", "scripts"]) {
-      walkDirEligible(path.join(repoRoot, rootDir), repoRoot, relPaths);
-    }
-    return relPaths.sort().map((relPath) => ({
-      relPath,
-      absPath: path.join(repoRoot, relPath),
-      changedLines: undefined,
-    }));
+    for (const rootDir of ["src", "test", "scripts"]) walkDirEligible(path.join(repoRoot, rootDir), repoRoot, relPaths);
+    return relPaths.sort().map((relPath) => ({ relPath, absPath: path.join(repoRoot, relPath), changedLines: undefined }));
   }
 
-  let diffTarget;
-  if (opts.base !== undefined) {
-    let resolvedBase = opts.base;
-    if (!canResolveRef(resolvedBase, repoRoot)) {
-      console.warn(`lint-changed: warning: base ref "${resolvedBase}" could not be resolved; trying HEAD~1.`);
-      if (canResolveRef("HEAD~1", repoRoot)) {
-        resolvedBase = "HEAD~1";
-      } else {
-        console.warn("lint-changed: warning: HEAD~1 is unavailable (shallow or single-commit clone); skipping diff check.");
-        return [];
-      }
-    }
-    diffTarget = opts.committed ? `${resolvedBase}...HEAD` : resolvedBase;
-  } else if (opts.committed) {
-    if (!canResolveRef("HEAD~1", repoRoot)) {
-      console.warn("lint-changed: warning: HEAD~1 is unavailable (shallow or single-commit clone); skipping diff check.");
-      return [];
-    }
-    diffTarget = "HEAD~1...HEAD";
-  } else {
-    if (!canResolveRef("HEAD", repoRoot)) {
-      console.warn("lint-changed: warning: HEAD is unavailable; skipping diff check.");
-      return [];
-    }
-    diffTarget = "HEAD";
+  let baseRef = opts.base ?? (opts.committed ? "HEAD~1" : "HEAD");
+  let resolved = canResolveRef(baseRef, repoRoot);
+  if (!resolved && opts.base !== undefined) {
+    console.warn(`lint-changed: warning: base ref "${opts.base}" could not be resolved; trying HEAD~1.`);
+    baseRef = "HEAD~1";
+    resolved = canResolveRef(baseRef, repoRoot);
   }
+  if (!resolved) {
+    return skipDiff(
+      opts.base === undefined && !opts.committed ? "HEAD is unavailable; skipping diff check." : "HEAD~1 is unavailable (shallow or single-commit clone); skipping diff check.",
+    );
+  }
+  const diffTarget = opts.committed ? `${baseRef}...HEAD` : baseRef;
 
   const diffOut = runGit(["diff", "-U0", "--diff-filter=ACMR", diffTarget], repoRoot);
   const fileMap = parseUnifiedDiffLines(diffOut);
@@ -353,32 +319,27 @@ function collectTargets(opts, repoRoot) {
   if (!opts.committed) {
     const untrackedOut = runGit(["ls-files", "--others", "--exclude-standard"], repoRoot);
     for (const raw of untrackedOut.split(/\r?\n/)) {
-      const trimmed = raw.trim();
-      if (!trimmed) continue;
-      const rel = toPosixPath(trimmed);
-      if (isEligibleRepoPath(rel)) fileMap.set(rel, undefined);
+      const rel = toPosixPath(raw.trim());
+      if (rel && isEligibleRepoPath(rel)) fileMap.set(rel, undefined);
     }
   }
 
-  const targets = [];
-  for (const [relPath, lineSet] of [...fileMap.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const absPath = path.join(repoRoot, relPath);
-    if (!fs.existsSync(absPath)) continue;
-    targets.push({
-      relPath,
-      absPath,
-      changedLines: opts.wholeFile ? undefined : lineSet,
+  return [...fileMap.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .flatMap(([relPath, lineSet]) => {
+      const absPath = path.join(repoRoot, relPath);
+      return fs.existsSync(absPath) ? [{ relPath, absPath, changedLines: opts.wholeFile ? undefined : lineSet }] : [];
     });
-  }
-  return targets;
 }
+
+const formatError = (error) => (error instanceof Error ? error.message : String(error));
 
 function runCli(argv) {
   let opts;
   try {
     opts = parseCliArgs(argv);
   } catch (err) {
-    console.error(`lint-changed: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`lint-changed: ${formatError(err)}`);
     return 2;
   }
 
@@ -386,7 +347,7 @@ function runCli(argv) {
   try {
     repoRoot = runGit(["rev-parse", "--show-toplevel"], process.cwd()).trim();
   } catch (err) {
-    console.error(`lint-changed: failed to determine git root: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`lint-changed: failed to determine git root: ${formatError(err)}`);
     return 2;
   }
 
@@ -394,36 +355,26 @@ function runCli(argv) {
   try {
     targets = collectTargets(opts, repoRoot);
   } catch (err) {
-    console.error(`lint-changed: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`lint-changed: ${formatError(err)}`);
     return 1;
   }
 
   const allDiagnostics = [];
   const filesWithDiags = new Set();
-
   for (const target of targets) {
-    const sourceText = fs.readFileSync(target.absPath, "utf8");
-    const diags = lintSourceText(target.relPath, sourceText, {
+    const diags = lintSourceText(target.relPath, fs.readFileSync(target.absPath, "utf8"), {
       changedLines: target.changedLines,
       repoRoot,
     });
-    for (const d of diags) {
-      allDiagnostics.push(d);
-      filesWithDiags.add(d.file);
-    }
+    for (const d of diags) { allDiagnostics.push(d); filesWithDiags.add(d.file); }
   }
-
-  for (const d of allDiagnostics) {
-    console.log(`${d.file}:${d.line}:${d.column}  ${d.rule}  ${d.message}`);
+  for (const d of allDiagnostics) console.log(`${d.file}:${d.line}:${d.column}  ${d.rule}  ${d.message}`);
+  if (allDiagnostics.length === 0) {
+    console.log(`lint-changed: ok (${targets.length} file(s) checked).`);
+    return 0;
   }
-
-  if (allDiagnostics.length > 0) {
-    console.log(`lint-changed: ${allDiagnostics.length} violation(s) in ${filesWithDiags.size} file(s) (${targets.length} file(s) checked).`);
-    return 1;
-  }
-
-  console.log(`lint-changed: ok (${targets.length} file(s) checked).`);
-  return 0;
+  console.log(`lint-changed: ${allDiagnostics.length} violation(s) in ${filesWithDiags.size} file(s) (${targets.length} file(s) checked).`);
+  return 1;
 }
 
 const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
