@@ -244,65 +244,41 @@ function formatTruncationMarker(omitted: number): string {
   return `\n...[truncated ${omitted} chars by agy-client at ${TOOL_OUTPUT_MAX_CHARS} chars]...\n`;
 }
 
-function fitHeadTailWithMarker(
-  headLenTotal: number,
-  tailLenTotal: number,
-  extraOmitted: number,
-  headEndAt: (len: number) => number,
-  tailStartAt: (offset: number) => number,
-  sliceHead: (end: number) => string,
-  sliceTail: (start: number) => string,
-  singleSource: boolean,
-): string {
-  const computeOmitted = (he: number, ts: number) =>
-    singleSource ? Math.max(0, ts - he) : extraOmitted + (headLenTotal - he) + ts;
-  let omitted = Math.max(0, extraOmitted + headLenTotal + tailLenTotal - TOOL_OUTPUT_MAX_CHARS);
-  let marker = formatTruncationMarker(omitted);
-  for (let i = 0; i < 6; i++) {
-    const budget = Math.max(0, TOOL_OUTPUT_MAX_CHARS - marker.length);
-    let headLen = Math.min(headLenTotal, Math.floor(budget / 2));
-    const tailLen = Math.min(tailLenTotal, budget - headLen);
-    if (!singleSource && headLen + tailLen < budget) headLen = Math.min(headLenTotal, budget - tailLen);
+function fitHeadTailWithMarker(head: string, tail: string, extraOmitted: number, singleSource: boolean): string {
+  const headLenTotal = head.length, tailLenTotal = tail.length;
+  const headEndAt = (len: number) => safeHeadEnd(head, len), tailStartAt = (offset: number) => safeTailStart(tail, offset);
+  const computeOmitted = (he: number, ts: number) => (singleSource ? Math.max(0, ts - he) : extraOmitted + (headLenTotal - he) + ts);
+  const layout = (markerLen: number, fill: boolean) => {
+    const budget = Math.max(0, TOOL_OUTPUT_MAX_CHARS - markerLen), headLen = Math.min(headLenTotal, Math.floor(budget / 2));
     const headEnd = headEndAt(headLen);
-    const tailStart = tailStartAt(tailLenTotal - tailLen);
-    const nextOmitted = computeOmitted(headEnd, tailStart);
-    const nextMarker = formatTruncationMarker(nextOmitted);
-    if (
-      nextOmitted === omitted &&
-      nextMarker.length === marker.length &&
-      headEnd + nextMarker.length + (tailLenTotal - tailStart) <= TOOL_OUTPUT_MAX_CHARS
-    ) {
-      return `${sliceHead(headEnd)}${nextMarker}${sliceTail(tailStart)}`;
-    }
+    if (!fill) return { headEnd, tailStart: tailStartAt(tailLenTotal - Math.min(tailLenTotal, budget - headEnd)) };
+    const tailLen = Math.min(tailLenTotal, budget - headLen);
+    return { headEnd: headEndAt(!singleSource && headLen + tailLen < budget ? Math.min(headLenTotal, budget - tailLen) : headLen), tailStart: tailStartAt(tailLenTotal - tailLen) };
+  };
+  const render = (headEnd: number, marker: string, tailStart: number) => `${head.slice(0, headEnd)}${marker}${tail.slice(tailStart)}`;
+  let omitted = Math.max(0, extraOmitted + headLenTotal + tailLenTotal - TOOL_OUTPUT_MAX_CHARS), marker = formatTruncationMarker(omitted);
+  for (let i = 0; i < 6; i++) {
+    const { headEnd, tailStart } = layout(marker.length, true);
+    const nextOmitted = computeOmitted(headEnd, tailStart), nextMarker = formatTruncationMarker(nextOmitted);
+    if (nextOmitted === omitted && nextMarker.length === marker.length &&
+      headEnd + nextMarker.length + (tailLenTotal - tailStart) <= TOOL_OUTPUT_MAX_CHARS) return render(headEnd, nextMarker, tailStart);
     omitted = nextOmitted;
     marker = nextMarker;
   }
-  const budget = Math.max(0, TOOL_OUTPUT_MAX_CHARS - marker.length);
-  const headEnd = headEndAt(Math.min(headLenTotal, Math.floor(budget / 2)));
-  const tailStart = tailStartAt(tailLenTotal - Math.min(tailLenTotal, budget - headEnd));
-  const finalMarker = formatTruncationMarker(computeOmitted(headEnd, tailStart));
-  const out = `${sliceHead(headEnd)}${finalMarker}${sliceTail(tailStart)}`;
+  const { headEnd, tailStart } = layout(marker.length, false);
+  const out = render(headEnd, formatTruncationMarker(computeOmitted(headEnd, tailStart)), tailStart);
   if (out.length <= TOOL_OUTPUT_MAX_CHARS) return out;
   const trimmedHeadEnd = headEndAt(Math.max(0, headEnd - (out.length - TOOL_OUTPUT_MAX_CHARS)));
-  const result = `${sliceHead(trimmedHeadEnd)}${formatTruncationMarker(computeOmitted(trimmedHeadEnd, tailStart))}${sliceTail(tailStart)}`;
+  const result = render(trimmedHeadEnd, formatTruncationMarker(computeOmitted(trimmedHeadEnd, tailStart)), tailStart);
   return singleSource ? result : result.slice(0, TOOL_OUTPUT_MAX_CHARS);
 }
 
 export function joinHeadTailWithCap(head: string, tail: string, extraOmitted = 0): string {
-  return fitHeadTailWithMarker(
-    head.length, tail.length, extraOmitted,
-    (len) => safeHeadEnd(head, len), (off) => safeTailStart(tail, off),
-    (end) => head.slice(0, end), (start) => tail.slice(start), false,
-  );
+  return fitHeadTailWithMarker(head, tail, extraOmitted, false);
 }
 
 export function truncateToolOutput(text: string): string {
-  if (text.length <= TOOL_OUTPUT_MAX_CHARS) return text;
-  return fitHeadTailWithMarker(
-    text.length, text.length, -text.length,
-    (len) => safeHeadEnd(text, len), (off) => safeTailStart(text, off),
-    (end) => text.slice(0, end), (start) => text.slice(start), true,
-  );
+  return text.length <= TOOL_OUTPUT_MAX_CHARS ? text : fitHeadTailWithMarker(text, text, -text.length, true);
 }
 
 export function scrubAndTruncateToolOutput(text: string): string {
@@ -396,31 +372,30 @@ export function serializeCappedToolInput(normalized: unknown, options?: { readon
 }
 
 function parseJsonRecord(value: unknown): Record<string, unknown> | undefined {
-  if (typeof value === "string") {
-    const t = value.trim();
-    if (!t.startsWith("{") || !t.endsWith("}")) return undefined;
-    try { const p = JSON.parse(t); return p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : undefined; } catch { return undefined; }
-  }
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  if (typeof value !== "string") return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  const t = value.trim();
+  if (!t.startsWith("{") || !t.endsWith("}")) return undefined;
+  try { const p = JSON.parse(t); return p && typeof p === "object" && !Array.isArray(p) ? (p as Record<string, unknown>) : undefined; } catch { return undefined; }
 }
+
+const truthyString = (value: unknown): string | undefined => (typeof value === "string" && value ? value : undefined);
+const formatLocationSuffix = (value: unknown): string => {
+  const loc = parseJsonRecord(value);
+  return loc && typeof loc.line === "number" && Number.isFinite(loc.line) && typeof loc.column === "number" && Number.isFinite(loc.column) ? ` (line ${loc.line}, col ${loc.column})` : "";
+};
+const collectSuggestions = (value: unknown): string[] => Array.isArray(value) ? value.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 20) : [];
 
 function formatCodeModeWarnings(rawWarnings: unknown): string {
   if (!Array.isArray(rawWarnings)) return "";
   const lines = rawWarnings.slice(0, 20).flatMap((entry) => {
-    if (typeof entry === "string") {
-      const text = entry.trim();
-      return text ? [`- ${text.slice(0, 1_000)}`] : [];
-    }
+    if (typeof entry === "string") { const text = entry.trim(); return text ? [`- ${text.slice(0, 1_000)}`] : []; }
     const record = parseJsonRecord(entry);
     if (!record) return [];
-    const kind = typeof record.kind === "string" && record.kind.trim() ? record.kind.trim() : "";
-    const message = typeof record.message === "string" ? record.message.trim() : "";
+    const kind = strField(record, "kind"), message = strField(record, "message");
     if (!kind && !message) return [];
-    const loc = parseJsonRecord(record.location);
-    const location = loc && typeof loc.line === "number" && Number.isFinite(loc.line) && typeof loc.column === "number" && Number.isFinite(loc.column) ? ` (line ${loc.line}, col ${loc.column})` : "";
-    const suggestions = Array.isArray(record.suggestions) ? record.suggestions.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 20) : [];
+    const suggestions = collectSuggestions(record.suggestions);
     const suggestionText = suggestions.length > 0 ? ` Suggestions: ${suggestions.join(", ")}`.slice(0, 4_096) : "";
-    return [`- ${kind ? `[${kind}] ` : ""}${message.slice(0, 1_000)}${location}${suggestionText}`.trim()];
+    return [`- ${kind ? `[${kind}] ` : ""}${message.slice(0, 1_000)}${formatLocationSuffix(record.location)}${suggestionText}`.trim()];
   });
   return lines.length > 0 ? `Warnings:\n${lines.join("\n")}` : "";
 }
@@ -432,65 +407,46 @@ function capTextBudget(text: string, budget: number): string {
 }
 
 const formatCodeModeLogs = (rawLogs: unknown, truncated: boolean): string => {
-  const all = Array.isArray(rawLogs) ? rawLogs.filter((s): s is string => typeof s === "string") : [];
-  const logs = all.slice(0, 200);
+  const all = Array.isArray(rawLogs) ? rawLogs.filter((s): s is string => typeof s === "string") : [], logs = all.slice(0, 200);
   return logs.length > 0 || truncated ? `Logs:\n${capTextBudget(logs.join("\n"), 16_384)}${all.length > 200 || truncated ? "\n...[logs truncated]" : ""}` : "";
 };
+
+const formatCallLine = (tool: string, status: string, durationMs: number | undefined, error: string | undefined): string =>
+  `- ${tool} (${status}${durationMs !== undefined ? `, ${durationMs}ms` : ""}${error ? `: ${error}` : ""})`;
 
 export function formatCodeModeToolOutput(raw: unknown, isError = false): string {
   const obj = parseJsonRecord(raw);
   if (obj) {
     const error = typeof obj.error === "string" ? obj.error : undefined;
     if (error !== undefined && (isError || typeof obj.kind === "string" || Array.isArray(obj.completedCalls) || Array.isArray(obj.suggestions) || obj.failedCall !== undefined)) {
-      const kind = typeof obj.kind === "string" && obj.kind ? `[${obj.kind}] ` : "";
-      let text = `${kind}${error}`;
-      const loc = parseJsonRecord(obj.location);
-      if (loc && typeof loc.line === "number" && Number.isFinite(loc.line) && typeof loc.column === "number" && Number.isFinite(loc.column)) text += ` (line ${loc.line}, col ${loc.column})`;
-      const suggestions = Array.isArray(obj.suggestions) ? obj.suggestions.filter((s): s is string => typeof s === "string" && s.trim().length > 0).slice(0, 20) : [];
+      let text = `${typeof obj.kind === "string" && obj.kind ? `[${obj.kind}] ` : ""}${error}${formatLocationSuffix(obj.location)}`;
+      const suggestions = collectSuggestions(obj.suggestions);
       if (suggestions.length > 0) text += `\nSuggestions: ${capTextBudget(suggestions.join(", "), 4_096)}`;
-      const callLines: string[] = [];
-      const abortedLines: string[] = [];
+      const callLines: string[] = [], abortedLines: string[] = [];
       if (Array.isArray(obj.completedCalls)) {
         for (const entry of obj.completedCalls) {
           const call = parseJsonRecord(entry);
           if (!call) continue;
-          const tool = typeof call.tool === "string" && call.tool ? call.tool : "tool";
-          const rawStatus = typeof call.status === "string" && call.status ? call.status : "completed";
+          const tool = truthyString(call.tool) ?? "tool", status = truthyString(call.status) ?? "completed";
           const duration = typeof call.durationMs === "number" && Number.isFinite(call.durationMs) ? call.durationMs : undefined;
-          const callError = typeof call.error === "string" && call.error ? call.error : undefined;
-          if (rawStatus === "aborted" || rawStatus === "running") {
-            abortedLines.push(`- ${tool} (aborted${duration !== undefined ? `, ${duration}ms` : ""}${callError ? `: ${callError}` : ""})`);
-          } else {
-            callLines.push(`- ${tool} (${rawStatus}${duration !== undefined ? `, ${duration}ms` : ""}${callError ? `: ${callError}` : ""})`);
-          }
+          const callError = truthyString(call.error), aborted = status === "aborted" || status === "running";
+          (aborted ? abortedLines : callLines).push(formatCallLine(tool, aborted ? "aborted" : status, duration, callError));
         }
       }
-      const failedCall = parseJsonRecord(obj.failedCall);
-      let failedLine = "";
-      if (failedCall) {
-        const failedTool = typeof failedCall.tool === "string" && failedCall.tool ? failedCall.tool : "tool";
-        const compactInput = (JSON.stringify(failedCall.input ?? {}) ?? "{}").slice(0, 200);
-        const callError = typeof failedCall.error === "string" && failedCall.error ? failedCall.error : undefined;
-        failedLine = `Failed call: ${failedTool}(${compactInput})${callError ? ` -> ${callError}` : ""}`.slice(0, 360);
-      }
+      const failedCall = parseJsonRecord(obj.failedCall), failedError = truthyString(failedCall?.error);
+      const failedLine = failedCall ? `Failed call: ${truthyString(failedCall.tool) ?? "tool"}(${(JSON.stringify(failedCall.input ?? {}) ?? "{}").slice(0, 200)})${failedError ? ` -> ${failedError}` : ""}`.slice(0, 360) : "";
       if (failedLine) text += `\n\n${failedLine}`;
       if (callLines.length > 0) text += `\n\nCompleted calls:\n${callLines.join("\n")}`;
       if (abortedLines.length > 0) text += `\n\nAborted calls:\n${abortedLines.join("\n")}`;
-      const warningsText = formatCodeModeWarnings(obj.warnings);
-      if (warningsText) text += `\n\n${warningsText}`;
-      const logsText = formatCodeModeLogs(obj.logs, obj.logsTruncated === true);
-      if (logsText) text += `\n\n${logsText}`;
+      for (const section of [formatCodeModeWarnings(obj.warnings), formatCodeModeLogs(obj.logs, obj.logsTruncated === true)]) {
+        if (section) text += `\n\n${section}`;
+      }
       return scrubAndTruncateToolOutput(text);
     }
     if ("result" in obj && Object.keys(obj).every((k) => k === "result" || k === "logs" || k === "logsTruncated" || k === "warnings")) {
-      const logsText = formatCodeModeLogs(obj.logs, obj.logsTruncated === true);
-      const warningsText = formatCodeModeWarnings(obj.warnings);
-      let body: string;
-      if (typeof obj.result === "string") body = obj.result;
-      else if (obj.result === null || obj.result === undefined) body = logsText || warningsText ? "" : "null";
-      else body = capTextBudget(JSON.stringify(obj.result) ?? "null", TOOL_OUTPUT_MAX_CHARS);
-      const text = [body, warningsText, logsText].filter((section) => section.length > 0).join("\n\n");
-      return scrubAndTruncateToolOutput(text);
+      const logsText = formatCodeModeLogs(obj.logs, obj.logsTruncated === true), warningsText = formatCodeModeWarnings(obj.warnings);
+      const body = typeof obj.result === "string" ? obj.result : obj.result === null || obj.result === undefined ? (logsText || warningsText ? "" : "null") : capTextBudget(JSON.stringify(obj.result) ?? "null", TOOL_OUTPUT_MAX_CHARS);
+      return scrubAndTruncateToolOutput([body, warningsText, logsText].filter((section) => section.length > 0).join("\n\n"));
     }
   }
   return scrubAndTruncateToolOutput(typeof raw === "string" ? raw : (JSON.stringify(raw) ?? "{}"));
@@ -565,48 +521,22 @@ function formatDiffBlock(b: any): string {
 
 function formatCappedDiffLines(raw: string, prefix: string, maxChars: number): { text: string; truncated: boolean } {
   if (maxChars <= 0) return { text: "", truncated: true };
-  const lines: string[] = [];
-  const prefixAndSpace = `${prefix} `;
-  let outLen = 0;
-  let pos = 0;
-  let truncated = false;
+  const lines: string[] = [], prefixAndSpace = `${prefix} `;
+  let outLen = 0, pos = 0, truncated = false;
+  const push = (part: string, sep: number) => { lines.push(part); outLen += sep + part.length; };
   while (pos <= raw.length) {
-    const needSep = lines.length > 0;
-    const avail = maxChars - outLen - (needSep ? 1 : 0);
-    if (avail <= 0) {
-      truncated = true;
-      break;
-    }
-    if (avail < prefixAndSpace.length) {
-      const part = prefixAndSpace.slice(0, avail);
-      lines.push(part);
-      outLen += (needSep ? 1 : 0) + part.length;
-      truncated = true;
-      break;
-    }
+    const sep = lines.length > 0 ? 1 : 0, avail = maxChars - outLen - sep;
+    if (avail <= 0) { truncated = true; break; }
+    if (avail < prefixAndSpace.length) { push(prefixAndSpace.slice(0, avail), sep); truncated = true; break; }
     const lineBudget = avail - prefixAndSpace.length;
-    const scanLimit = Math.min(raw.length, pos + lineBudget + 2);
-    let nl = -1;
-    for (let i = pos; i < scanLimit; i++) {
-      if (raw.charCodeAt(i) === 10) {
-        nl = i;
-        break;
-      }
-    }
-    const rawLineEnd = nl === -1 ? raw.length : nl;
-    const hasCr = nl !== -1 && rawLineEnd > pos && raw.charCodeAt(rawLineEnd - 1) === 13;
-    const lineEnd = hasCr ? rawLineEnd - 1 : rawLineEnd;
+    const nl = raw.indexOf("\n", pos), rawLineEnd = nl === -1 ? raw.length : nl;
+    const lineEnd = nl !== -1 && rawLineEnd > pos && raw.charCodeAt(rawLineEnd - 1) === 13 ? rawLineEnd - 1 : rawLineEnd;
     if (lineEnd - pos > lineBudget) {
-      const sliceEnd = Math.max(pos, safeHeadEnd(raw, pos + lineBudget));
-      const part = prefixAndSpace + raw.slice(pos, sliceEnd);
-      lines.push(part);
-      outLen += (needSep ? 1 : 0) + part.length;
+      push(prefixAndSpace + raw.slice(pos, Math.max(pos, safeHeadEnd(raw, pos + lineBudget))), sep);
       truncated = true;
       break;
     }
-    const part = prefixAndSpace + raw.slice(pos, lineEnd);
-    lines.push(part);
-    outLen += (needSep ? 1 : 0) + part.length;
+    push(prefixAndSpace + raw.slice(pos, lineEnd), sep);
     if (nl === -1) break;
     pos = nl + 1;
   }
@@ -617,26 +547,16 @@ function formatCappedDiffLines(raw: string, prefix: string, maxChars: number): {
 export function extractEditPermissionMetadata(toolCall: AcpPermissionRequestParams["toolCall"]): { filepath?: string; diff?: string } {
   const content = Array.isArray(toolCall?.content) ? toolCall.content : [];
   const diffPath = (b: any): string => typeof b?.path === "string" && b.path.trim() ? b.path.trim() : typeof b?.filepath === "string" && b.filepath.trim() ? b.filepath.trim() : "";
-  const locationPath = (Array.isArray(toolCall?.locations) ? toolCall.locations : [])
-    .map((l) => typeof l?.path === "string" ? l.path.trim() : "")
-    .find((p) => p) ?? "";
-  const fallbackPath = content
-    .filter((b: any) => b && typeof b === "object" && b.type === "diff")
-    .map((b: any) => diffPath(b))
-    .find((p) => p) ?? "";
-  const filepath = scrubSecrets(locationPath || fallbackPath).trim();
+  const locationPath = (Array.isArray(toolCall?.locations) ? toolCall.locations : []).map((l) => typeof l?.path === "string" ? l.path.trim() : "").find((p) => p) ?? "";
+  const filepath = scrubSecrets(locationPath || (content.map((b: any) => b && typeof b === "object" && b.type === "diff" ? diffPath(b) : "").find((p) => p) ?? "")).trim();
   const blocks: string[] = [];
-  let assembledLen = 0;
-  let wasTruncated = false;
+  let assembledLen = 0, wasTruncated = false;
   for (const b of content as any[]) {
     if (!b || typeof b !== "object" || b.type !== "diff") continue;
     const candidate = diffPath(b) || filepath;
     if (candidate && isSensitiveResource(candidate)) continue;
     const sepLen = blocks.length > 0 ? 2 : 0;
-    if (assembledLen + sepLen >= EDIT_DIFF_PRECAP_CHARS) {
-      wasTruncated = true;
-      break;
-    }
+    if (assembledLen + sepLen >= EDIT_DIFF_PRECAP_CHARS) { wasTruncated = true; break; }
     const res = assembleDiffBlock(b, EDIT_DIFF_PRECAP_CHARS - assembledLen - sepLen);
     blocks.push(res.text);
     assembledLen += sepLen + res.text.length;

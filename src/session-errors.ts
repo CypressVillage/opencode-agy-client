@@ -18,19 +18,13 @@ interface AcpApiCallErrorOptions {
 /** Builds a typed non-retryable `@ai-sdk/provider` `APICallError` for hard upstream ACP failures. */
 export function createAcpApiCallError(options: AcpApiCallErrorOptions): APICallError {
   const message = scrubSecrets(options.message).trim() || "Antigravity API error";
-  const retryAfterSec =
-    typeof options.retryAfterSeconds === "number" && Number.isFinite(options.retryAfterSeconds) && options.retryAfterSeconds > 0
-      ? Math.ceil(options.retryAfterSeconds)
-      : undefined;
+  const retryAfterSec = typeof options.retryAfterSeconds === "number" && Number.isFinite(options.retryAfterSeconds) && options.retryAfterSeconds > 0 ? Math.ceil(options.retryAfterSeconds) : undefined;
   return new APICallError({
     message,
     url: ACP_API_ERROR_URL,
     requestBodyValues: {},
     statusCode: options.statusCode,
-    responseHeaders: {
-      "content-type": "application/json",
-      ...(retryAfterSec !== undefined ? { "retry-after": String(retryAfterSec) } : {}),
-    },
+    responseHeaders: { "content-type": "application/json", ...(retryAfterSec !== undefined ? { "retry-after": String(retryAfterSec) } : {}) },
     responseBody: JSON.stringify({ error: { message, ...(options.errorCode ? { code: options.errorCode } : {}) } }),
     isRetryable: false,
     ...(options.cause !== undefined ? { cause: options.cause } : {}),
@@ -58,34 +52,22 @@ const validHttpStatusCode = (value: unknown): number | undefined =>
 
 function readStructuredAcpError(error: unknown): StructuredAcpError {
   const rawData = error && (typeof error === "object" || typeof error === "function") ? (error as { acpData?: unknown }).acpData : undefined;
-  const data = isRecord(rawData) ? rawData : undefined;
-  const nestedError = data && isRecord(data.error) ? data.error : undefined;
-  const statusCode = validHttpStatusCode(data?.statusCode) ?? validHttpStatusCode(data?.status) ?? validHttpStatusCode(nestedError?.statusCode) ?? validHttpStatusCode(nestedError?.status);
-  const retryAfter = positiveFiniteNumber(data?.retryAfterSeconds) ?? positiveFiniteNumber(data?.retryAfter) ?? positiveFiniteNumber(nestedError?.retryAfterSeconds) ?? positiveFiniteNumber(nestedError?.retryAfter);
+  const data = isRecord(rawData) ? rawData : undefined, nested = data && isRecord(data.error) ? data.error : undefined;
+  const statusCode = validHttpStatusCode(data?.statusCode) ?? validHttpStatusCode(data?.status) ?? validHttpStatusCode(nested?.statusCode) ?? validHttpStatusCode(nested?.status);
+  const retryAfter = positiveFiniteNumber(data?.retryAfterSeconds) ?? positiveFiniteNumber(data?.retryAfter) ?? positiveFiniteNumber(nested?.retryAfterSeconds) ?? positiveFiniteNumber(nested?.retryAfter);
   let serializedData = "";
   if (typeof rawData === "string") serializedData = rawData.trim();
   else if (rawData !== undefined) {
     try { serializedData = JSON.stringify(rawData) ?? ""; } catch { serializedData = String(rawData); }
   }
-  const codeTexts: string[] = [];
-  const addText = (value: unknown) => { if (typeof value === "string" && value.trim()) codeTexts.push(value.trim()); };
-  if (data) {
-    addText(data.code); addText(data.status); addText(data.message);
-    if (nestedError) { addText(nestedError.code); addText(nestedError.status); addText(nestedError.message); }
-  }
-  return {
-    statusCode,
-    retryAfter,
-    signal: [serializedData, ...codeTexts].filter(Boolean).join("\n"),
-    serializedData,
-  };
+  const texts = data ? [data.code, data.status, data.message, nested?.code, nested?.status, nested?.message] : [];
+  const codeTexts = texts.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());
+  return { statusCode, retryAfter, signal: [serializedData, ...codeTexts].filter(Boolean).join("\n"), serializedData };
 }
 
 const QUOTA_ALLOWANCE_RETRY_SECONDS = 300;
 
-function isAllowanceRetry(retryAfter?: number): boolean {
-  return typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= QUOTA_ALLOWANCE_RETRY_SECONDS;
-}
+const isAllowanceRetry = (retryAfter?: number): boolean => typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= QUOTA_ALLOWANCE_RETRY_SECONDS;
 
 function quota429Match(msg: string, retryAfter?: number): ErrorMatch {
   const isRateLimit = !/NON_RETRYABLE_QUOTA_EXCEEDED/i.test(msg) && !isAllowanceRetry(retryAfter) && classifyQuotaError(msg).kind === "burst";
@@ -93,42 +75,22 @@ function quota429Match(msg: string, retryAfter?: number): ErrorMatch {
 }
 
 function classifySpecificUpstreamError(msg: string, retryAfter?: number): ErrorMatch | undefined {
-  if (CONTEXT_OVERFLOW_RE.test(msg) && !RATE_EXCLUSION_RE.test(msg)) {
-    return { statusCode: 400, errorCode: "context_length_exceeded" };
-  }
-  if (isTosDisabledError(msg)) {
-    return { statusCode: 403, errorCode: "permission_denied" };
-  }
-  if (isGlobalBreakerError(msg)) {
-    return { statusCode: 403, errorCode: "permission_denied", ...(retryAfter !== undefined ? { retryAfter } : {}) };
-  }
-  if (/\b413\b|payload\s+too\s+large|request\s+entity\s+too\s+large|request\s+(?:body\s+)?(?:is\s+)?too\s+large/i.test(msg)) {
-    return { statusCode: 413, errorCode: "request_too_large" };
-  }
-  if (/content[_\s-]?policy|content[_\s-]?filter|prohibited_content|moderation_blocked|violating our usage policy|blocked by content filtering/i.test(msg)) {
-    return { statusCode: 400, errorCode: "content_policy_violation" };
-  }
-  if (/\b403\b|\bforbidden\b/i.test(msg)) {
-    return { statusCode: 403, errorCode: "permission_denied", ...(retryAfter !== undefined ? { retryAfter } : {}) };
-  }
-  if (/\b401\b|\bunauthenticated\b|\bunauthorized\b|invalid\s+api\s+key|api_key_invalid|authentication\s+(?:failed|error|required)|invalid\s+credentials|not\s+logged\s+in|login\s+required|(?:gemini[_\s-]?)?api[_\s-]?key[^\n]{0,40}?\b(?:missing|unset|not\s+set|not\s+configured|required)\b|missing\s+(?:required\s+)?(?:gemini[_\s-]?)?api[_\s-]?key/i.test(msg)) {
-    return { statusCode: 401, errorCode: "authentication_error" };
-  }
-  if (/\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|too\s+many\s+requests|rate[_\s-]?limit|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i.test(msg) || RATE_EXCLUSION_RE.test(msg)) {
-    return quota429Match(msg, retryAfter);
-  }
-  if (/\b503\b|\b529\b|\bUNAVAILABLE\b|overloaded|at\s+capacity|service\s+unavailable|temporarily\s+unavailable/i.test(msg)) {
-    return { statusCode: /\b529\b/.test(msg) ? 529 : 503, errorCode: "overloaded_error", ...(retryAfter !== undefined ? { retryAfter } : {}) };
-  }
-  if (/\b504\b|\b408\b|DEADLINE_EXCEEDED|gateway\s+timeout|request\s+timed?\s*out/i.test(msg)) {
-    return { statusCode: /\b408\b/.test(msg) ? 408 : 504, errorCode: "server_error" };
-  }
+  if (CONTEXT_OVERFLOW_RE.test(msg) && !RATE_EXCLUSION_RE.test(msg)) return { statusCode: 400, errorCode: "context_length_exceeded" };
+  if (isTosDisabledError(msg)) return { statusCode: 403, errorCode: "permission_denied" };
+  if (isGlobalBreakerError(msg)) return { statusCode: 403, errorCode: "permission_denied", ...(retryAfter !== undefined ? { retryAfter } : {}) };
+  if (/\b413\b|payload\s+too\s+large|request\s+entity\s+too\s+large|request\s+(?:body\s+)?(?:is\s+)?too\s+large/i.test(msg)) return classifyStructuredStatus(413, msg);
+  if (/content[_\s-]?policy|content[_\s-]?filter|prohibited_content|moderation_blocked|violating our usage policy|blocked by content filtering/i.test(msg)) return { statusCode: 400, errorCode: "content_policy_violation" };
+  if (/\b403\b|\bforbidden\b/i.test(msg)) return classifyStructuredStatus(403, msg, retryAfter);
+  if (/\b401\b|\bunauthenticated\b|\bunauthorized\b|invalid\s+api\s+key|api_key_invalid|authentication\s+(?:failed|error|required)|invalid\s+credentials|not\s+logged\s+in|login\s+required|(?:gemini[_\s-]?)?api[_\s-]?key[^\n]{0,40}?\b(?:missing|unset|not\s+set|not\s+configured|required)\b|missing\s+(?:required\s+)?(?:gemini[_\s-]?)?api[_\s-]?key/i.test(msg)) return classifyStructuredStatus(401, msg);
+  if (/\b429\b|RESOURCE_EXHAUSTED|NON_RETRYABLE_QUOTA_EXCEEDED|too\s+many\s+requests|rate[_\s-]?limit|quota\s+(?:exceeded|exhausted|reached)|usage\s+limit\s+reached/i.test(msg) || RATE_EXCLUSION_RE.test(msg)) return quota429Match(msg, retryAfter);
+  if (/\b503\b|\b529\b|\bUNAVAILABLE\b|overloaded|at\s+capacity|service\s+unavailable|temporarily\s+unavailable/i.test(msg)) return classifyStructuredStatus(/\b529\b/.test(msg) ? 529 : 503, msg, retryAfter);
+  if (/\b504\b|\b408\b|DEADLINE_EXCEEDED|gateway\s+timeout|request\s+timed?\s*out/i.test(msg)) return classifyStructuredStatus(/\b408\b/.test(msg) ? 408 : 504, msg);
   if (/\b400\b|\b404\b|INVALID_ARGUMENT|invalid[_\s-]?request|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i.test(msg)) {
     const notFound = /\b404\b|model[_\s-]?not[_\s-]?found|unknown\s+model\s+key/i.test(msg);
-    return { statusCode: notFound ? 404 : 400, errorCode: notFound ? "model_not_found" : "invalid_request_error" };
+    return classifyStructuredStatus(notFound ? 404 : 400, msg);
   }
   const status5xx = /\b(50[0-9])\b/.exec(msg);
-  return status5xx ? { statusCode: Number(status5xx[1]), errorCode: "server_error" } : undefined;
+  return status5xx ? classifyStructuredStatus(Number(status5xx[1]), msg) : undefined;
 }
 
 function classifyStructuredStatus(statusCode: number, signal: string, retryAfter?: number): ErrorMatch {
@@ -159,8 +121,7 @@ export function toUpstreamApiCallError(error: unknown): APICallError {
   if (APICallError.isInstance(error)) {
     const message = scrubSecrets(error.message);
     const responseBody = typeof error.responseBody === "string" ? scrubSecrets(error.responseBody) : error.responseBody;
-    const unchanged = message === error.message && responseBody === error.responseBody;
-    if (error.isRetryable === false && typeof error.statusCode === "number" && error.statusCode >= 400 && unchanged) return error;
+    if (error.isRetryable === false && typeof error.statusCode === "number" && error.statusCode >= 400 && message === error.message && responseBody === error.responseBody) return error;
     return new APICallError({
       message,
       url: error.url || ACP_API_ERROR_URL,
@@ -179,9 +140,7 @@ export function toUpstreamApiCallError(error: unknown): APICallError {
   const isTimeout = error instanceof AcpTimeoutError || (typeof error === "object" && error !== null && "acpTimeout" in error && (error as { acpTimeout?: unknown }).acpTimeout === true);
   const signal = structured.signal ? `${message}\n${structured.signal}` : message;
   const retryAfter = structured.retryAfter ?? parseQuotaRetrySeconds(message) ?? (structured.serializedData ? parseQuotaRetrySeconds(structured.serializedData) : undefined);
-  const matched = acpCode === -32800 || isAbortError(error)
-    ? { statusCode: 499, errorCode: "request_cancelled" }
-    : classifyUpstreamError(signal, retryAfter, structured, acpCode, isTimeout);
+  const matched = acpCode === -32800 || isAbortError(error) ? { statusCode: 499, errorCode: "request_cancelled" } : classifyUpstreamError(signal, retryAfter, structured, acpCode, isTimeout);
   return createAcpApiCallError({
     message,
     statusCode: matched.statusCode,
