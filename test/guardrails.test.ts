@@ -4133,10 +4133,30 @@ describe("catalog and health probe", () => {
     }
   });
 
+  const storedCatalog = (id: string, name: string, updatedAt?: number) => ({
+    version: 1,
+    models: [{ id, name, family: id, defaultAcpModelId: id, variants: [] }],
+    probed: {},
+    contextLimits: {},
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
+  });
+
+  const withProbeHarness = async (
+    options: Parameters<typeof makeProbeHarness>[0],
+    fn: (h: ReturnType<typeof makeProbeHarness>) => Promise<void> | void,
+  ): Promise<void> => {
+    const h = makeProbeHarness(options);
+    try {
+      await fn(h);
+    } finally {
+      await h.bridge.disposeAll({ allowHandover: false });
+    }
+  };
+
   test("explicit fallback authMethod enables empty catalog probe without an active connection", async () => {
     let probeCalls = 0;
     const probedMethods: Array<string | undefined> = [];
-    const h = makeProbeHarness({
+    await withProbeHarness({
       hasConnection: false,
       bridgeAuthMethod: "oauth-personal",
       probeRunner: async (input) => {
@@ -4144,8 +4164,7 @@ describe("catalog and health probe", () => {
         probedMethods.push(input.auth.method);
         return sampleSessionModels("gemini-fallback", "Gemini Fallback");
       },
-    });
-    try {
+    }, async (h) => {
       await h.bridge.hydrateCatalog();
       const auth = await h.bridge.resolveAuth();
       expect(auth.source).toBe("option");
@@ -4165,35 +4184,18 @@ describe("catalog and health probe", () => {
       expect(probeCalls).toBe(2);
       expect(probedMethods).toEqual(["oauth-personal", "oauth-personal"]);
       expect(h.bridge.getModels().some((m) => m.id === "gemini-fallback")).toBe(true);
-    } finally {
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("skips startup probe when catalog was already hydrated from storage", async () => {
     let probeCalls = 0;
-    const h = makeProbeHarness({
-      storedCatalog: {
-        version: 1,
-        models: [
-          {
-            id: "gemini-cached",
-            name: "Gemini Cached",
-            family: "gemini-cached",
-            defaultAcpModelId: "gemini-cached",
-            variants: [],
-          },
-        ],
-        probed: {},
-        contextLimits: {},
-        updatedAt: Date.now(),
-      },
+    await withProbeHarness({
+      storedCatalog: storedCatalog("gemini-cached", "Gemini Cached", Date.now()),
       probeRunner: async () => {
         probeCalls += 1;
         return sampleSessionModels("gemini-fresh", "Gemini Fresh");
       },
-    });
-    try {
+    }, async (h) => {
       await h.bridge.hydrateCatalog();
       await h.bridge.resolveAuth();
       expect(h.bridge.hasHydratedCatalog()).toBe(true);
@@ -4201,34 +4203,18 @@ describe("catalog and health probe", () => {
       expect(await h.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
       expect(await h.bridge.probeCatalogAndHealth()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
       expect(probeCalls).toBe(0);
-    } finally {
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("probes legacy stored catalog without updatedAt and persists updatedAt", async () => {
     let probeCalls = 0;
-    const h = makeProbeHarness({
-      storedCatalog: {
-        version: 1,
-        models: [
-          {
-            id: "gemini-cached",
-            name: "Gemini Cached",
-            family: "gemini-cached",
-            defaultAcpModelId: "gemini-cached",
-            variants: [],
-          },
-        ],
-        probed: {},
-        contextLimits: {},
-      },
+    await withProbeHarness({
+      storedCatalog: storedCatalog("gemini-cached", "Gemini Cached"),
       probeRunner: async () => {
         probeCalls += 1;
         return sampleSessionModels("gemini-fresh", "Gemini Fresh");
       },
-    });
-    try {
+    }, async (h) => {
       await h.bridge.hydrateCatalog();
       await h.bridge.resolveAuth();
       expect(h.bridge.hasHydratedCatalog()).toBe(true);
@@ -4248,89 +4234,39 @@ describe("catalog and health probe", () => {
       expect(h.bridge.canStartEmptyCatalogProbe()).toBe(false);
       expect(await h.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
       expect(probeCalls).toBe(1);
-    } finally {
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("probes stale stored catalog for new models and refreshes updatedAt even when models are unchanged", async () => {
     const staleTimestamp = Date.now() - CATALOG_REFRESH_TTL_MS - 1_000;
-    let probeCallsNew = 0;
-    const hNew = makeProbeHarness({
-      storedCatalog: {
-        version: 1,
-        models: [
-          {
-            id: "gemini-cached",
-            name: "Gemini Cached",
-            family: "gemini-cached",
-            defaultAcpModelId: "gemini-cached",
-            variants: [],
-          },
-        ],
-        probed: {},
-        contextLimits: {},
-        updatedAt: staleTimestamp,
-      },
-      probeRunner: async () => {
-        probeCallsNew += 1;
-        return sampleSessionModels("gemini-helium", "Gemini Helium");
-      },
-    });
-    try {
-      await hNew.bridge.hydrateCatalog();
-      await hNew.bridge.resolveAuth();
-      expect(hNew.bridge.isCatalogStale()).toBe(true);
-      const outcome = await hNew.bridge.maybeStartEmptyCatalogProbe();
-      expect(outcome.status).toBe("ok");
-      expect(probeCallsNew).toBe(1);
+    const runStale = async (freshId: string, freshName: string, unchanged: boolean) => {
+      let probeCalls = 0;
+      await withProbeHarness({
+        storedCatalog: storedCatalog("gemini-cached", "Gemini Cached", staleTimestamp),
+        probeRunner: async () => {
+          probeCalls += 1;
+          return sampleSessionModels(freshId, freshName);
+        },
+      }, async (h) => {
+        await h.bridge.hydrateCatalog();
+        await h.bridge.resolveAuth();
+        expect(h.bridge.isCatalogStale()).toBe(true);
+        const outcome = await h.bridge.maybeStartEmptyCatalogProbe();
+        expect(outcome.status).toBe("ok");
+        expect(probeCalls).toBe(1);
 
-      expect(hNew.bridge.getModels().some((m) => m.id === "gemini-helium")).toBe(true);
-      const storedNew = await hNew.storage.get("opencode-agy-client:catalog:v1") as Record<string, unknown>;
-      expect(typeof storedNew?.updatedAt).toBe("number");
-      expect(storedNew.updatedAt as number).toBeGreaterThan(staleTimestamp);
-    } finally {
-      await hNew.bridge.disposeAll({ allowHandover: false });
-    }
-
-    let probeCallsSame = 0;
-    const hSame = makeProbeHarness({
-      storedCatalog: {
-        version: 1,
-        models: [
-          {
-            id: "gemini-cached",
-            name: "Gemini Cached",
-            family: "gemini-cached",
-            defaultAcpModelId: "gemini-cached",
-            variants: [],
-          },
-        ],
-        probed: {},
-        contextLimits: {},
-        updatedAt: staleTimestamp,
-      },
-      probeRunner: async () => {
-        probeCallsSame += 1;
-        return sampleSessionModels("gemini-cached", "Gemini Cached");
-      },
-    });
-    try {
-      await hSame.bridge.hydrateCatalog();
-      await hSame.bridge.resolveAuth();
-      expect(hSame.bridge.isCatalogStale()).toBe(true);
-      const outcome = await hSame.bridge.maybeStartEmptyCatalogProbe();
-      expect(outcome.status).toBe("ok");
-      expect(probeCallsSame).toBe(1);
-
-      const storedSame = await hSame.storage.get("opencode-agy-client:catalog:v1") as Record<string, unknown>;
-      expect(typeof storedSame?.updatedAt).toBe("number");
-      expect(storedSame.updatedAt as number).toBeGreaterThan(staleTimestamp);
-      expect(await hSame.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
-      expect(probeCallsSame).toBe(1);
-    } finally {
-      await hSame.bridge.disposeAll({ allowHandover: false });
-    }
+        if (!unchanged) expect(h.bridge.getModels().some((m) => m.id === freshId)).toBe(true);
+        const stored = await h.storage.get("opencode-agy-client:catalog:v1") as Record<string, unknown>;
+        expect(typeof stored?.updatedAt).toBe("number");
+        expect(stored.updatedAt as number).toBeGreaterThan(staleTimestamp);
+        if (unchanged) {
+          expect(await h.bridge.maybeStartEmptyCatalogProbe()).toEqual({ status: "skipped", reason: "catalog-hydrated" });
+          expect(probeCalls).toBe(1);
+        }
+      });
+    };
+    await runStale("gemini-helium", "Gemini Helium", false);
+    await runStale("gemini-cached", "Gemini Cached", true);
   });
 
   test("/agy-refresh and AgyRpc.reset invalidate auth cache, reset the session, and force a background catalog probe", async () => {
@@ -4437,27 +4373,13 @@ describe("catalog and health probe", () => {
 
   test("triggers forced catalog and health probe on credential.switched for agy-client", async () => {
     const probedMethods: Array<string | undefined> = [];
-    const h = makeProbeHarness({
-      storedCatalog: {
-        version: 1,
-        models: [
-          {
-            id: "gemini-old",
-            name: "Gemini Old",
-            family: "gemini-old",
-            defaultAcpModelId: "gemini-old",
-            variants: [],
-          },
-        ],
-        probed: {},
-        contextLimits: {},
-      },
+    await withProbeHarness({
+      storedCatalog: storedCatalog("gemini-old", "Gemini Old"),
       probeRunner: async (input) => {
         probedMethods.push(input.auth.method);
         return sampleSessionModels("gemini-business", "Gemini Business");
       },
-    });
-    try {
+    }, async (h) => {
       await h.bridge.hydrateCatalog();
       await h.bridge.resolveAuth();
       expect(h.bridge.hasHydratedCatalog()).toBe(true);
@@ -4480,29 +4402,24 @@ describe("catalog and health probe", () => {
       await h.bridge.handleCredentialChanged("agy-client");
       await h.bridge.waitForCatalogProbe();
       expect(probedMethods).toEqual(["agent-platform"]);
-    } finally {
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("normalizes legacy oauth-business connection methodID to oauth-personal for auth and probes", async () => {
     const seenMethods: Array<string | undefined> = [];
-    const h = makeProbeHarness({
+    await withProbeHarness({
       authMethod: "oauth-business",
       probeRunner: async (input) => {
         seenMethods.push(input.auth.method);
         return sampleSessionModels("gemini-legacy-oauth", "Gemini Legacy OAuth");
       },
-    });
-    try {
+    }, async (h) => {
       const auth = await h.bridge.resolveAuth();
       expect(auth.method).toBe("oauth-personal");
       expect(await h.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
       expect(seenMethods).toEqual(["oauth-personal"]);
       expect(h.bridge.getModels().some((m) => m.id === "gemini-legacy-oauth")).toBe(true);
-    } finally {
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("coalesces concurrent probe calls so probes never overlap", async () => {
@@ -4514,7 +4431,7 @@ describe("catalog and health probe", () => {
       releaseFirst = resolve;
     });
 
-    const h = makeProbeHarness({
+    await withProbeHarness({
       probeRunner: async () => {
         probeCalls += 1;
         inFlight += 1;
@@ -4526,8 +4443,7 @@ describe("catalog and health probe", () => {
           inFlight -= 1;
         }
       },
-    });
-    try {
+    }, async (h) => {
       await h.bridge.resolveAuth();
       const p1 = h.bridge.probeCatalogAndHealth({ force: true });
       const p2 = h.bridge.probeCatalogAndHealth({ force: true });
@@ -4539,9 +4455,7 @@ describe("catalog and health probe", () => {
       expect(results).toEqual([{ status: "ok" }, { status: "ok" }, { status: "ok" }]);
       expect(probeCalls).toBe(1);
       expect(maxInFlight).toBe(1);
-    } finally {
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("aborts stale in-flight probe on credential switch and runs replacement probe sequentially", async () => {
@@ -4554,7 +4468,7 @@ describe("catalog and health probe", () => {
       notifyFirstStarted = resolve;
     });
 
-    const h = makeProbeHarness({
+    await withProbeHarness({
       authMethod: "oauth-personal",
       probeRunner: async (input) => {
         startedMethods.push(input.auth.method);
@@ -4585,8 +4499,7 @@ describe("catalog and health probe", () => {
           inFlight -= 1;
         }
       },
-    });
-    try {
+    }, async (h) => {
       await h.bridge.resolveAuth();
       const firstProbe = h.bridge.probeCatalogAndHealth({ force: true });
       await firstStarted;
@@ -4601,9 +4514,7 @@ describe("catalog and health probe", () => {
       expect(startedMethods).toEqual(["oauth-personal", "agent-platform"]);
       expect(maxInFlight).toBe(1);
       expect(h.bridge.getModels().some((m) => m.id === "gemini-switched-seq")).toBe(true);
-    } finally {
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("applies a connection's cached catalog immediately on switch before the refresh probe finishes", async () => {
@@ -4617,7 +4528,7 @@ describe("catalog and health probe", () => {
       releaseRefresh = resolve;
     });
 
-    const h = makeProbeHarness({
+    await withProbeHarness({
       authMethod: "oauth-personal",
       probeRunner: async (input) => {
         if (input.auth.method === "agent-platform") return sampleSessionModels("gemini-business", "Gemini Business");
@@ -4628,8 +4539,7 @@ describe("catalog and health probe", () => {
         }
         return sampleSessionModels("gemini-personal", "Gemini Personal");
       },
-    });
-    try {
+    }, async (h) => {
       await h.bridge.resolveAuth();
       expect(await h.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
       await h.bridge.waitForCatalogProbe();
@@ -4655,10 +4565,7 @@ describe("catalog and health probe", () => {
       releaseRefresh();
       await h.bridge.waitForCatalogProbe();
       expect(h.bridge.getModels().some((m) => m.id === "gemini-personal")).toBe(true);
-    } finally {
-      releaseRefresh();
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("drops a stale catalog probe result when the active connection changes mid-flight", async () => {
@@ -4672,7 +4579,7 @@ describe("catalog and health probe", () => {
       releaseStale = resolve;
     });
 
-    const h = makeProbeHarness({
+    await withProbeHarness({
       authMethod: "oauth-personal",
       probeRunner: async () => {
         probeCalls += 1;
@@ -4683,8 +4590,7 @@ describe("catalog and health probe", () => {
         }
         return sampleSessionModels("gemini-fresh", "Gemini Fresh");
       },
-    });
-    try {
+    }, async (h) => {
       // Two distinct connection records resolve the same auth identity, so only the connection key changes.
       h.setConnection({ id: "conn_shared", type: "personal" });
       await h.bridge.resolveAuth();
@@ -4701,17 +4607,13 @@ describe("catalog and health probe", () => {
       expect(h.bridge.getModels().some((m) => m.id === "gemini-stale")).toBe(false);
       expect(h.bridge.getModels().some((m) => m.id === "gemini-fresh")).toBe(true);
       expect(h.getReloadCount()).toBe(1);
-    } finally {
-      releaseStale();
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("does not reload the provider when a probe returns an identical catalog for the same connection", async () => {
-    const h = makeProbeHarness({
+    await withProbeHarness({
       probeRunner: async () => sampleSessionModels("gemini-same", "Gemini Same"),
-    });
-    try {
+    }, async (h) => {
       await h.bridge.resolveAuth();
       expect(await h.bridge.probeCatalogAndHealth({ force: true })).toEqual({ status: "ok" });
       await h.bridge.waitForCatalogProbe();
@@ -4723,9 +4625,7 @@ describe("catalog and health probe", () => {
       await h.bridge.waitForCatalogProbe();
       expect(h.bridge.getModels().some((m) => m.id === "gemini-same")).toBe(true);
       expect(h.getReloadCount()).toBe(1);
-    } finally {
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("skips the queued replacement probe while a global cooldown or ToS latch is active", async () => {
@@ -4739,7 +4639,7 @@ describe("catalog and health probe", () => {
       const staleGate = new Promise<void>((resolve) => {
         releaseStale = resolve;
       });
-      const h = makeProbeHarness({
+      await withProbeHarness({
         probeRunner: async () => {
           probeCalls += 1;
           if (probeCalls === 1) {
@@ -4749,8 +4649,7 @@ describe("catalog and health probe", () => {
           }
           return sampleSessionModels("gemini-blocked-fresh", "Gemini Blocked Fresh");
         },
-      });
-      try {
+      }, async (h) => {
         h.setConnection({ id: "conn_guard", type: "personal" });
         await h.bridge.resolveAuth();
         const staleProbe = h.bridge.probeCatalogAndHealth({ force: true });
@@ -4764,10 +4663,7 @@ describe("catalog and health probe", () => {
         expect(probeCalls).toBe(1);
         expect(h.bridge.getModels().some((m) => m.id === "gemini-blocked-stale")).toBe(false);
         expect(h.bridge.getModels().some((m) => m.id === "gemini-blocked-fresh")).toBe(false);
-      } finally {
-        releaseStale();
-        await h.bridge.disposeAll({ allowHandover: false });
-      }
+      });
     };
 
     await runGuardedReprobe((bridge) => {
@@ -4782,7 +4678,7 @@ describe("catalog and health probe", () => {
 
   test("skips probing when a global cooldown or ToS disable latch is active", async () => {
     let cooldownProbeCalls = 0;
-    const cooldownHarness = makeProbeHarness({
+    await withProbeHarness({
       storedCooldowns: {
         global: { until: Date.now() + 50_000, reason: "RESOURCE_EXHAUSTED (429)" },
       },
@@ -4790,25 +4686,21 @@ describe("catalog and health probe", () => {
         cooldownProbeCalls += 1;
         return sampleSessionModels("gemini-blocked", "Gemini Blocked");
       },
-    });
-    try {
+    }, async (cooldownHarness) => {
       await cooldownHarness.bridge.resolveAuth();
       const outcome = await cooldownHarness.bridge.probeCatalogAndHealth({ force: true });
       expect(outcome.status).toBe("skipped");
       expect(outcome.reason).toContain("cooldown is active");
       expect(cooldownProbeCalls).toBe(0);
-    } finally {
-      await cooldownHarness.bridge.disposeAll({ allowHandover: false });
-    }
+    });
 
     let tosProbeCalls = 0;
-    const tosHarness = makeProbeHarness({
+    await withProbeHarness({
       probeRunner: async () => {
         tosProbeCalls += 1;
         throw new Error("Antigravity is disabled in this account for violation of Terms of Service.");
       },
-    });
-    try {
+    }, async (tosHarness) => {
       const auth = await tosHarness.bridge.resolveAuth();
       const first = await tosHarness.bridge.probeCatalogAndHealth({ force: true });
       expect(first.status).toBe("error");
@@ -4825,23 +4717,20 @@ describe("catalog and health probe", () => {
       expect(second.status).toBe("skipped");
       expect(second.reason).toContain("Terms of Service");
       expect(tosProbeCalls).toBe(1);
-    } finally {
-      await tosHarness.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("publishes scrubbed needs_auth status on probe auth failure without retrying", async () => {
     let probeCalls = 0;
     const secretKey = "AIzaSy-super-secret-probe-key-999999";
-    const h = makeProbeHarness({
+    await withProbeHarness({
       authMethod: "key",
       apiKey: secretKey,
       probeRunner: async () => {
         probeCalls += 1;
         throw new Error(`Invalid GEMINI_API_KEY (${secretKey}) (ACP code -32000)`);
       },
-    });
-    try {
+    }, async (h) => {
       await h.bridge.resolveAuth();
       const outcome = await h.bridge.probeCatalogAndHealth({ force: true });
       expect(outcome.status).toBe("error");
@@ -4852,9 +4741,7 @@ describe("catalog and health probe", () => {
       expect(latest?.status?.url).toBe("https://aistudio.google.com/apikey");
       expect(latest?.status?.message).toContain("GEMINI_API_KEY");
       expect(latest?.status?.message).not.toContain(secretKey);
-    } finally {
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("default probe runner spawns temp AcpProcess without MCP servers or prompts and aborts cleanly on disposeAll", async () => {
@@ -4862,7 +4749,7 @@ describe("catalog and health probe", () => {
     let receivedMcpServers: unknown;
     let promptCalled = false;
 
-    const h = makeProbeHarness({
+    await withProbeHarness({
       createProc: (opts) => {
         receivedMcpServers = opts.mcpServers;
         events.push("spawn");
@@ -4901,8 +4788,7 @@ describe("catalog and health probe", () => {
         };
         return proc;
       },
-    });
-    try {
+    }, async (h) => {
       await h.bridge.resolveAuth();
       const outcome = await h.bridge.probeCatalogAndHealth({ force: true });
       expect(outcome).toEqual({ status: "ok" });
@@ -4910,9 +4796,7 @@ describe("catalog and health probe", () => {
       expect(promptCalled).toBe(false);
       expect(events).toEqual(["spawn", "initialize", "auth:oauth-personal", "session/new", "session/close:acp_probe_1", "dispose:1500"]);
       expect(h.bridge.getModels().some((m) => m.id === "gemini-default-runner")).toBe(true);
-    } finally {
-      await h.bridge.disposeAll({ allowHandover: false });
-    }
+    });
 
     // In-flight probe is aborted and disposed cleanly during disposeAll().
     let abortDisposeGrace: number | undefined;
@@ -4953,50 +4837,118 @@ describe("catalog and health probe", () => {
   });
 });
 
+const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
+const promptText = (blocks: any[]) =>
+  blocks.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
+const RESTART_PROMPT =
+  "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+
+const makeBatchProc = (sentPrompts: any[][], extra: Record<string, any> = {}): any => ({
+  alive: true,
+  isClosed: false,
+  supportsCloseSession: () => false,
+  stop: async () => {},
+  dispose: async () => {},
+  prompt: async (_acpId: string, blocks: any[]) => {
+    sentPrompts.push(blocks);
+    return { stopReason: "end_turn" };
+  },
+  ...extra,
+});
+
+const makeFakeBroker = (options: {
+  owned?: Iterable<string>;
+  active?: Set<string>;
+  suppressed?: Set<string>;
+  reasons?: Map<string, string | undefined>;
+  settled?: Set<string>;
+  extra?: Record<string, any>;
+} = {}): any => {
+  const owned = new Set(options.owned ?? []);
+  const active = options.active ?? new Set<string>();
+  const settled = options.settled ?? new Set<string>();
+  return {
+    ownsChildSession: (_parent: string, childId: string) => owned.has(childId),
+    hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [...active].some((id) => !exclude.includes(id)),
+    countOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [...active].filter((id) => !exclude.includes(id)).length,
+    consumeSettledChildIds: (ids: readonly string[]) => {
+      const hit = new Set<string>();
+      for (const id of ids) if (settled.delete(id)) hit.add(id);
+      return hit;
+    },
+    cancelledNoticeSuppressionReason: (childId: string) =>
+      options.reasons ? options.reasons.get(childId) : options.suppressed?.has(childId) ? "cancelled" : undefined,
+    revokeSession: async () => {},
+    ...options.extra,
+  };
+};
+
+const installFakeAcp = (
+  bridge: AgySessionBridge,
+  sentPrompts: any[][],
+  options: {
+    acpSessionId?: string;
+    sessionState?: any;
+    history?: Record<string, any>;
+    proc?: any;
+    onEnsure?: (s: any) => void;
+    prompt?: (s: any, blocks: any[]) => Promise<any> | any;
+  } = {},
+) => {
+  let currentSession: any;
+  const proc = options.proc ?? makeBatchProc(sentPrompts, options.prompt ? {
+    prompt: async (_acpId: string, blocks: any[]) => {
+      sentPrompts.push(blocks);
+      return await options.prompt!(currentSession, blocks);
+    },
+  } : {});
+  const acpSessionId = options.acpSessionId ?? "acp-fake-1";
+  (bridge as Loose).ensureAcpSession = async (s: any, modelId: string) => {
+    currentSession = s;
+    options.onEnsure?.(s);
+    s.proc = proc;
+    s.acpSessionId = acpSessionId;
+    s.lastModelId = modelId;
+    const sessionState = typeof options.sessionState === "function" ? options.sessionState() : options.sessionState ?? "live";
+    return { proc, acpSessionId, sessionState };
+  };
+  (bridge as Loose).inspectExternalHistory = async () =>
+    options.history ?? { hasExternalHistory: false, trailingExternalAssistantCount: 0, contextList: [] };
+  return proc;
+};
+
+const withReloadBridge = async (
+  projectID: string,
+  fn: (bridge: AgySessionBridge, directory: string) => Promise<void> | void,
+  options: {
+    storage?: ReloadTestStorage;
+    ctx?: Record<string, any>;
+    opts?: Record<string, any>;
+  } = {},
+): Promise<void> => {
+  const directory = process.cwd();
+  const bridge = new AgySessionBridge(
+    { location: { directory, project: { id: projectID } }, storage: options.storage ?? createReloadTestStorage(), ...options.ctx } as Loose,
+    directory,
+    { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, ...options.opts },
+  );
+  try {
+    await fn(bridge, directory);
+  } finally {
+    await bridge.disposeAll({ allowHandover: false });
+  }
+};
+
 describe("TUI options and sidebar formatting", () => {
 
 
 
 
   test("AgySessionBridge emits structured state_changed on cooldown/ToS trip and credential.switched clear", async () => {
-    const store = new Map<string, any>();
-    const storage = {
-      get: async (k: string) => store.get(k),
-      set: async (k: string, v: any) => {
-        store.set(k, v);
-      },
-      remove: async (k: string) => {
-        store.delete(k);
-      },
-    };
     const emitted: Array<{ kind: string; untilMs?: number; message?: string }> = [];
     let activeConn: any = { id: "conn_1", label: "Google login", method: "oauth-personal" };
-    const ctx: any = {
-      storage,
-      location: { directory: process.cwd(), project: { id: "proj_state_changed" } },
-      provider: { reload: async () => {} },
-      integration: {
-        connection: {
-          active: async () => activeConn,
-          resolve: async () => activeConn.method === "key"
-            ? { credential: { type: "key", key: "fixture-api-key-123456" } }
-            : { credential: { type: "external", methodID: activeConn.method } },
-          status: async () => {},
-        },
-      },
-      session: { get: async () => ({}) },
-    };
-
-    const bridge = new AgySessionBridge(ctx, process.cwd(), {
-      codeMode: { enabled: false },
-      skills: false,
-      worktrees: false,
-      disableHandover: true,
-      resolveBinaryDiagnostic: () => ({ path: null, error: null }),
-      onBlockStateChanged: (state) => emitted.push(state),
-    });
-
-    try {
+    await withReloadBridge("proj_state_changed", async (bridge) => {
       await bridge.resolveAuth();
       expect(await bridge.checkGlobalBlockState()).toEqual({ kind: "none" });
 
@@ -5024,9 +4976,25 @@ describe("TUI options and sidebar formatting", () => {
       await bridge.handleCredentialChanged("agy-client");
       expect(await bridge.checkGlobalBlockState()).toEqual({ kind: "none" });
       expect(emitted.at(-1)).toEqual({ kind: "none" });
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, {
+      ctx: {
+        provider: { reload: async () => {} },
+        integration: {
+          connection: {
+            active: async () => activeConn,
+            resolve: async () => activeConn.method === "key"
+              ? { credential: { type: "key", key: "fixture-api-key-123456" } }
+              : { credential: { type: "external", methodID: activeConn.method } },
+            status: async () => {},
+          },
+        },
+        session: { get: async () => ({}) },
+      },
+      opts: {
+        resolveBinaryDiagnostic: () => ({ path: null, error: null }),
+        onBlockStateChanged: (state: any) => emitted.push(state),
+      },
+    });
   });
 
   test("plugin RPC status returns markdown and block, and quota returns structured quota_failed when blocked", async () => {
@@ -5480,27 +5448,18 @@ describe("Code Mode MCP lifecycle, transforms, and LocalConfig options", () => {
 
 
 describe("scoped permission save patterns", () => {
+  const callPermission = (
+    bridge: AgySessionBridge,
+    s: any,
+    toolCall: any,
+    options: any[],
+    sessionId = "acp-1",
+  ) => (bridge as Loose).handlePermissionRequest(s, { sessionId, options, toolCall });
 
   test("handlePermissionRequest passes scoped save, omits save on security warnings/destructive/unsafe ops, and always replies allow_once", async () => {
     const asserted: any[] = [];
     const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_save" } },
-        storage: createReloadTestStorage(),
-        permission: {
-          assert: async (req: any) => {
-            asserted.push(req);
-          },
-        },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({ data: { id: "ses_save" } }) },
-      } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-    );
-
-    try {
+    await withReloadBridge("proj_save", async (bridge) => {
       const s = (bridge as any).getOrCreateSession("ses_save");
       s.cwd = directory;
       s.agent = "build";
@@ -5521,216 +5480,91 @@ describe("scoped permission save patterns", () => {
         },
       ];
       const boolWarningOpts = [
-        {
-          optionId: "allow_once",
-          kind: "allow_once",
-          name: "Allow once",
-          _meta: { "agy.security.warning": true },
-        },
+        { optionId: "allow_once", kind: "allow_once", name: "Allow once", _meta: { "agy.security.warning": true } },
       ];
+      const permit = (toolCall: any, options = allowBothOpts) => callPermission(bridge, s, toolCall, options);
+      const shellCall = (toolCallId: string, rawInput: any, extra: any = {}, options = allowBothOpts) =>
+        permit({ toolCallId, kind: "execute", name: "run_command", rawInput, ...extra }, options);
+      const mcpCall = (toolCallId: string, server: string, tool: string, args: any, options = allowBothOpts) =>
+        permit({ toolCallId, name: "call_mcp_tool", rawInput: { ServerName: server, ToolName: tool, Arguments: args } }, options);
 
       // 1. Clean ACP shell command (CommandLine + in-workspace Cwd) -> safe command-prefix save + allow_once outcome
-      const shellOutcome = await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: allowBothOpts,
-        toolCall: {
-          toolCallId: "sh-1",
-          kind: "execute",
-          name: "run_command",
-          title: "Run git status",
-          rawInput: { CommandLine: "git status --short", Cwd: directory },
-        },
-      });
+      const shellOutcome = await shellCall("sh-1", { CommandLine: "git status --short", Cwd: directory }, { title: "Run git status" });
       expect(shellOutcome).toEqual({ outcome: "selected", optionId: "allow_once" });
-      expect(asserted.at(-1)).toMatchObject({
-        action: "shell",
-        resources: ["git status --short"],
-        save: ["git status *"],
-      });
+      expect(asserted.at(-1)).toMatchObject({ action: "shell", resources: ["git status --short"], save: ["git status *"] });
 
       // 2. Clean ACP shell command using `command` property (arity 3)
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: allowBothOpts,
-        toolCall: {
-          toolCallId: "sh-2",
-          kind: "execute",
-          name: "run_command",
-          rawInput: { command: "npm run typecheck" },
-        },
-      });
+      await shellCall("sh-2", { command: "npm run typecheck" });
       expect(asserted.at(-1).save).toEqual(["npm run typecheck *"]);
 
       // 3. Compound shell command -> save omitted
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: allowBothOpts,
-        toolCall: {
-          toolCallId: "sh-3",
-          kind: "execute",
-          name: "run_command",
-          rawInput: { CommandLine: "git status && rm -rf tmp" },
-        },
-      });
+      await shellCall("sh-3", { CommandLine: "git status && rm -rf tmp" });
       expect("save" in asserted.at(-1)).toBe(false);
 
       // 4. Clean shell command with agy.security.warning -> save omitted
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: warningOpts,
-        toolCall: {
-          toolCallId: "sh-4",
-          kind: "execute",
-          name: "run_command",
-          rawInput: { CommandLine: "git status" },
-        },
-      });
+      await shellCall("sh-4", { CommandLine: "git status" }, {}, warningOpts);
       expect("save" in asserted.at(-1)).toBe(false);
       expect(asserted.at(-1).metadata.securityWarning).toContain("Suspicious command");
 
       // 5. Clean shell command with outside-workspace Cwd -> save omitted
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: allowBothOpts,
-        toolCall: {
-          toolCallId: "sh-5",
-          kind: "execute",
-          name: "run_command",
-          rawInput: { CommandLine: "git status", Cwd: path.resolve(directory, "..") },
-        },
-      });
+      await shellCall("sh-5", { CommandLine: "git status", Cwd: path.resolve(directory, "..") });
       expect("save" in asserted.at(-1)).toBe(false);
 
       // 6. Clean shell command with sensitive location -> save omitted
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: allowBothOpts,
-        toolCall: {
-          toolCallId: "sh-6",
-          kind: "execute",
-          name: "run_command",
-          locations: [{ path: path.join(directory, ".env") }],
-          rawInput: { CommandLine: "git status" },
-        },
-      });
+      await shellCall("sh-6", { CommandLine: "git status" }, { locations: [{ path: path.join(directory, ".env") }] });
       expect("save" in asserted.at(-1)).toBe(false);
 
       // 7. Code Mode execute without warning -> workspace-scoped save; with warning -> save omitted
-      const cmOutcome = await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: allowBothOpts,
-        toolCall: {
-          toolCallId: "cm-1",
-          name: "call_mcp_tool",
-          rawInput: { ServerName: "code", ToolName: "execute", Arguments: { code: "return 1;" } },
-        },
-      });
+      const cmOutcome = await mcpCall("cm-1", "code", "execute", { code: "return 1;" });
       expect(cmOutcome).toEqual({ outcome: "selected", optionId: "allow_once" });
       expect(asserted.at(-1).action).toBe("antigravity.opencode_execute");
       expect(asserted.at(-1).save).toEqual([directory]);
-
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: boolWarningOpts,
-        toolCall: {
-          toolCallId: "cm-2",
-          name: "call_mcp_tool",
-          rawInput: { ServerName: "code", ToolName: "execute", Arguments: { code: "return 1;" } },
-        },
-      });
+      await mcpCall("cm-2", "code", "execute", { code: "return 1;" }, boolWarningOpts);
       expect("save" in asserted.at(-1)).toBe(false);
 
       // 8. Skill load -> canonical skill ID save; wildcard/sensitive skill or warning -> save omitted
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: allowBothOpts,
-        toolCall: {
-          toolCallId: "sk-1",
-          name: "call_mcp_tool",
-          rawInput: { ServerName: "opencode-skill", ToolName: "load", Arguments: { id: "Git Commit" } },
-        },
-      });
+      await mcpCall("sk-1", "opencode-skill", "load", { id: "Git Commit" });
       expect(asserted.at(-1).action).toBe("skill");
       expect(asserted.at(-1).resources).toEqual(["commit"]);
       expect(asserted.at(-1).save).toEqual(["commit"]);
-
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: allowBothOpts,
-        toolCall: {
-          toolCallId: "sk-2",
-          name: "call_mcp_tool",
-          rawInput: { ServerName: "opencode-skill", ToolName: "load", Arguments: { id: "*" } },
-        },
-      });
+      await mcpCall("sk-2", "opencode-skill", "load", { id: "*" });
       expect("save" in asserted.at(-1)).toBe(false);
-
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: allowBothOpts,
-        toolCall: {
-          toolCallId: "sk-3",
-          name: "call_mcp_tool",
-          rawInput: { ServerName: "opencode-skill", ToolName: "load", Arguments: { id: "commit", file: "../.env" } },
-        },
-      });
+      await mcpCall("sk-3", "opencode-skill", "load", { id: "commit", file: "../.env" });
       expect("save" in asserted.at(-1)).toBe(false);
-
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: warningOpts,
-        toolCall: {
-          toolCallId: "sk-4",
-          name: "call_mcp_tool",
-          rawInput: { ServerName: "opencode-skill", ToolName: "load", Arguments: { id: "commit" } },
-        },
-      });
+      await mcpCall("sk-4", "opencode-skill", "load", { id: "commit" }, warningOpts);
       expect("save" in asserted.at(-1)).toBe(false);
 
       // 9. Destructive worktree_remove -> save omitted
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-1",
-        options: allowBothOpts,
-        toolCall: {
-          toolCallId: "wt-1",
-          name: "mcp_opencode-worktree_worktree_remove",
-          rawInput: { directory: path.resolve(directory, "..", "wt-old") },
-        },
+      await permit({
+        toolCallId: "wt-1",
+        name: "mcp_opencode-worktree_worktree_remove",
+        rawInput: { directory: path.resolve(directory, "..", "wt-old") },
       });
       expect(asserted.at(-1).action).toBe("edit");
       expect("save" in asserted.at(-1)).toBe(false);
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, {
+      ctx: {
+        permission: { assert: async (req: any) => { asserted.push(req); } },
+        session: { get: async () => ({ data: { id: "ses_save" } }) },
+      },
+    });
   });
 
   test("handlePermissionRequest never selects allow_always or reject_always and attaches ACP-only edit metadata", async () => {
     const asserted: any[] = [];
     let shouldDeny = false;
     const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_perm_hardening" } },
-        storage: createReloadTestStorage(),
-        permission: {
-          assert: async (req: any) => {
-            asserted.push(req);
-            if (shouldDeny) throw new Error("Permission denied by test");
-          },
-        },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({ data: { id: "ses_perm_hardening" } }) },
-      } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-    );
-
-    try {
+    await withReloadBridge("proj_perm_hardening", async (bridge) => {
       const s = (bridge as any).getOrCreateSession("ses_perm_hardening");
       s.cwd = directory;
       s.agent = "build";
       const filePath = path.join(directory, "src", "app.ts");
       const envPath = path.join(directory, ".env");
+      const onceOpts = [
+        { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+        { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+      ];
+      const permit = (toolCall: any, options = onceOpts) => callPermission(bridge, s, toolCall, options, "acp-hardening");
       const editToolCall = (extra: Record<string, unknown>) => ({
         toolCallId: "edit-1",
         kind: "edit",
@@ -5742,41 +5576,32 @@ describe("scoped permission save patterns", () => {
 
       // Only allow_always offered on allow -> cancelled, never allow_always.
       shouldDeny = false;
-      const allowAlwaysOutcome = await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-hardening",
-        options: [
+      const allowAlwaysOutcome = await permit(
+        { toolCallId: "sh-always", kind: "execute", name: "run_command", rawInput: { CommandLine: "git status" } },
+        [
           { optionId: "allow_always", kind: "allow_always", name: "Allow always" },
           { optionId: "reject_once", kind: "reject_once", name: "Reject" },
         ],
-        toolCall: { toolCallId: "sh-always", kind: "execute", name: "run_command", rawInput: { CommandLine: "git status" } },
-      });
+      );
       expect(allowAlwaysOutcome).toEqual({ outcome: "cancelled" });
 
       // Only reject_always offered on deny -> cancelled, never reject_always.
       shouldDeny = true;
-      const rejectAlwaysOutcome = await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-hardening",
-        options: [
+      const rejectAlwaysOutcome = await permit(
+        { toolCallId: "sh-always-deny", kind: "execute", name: "run_command", rawInput: { CommandLine: "git status" } },
+        [
           { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
           { optionId: "reject_always", kind: "reject_always", name: "Reject always" },
         ],
-        toolCall: { toolCallId: "sh-always-deny", kind: "execute", name: "run_command", rawInput: { CommandLine: "git status" } },
-      });
+      );
       expect(rejectAlwaysOutcome).toEqual({ outcome: "cancelled" });
 
       // Edit with locations and a diff block -> scrubbed filepath and diff metadata.
       shouldDeny = false;
-      const editOutcome = await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-hardening",
-        options: [
-          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
-          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
-        ],
-        toolCall: editToolCall({
-          locations: [{ path: filePath }],
-          content: [{ type: "diff", path: filePath, oldText: "const token=oldsecretvalue", newText: "const token=supersecretvalue123" }],
-        }),
-      });
+      const editOutcome = await permit(editToolCall({
+        locations: [{ path: filePath }],
+        content: [{ type: "diff", path: filePath, oldText: "const token=oldsecretvalue", newText: "const token=supersecretvalue123" }],
+      }));
       expect(editOutcome).toEqual({ outcome: "selected", optionId: "allow_once" });
       expect(asserted.at(-1).action).toBe("edit");
       expect(asserted.at(-1).metadata.filepath).toBe(filePath);
@@ -5788,77 +5613,57 @@ describe("scoped permission save patterns", () => {
       expect(asserted.at(-1).metadata.diff).not.toContain("oldsecretvalue");
 
       // Sensitive .env diff -> diff omitted.
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-hardening",
-        options: [
-          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
-          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
-        ],
-        toolCall: editToolCall({
-          locations: [{ path: envPath }],
-          content: [{ type: "diff", path: envPath, oldText: "A=1", newText: "A=2" }],
-        }),
-      });
+      await permit(editToolCall({
+        locations: [{ path: envPath }],
+        content: [{ type: "diff", path: envPath, oldText: "A=1", newText: "A=2" }],
+      }));
       expect(asserted.at(-1).metadata.filepath).toBe(envPath);
       expect("diff" in asserted.at(-1).metadata).toBe(false);
 
       // Oversized diff -> capped at 64 KiB with a truncation marker.
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-hardening",
-        options: [
-          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
-          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
-        ],
-        toolCall: editToolCall({
-          locations: [{ path: filePath }],
-          content: [{ type: "diff", path: filePath, oldText: "", newText: "x".repeat(70 * 1024) }],
-        }),
-      });
+      await permit(editToolCall({
+        locations: [{ path: filePath }],
+        content: [{ type: "diff", path: filePath, oldText: "", newText: "x".repeat(70 * 1024) }],
+      }));
       expect(asserted.at(-1).metadata.diff.length).toBeLessThanOrEqual(64 * 1024);
       expect(asserted.at(-1).metadata.diff.endsWith("\n... [truncated]")).toBe(true);
 
       // Worktree remove maps to edit but omits edit metadata.
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-hardening",
-        options: [
-          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
-          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
-        ],
-        toolCall: {
-          toolCallId: "wt-remove-1",
-          kind: "edit",
-          name: "mcp_opencode-worktree_worktree_remove",
-          locations: [{ path: filePath }],
-          content: [{ type: "diff", path: filePath, oldText: "old", newText: "new" }],
-          rawInput: { directory: path.resolve(directory, "..", "wt-old") },
-        },
+      await permit({
+        toolCallId: "wt-remove-1",
+        kind: "edit",
+        name: "mcp_opencode-worktree_worktree_remove",
+        locations: [{ path: filePath }],
+        content: [{ type: "diff", path: filePath, oldText: "old", newText: "new" }],
+        rawInput: { directory: path.resolve(directory, "..", "wt-old") },
       });
       expect(asserted.at(-1).action).toBe("edit");
       expect("filepath" in asserted.at(-1).metadata).toBe(false);
       expect("diff" in asserted.at(-1).metadata).toBe(false);
 
       // Non-edit action omits edit metadata even with locations and a diff block.
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-hardening",
-        options: [
-          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
-          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
-        ],
-        toolCall: {
-          toolCallId: "sh-meta-1",
-          kind: "execute",
-          name: "run_command",
-          locations: [{ path: filePath }],
-          content: [{ type: "diff", path: filePath, oldText: "old", newText: "new" }],
-          rawInput: { CommandLine: "git status" },
-        },
+      await permit({
+        toolCallId: "sh-meta-1",
+        kind: "execute",
+        name: "run_command",
+        locations: [{ path: filePath }],
+        content: [{ type: "diff", path: filePath, oldText: "old", newText: "new" }],
+        rawInput: { CommandLine: "git status" },
       });
       expect(asserted.at(-1).action).toBe("shell");
       expect("filepath" in asserted.at(-1).metadata).toBe(false);
       expect("diff" in asserted.at(-1).metadata).toBe(false);
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, {
+      ctx: {
+        permission: {
+          assert: async (req: any) => {
+            asserted.push(req);
+            if (shouldDeny) throw new Error("Permission denied by test");
+          },
+        },
+        session: { get: async () => ({ data: { id: "ses_perm_hardening" } }) },
+      },
+    });
   });
 
   test("extractEditPermissionMetadata pre-caps multi-megabyte diffs while preserving scrubbing and filepath fallback", () => {
@@ -6195,63 +6000,17 @@ describe("subagent batch suppression deduplication", () => {
   test("deduplicates buffered background results when OpenCode omits empty assistant messages and recognizes trailing batch-flush markers", async () => {
     const sentPrompts: any[][] = [];
     const activeChildren = new Set<string>(["ses_child_1", "ses_child_2", "ses_child_3"]);
-    const ownedChildren = new Set<string>(["ses_child_1", "ses_child_2", "ses_child_3"]);
-    const fakeBroker: any = {
-      ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
-      hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => {
-        const excluded = new Set(exclude);
-        for (const id of activeChildren) {
-          if (!excluded.has(id)) return true;
-        }
-        return false;
-      },
-      countOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
-        [...activeChildren].filter((id) => !exclude.includes(id)).length,
-      consumeSettledChildIds: () => new Set<string>(),
-      cancelledNoticeSuppressionReason: () => undefined,
-      revokeSession: async () => {},
-    };
-
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_batch_dedup" } },
-        storage: createReloadTestStorage(),
-      } as any,
-      directory,
-      {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        subagentBroker: fakeBroker,
-      },
-    );
-    try {
-      const fakeProc: any = {
-        alive: true,
-        supportsCloseSession: () => false,
-        stop: async () => {},
-        prompt: async (_acpId: string, blocks: any[]) => {
-          sentPrompts.push(blocks);
-          return { stopReason: "end_turn" };
-        },
-      };
-      const sessionID = "ses_parent_batch_dedup";
-      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
-        s.proc = fakeProc;
-        s.acpSessionId = "acp-batch-1";
-        s.lastModelId = modelId;
-        return { proc: fakeProc, acpSessionId: "acp-batch-1", sessionState: "live" as const };
-      };
-      (bridge as any).inspectExternalHistory = async () => ({ contextList: [] });
-
+    const fakeBroker = makeFakeBroker({
+      owned: ["ses_child_1", "ses_child_2", "ses_child_3"],
+      active: activeChildren,
+    });
+    await withReloadBridge("proj_batch_dedup", async (bridge) => {
+      installFakeAcp(bridge, sentPrompts, { acpSessionId: "acp-batch-1", history: { contextList: [] } });
       const model = bridge.createLanguageModel("gemini-4-neon");
-      const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
+      const headers = headersFor("ses_parent_batch_dedup");
       const bg1 = `<background-result kind="subagent" sessionID="ses_child_1" state="completed">Result one</background-result>`;
       const bg2 = `<background-result kind="subagent" sessionID="ses_child_2" state="completed">Result two</background-result>`;
       const bg3 = `<background-result kind="subagent" sessionID="ses_child_3" state="completed">Result three</background-result>`;
-      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
 
       // 1. child_1 completes while child_2 and child_3 are still active -> suppressed & buffered
       activeChildren.delete("ses_child_1");
@@ -6271,17 +6030,14 @@ describe("subagent batch suppression deduplication", () => {
       expect(r3.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
 
-      const combined = sentPrompts[0]
-        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-        .map((b: any) => b.text)
-        .join("\n");
+      const combined = promptText(sentPrompts[0]);
       expect(combined.split("Result one").length - 1).toBe(1);
       expect(combined.split("Result two").length - 1).toBe(1);
       expect(combined.split("Result three").length - 1).toBe(1);
 
       // 4. Timer batch-flush marker after suppressed bg1 when OpenCode omitted empty assistant message
       const flushSessionID = "ses_parent_batch_flush";
-      const flushHeaders = { "x-opencode-request-kind": "primary", "x-opencode-session-id": flushSessionID };
+      const flushHeaders = headersFor(flushSessionID);
       activeChildren.add("ses_child_2");
       const r4 = await drainStream((await model.doStream({ prompt: [userMsg(bg1)], headers: flushHeaders } as any)).stream);
       expect(r4.rawFinish).toBe("subagent_batch_waiting");
@@ -6294,64 +6050,23 @@ describe("subagent batch suppression deduplication", () => {
       );
       expect(r5.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(2);
-      const flushedText = sentPrompts[1]
-        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-        .map((b: any) => b.text)
-        .join("\n");
+      const flushedText = promptText(sentPrompts[1]);
       expect(flushedText.split("Result one").length - 1).toBe(1);
       expect(flushedText).not.toContain("[opencode-agy-client:batch-flush]");
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { opts: { subagentBroker: fakeBroker } });
   });
 
   test("ignores system-update blocks when suppressing reload-cancelled notices and batching completed background results", async () => {
     const sentPrompts: any[][] = [];
-    const ownedChildren = new Set<string>(["ses_reload_1", "ses_reload_2", "ses_completed_1", "ses_child_active"]);
     const activeChildren = new Set<string>();
     const suppressCancelled = new Set<string>(["ses_reload_1", "ses_reload_2"]);
-    const fakeBroker: any = {
-      ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
-      hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
-        [...activeChildren].some((id) => !exclude.includes(id)),
-      consumeSettledChildIds: () => new Set<string>(),
-      cancelledNoticeSuppressionReason: (childId: string) => suppressCancelled.has(childId) ? "cancelled" : undefined,
-      revokeSession: async () => {},
-    };
-
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_system_update" } },
-        storage: createReloadTestStorage(),
-      } as any,
-      directory,
-      {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        subagentBroker: fakeBroker,
-      },
-    );
-    try {
-      const fakeProc: any = {
-        alive: true,
-        supportsCloseSession: () => false,
-        stop: async () => {},
-        prompt: async (_acpId: string, blocks: any[]) => {
-          sentPrompts.push(blocks);
-          return { stopReason: "end_turn" };
-        },
-      };
-      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
-        s.proc = fakeProc;
-        s.acpSessionId = "acp-system-update-1";
-        s.lastModelId = modelId;
-        return { proc: fakeProc, acpSessionId: "acp-system-update-1", sessionState: "live" as const };
-      };
-      (bridge as any).inspectExternalHistory = async () => ({ contextList: [] });
-
+    const fakeBroker = makeFakeBroker({
+      owned: ["ses_reload_1", "ses_reload_2", "ses_completed_1", "ses_child_active"],
+      active: activeChildren,
+      suppressed: suppressCancelled,
+    });
+    await withReloadBridge("proj_system_update", async (bridge) => {
+      installFakeAcp(bridge, sentPrompts, { acpSessionId: "acp-system-update-1", history: { contextList: [] } });
       const model = bridge.createLanguageModel("gemini-4-neon");
       const sysUpdate = "<system-update>Code Mode catalog updated.</system-update>";
       const bgCancelled1 = '<background-result kind="subagent" sessionID="ses_reload_1" state="cancelled">Subagent cancelled</background-result>';
@@ -6359,7 +6074,6 @@ describe("subagent batch suppression deduplication", () => {
         role: "user",
         content: parts.map((text) => ({ type: "text", text })),
       });
-      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
 
       // 1a. Reload-cancelled notice with system-update in a separate text part suppresses the turn.
       const r1a = await drainStream((await model.doStream({
@@ -6385,10 +6099,7 @@ describe("subagent batch suppression deduplication", () => {
       } as any)).stream);
       expect(r2.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
-      const sentText2 = sentPrompts[0]
-        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-        .map((b: any) => b.text)
-        .join("\n");
+      const sentText2 = promptText(sentPrompts[0]);
       expect(sentText2).not.toContain("Subagent cancelled");
       expect(sentText2).not.toContain("ses_reload_2");
       expect(sentText2).toContain(sysUpdate);
@@ -6404,22 +6115,13 @@ describe("subagent batch suppression deduplication", () => {
       } as any)).stream);
       expect(r3.rawFinish).toBe("subagent_batch_waiting");
       expect(sentPrompts.length).toBe(0);
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { opts: { subagentBroker: fakeBroker } });
   });
 });
 
 describe("subagent batch idle-drain flush", () => {
-  const createFakeBatchBroker = (activeChildren: Set<string>, ownedChildren: Set<string>, extra: Record<string, unknown> = {}): any => ({
-    ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
-    hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [...activeChildren].some((id) => !exclude.includes(id)),
-    countOtherActiveRuns: (_parent: string, exclude: readonly string[]) => [...activeChildren].filter((id) => !exclude.includes(id)).length,
-    consumeSettledChildIds: () => new Set<string>(),
-    cancelledNoticeSuppressionReason: () => undefined,
-    revokeSession: async () => {},
-    ...extra,
-  });
+  const createFakeBatchBroker = (activeChildren: Set<string>, ownedChildren: Set<string>, extra: Record<string, unknown> = {}): any =>
+    makeFakeBroker({ active: activeChildren, owned: ownedChildren, extra });
 
   const createBatchBridge = (options: {
     readonly projectID: string;
@@ -6445,32 +6147,21 @@ describe("subagent batch idle-drain flush", () => {
         ...(options.batchFlushGraceMs !== undefined ? { batchFlushGraceMs: options.batchFlushGraceMs } : {}),
       },
     );
-    const fakeProc: any = {
-      alive: true,
-      supportsCloseSession: () => false,
-      stop: async () => {},
-      prompt: async (_acpId: string, blocks: any[]) => {
-        options.sentPrompts.push(blocks);
-        return { stopReason: "end_turn" };
-      },
-    };
-    (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
-      s.proc = fakeProc;
-      s.acpSessionId = "acp-batch-idle-1";
-      s.lastModelId = modelId;
-      return { proc: fakeProc, acpSessionId: "acp-batch-idle-1", sessionState: "live" as const };
-    };
-    (bridge as any).inspectExternalHistory = async () => ({ contextList: [] });
+    installFakeAcp(bridge, options.sentPrompts, { acpSessionId: "acp-batch-idle-1" });
     return bridge;
   };
 
-  const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
-  const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
-  const promptText = (blocks: any[]) =>
-    blocks
-      .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-      .map((b: any) => b.text)
-      .join("\n");
+  const withBatchBridge = async (
+    options: Parameters<typeof createBatchBridge>[0],
+    fn: (bridge: AgySessionBridge) => Promise<void> | void,
+  ): Promise<void> => {
+    const bridge = createBatchBridge(options);
+    try {
+      await fn(bridge);
+    } finally {
+      await bridge.disposeAll({ allowHandover: false });
+    }
+  };
 
   test("formats multi-sibling progress counts and schedules no mid-batch timer", async () => {
     const done1 = "ses_d6454e598ffe37QvTqLesuvDP1";
@@ -6489,8 +6180,7 @@ describe("subagent batch idle-drain flush", () => {
     });
     const syntheticCalls: any[] = [];
     const sentPrompts: any[][] = [];
-    const bridge = createBatchBridge({ projectID: "proj_batch_progress", fakeBroker, syntheticCalls, sentPrompts });
-    try {
+    await withBatchBridge({ projectID: "proj_batch_progress", fakeBroker, syntheticCalls, sentPrompts }, async (bridge) => {
       const model = bridge.createLanguageModel("gemini-4-neon");
       const sessionID = "ses_parent_progress";
       const bg1 = `<background-result kind="subagent" sessionID="${done1}" state="completed">Result one</background-result>`;
@@ -6513,9 +6203,7 @@ describe("subagent batch idle-drain flush", () => {
       expect(s.pendingBatchFlush).toBeFalsy();
       expect(s.bufferedBackgroundResults).toHaveLength(2);
       expect(sentPrompts).toHaveLength(0);
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("wires setOnParentRunsDrained to a synthetic flush without a timeline description", async () => {
@@ -6530,14 +6218,13 @@ describe("subagent batch idle-drain flush", () => {
         drainedCallback = callback;
       },
     });
-    const bridge = createBatchBridge({
+    await withBatchBridge({
       projectID: "proj_batch_drain",
       fakeBroker,
       syntheticCalls,
       sentPrompts,
       batchFlushGraceMs: 10,
-    });
-    try {
+    }, async (bridge) => {
       expect(typeof drainedCallback).toBe("function");
       const model = bridge.createLanguageModel("gemini-4-neon");
       const sessionID = "ses_parent_drain";
@@ -6567,9 +6254,7 @@ describe("subagent batch idle-drain flush", () => {
       expect(Object.keys(call).sort()).toEqual(["resume", "sessionID", "text"]);
       expect(s.pendingBatchFlush).toBe(true);
       expect(s.batchFlushTimer).toBeUndefined();
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    });
     expect(drainedCallback).toBeUndefined();
   });
 
@@ -6579,14 +6264,13 @@ describe("subagent batch idle-drain flush", () => {
     const fakeBroker = createFakeBatchBroker(new Set<string>(), new Set<string>(), {
       hasActiveRuns: () => false,
     });
-    const bridge = createBatchBridge({
+    await withBatchBridge({
       projectID: "proj_batch_retry",
       fakeBroker,
       syntheticCalls,
       sentPrompts,
       batchFlushGraceMs: 10,
-    });
-    try {
+    }, async (bridge) => {
       const sessionID = "ses_parent_retry";
       markInterruptedTurn(bridge, sessionID);
       const s = (bridge as any).getOrCreateSession(sessionID);
@@ -6604,9 +6288,7 @@ describe("subagent batch idle-drain flush", () => {
       expect(syntheticCalls).toHaveLength(1);
       expect(syntheticCalls[0]).toEqual({ sessionID, text: "[opencode-agy-client:batch-flush]", resume: true });
       expect(s.pendingBatchFlush).toBe(true);
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("cancels the idle-drain safety timer when buffered results drain before the grace window", async () => {
@@ -6628,14 +6310,13 @@ describe("subagent batch idle-drain flush", () => {
           drainedCallback = callback;
         },
       });
-      const bridge = createBatchBridge({
+      await withBatchBridge({
         projectID: `proj_batch_timer_${mode.name}`,
         fakeBroker,
         syntheticCalls,
         sentPrompts,
         batchFlushGraceMs: 80,
-      });
-      try {
+      }, async (bridge) => {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const sessionID = `ses_parent_timer_${mode.name}`;
         const headers = headersFor(sessionID);
@@ -6669,9 +6350,7 @@ describe("subagent batch idle-drain flush", () => {
 
         await delay(120);
         expect(syntheticCalls).toHaveLength(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+      });
       expect(drainedCallback).toBeUndefined();
     }
   });
@@ -6691,13 +6370,12 @@ describe("subagent batch idle-drain flush", () => {
         hasActiveRuns: () => activeChildren.size > 0,
         setOnParentRunsDrained: () => {},
       });
-      const bridge = createBatchBridge({
+      await withBatchBridge({
         projectID: `proj_batch_flush_${mode.name}`,
         fakeBroker,
         syntheticCalls,
         sentPrompts,
-      });
-      try {
+      }, async (bridge) => {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const sessionID = `ses_parent_flush_${mode.name}`;
         const headers = headersFor(sessionID);
@@ -6725,9 +6403,7 @@ describe("subagent batch idle-drain flush", () => {
         expect(s.pendingBatchFlush).toBeFalsy();
         expect(s.bufferedBackgroundResults).toBeUndefined();
         expect(syntheticCalls).toHaveLength(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+      });
     }
   });
 });
@@ -6931,37 +6607,14 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
     const suppressCancelled = new Set(["ses_child_suppressed"]);
     const settledChildren = new Set<string>();
     const suppressionReasons = new Map<string, "reload" | "active" | undefined>();
-    const fakeBroker: any = {
-      ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
-      hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => {
-        const excluded = new Set(exclude);
-        for (const id of activeChildren) {
-          if (!excluded.has(id)) return true;
-        }
-        return false;
-      },
-      countOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
-        [...activeChildren].filter((id) => !exclude.includes(id)).length,
-      consumeSettledChildIds: (ids: readonly string[]) => {
-        const hit = new Set<string>();
-        for (const id of ids) {
-          if (settledChildren.delete(id)) hit.add(id);
-        }
-        return hit;
-      },
-      cancelledNoticeSuppressionReason: (childId: string) => suppressCancelled.has(childId) ? "cancelled" : undefined,
-      revokeSession: async () => {},
-    };
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      { location: { directory, project: { id: "proj_v265_local_status" } }, storage: createReloadTestStorage() } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
-    );
-    try {
+    const fakeBroker: any = makeFakeBroker({
+      owned: ownedChildren,
+      active: activeChildren,
+      suppressed: suppressCancelled,
+      settled: settledChildren,
+    });
+    await withReloadBridge("proj_v265_local_status", async (bridge) => {
       const model = bridge.createLanguageModel("gemini-4-neon");
-      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
-      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
       const assertLocalStatusStop = (res: Awaited<ReturnType<typeof drainParts>>, rawFinish: string, text: string) => {
         expect(res.rawFinish).toBe(rawFinish);
         expect(res.unifiedFinish).toBe("stop");
@@ -7024,38 +6677,16 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
         (await model.doStream({ prompt: [userMsg(bgWaiting)], headers: headersFor("ses_v265_waiting") } as any)).stream,
       );
       assertLocalStatusStop(waiting, "subagent_batch_waiting", "> **Background tasks** · `1 done` · `1 running`");
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { opts: { subagentBroker: fakeBroker } });
   });
 
   test("formats suppressed background status blockquotes with native session chips, escaping, pluralization, and plain fallbacks", async () => {
     const suppressedReasons = new Map<string, "reload" | "active" | "cancelled">();
     const settledChildren = new Set<string>();
-    const fakeBroker: any = {
-      ownsChildSession: () => false,
-      hasOtherActiveRuns: () => false,
-      consumeSettledChildIds: (ids: readonly string[]) => {
-        const hit = new Set<string>();
-        for (const id of ids) {
-          if (settledChildren.delete(id)) hit.add(id);
-        }
-        return hit;
-      },
-      cancelledNoticeSuppressionReason: (childId: string) => suppressedReasons.get(childId),
-      revokeSession: async () => {},
-    };
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      { location: { directory, project: { id: "proj_v265_suppressed_blockquotes" } }, storage: createReloadTestStorage() } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
-    );
-    try {
+    const fakeBroker: any = makeFakeBroker({ reasons: suppressedReasons, settled: settledChildren });
+    await withReloadBridge("proj_v265_suppressed_blockquotes", async (bridge) => {
       const model = bridge.createLanguageModel("gemini-4-neon");
-      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
       const bgBlock = (attrs: string) => `<background-result kind="subagent" ${attrs}>Done</background-result>`;
-      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
       const run = async (sessionID: string, prompt: any[]) => drainParts(
         (await model.doStream({ prompt, headers: headersFor(sessionID) } as any)).stream,
       );
@@ -7168,42 +6799,18 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
         "> **Background task** · `already shown`",
         "> Update was already shown above.",
       ].join("\n"));
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { opts: { subagentBroker: fakeBroker } });
   });
 
   test("strips same-prompt cancelled blocks superseded by a later completed block even without a broker, and keeps a cancelled block after completion", async () => {
     const storage = createReloadTestStorage();
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      { location: { directory, project: { id: "proj_superseded_cancelled" } }, storage } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-    );
-    try {
-      const sentPrompts: any[][] = [];
-      const fakeProc: any = {
-        isClosed: false,
-        supportsCloseSession: () => false,
-        notifyCancel: () => {},
-        dispose: async () => {},
-        stop: async () => {},
-        prompt: async (_acpId: string, blocks: any[]) => {
-          sentPrompts.push(blocks);
-          return { stopReason: "end_turn" };
-        },
-      };
-      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
-        s.proc = fakeProc;
-        s.acpSessionId = "acp-superseded-1";
-        s.lastModelId = modelId;
-        return { proc: fakeProc, acpSessionId: "acp-superseded-1", sessionState: "live" as const };
-      };
-      (bridge as any).inspectExternalHistory = async () => ({ hasExternalHistory: false, trailingExternalAssistantCount: 0, contextList: [] });
+    const sentPrompts: any[][] = [];
+    await withReloadBridge("proj_superseded_cancelled", async (bridge) => {
+      installFakeAcp(bridge, sentPrompts, {
+        acpSessionId: "acp-superseded-1",
+        proc: makeBatchProc(sentPrompts, { notifyCancel: () => {} }),
+      });
       const model = bridge.createLanguageModel("gemini-4-neon");
-      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
-      const promptText = (blocks: any[]) => blocks.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
       const bg = (sessionID: string, state: string, text: string) => `<background-result kind="subagent" sessionID="${sessionID}" state="${state}">${text}</background-result>`;
 
       const session1 = "ses_superseded_completed";
@@ -7240,65 +6847,19 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       expect(sentText).toContain("Completing result first");
       expect(sentText).toContain("Later genuine cancellation");
       expect((storage.data.get(key2) as any)?.["ses_child_super2:cancelled"]).toBeUndefined();
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { storage });
   });
 
   test("delivers batched background results once without duplicate delta handoff when LOCAL_META replies stay in priorPrompt", async () => {
     const sentPrompts: any[][] = [];
     const activeChildren = new Set(["ses_b1", "ses_b2", "ses_b3"]);
-    const ownedChildren = new Set(["ses_b1", "ses_b2", "ses_b3"]);
-    const fakeBroker: any = {
-      ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
-      hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => {
-        const excluded = new Set(exclude);
-        for (const id of activeChildren) {
-          if (!excluded.has(id)) return true;
-        }
-        return false;
-      },
-      countOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
-        [...activeChildren].filter((id) => !exclude.includes(id)).length,
-      consumeSettledChildIds: () => new Set<string>(),
-      cancelledNoticeSuppressionReason: () => undefined,
-      revokeSession: async () => {},
-    };
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      { location: { directory, project: { id: "proj_v265_batch_local" } }, storage: createReloadTestStorage() } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
-    );
-    try {
-      const fakeProc: any = {
-        alive: true,
-        isClosed: false,
-        supportsCloseSession: () => false,
-        stop: async () => {},
-        dispose: async () => {},
-        prompt: async (_acpId: string, blocks: any[]) => {
-          sentPrompts.push(blocks);
-          return { stopReason: "end_turn" };
-        },
-      };
+    const fakeBroker = makeFakeBroker({ owned: ["ses_b1", "ses_b2", "ses_b3"], active: activeChildren });
+    await withReloadBridge("proj_v265_batch_local", async (bridge) => {
       let sessionState: "live" | "fresh" = "live";
-      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
-        s.proc = fakeProc;
-        s.acpSessionId = "acp-v265-batch-1";
-        s.lastModelId = modelId;
-        return { proc: fakeProc, acpSessionId: "acp-v265-batch-1", sessionState };
-      };
-      (bridge as any).inspectExternalHistory = async () => ({
-        hasExternalHistory: false,
-        trailingExternalAssistantCount: 0,
-        contextList: [],
-      });
-
+      installFakeAcp(bridge, sentPrompts, { acpSessionId: "acp-v265-batch-1", sessionState: () => sessionState });
       const model = bridge.createLanguageModel("gemini-4-neon");
       const sessionID = "ses_v265_batch_preserved";
-      const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
-      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+      const headers = headersFor(sessionID);
       const assistantAcp = (text: string) => ({
         role: "assistant",
         content: [{ type: "text", text }],
@@ -7342,10 +6903,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const t4 = await drainParts((await model.doStream({ prompt: [...history], headers } as any)).stream);
       expect(t4.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
-      const combined = sentPrompts[0]
-        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-        .map((b: any) => b.text)
-        .join("\n");
+      const combined = promptText(sentPrompts[0]);
       expect(combined.split("Batch result one").length - 1).toBe(1);
       expect(combined.split("Batch result two").length - 1).toBe(1);
       expect(combined.split("Batch result three").length - 1).toBe(1);
@@ -7353,8 +6911,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
 
       // Fresh handoff path also strips flushed background results from priorPrompt.
       sentPrompts.length = 0;
-      const freshSession = "ses_v265_batch_fresh";
-      const freshHeaders = { "x-opencode-request-kind": "primary", "x-opencode-session-id": freshSession };
+      const freshHeaders = headersFor("ses_v265_batch_fresh");
       activeChildren.add("ses_b2");
       const f1 = await drainParts((await model.doStream({ prompt: [userMsg(bg1)], headers: freshHeaders } as any)).stream);
       expect(f1.rawFinish).toBe("subagent_batch_waiting");
@@ -7370,59 +6927,24 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       );
       expect(f2.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
-      const freshCombined = sentPrompts[0]
-        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-        .map((b: any) => b.text)
-        .join("\n");
+      const freshCombined = promptText(sentPrompts[0]);
       expect(freshCombined.split("Batch result one").length - 1).toBe(1);
       expect(freshCombined.split("Batch result two").length - 1).toBe(1);
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { opts: { subagentBroker: fakeBroker } });
   });
 
   test("permission auto-continue emits LOCAL_META text only when no visible output was emitted", async () => {
     const syntheticCalls: any[] = [];
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_v265_perm_continue" } },
-        storage: createReloadTestStorage(),
-        session: {
-          synthetic: async (input: any) => { syntheticCalls.push(input); },
-        },
-      } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-    );
-    try {
+    await withReloadBridge("proj_v265_perm_continue", async (bridge) => {
       let onPrompt: (s: any) => void = () => {};
-      const fakeProc: any = {
-        alive: true,
-        isClosed: false,
-        supportsCloseSession: () => false,
-        stop: async () => {},
-        dispose: async () => {},
-        prompt: async () => {
-          onPrompt(currentSession);
+      installFakeAcp(bridge, [], {
+        acpSessionId: "acp-v265-perm-1",
+        prompt: (s) => {
+          onPrompt(s);
           return { stopReason: "end_turn" };
         },
-      };
-      let currentSession: any;
-      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
-        currentSession = s;
-        s.proc = fakeProc;
-        s.acpSessionId = "acp-v265-perm-1";
-        s.lastModelId = modelId;
-        return { proc: fakeProc, acpSessionId: "acp-v265-perm-1", sessionState: "live" as const };
-      };
-      (bridge as any).inspectExternalHistory = async () => ({
-        hasExternalHistory: false,
-        trailingExternalAssistantCount: 0,
-        contextList: [],
       });
       const model = bridge.createLanguageModel("gemini-4-neon");
-      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
       const notice = "Permission request was declined; continuing automatically with another approach.";
       const denial = { kind: "blocked" as const, tool: "shell", summary: "blocked command", reason: "Policy rejected" };
 
@@ -7469,30 +6991,18 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       expect(rText.text).toBe("Checking options.");
       expect(rText.text).not.toContain(notice);
       expect(syntheticCalls.length).toBe(3);
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { ctx: { session: { synthetic: async (input: any) => { syntheticCalls.push(input); } } } });
   });
 
   test("mid-stream plugin_disposed with zero visible output and non-aborted signal emits LOCAL_META text before stop finish", async () => {
-    const directory = process.cwd();
     const runCase = async (opts: { emitText?: boolean; abort?: boolean; rejectPrompt?: boolean }) => {
-      const bridge = new AgySessionBridge(
-        { location: { directory, project: { id: "proj_v265_disposed" } }, storage: createReloadTestStorage() } as any,
-        directory,
-        { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-      );
-      try {
+      let result: any;
+      await withReloadBridge("proj_v265_disposed", async (bridge) => {
         let releasePrompt!: () => void;
         const gate = new Promise<void>((resolve) => { releasePrompt = resolve; });
         let currentSession: any;
-        const fakeProc: any = {
-          alive: true,
-          isClosed: false,
-          supportsCloseSession: () => false,
+        const fakeProc = makeBatchProc([], {
           notifyCancel: () => {},
-          stop: async () => {},
-          dispose: async () => {},
           prompt: async () => {
             if (opts.emitText) {
               (bridge as any).handleAcpUpdate(currentSession, { sessionUpdate: "agent_message_chunk", content: { text: "Partial reply" } });
@@ -7501,24 +7011,13 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
             if (opts.rejectPrompt) throw new Error("Socket closed during reload");
             return { stopReason: "end_turn" };
           },
-        };
-        (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
-          currentSession = s;
-          s.proc = fakeProc;
-          s.acpSessionId = "acp-v265-disposed";
-          s.lastModelId = modelId;
-          return { proc: fakeProc, acpSessionId: "acp-v265-disposed", sessionState: "live" as const };
-        };
-        (bridge as any).inspectExternalHistory = async () => ({
-          hasExternalHistory: false,
-          trailingExternalAssistantCount: 0,
-          contextList: [],
         });
+        installFakeAcp(bridge, [], { acpSessionId: "acp-v265-disposed", proc: fakeProc, onEnsure: (s) => { currentSession = s; } });
         const ac = new AbortController();
         const model = bridge.createLanguageModel("gemini-4-neon");
         const { stream } = await model.doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
-          headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": "ses_v265_disposed" },
+          headers: headersFor("ses_v265_disposed"),
           abortSignal: ac.signal,
         } as any);
         const drained = drainParts(stream);
@@ -7526,10 +7025,9 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
         (bridge as any).disposed = true;
         if (opts.abort) ac.abort();
         releasePrompt();
-        return await drained;
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+        result = await drained;
+      });
+      return result;
     };
 
     const notice = "> **Antigravity** · `reloading`\n> Plugin is reloading; this session will resume automatically.";
@@ -7564,38 +7062,10 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
     const activeChildren = new Set(["ses_child_wait_2"]);
     const suppressCancelled = new Set(["ses_child_suppressed"]);
     const settledChildren = new Set<string>();
-    const fakeBroker: any = {
-      ownsChildSession: (_parent: string, childId: string) => ownedChildren.has(childId),
-      hasOtherActiveRuns: (_parent: string, exclude: readonly string[]) => {
-        const excluded = new Set(exclude);
-        for (const id of activeChildren) {
-          if (!excluded.has(id)) return true;
-        }
-        return false;
-      },
-      countOtherActiveRuns: (_parent: string, exclude: readonly string[]) =>
-        [...activeChildren].filter((id) => !exclude.includes(id)).length,
-      consumeSettledChildIds: (ids: readonly string[]) => {
-        const hit = new Set<string>();
-        for (const id of ids) {
-          if (settledChildren.delete(id)) hit.add(id);
-        }
-        return hit;
-      },
-      cancelledNoticeSuppressionReason: (childId: string) => suppressCancelled.has(childId) ? "cancelled" : undefined,
-      revokeSession: async () => {},
-    };
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      { location: { directory, project: { id: "proj_v265_no_synthetic_usage" } }, storage: createReloadTestStorage() } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
-    );
-    try {
+    const fakeBroker = makeFakeBroker({ owned: ownedChildren, active: activeChildren, suppressed: suppressCancelled, settled: settledChildren });
+    await withReloadBridge("proj_v265_no_synthetic_usage", async (bridge) => {
       const model = bridge.createLanguageModel("gemini-4-neon");
       const orchestratorModel = bridge.createLanguageModel("orchestrator");
-      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
-      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
       const ctxUsed = 199_366;
       const seedSession = (sessionID: string) => {
         const s = (bridge as any).getOrCreateSession(sessionID);
@@ -7657,9 +7127,7 @@ describe("OpenCode v2.6.5 empty-stop guards", () => {
       const abortedRes = await run(abortedSession, [userMsg("Hello")], { abortSignal: ac.signal });
       assertNoSyntheticUsage(abortedRes, "error", abortedSession);
       expect(abortedRes.unifiedFinish).toBe("error");
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { opts: { subagentBroker: fakeBroker } });
   });
 });
 
@@ -7667,61 +7135,13 @@ describe("subagent restored context and suppressed background counts", () => {
   test("resumed turns list active OpenCode subagents and omit the block when live or empty", async () => {
     const sentPrompts: any[][] = [];
     const activeByParent = new Map<string, Array<{ sessionID: string; agent: string; description: string }>>();
-    const fakeBroker: any = {
-      ownsChildSession: () => false,
-      hasOtherActiveRuns: () => false,
-      consumeSettledChildIds: () => new Set<string>(),
-      cancelledNoticeSuppressionReason: () => undefined,
-      listActiveRuns: (parentSessionID: string) => activeByParent.get(parentSessionID) ?? [],
-      revokeSession: async () => {},
-    };
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_active_runs" } },
-        storage: createReloadTestStorage(),
-      } as any,
-      directory,
-      {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        subagentBroker: fakeBroker,
-      },
-    );
-    try {
-      const fakeProc: any = {
-        alive: true,
-        isClosed: false,
-        supportsCloseSession: () => false,
-        stop: async () => {},
-        dispose: async () => {},
-        prompt: async (_acpId: string, blocks: any[]) => {
-          sentPrompts.push(blocks);
-          return { stopReason: "end_turn" };
-        },
-      };
+    const fakeBroker = makeFakeBroker({
+      extra: { listActiveRuns: (parentSessionID: string) => activeByParent.get(parentSessionID) ?? [] },
+    });
+    await withReloadBridge("proj_active_runs", async (bridge) => {
       let nextSessionState: "live" | "resumed" | "fresh" = "live";
-      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
-        s.proc = fakeProc;
-        s.acpSessionId = "acp-active-runs-1";
-        s.lastModelId = modelId;
-        return { proc: fakeProc, acpSessionId: "acp-active-runs-1", sessionState: nextSessionState };
-      };
-      (bridge as any).inspectExternalHistory = async () => ({
-        hasExternalHistory: false,
-        trailingExternalAssistantCount: 0,
-        contextList: [],
-      });
+      installFakeAcp(bridge, sentPrompts, { acpSessionId: "acp-active-runs-1", sessionState: () => nextSessionState });
       const model = bridge.createLanguageModel("gemini-4-neon");
-      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
-      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
-      const promptText = (blocks: any[]) =>
-        blocks
-          .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-          .map((b: any) => b.text)
-          .join("\n");
 
       activeByParent.set("ses_resumed_active", [
         { sessionID: "ses_child_active", agent: "explore", description: "Check the logs" },
@@ -7769,77 +7189,29 @@ describe("subagent restored context and suppressed background counts", () => {
       expect(r3.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
       expect(promptText(sentPrompts[0])).not.toContain("[OpenCode active subagents:");
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { opts: { subagentBroker: fakeBroker } });
   });
 
   test("reconciles active subagents and injects them on fresh and restart-resume turns", async () => {
     const sentPrompts: any[][] = [];
     const activeByParent = new Map<string, Array<{ sessionID: string; agent: string; description: string }>>();
     const reconcileCalls: string[] = [];
-    const fakeBroker: any = {
-      ownsChildSession: () => false,
-      hasOtherActiveRuns: () => false,
-      consumeSettledChildIds: () => new Set<string>(),
-      cancelledNoticeSuppressionReason: () => undefined,
-      reconcileActiveRuns: async (parentSessionID: string) => {
-        reconcileCalls.push(parentSessionID);
-        await Promise.resolve();
-        activeByParent.set(parentSessionID, [
-          { sessionID: `ses_child_${parentSessionID}`, agent: "explore", description: `reconciled ${parentSessionID}` },
-        ]);
-      },
-      listActiveRuns: (parentSessionID: string) => activeByParent.get(parentSessionID) ?? [],
-      revokeSession: async () => {},
-    };
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_reconcile_active_runs" } },
-        storage: createReloadTestStorage(),
-      } as any,
-      directory,
-      {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        subagentBroker: fakeBroker,
-      },
-    );
-    try {
-      const fakeProc: any = {
-        alive: true,
-        isClosed: false,
-        supportsCloseSession: () => false,
-        stop: async () => {},
-        dispose: async () => {},
-        prompt: async (_acpId: string, blocks: any[]) => {
-          sentPrompts.push(blocks);
-          return { stopReason: "end_turn" };
+    const fakeBroker = makeFakeBroker({
+      extra: {
+        reconcileActiveRuns: async (parentSessionID: string) => {
+          reconcileCalls.push(parentSessionID);
+          await Promise.resolve();
+          activeByParent.set(parentSessionID, [
+            { sessionID: `ses_child_${parentSessionID}`, agent: "explore", description: `reconciled ${parentSessionID}` },
+          ]);
         },
-      };
+        listActiveRuns: (parentSessionID: string) => activeByParent.get(parentSessionID) ?? [],
+      },
+    });
+    await withReloadBridge("proj_reconcile_active_runs", async (bridge) => {
       let nextSessionState: "live" | "resumed" | "fresh" = "fresh";
-      (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
-        s.proc = fakeProc;
-        s.acpSessionId = "acp-reconcile-active-1";
-        s.lastModelId = modelId;
-        return { proc: fakeProc, acpSessionId: "acp-reconcile-active-1", sessionState: nextSessionState };
-      };
-      (bridge as any).inspectExternalHistory = async () => ({
-        hasExternalHistory: false,
-        trailingExternalAssistantCount: 0,
-        contextList: [],
-      });
+      installFakeAcp(bridge, sentPrompts, { acpSessionId: "acp-reconcile-active-1", sessionState: () => nextSessionState });
       const model = bridge.createLanguageModel("gemini-4-neon");
-      const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
-      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
-      const promptText = (blocks: any[]) =>
-        blocks
-          .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-          .map((b: any) => b.text)
-          .join("\n");
 
       nextSessionState = "fresh";
       const fresh = await drainStream((await model.doStream({
@@ -7866,9 +7238,7 @@ describe("subagent restored context and suppressed background counts", () => {
       expect(reconcileCalls).toEqual(["ses_restart_reconcile"]);
       expect(restart.text).toContain("> **Background task** · `1 running`");
       expect(restart.text).toContain("reconciled ses\\_restart\\_reconcile");
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { opts: { subagentBroker: fakeBroker } });
   });
 
   const setupRestartGateBridge = (args: {
@@ -7921,34 +7291,20 @@ describe("subagent restored context and suppressed background counts", () => {
         ...(args.graceMs !== undefined ? { batchFlushGraceMs: args.graceMs } : {}),
       },
     );
-    const fakeProc: any = {
-      alive: true,
-      isClosed: false,
-      supportsCloseSession: () => false,
-      stop: async () => {},
-      dispose: async () => {},
-      prompt: async (_acpId: string, blocks: any[]) => {
-        sentPrompts.push(blocks);
-        return { stopReason: "end_turn" };
-      },
-    };
-    (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
-      state.ensureCalls += 1;
-      s.proc = fakeProc;
-      s.acpSessionId = "acp-restart-gate-1";
-      s.lastModelId = modelId;
-      return { proc: fakeProc, acpSessionId: "acp-restart-gate-1", sessionState: "live" };
-    };
-    (bridge as any).inspectExternalHistory = async () => ({
-      hasExternalHistory: false,
-      trailingExternalAssistantCount: 0,
-      contextList: [],
+    installFakeAcp(bridge, sentPrompts, {
+      acpSessionId: "acp-restart-gate-1",
+      onEnsure: () => { state.ensureCalls += 1; },
     });
-    const model = bridge.createLanguageModel("gemini-4-neon");
-    const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
-    const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
-    const promptText = (blocks: any[]) => blocks.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
-    return { bridge, model, state, sentPrompts, syntheticCalls, headersFor, userMsg, promptText };
+    return {
+      bridge,
+      model: bridge.createLanguageModel("gemini-4-neon"),
+      state,
+      sentPrompts,
+      syntheticCalls,
+      headersFor,
+      userMsg,
+      promptText,
+    };
   };
 
   test("restart-resume prompt while a subagent is running waits with zero LLM calls, then background-result clears the deferred wait and runs once", async () => {
@@ -8158,46 +7514,16 @@ describe("subagent restored context and suppressed background counts", () => {
     const broker = new SubagentBroker(brokerCtx, directory);
     const sentPrompts: any[][] = [];
     const syntheticCalls: any[] = [];
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_restart_real_broker" } },
-        storage: createReloadTestStorage(),
-        session: {
-          synthetic: async (input: any) => {
-            syntheticCalls.push(input);
-          },
-        },
-      } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: broker } as any,
-    );
-    const fakeProc: any = {
-      alive: true,
-      isClosed: false,
-      supportsCloseSession: () => false,
-      stop: async () => {},
-      dispose: async () => {},
-      prompt: async (_acpId: string, blocks: any[]) => {
-        sentPrompts.push(blocks);
-        return { stopReason: "end_turn" };
-      },
-    };
     let ensureCalls = 0;
-    (bridge as any).ensureAcpSession = async (s: any, modelId: string) => {
-      ensureCalls += 1;
-      s.proc = fakeProc;
-      s.acpSessionId = "acp-restart-real-1";
-      s.lastModelId = modelId;
-      return { proc: fakeProc, acpSessionId: "acp-restart-real-1", sessionState: "live" };
-    };
-    (bridge as any).inspectExternalHistory = async () => ({ hasExternalHistory: false, trailingExternalAssistantCount: 0, contextList: [] });
-    const model = bridge.createLanguageModel("gemini-4-neon");
-    const headersFor = (sessionID: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID });
-    const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
-    try {
+    await withReloadBridge("proj_restart_real_broker", async (bridge) => {
+      installFakeAcp(bridge, sentPrompts, {
+        acpSessionId: "acp-restart-real-1",
+        onEnsure: () => { ensureCalls += 1; },
+      });
+      const model = bridge.createLanguageModel("gemini-4-neon");
       const waiting = await drainStream(
         (await model.doStream({
-          prompt: [userMsg("The server restarted while you were working. Continue from where you left off without repeating completed work.")],
+          prompt: [userMsg(RESTART_PROMPT)],
           headers: headersFor(parentID),
         } as any)).stream,
       );
@@ -8224,12 +7550,14 @@ describe("subagent restored context and suppressed background counts", () => {
       expect(second.rawFinish).toBe("end_turn");
       expect(ensureCalls).toBe(1);
       expect(sentPrompts.length).toBe(1);
-    } finally {
+    }, {
+      ctx: { session: { synthetic: async (input: any) => { syntheticCalls.push(input); } } },
+      opts: { subagentBroker: broker },
+    }).finally(async () => {
       childDone = true;
       releaseWait?.();
       await broker.dispose().catch(() => {});
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    });
   });
 
   test("resumeInterruptedTurns skips the premature synthetic while subagents are active, arms the deferred wait, and falls back cleanly on drain without a background-result", async () => {
@@ -8237,43 +7565,17 @@ describe("subagent restored context and suppressed background counts", () => {
     const syntheticCalls: any[] = [];
     const parentID = "ses_resume_gate";
     const state = { active: true, reconcileCalls: 0 };
-    const fakeBroker: any = {
-      ownsChildSession: () => false,
-      hasOtherActiveRuns: () => state.active,
-      consumeSettledChildIds: () => new Set<string>(),
-      cancelledNoticeSuppressionReason: () => undefined,
-      reconcileActiveRuns: async (id: string) => {
-        if (id === parentID) state.reconcileCalls += 1;
-      },
-      listActiveRuns: (id: string) => (id === parentID && state.active ? [{ sessionID: "ses_child_resume_gate", agent: "explore", description: "Gated task" }] : []),
-      hasActiveRuns: (id: string) => id === parentID && state.active,
-      revokeSession: async () => {},
-    };
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_resume_gate" } },
-        storage,
-        session: {
-          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
-          wait: async () => {},
-          context: async () => [],
-          synthetic: async (input: any) => {
-            syntheticCalls.push(input);
-          },
+    const fakeBroker: any = makeFakeBroker({
+      extra: {
+        hasOtherActiveRuns: () => state.active,
+        reconcileActiveRuns: async (id: string) => {
+          if (id === parentID) state.reconcileCalls += 1;
         },
-      } as any,
-      directory,
-      {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        subagentBroker: fakeBroker,
-        batchFlushGraceMs: 20,
+        listActiveRuns: (id: string) => (id === parentID && state.active ? [{ sessionID: "ses_child_resume_gate", agent: "explore", description: "Gated task" }] : []),
+        hasActiveRuns: (id: string) => id === parentID && state.active,
       },
-    );
-    try {
+    });
+    await withReloadBridge("proj_resume_gate", async (bridge) => {
       const storageKey = (bridge as any).interruptedTurnsStorageKey() as string;
       storage.data.set(storageKey, { savedAt: Date.now(), reason: "shutdown", sessions: [parentID] });
       await bridge.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0, settleTimeoutMs: 10 });
@@ -8282,20 +7584,29 @@ describe("subagent restored context and suppressed background counts", () => {
       expect(storage.data.has(storageKey)).toBe(false);
       const liveSession = (bridge as any).sessions.get(parentID);
       expect(liveSession?.deferredRestartWaiting).toBe(true);
-      expect(liveSession?.deferredRestartNoticeText).toBe("The server restarted while you were working. Continue from where you left off without repeating completed work.");
+      expect(liveSession?.deferredRestartNoticeText).toBe(RESTART_PROMPT);
 
       state.active = false;
       bridge.notifySubagentRunsDrained(parentID);
       await delay(80);
       expect(syntheticCalls.length).toBe(1);
       expect(syntheticCalls[0]?.sessionID).toBe(parentID);
-      expect(syntheticCalls[0]?.text).toBe("The server restarted while you were working. Continue from where you left off without repeating completed work.");
+      expect(syntheticCalls[0]?.text).toBe(RESTART_PROMPT);
       expect(syntheticCalls[0]?.description).toBeUndefined();
       expect(liveSession?.deferredRestartWaiting).toBe(false);
       expect(liveSession?.bypassNextRestartSubagentWait).toBe(true);
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, {
+      storage,
+      ctx: {
+        session: {
+          get: async ({ sessionID }: any) => ({ id: sessionID, model: { providerID: "agy-client" } }),
+          wait: async () => {},
+          context: async () => [],
+          synthetic: async (input: any) => { syntheticCalls.push(input); },
+        },
+      },
+      opts: { subagentBroker: fakeBroker, batchFlushGraceMs: 20 },
+    });
   });
 
   test("suppressed reload-cancelled background notices stay stripped across turns and fresh handoffs without resetting", async () => {
@@ -8306,56 +7617,28 @@ describe("subagent restored context and suppressed background counts", () => {
     let resetCalls = 0;
     let bridgeRevokeCalls = 0;
     let brokerRevokeCalls = 0;
-    const fakeBroker: any = {
-      ownsChildSession: () => false,
-      hasOtherActiveRuns: () => false,
-      consumeSettledChildIds: (ids: readonly string[]) => {
-        const out = new Set<string>();
-        for (const id of ids) {
-          const n = settledAvailable.get(id) ?? 0;
-          if (n > 0) {
-            out.add(id);
-            if (n === 1) settledAvailable.delete(id);
-            else settledAvailable.set(id, n - 1);
+    const fakeBroker: any = makeFakeBroker({
+      suppressed: suppressCancelled,
+      extra: {
+        consumeSettledChildIds: (ids: readonly string[]) => {
+          const out = new Set<string>();
+          for (const id of ids) {
+            const n = settledAvailable.get(id) ?? 0;
+            if (n > 0) {
+              out.add(id);
+              if (n === 1) settledAvailable.delete(id);
+              else settledAvailable.set(id, n - 1);
+            }
           }
-        }
-        return out;
-      },
-      cancelledNoticeSuppressionReason: (id: string) => suppressCancelled.has(id) ? "cancelled" : undefined,
-      listActiveRuns: () => [],
-      revokeSession: async () => {
-        brokerRevokeCalls += 1;
-      },
-    };
-    const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_suppressed_regression" } },
-        storage,
-      } as any,
-      directory,
-      {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        subagentBroker: fakeBroker,
-      },
-    );
-    try {
-      const makeProc = (): any => ({
-        alive: true,
-        isClosed: false,
-        supportsCloseSession: () => false,
-        stop: async () => {},
-        dispose: async () => {},
-        prompt: async (_acpId: string, blocks: any[]) => {
-          sentPrompts.push(blocks);
-          return { stopReason: "end_turn" };
+          return out;
         },
-      });
-      const proc1 = makeProc();
-      const proc2 = makeProc();
+        listActiveRuns: () => [],
+        revokeSession: async () => { brokerRevokeCalls += 1; },
+      },
+    });
+    await withReloadBridge("proj_suppressed_regression", async (bridge) => {
+      const proc1 = makeBatchProc(sentPrompts);
+      const proc2 = makeBatchProc(sentPrompts);
       let nextState: "live" | "resumed" | "fresh" = "live";
       let nextAcp = "acp-regression-1";
       let nextProc: any = proc1;
@@ -8384,19 +7667,20 @@ describe("subagent restored context and suppressed background counts", () => {
       const model = bridge.createLanguageModel("gemini-4-neon");
       const sessionID = "ses_d7e7c8c1bffe8CWvO31IN08IzY";
       const suppressedKey = `opencode-agy-client:suppressed-bg:${sessionID}`;
-      const headersFor = (id: string) => ({ "x-opencode-request-kind": "primary", "x-opencode-session-id": id });
-      const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
       const userTextMsg = (content: string) => ({ role: "user", content });
       const assistantMsg = (text: string) => ({
         role: "assistant",
         content: [{ type: "text", text }],
         providerMetadata: { "agy-client": { acp: true } },
       });
-      const promptText = (blocks: any[]) =>
-        blocks
-          .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-          .map((b: any) => b.text)
-          .join("\n");
+      const runTurnWith = async (id: string, prompt: any[]) =>
+        drainStream((await model.doStream({ prompt: [...prompt], headers: headersFor(id) } as Loose)).stream);
+      const runTurn = (prompt: any[]) => runTurnWith(sessionID, prompt);
+      const expectNoRevokes = () => {
+        expect(resetCalls).toBe(0);
+        expect(bridgeRevokeCalls).toBe(0);
+        expect(brokerRevokeCalls).toBe(0);
+      };
       const bgCancelled1 =
         '<background-result kind="subagent" sessionID="ses_A" state="cancelled">Subagent cancelled</background-result>';
       const bgCompleted =
@@ -8406,46 +7690,33 @@ describe("subagent restored context and suppressed background counts", () => {
 
       // 1. Turn 1 completes and saves history checkpoints.
       const history: any[] = [userMsg("Start the task")];
-      let result = await drainStream(
-        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
-      );
+      let result = await runTurn(history);
       expect(result.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
       history.push(assistantMsg("Turn one reply"));
 
       // 2. Reload-cancelled notice arrives and is suppressed with a persisted count.
       sentPrompts.length = 0;
-      result = await drainStream(
-        (await model.doStream({
-          prompt: [...history, userTextMsg(bgCancelled1)],
-          headers: headersFor(sessionID),
-        } as any)).stream,
-      );
+      result = await runTurn([...history, userTextMsg(bgCancelled1)]);
       expect(result.rawFinish).toBe("subagent_background_suppressed");
       expect(sentPrompts.length).toBe(0);
       expect(storage.data.get(suppressedKey)).toEqual({ "ses_A:cancelled": 1 });
       expect((bridge as any).sessions.get(sessionID).suppressedBackgroundCounts?.get("ses_A:cancelled")).toBe(1);
-      expect(resetCalls).toBe(0);
-      expect(bridgeRevokeCalls).toBe(0);
-      expect(brokerRevokeCalls).toBe(0);
+      expectNoRevokes();
       history.push(userTextMsg(bgCancelled1));
 
       // 3. User message still containing the earlier cancelled notice runs after stripping it.
       suppressCancelled.delete("ses_A");
       sentPrompts.length = 0;
       history.push(userMsg("Please continue with the task."));
-      result = await drainStream(
-        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
-      );
+      result = await runTurn(history);
       expect(result.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
       let sentText = promptText(sentPrompts[0]);
       expect(sentText).toContain("Please continue with the task.");
       expect(sentText).not.toContain("Subagent cancelled");
       expect(sentText).not.toContain("ses_A");
-      expect(resetCalls).toBe(0);
-      expect(bridgeRevokeCalls).toBe(0);
-      expect(brokerRevokeCalls).toBe(0);
+      expectNoRevokes();
       expect((bridge as any).sessions.get(sessionID).acpSessionId).toBe("acp-regression-1");
       expect(storage.data.get(suppressedKey)).toEqual({ "ses_A:cancelled": 1 });
       history.push(assistantMsg("Turn two reply"));
@@ -8453,18 +7724,14 @@ describe("subagent restored context and suppressed background counts", () => {
       // 4. Turn after the assistant reply keeps the cancelled notice in priorPrompt; it is stripped before history sync.
       sentPrompts.length = 0;
       history.push(userMsg("Next request"));
-      result = await drainStream(
-        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
-      );
+      result = await runTurn(history);
       expect(result.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
       sentText = promptText(sentPrompts[0]);
       expect(sentText).toContain("Next request");
       expect(sentText).not.toContain("Subagent cancelled");
       expect(sentText).not.toContain("ses_A");
-      expect(resetCalls).toBe(0);
-      expect(bridgeRevokeCalls).toBe(0);
-      expect(brokerRevokeCalls).toBe(0);
+      expectNoRevokes();
       expect((bridge as any).sessions.get(sessionID).acpSessionId).toBe("acp-regression-1");
       expect(storage.data.get(suppressedKey)).toEqual({ "ses_A:cancelled": 1 });
       history.push(assistantMsg("Turn three reply"));
@@ -8475,9 +7742,7 @@ describe("subagent restored context and suppressed background counts", () => {
       nextAcp = "acp-regression-2";
       nextProc = proc2;
       history.push(userMsg("Fresh handoff request"));
-      result = await drainStream(
-        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
-      );
+      result = await runTurn(history);
       nextState = "live";
       expect(result.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
@@ -8486,43 +7751,33 @@ describe("subagent restored context and suppressed background counts", () => {
       expect(sentText).toContain("Fresh handoff request");
       expect(sentText).not.toContain("Subagent cancelled");
       expect(sentText).not.toContain("ses_A");
-      expect(resetCalls).toBe(0);
-      expect(bridgeRevokeCalls).toBe(0);
-      expect(brokerRevokeCalls).toBe(0);
+      expectNoRevokes();
       expect((bridge as any).sessions.get(sessionID).acpSessionId).toBe("acp-regression-2");
       history.push(assistantMsg("Turn four reply"));
 
       // 5a. A later completed result for the same child is delivered normally.
       sentPrompts.length = 0;
       history.push(userMsg(bgCompleted));
-      result = await drainStream(
-        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
-      );
+      result = await runTurn(history);
       expect(result.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
       sentText = promptText(sentPrompts[0]);
       expect(sentText).toContain("Completing result");
       expect(sentText).not.toContain("Subagent cancelled");
-      expect(resetCalls).toBe(0);
-      expect(bridgeRevokeCalls).toBe(0);
-      expect(brokerRevokeCalls).toBe(0);
+      expectNoRevokes();
       expect(storage.data.get(suppressedKey)).toEqual({ "ses_A:cancelled": 1 });
       history.push(assistantMsg("Turn five reply"));
 
       // 5b. A later genuine cancellation for the same child is delivered while occurrence #1 stays stripped.
       sentPrompts.length = 0;
       history.push(userMsg(bgCancelled2));
-      result = await drainStream(
-        (await model.doStream({ prompt: [...history], headers: headersFor(sessionID) } as any)).stream,
-      );
+      result = await runTurn(history);
       expect(result.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
       sentText = promptText(sentPrompts[0]);
       expect(sentText).toContain("Second genuine cancellation");
       expect(sentText).not.toContain("Subagent cancelled");
-      expect(resetCalls).toBe(0);
-      expect(bridgeRevokeCalls).toBe(0);
-      expect(brokerRevokeCalls).toBe(0);
+      expectNoRevokes();
       expect((bridge as any).sessions.get(sessionID).acpSessionId).toBe("acp-regression-2");
       expect(storage.data.get(suppressedKey)).toEqual({ "ses_A:cancelled": 1 });
       history.push(assistantMsg("Turn six reply"));
@@ -8533,47 +7788,30 @@ describe("subagent restored context and suppressed background counts", () => {
       const bgExplicit =
         '<background-result kind="subagent" sessionID="ses_B" state="cancelled">Explicit cancel notice</background-result>';
       sentPrompts.length = 0;
-      result = await drainStream(
-        (await model.doStream({
-          prompt: [userMsg("Explicit start")],
-          headers: headersFor(explicitSessionID),
-        } as any)).stream,
-      );
+      result = await runTurnWith(explicitSessionID, [userMsg("Explicit start")]);
       expect(result.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
       sentPrompts.length = 0;
       settledAvailable.set("ses_B", 1);
-      result = await drainStream(
-        (await model.doStream({
-          prompt: [userMsg("Explicit start"), assistantMsg("Explicit reply"), userMsg(bgExplicit)],
-          headers: headersFor(explicitSessionID),
-        } as any)).stream,
-      );
+      result = await runTurnWith(explicitSessionID, [userMsg("Explicit start"), assistantMsg("Explicit reply"), userMsg(bgExplicit)]);
       expect(result.rawFinish).toBe("subagent_background_suppressed");
       expect(sentPrompts.length).toBe(0);
       expect(storage.data.get(explicitKey)).toEqual({ "ses_B:cancelled": 1 });
       expect(settledAvailable.has("ses_B")).toBe(false);
       sentPrompts.length = 0;
-      result = await drainStream(
-        (await model.doStream({
-          prompt: [
-            userMsg("Explicit start"),
-            assistantMsg("Explicit reply"),
-            userMsg(bgExplicit),
-            userMsg("Continue after explicit cancel"),
-          ],
-          headers: headersFor(explicitSessionID),
-        } as any)).stream,
-      );
+      result = await runTurnWith(explicitSessionID, [
+        userMsg("Explicit start"),
+        assistantMsg("Explicit reply"),
+        userMsg(bgExplicit),
+        userMsg("Continue after explicit cancel"),
+      ]);
       expect(result.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
       sentText = promptText(sentPrompts[0]);
       expect(sentText).toContain("Continue after explicit cancel");
       expect(sentText).not.toContain("Explicit cancel notice");
       expect(sentText).not.toContain("ses_B");
-      expect(resetCalls).toBe(0);
-      expect(bridgeRevokeCalls).toBe(0);
-      expect(brokerRevokeCalls).toBe(0);
+      expectNoRevokes();
 
       // 7b. Revert clears suppressed counts so a future genuine cancellation is not swallowed.
       const revertSessionID = "ses_reverted";
@@ -8581,12 +7819,7 @@ describe("subagent restored context and suppressed background counts", () => {
       const bgRevert =
         '<background-result kind="subagent" sessionID="ses_C" state="cancelled">Reverted cancel notice</background-result>';
       suppressCancelled.add("ses_C");
-      result = await drainStream(
-        (await model.doStream({
-          prompt: [userMsg("Revert start"), assistantMsg("Revert reply"), userMsg(bgRevert)],
-          headers: headersFor(revertSessionID),
-        } as any)).stream,
-      );
+      result = await runTurnWith(revertSessionID, [userMsg("Revert start"), assistantMsg("Revert reply"), userMsg(bgRevert)]);
       expect(result.rawFinish).toBe("subagent_background_suppressed");
       expect(storage.data.get(revertKey)).toEqual({ "ses_C:cancelled": 1 });
       const resetsBeforeRevert = resetCalls;
@@ -8596,19 +7829,12 @@ describe("subagent restored context and suppressed background counts", () => {
       expect((bridge as any).sessions.get(revertSessionID).suppressedBackgroundCounts).toBeUndefined();
       suppressCancelled.delete("ses_C");
       sentPrompts.length = 0;
-      result = await drainStream(
-        (await model.doStream({
-          prompt: [userMsg("New start after revert"), userMsg(bgRevert)],
-          headers: headersFor(revertSessionID),
-        } as any)).stream,
-      );
+      result = await runTurnWith(revertSessionID, [userMsg("New start after revert"), userMsg(bgRevert)]);
       expect(result.rawFinish).toBe("end_turn");
       expect(sentPrompts.length).toBe(1);
       sentText = promptText(sentPrompts[0]);
       expect(sentText).toContain("Reverted cancel notice");
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { storage, opts: { subagentBroker: fakeBroker } });
   });
 });
 
