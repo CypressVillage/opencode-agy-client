@@ -114,7 +114,7 @@ interface BridgeSession {
   readonly sessionID: string; cwd: string; agent: string; agentExplicit?: boolean; lastActivityAt: number;
   acpSessionId?: string; knownAcpSessionIds?: string[]; proc?: AcpProcess; authIdentity?: string; lastModelId?: string; pendingModelId?: string; lastAppliedThoughtLevel?: string;
   hasConfigModelOption?: boolean; lastBaseModelId?: string; lastServerThoughtLevel?: string; hasConfigThoughtOption?: boolean; isChildSession?: boolean; isReadOnlySubagentChild?: boolean;
-  subagentAttached?: boolean; subagentOmittedForCatalog?: boolean; subagentAgent?: string;
+  subagentAttached?: boolean; subagentDesired?: boolean; subagentOmittedForCatalog?: boolean; subagentAgent?: string;
   skillBridgeDesired?: boolean; skillBridgeAttached?: boolean; codeModeDesired?: boolean; worktreeBridgeDesired?: boolean; worktreeBridgeAttached?: boolean;
   hasPluginHostedMcp?: boolean; lastMcpSignature?: string; eagerMcpServers?: readonly string[]; injectedAgentInstructions?: string; injectedAgentInstructionsHash?: string;
   openCodeInstructions?: string; openCodeSkills?: readonly OpenCodeSkillEntry[]; openCodeSkillsSignature?: string; resolvedOpenCodeSkills?: readonly ResolvedOpenCodeSkill[]; resolvedOpenCodeSkillsGeneration?: number; resolvedOpenCodeSkillsCwd?: string;
@@ -3030,7 +3030,7 @@ export class AgySessionBridge {
         proc: undefined, acpSessionId: undefined, authIdentity: undefined, lastModelId: undefined, pendingModelId: undefined, lastAppliedThoughtLevel: undefined,
         supportsAudio: undefined, supportsSystemPromptAppend: undefined, systemPromptAppendedHash: undefined, systemPromptAppendedBaseHash: undefined, systemPromptAppendedBridgeHash: undefined, systemPromptAppendedBaseChunkHashes: undefined, systemPromptAppendedAgent: undefined, systemPromptAppendedAgentHash: undefined, lastPositiveContextUsed: undefined, lastPositiveContextModelId: undefined,
         hasConfigModelOption: undefined, lastBaseModelId: undefined, lastServerThoughtLevel: undefined, hasConfigThoughtOption: undefined,
-        subagentAttached: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
+        subagentAttached: undefined, subagentDesired: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
         skillBridgeDesired: undefined, skillBridgeAttached: undefined, codeModeDesired: undefined, worktreeBridgeDesired: undefined, worktreeBridgeAttached: undefined, hasPluginHostedMcp: undefined, lastMcpSignature: undefined, eagerMcpServers: undefined,
       });
     }
@@ -3075,7 +3075,7 @@ export class AgySessionBridge {
       attachHost(this.codeModeHost, this.codeModeEnabled, () => this.codeModeHost!.buildMcpServer(sessionID, cwd), (w) => { this.codeModeWarning = w; }),
       attachHost(this.skillBridgeHost, this.skillsEnabled && includeSkills, () => this.skillBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.skillBridgeWarning = w; }),
       attachHost(this.worktreeBridgeHost, this.worktreesEnabled && includeWorktrees, () => this.worktreeBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.worktreeBridgeWarning = w; }),
-      attachHost(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent), (w) => { subagentWarning = w; }),
+      attachHost(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent), (w) => { subagentWarning = w ?? this.bridgeOptions.subagentWarning; this.subagentWarning = subagentWarning ? scrubSecrets(subagentWarning) : undefined; }),
     ]);
     for (const res of [codeRes, skillRes, worktreeRes, subagentRes]) {
       if (res.srv) { servers.push(res.srv); eagerServerNames.push(res.srv.name); hasPluginHostedMcp = true; }
@@ -3087,6 +3087,7 @@ export class AgySessionBridge {
       const fwd = buildForwardedMcpServers(this.bridgeOptions.getOpenCodeMcpServers(), this.bridgeOptions.mcpForward);
       servers.push(...fwd.servers); this.forwardedMcpNames = fwd.names;
     } else if (includeMcpForward) this.forwardedMcpNames = [];
+    this.subagentWarning = subagentWarning ? scrubSecrets(subagentWarning) : undefined;
     return { servers, eagerServerNames: eagerServerNames as readonly string[], subagentWarning, subagentServerAttached, skillServerAttached, worktreeServerAttached, hasPluginHostedMcp };
   }
 
@@ -3159,10 +3160,10 @@ export class AgySessionBridge {
       const busy = Boolean(target.activeTurn), idleMs = !busy && target.lastActivityAt > 0 ? Math.max(0, now - target.lastActivityAt) : undefined;
       const subagentsOmittedReason = this.isSubagentBrokerEnabled() && target.isChildSession
         ? ("child session" as const)
-        : target.subagentAttached === false && this.isSubagentBrokerEnabled()
-          ? ("orchestrator" as const)
-          : target.subagentOmittedForCatalog
-            ? ("no eligible subagents" as const)
+        : target.subagentOmittedForCatalog
+          ? ("no eligible subagents" as const)
+          : target.subagentDesired === false && this.isSubagentBrokerEnabled()
+            ? ("orchestrator" as const)
             : undefined;
       session = {
         sessionID: target.sessionID, agent: target.agent, ...(target.lastModelId ? { modelId: target.lastModelId } : {}),
@@ -3550,12 +3551,13 @@ export class AgySessionBridge {
       const wantWt = this.worktreesEnabled && !s.isChildSession;
       assertActive();
       if (s.startLock) continue;
-      if (s.proc && !s.proc.isClosed && s.acpSessionId && s.authIdentity === auth.identity && s.codeModeDesired === this.codeModeEnabled && s.worktreeBridgeDesired === wantWt && s.skillBridgeDesired === wantSk && (wantSub === undefined || (s.subagentAttached === wantSub && (!wantSub || s.subagentAgent === s.agent)))) {
+      if (s.proc && !s.proc.isClosed && s.acpSessionId && s.authIdentity === auth.identity && s.codeModeDesired === this.codeModeEnabled && s.worktreeBridgeDesired === wantWt && s.skillBridgeDesired === wantSk && (wantSub === undefined || (s.subagentDesired === wantSub && (!wantSub || s.subagentAgent === s.agent)))) {
         return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState: "live" };
       }
 
       let sessionState: "resumed" | "fresh" = "fresh";
       let computedInstructions: Awaited<ReturnType<AgySessionBridge["computeSessionInstructions"]>> | undefined;
+      let subagentDesired = false;
       await this.withSessionLock(s, async () => {
         let infoModelId: string | undefined, forkParentId: string | undefined, infoIsChild = false, infoIsReadOnlyChild = false;
         let warmProc = s.proc && !s.proc.isClosed && !s.acpSessionId && (!s.authIdentity || s.authIdentity === auth.identity) ? s.proc : undefined;
@@ -3568,7 +3570,7 @@ export class AgySessionBridge {
           }
         }
 
-        let disposedByBridge = false, skillAttached = false, worktreeAttached = false, hasPluginMcp = false, nextMcpSig = "", proc: AcpProcess | undefined = warmProc, eagerServerNames: readonly string[] = [];
+        let disposedByBridge = false, subagentAttached = false, skillAttached = false, worktreeAttached = false, hasPluginMcp = false, nextMcpSig = "", proc: AcpProcess | undefined = warmProc, eagerServerNames: readonly string[] = [];
         const claimedWarm = !warmProc && !s.proc ? await this.claimWarmProc(auth, s.cwd, (await this.resolveBinaryDiagnosticAsync()).path ?? undefined) : undefined;
         const claimedWarmProc = claimedWarm?.proc, claimedWarmCwd = claimedWarm?.canonicalCwd;
         if (claimedWarmProc) proc = claimedWarmProc;
@@ -3635,6 +3637,8 @@ export class AgySessionBridge {
           }
           assertActive();
           s.subagentOmittedForCatalog = includeSub && !mcp.subagentServerAttached && !mcp.subagentWarning;
+          subagentAttached = mcp.subagentServerAttached;
+          subagentDesired = includeSub;
           skillAttached = mcp.skillServerAttached; worktreeAttached = mcp.worktreeServerAttached; hasPluginMcp = mcp.hasPluginHostedMcp;
           eagerServerNames = mcp.eagerServerNames;
           nextMcpSig = computeMcpServersSignature(mcp.servers);
@@ -3861,7 +3865,7 @@ export class AgySessionBridge {
             s.systemPromptAppendedHash = s.systemPromptAppendedBaseHash = s.systemPromptAppendedBridgeHash = s.systemPromptAppendedBaseChunkHashes = undefined;
             if (sessionState === "fresh") void this.storeDel(`${KEY_PREFIX.systemPromptInstructions}${s.sessionID}`);
           }
-          Object.assign(s, { subagentAttached: includeSub, subagentAgent: includeSub ? s.agent : undefined, skillBridgeDesired: includeSk, skillBridgeAttached: skillAttached, codeModeDesired: this.codeModeEnabled, worktreeBridgeDesired: this.worktreesEnabled && !s.isChildSession, worktreeBridgeAttached: worktreeAttached, hasPluginHostedMcp: hasPluginMcp, lastMcpSignature: nextMcpSig, eagerMcpServers: [...eagerServerNames], lastActivityAt: Date.now(), lastError: null });
+          Object.assign(s, { subagentAttached, subagentDesired, subagentAgent: includeSub ? s.agent : undefined, skillBridgeDesired: includeSk, skillBridgeAttached: skillAttached, codeModeDesired: this.codeModeEnabled, worktreeBridgeDesired: this.worktreesEnabled && !s.isChildSession, worktreeBridgeAttached: worktreeAttached, hasPluginHostedMcp: hasPluginMcp, lastMcpSignature: nextMcpSig, eagerMcpServers: [...eagerServerNames], lastActivityAt: Date.now(), lastError: null });
           if (resumeFailed) s.resumeFallbackWarning = "Could not resume the previous Antigravity session. Started a new session.";
           s.lastModelId = typeof res?.models?.currentModelId === "string" && res.models.currentModelId.trim() ? res.models.currentModelId.trim() : undefined;
           s.lastAppliedThoughtLevel = undefined;
@@ -3888,7 +3892,7 @@ export class AgySessionBridge {
       if (s.authIdentity !== auth.identity) continue;
       if (!s.proc || !s.acpSessionId) throw new Error("Failed to establish Antigravity ACP session");
       const effectiveWantSub = s.isChildSession ? false : wantSub;
-      if (effectiveWantSub !== undefined && (s.subagentAttached !== effectiveWantSub || (effectiveWantSub && s.subagentAgent !== s.agent))) continue;
+      if (effectiveWantSub !== undefined && (subagentDesired !== effectiveWantSub || (effectiveWantSub && s.subagentAgent !== s.agent))) continue;
       if (s.codeModeDesired !== this.codeModeEnabled || s.worktreeBridgeDesired !== (this.worktreesEnabled && !s.isChildSession)) continue;
       if (s.skillBridgeDesired !== wantSk) continue;
       return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState, computedInstructions };
@@ -4263,6 +4267,7 @@ export class AgySessionBridge {
       if (turn && s) {
         if (turn.promptInFlight && s.proc && !s.proc.isClosed && s.acpSessionId) s.proc.notifyCancel(s.acpSessionId);
         this.abortTurnController(turn, "Step interrupted");
+        await this.persistTurnHistoryCheckpoints(s, turn, true);
         if (s.activeTurn === turn) { s.activeTurn = undefined; this.retryDrainedBatchFlush(s); }
       }
       await this.cancelSessionPermissionsAndForms(sessionID, reason);
@@ -4514,7 +4519,7 @@ export class AgySessionBridge {
         await this.clearSessionProc(s, oldProc, { closeAcpId: oldAcpId });
       }
       Object.assign(s, {
-        availableCommands: undefined, resumeFallbackWarning: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
+        availableCommands: undefined, resumeFallbackWarning: undefined, subagentDesired: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
         injectedAgentInstructions: undefined, injectedAgentInstructionsHash: undefined, injectedOpenCodeInstructionsHash: undefined, injectedBaseInstructionsHash: undefined, injectedBridgeInstructionsHash: undefined, injectedBaseChunkHashes: undefined, systemPromptAppendedHash: undefined, systemPromptAppendedBaseHash: undefined, systemPromptAppendedBridgeHash: undefined, systemPromptAppendedBaseChunkHashes: undefined, systemPromptAppendedAgent: undefined, systemPromptAppendedAgentHash: undefined, lastPositiveContextUsed: undefined, lastPositiveContextModelId: undefined, pendingSilentCompactionInstructionReplay: undefined, resolvedOpenCodeSkills: undefined, resolvedOpenCodeSkillsGeneration: undefined, resolvedOpenCodeSkillsCwd: undefined, lastOpenCodeDate: undefined, compactCapture: undefined,
         revertStaged: false, historyCheckpoints: undefined, historyInterrupted: undefined, historyPrefix: undefined, capturedPriorGroups: undefined,
         lastContextUsed: undefined, lastContextSize: undefined, lastSteps: undefined, lastStepsSignature: undefined, permissionAutoContinuesInUserTurn: 0, lastError: null,
@@ -5475,7 +5480,7 @@ export class AgySessionBridge {
       const prefix = tosDisabled ? 'Google disabled Antigravity on this account for a Terms of Service violation. Appeal to Google, or switch accounts or API keys with /connect:' : "Antigravity stopped after an upstream error:";
       const cdSec = entry ? Math.max(1, Math.ceil((entry.until - Date.now()) / 1000)) : undefined;
       this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${prefix}\n${safeErrorText.trim()}`, statusCode: 403, errorCode: "permission_denied", ...(tosDisabled || cdSec === undefined ? {} : { retryAfterSeconds: cdSec }) }), { rawFinish: "api_error_halted", local: true, contextUsed: s.lastContextUsed });
-      if (s.activeTurn === t) s.activeTurn = undefined;
+      if (s.activeTurn === t) { s.activeTurn = undefined; this.retryDrainedBatchFlush(s); }
       return;
     }
     const bucket = quotaBucketForModel(t.modelID || s.lastModelId || fallbackModelID), cls = classifyQuotaError(safeErrorText);
@@ -5484,7 +5489,7 @@ export class AgySessionBridge {
     if (proc && !proc.isClosed && acpSid) proc.notifyCancel(acpSid);
     const cdSec = entry ? Math.max(1, Math.ceil((entry.until - Date.now()) / 1000)) : Math.max(1, Math.ceil(COOLDOWN_MIN_MS / 1000));
     this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${formatQuotaHaltedPrefix({ bucket, fromStreamNotice, classification: cls, cooldownSec: cdSec })}\n${safeErrorText.trim()}`, statusCode: 429, retryAfterSeconds: cdSec, errorCode: cls.kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota" }), { rawFinish: "quota_cooldown", local: true, contextUsed: s.lastContextUsed });
-    if (s.activeTurn === t) s.activeTurn = undefined;
+    if (s.activeTurn === t) { s.activeTurn = undefined; this.retryDrainedBatchFlush(s); }
     const promptPromise = t.promptPromise;
     if (fromStreamNotice && proc && !proc.isClosed && promptPromise) {
       const prevLock = s.cancelWaitLock;
@@ -5690,7 +5695,8 @@ export class AgySessionBridge {
       }
     }
 
-    const hasDirect = update.rawOutput !== undefined || (Array.isArray(update.content) && update.content.length > 0);
+    const hasRawOutput = update.rawOutput !== undefined && update.rawOutput !== null;
+    const hasDirect = hasRawOutput || (Array.isArray(update.content) && update.content.length > 0);
     const getStreamedOutput = (): string | undefined => {
       if (toolState.rawNonTerminalContents) {
         const pending = toolState.rawNonTerminalContents;
@@ -5702,7 +5708,10 @@ export class AgySessionBridge {
       return toolState.droppedChunkChars > 0 ? joinHeadTailWithCap(toolState.chunks.join(""), tailText, toolState.droppedChunkChars) : `${toolState.chunks.join("")}${tailText}`;
     };
     const extracted = hasDirect ? extractToolResult(update) : undefined;
-    const rawPayload = extracted ? extracted.output : (getStreamedOutput() ?? { status, title: toolState.title ?? update.title });
+    const directOutput = extracted ? extracted.output : undefined;
+    const rawPayload = directOutput !== null && directOutput !== undefined
+      ? directOutput
+      : (getStreamedOutput() ?? { status, title: toolState.title ?? update.title });
     const exitCode = toolState.displayName === "shell" ? extractToolExitCode(update, rawPayload, extracted) : undefined;
     const isErr = status !== "completed" || (exitCode !== undefined && exitCode !== 0);
     let resultPayload: unknown = rawPayload ?? { status };
@@ -6181,8 +6190,9 @@ export class AgySessionBridge {
             finally { prompting = false; }
             flushTextCarry();
             if (textStarted) safeEnqueue({ type: "text-end", id: textId });
-            btwOk = true;
-            safeEnqueue({ type: "finish", finishReason: { unified: "stop", raw: promptRes?.stopReason ?? "end_turn" }, usage: buildUsage(promptRes?.usage) });
+            const mapped = mapAcpStopReason(promptRes?.stopReason);
+            btwOk = mapped.unified === "stop";
+            safeEnqueue({ type: "finish", finishReason: { unified: mapped.unified, raw: mapped.raw }, usage: buildUsage(promptRes?.usage) });
           } catch (err) {
             const rawMsg = err instanceof Error ? err.message : String(err ?? "");
             const safeMessage = scrubSecrets(timedOut ? `Side question timed out after ${btwTimeoutMs}ms` : rawMsg, secrets) || "Antigravity side question failed";
@@ -6605,7 +6615,7 @@ export class AgySessionBridge {
                 if ((turn.cancelled || isAcpCancelled) && turn.promptInFlight) await bridge.persistTurnHistoryCheckpoints(s, turn, true);
                 if (isAcpCancelled || (turn.cancelled && turn.cancelReason !== "Session execution failed")) { finishCancelledTurn("cancelled"); return; }
                 s.lastError = error.message; bridge.finishControllerWithError(s, turn, error);
-                if (s.activeTurn === turn) s.activeTurn = undefined;
+                if (s.activeTurn === turn) { s.activeTurn = undefined; bridge.retryDrainedBatchFlush(s); }
               });
             },
             cancel: () => { if (s.activeTurn === turn) void bridge.handleInterrupt(sessionID, "Stream cancelled"); },

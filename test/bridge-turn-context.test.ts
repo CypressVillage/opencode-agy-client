@@ -11551,3 +11551,372 @@ describe("session bridge regression fixes B27 B28 B29", () => {
     });
   });
 });
+
+describe("session bridge regression fixes Bugs 31-32", () => {
+  const btwHeaders = (sessionID: string) => ({
+    "x-opencode-session-id": sessionID,
+    "x-opencode-request-kind": "generate",
+    "x-opencode-agent": "build",
+  });
+
+  test("Bugs 31-32 B31(a): shutdown-interrupted Aborted persists history checkpoints as interrupted before clearing activeTurn", async () => {
+    await withTempDir("agy-b31a-shutdown-history-", async (directory) => {
+      let markPromptEntered: () => void = () => {};
+      const promptEntered = new Promise<void>((resolve) => {
+        markPromptEntered = resolve;
+      });
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ registerCancel }) => {
+          markPromptEntered();
+          await new Promise<void>((resolve) => {
+            registerCancel(resolve);
+          });
+          return { stopReason: "cancelled" };
+        },
+      });
+      const { bridge, storage } = harness;
+      // SAFETY: test inspects private bridge sessions and calls private interrupt paths.
+      const anyBridge = bridge as any;
+      const sid = "ses_b31a_shutdown_history";
+      try {
+        // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
+        const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "persist on shutdown abort" }] }],
+          headers: primaryHeaders(sid, "build"),
+        } as any);
+        const draining = drainStream(stream).catch(() => []);
+        await promptEntered;
+        await bridge.handleShutdownInterrupt(sid);
+        await bridge.handleInterrupt(sid, "Aborted");
+        expect(anyBridge.sessions.get(sid)?.activeTurn).toBeUndefined();
+        const saved = storage.data.get(`opencode-agy-client:history:${sid}`) as
+          | { readonly checkpoints?: readonly unknown[]; readonly interrupted?: boolean }
+          | undefined;
+        expect(saved?.interrupted).toBe(true);
+        expect(saved?.checkpoints?.length ?? 0).toBeGreaterThan(0);
+        await draining;
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("Bugs 31-32 B31(b): upstream API error flush retries drained buffered background results", async () => {
+    await withTempDir("agy-b31b-upstream-flush-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      // SAFETY: test inspects private bridge sessions and calls handleUpstreamApiError directly.
+      const anyBridge = bridge as any;
+      const syntheticCalls: Array<{ readonly sessionID?: string; readonly text?: string }> = [];
+      anyBridge.ctx.session.synthetic = async (input: any) => {
+        syntheticCalls.push(input);
+      };
+      anyBridge.bridgeOptions.batchFlushGraceMs = 0;
+      const buffered =
+        '<background-result kind="subagent" sessionID="ses_child_b31b_upstream" state="completed">buffered-upstream</background-result>';
+      const cases = [
+        { sid: "ses_b31b_upstream_quota", message: "RESOURCE_EXHAUSTED (code 429): quota exceeded" },
+        { sid: "ses_b31b_upstream_global", message: "PERMISSION_DENIED (code 403): upstream blocked" },
+      ] as const;
+      try {
+        for (const c of cases) {
+          syntheticCalls.length = 0;
+          const s = anyBridge.getOrCreateSession(c.sid);
+          s.bufferedBackgroundResults = [buffered];
+          s.pendingBatchFlush = false;
+          s.batchFlushTimer = undefined;
+          const turn = makeTestActiveTurn({ modelID: "gemini-4-neon", promptInFlight: true });
+          s.activeTurn = turn;
+          anyBridge.handleUpstreamApiError(s, turn, c.message, undefined, undefined, "gemini-4-neon", false);
+          expect(s.activeTurn).toBeUndefined();
+          expect(s.pendingBatchFlush).toBe(true);
+          expect(syntheticCalls).toHaveLength(1);
+          expect(syntheticCalls[0]).toMatchObject({
+            sessionID: c.sid,
+            text: "[opencode-agy-client:batch-flush]",
+            resume: true,
+          });
+        }
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("Bugs 31-32 B31(b): prompt rejection exit retries drained buffered background results", async () => {
+    await withTempDir("agy-b31b-prompt-flush-", async (directory) => {
+      const sid = "ses_b31b_prompt_reject";
+      const buffered =
+        '<background-result kind="subagent" sessionID="ses_child_b31b_prompt" state="completed">buffered-prompt</background-result>';
+      const syntheticCalls: Array<{ readonly sessionID?: string; readonly text?: string }> = [];
+      let anyBridge: any;
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async () => {
+          anyBridge.sessions.get(sid).bufferedBackgroundResults = [buffered];
+          throw new Error("prompt transport failed");
+        },
+      });
+      const { bridge } = harness;
+      // SAFETY: test inspects private bridge sessions and replaces the synthetic session callback.
+      anyBridge = bridge as any;
+      anyBridge.ctx.session.synthetic = async (input: any) => {
+        syntheticCalls.push(input);
+      };
+      anyBridge.bridgeOptions.batchFlushGraceMs = 0;
+      try {
+        // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
+        const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "trigger prompt rejection" }] }],
+          headers: primaryHeaders(sid, "build"),
+        } as any);
+        const summary = await drainStreamSummary(stream);
+        expect(summary.error).toBeDefined();
+        const s = anyBridge.sessions.get(sid);
+        expect(s.activeTurn).toBeUndefined();
+        expect(s.bufferedBackgroundResults).toEqual([buffered]);
+        expect(s.pendingBatchFlush).toBe(true);
+        expect(syntheticCalls).toHaveLength(1);
+        expect(syntheticCalls[0]).toMatchObject({
+          sessionID: sid,
+          text: "[opencode-agy-client:batch-flush]",
+          resume: true,
+        });
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("Bugs 31-32 B32(a): subagent MCP failure propagates status warning and leaves subagentAttached false", async () => {
+    await withTempDir("agy-b32a-subagent-warning-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      // SAFETY: test installs a fake subagent broker and inspects private session attachment state.
+      const anyBridge = bridge as any;
+      const sid = "ses_b32a_subagent_fail";
+      const readyStatus = {
+        state: "ready",
+        serverName: "opencode-subagent",
+        activeRuns: 0,
+        maxOutputBytes: 32_768,
+        modelResolution: "override > agent.model > OpenCode default (non-orchestrator)",
+      };
+      const fakeBroker: any = {
+        isEnabled: true,
+        hasActiveRuns: () => false,
+        isChildSession: () => false,
+        ownsChildSession: () => false,
+        buildMcpServer: async () => {
+          throw new Error("subagent bridge exploded");
+        },
+        revokeSession: async () => {},
+        getStatusInfo: () => readyStatus,
+      };
+      anyBridge.bridgeOptions.subagentBroker = fakeBroker;
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
+        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(first.stream);
+        const s = anyBridge.sessions.get(sid);
+        expect(s.subagentAttached).toBe(false);
+        expect(anyBridge.subagentWarning).toContain("subagent bridge exploded");
+        expect(bridge.getStatusSnapshot(sid).bridges.subagents).toEqual({
+          state: "unavailable",
+          warning: expect.stringContaining("subagent bridge exploded"),
+        });
+
+        fakeBroker.buildMcpServer = async () => ({
+          type: "http",
+          name: "opencode-subagent",
+          url: "http://127.0.0.1:1/sub",
+          headers: [],
+        });
+        await bridge.disposeSessionProcess(sid);
+        const secondPrompt = [
+          ...userPrompt,
+          { role: "assistant", content: [{ type: "text", text: "Completed" }] },
+          { role: "user", content: [{ type: "text", text: "second turn" }] },
+        ];
+        // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
+        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sid, "build") } as any);
+        await drainStream(second.stream);
+        expect(s.subagentAttached).toBe(true);
+        expect(anyBridge.subagentWarning).toBeUndefined();
+        expect(bridge.getStatusSnapshot(sid).bridges.subagents).toEqual(readyStatus);
+
+        anyBridge.bridgeOptions.subagentWarning = "constructor subagent warning";
+        anyBridge.subagentWarning = "constructor subagent warning";
+        const built = await anyBridge.buildMcpServers(sid, directory, true, "build", false, false, false);
+        expect(built.subagentWarning).toBe("constructor subagent warning");
+        expect(anyBridge.subagentWarning).toBe("constructor subagent warning");
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("Bugs 31-32 B32(b): terminal tool update with null rawOutput preserves streamed chunks and keeps direct outputs", async () => {
+    await withTempDir("agy-b32b-null-rawoutput-", async (directory) => {
+      const ctx = {
+        location: { directory, project: { id: "proj_b32b_tool" } },
+        storage: createStorage(),
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: { get: async () => undefined, context: async () => [] },
+      };
+      // SAFETY: test constructs a minimal bridge context without a real host.
+      const bridge = new AgySessionBridge(ctx as any, directory, { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true });
+      // SAFETY: test invokes private ACP update handling and inspects emitted tool-result events.
+      const anyBridge = bridge as any;
+      try {
+        const s = anyBridge.getOrCreateSession("ses_b32b_tool");
+        const events: any[] = [];
+        const turn = {
+          modelID: "gemini-4-neon",
+          partSeq: 0,
+          activeNativeTools: new Map(),
+          codeModeExecutions: new Map(),
+          emittedStepCallIds: new Set(),
+          pendingStepCallIds: new Set(),
+          resolvedQuestionsByCallId: new Map(),
+          resolvedQuestionQueue: [],
+          controller: { enqueue: (ev: any) => events.push(ev) },
+        };
+        s.activeTurn = turn;
+        anyBridge.handleAcpUpdate(s, {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_null",
+          name: "read",
+          kind: "read",
+          status: "pending",
+          rawInput: { path: "a.ts" },
+        });
+        anyBridge.handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_null",
+          status: "in_progress",
+          content: [{ type: "text", text: "streamed-first " }],
+        });
+        anyBridge.handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_null",
+          status: "in_progress",
+          content: [{ type: "text", text: "streamed-second" }],
+        });
+        anyBridge.handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_null",
+          status: "completed",
+          rawOutput: null,
+          content: [],
+        });
+        const nullResult = events.find((e) => e.type === "tool-result" && e.toolCallId === "tc_null");
+        expect(nullResult?.result).toEqual({ type: "text", value: expect.stringContaining("streamed-first") });
+        expect(String(nullResult?.result?.value ?? "")).toContain("streamed-second");
+        expect(String(nullResult?.result?.value ?? "")).not.toContain("completed");
+
+        anyBridge.handleAcpUpdate(s, {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_direct",
+          name: "read",
+          kind: "read",
+          status: "pending",
+          rawInput: { path: "b.ts" },
+        });
+        anyBridge.handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_direct",
+          status: "in_progress",
+          content: [{ type: "text", text: "streamed ignored" }],
+        });
+        anyBridge.handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_direct",
+          status: "completed",
+          rawOutput: "direct-output",
+        });
+        const directResult = events.find((e) => e.type === "tool-result" && e.toolCallId === "tc_direct");
+        expect(directResult?.result).toEqual({ type: "text", value: "direct-output" });
+
+        anyBridge.handleAcpUpdate(s, {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_content",
+          name: "read",
+          kind: "read",
+          status: "pending",
+          rawInput: { path: "c.ts" },
+        });
+        anyBridge.handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_content",
+          status: "in_progress",
+          content: [{ type: "text", text: "streamed old" }],
+        });
+        anyBridge.handleAcpUpdate(s, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_content",
+          status: "completed",
+          rawOutput: null,
+          content: [{ type: "text", text: "final content" }],
+        });
+        const contentResult = events.find((e) => e.type === "tool-result" && e.toolCallId === "tc_content");
+        expect(contentResult?.result).toEqual({ type: "text", value: "final content" });
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  const runBtwStopReasonTurn = async (stopReason: "max_tokens" | "refusal") => {
+    let outcome: { readonly unifiedFinish?: string; readonly rawFinish?: string; readonly parked: boolean } | undefined;
+    await withTempDir(`agy-b32c-btw-${stopReason}-`, async (directory) => {
+      const sid = `ses_b32c_${stopReason}`;
+      const harness = createBridgeHarness(directory, {
+        onPrompt: async ({ sessionId, handlers }) => {
+          handlers.onUpdate?.(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `answer-${stopReason}` },
+          });
+          return { stopReason };
+        },
+      });
+      const { bridge } = harness;
+      // SAFETY: test injects a binary diagnostic stub and inspects the private btw warm slot.
+      const anyBridge = bridge as any;
+      anyBridge.bridgeOptions = {
+        ...anyBridge.bridgeOptions,
+        resolveBinaryDiagnostic: () => ({ path: "C:\\tools\\agy.exe", error: null }),
+      };
+      anyBridge.cachedBinaryDiagnostic = undefined;
+      anyBridge.binaryDiagnosticPromise = undefined;
+      try {
+        // SAFETY: test passes minimal OpenCode stream options accepted by doStream.
+        const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "side question?" }] }],
+          headers: btwHeaders(sid),
+        } as any);
+        const summary = await drainStreamSummary(stream);
+        expect(summary.error).toBeUndefined();
+        outcome = { ...summary, parked: Boolean(anyBridge.btwWarmProc) };
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+    return outcome!;
+  };
+
+  test("Bugs 31-32 B32(c): /btw max_tokens maps to length and does not park warmProc", async () => {
+    const outcome = await runBtwStopReasonTurn("max_tokens");
+    expect(outcome.unifiedFinish).toBe("length");
+    expect(outcome.rawFinish).toBe("max_tokens");
+    expect(outcome.parked).toBe(false);
+  });
+
+  test("Bugs 31-32 B32(c): /btw refusal maps to content-filter and does not park warmProc", async () => {
+    const outcome = await runBtwStopReasonTurn("refusal");
+    expect(outcome.unifiedFinish).toBe("content-filter");
+    expect(outcome.rawFinish).toBe("refusal");
+    expect(outcome.parked).toBe(false);
+  });
+});
