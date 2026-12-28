@@ -294,6 +294,7 @@ function formatQuotaHaltedPrefix(opts: { readonly bucket: QuotaBucket; readonly 
 }
 
 const formatTosDisabledMessage = (reason: string): string => `Google disabled Antigravity on this account for a Terms of Service violation (${reason}). Switch accounts or API keys with /connect, or reload after appeal.`;
+const codeModeRuntimeError = (rt: CodeModeRuntimeDiagnostic): string | undefined => (!rt.path && rt.error ? scrubSecrets(rt.error) : undefined);
 
 function formatCircuitOpenMessage(cd: CooldownEntry & { readonly bucket: CooldownBucket }, nowMs = Date.now()): string {
   const rem = formatCooldownDuration(Math.max(1, Math.ceil((cd.until - nowMs) / 1000)));
@@ -870,57 +871,22 @@ function parseSystemUpdateFileInstructionEvents(rawBody: string): ParsedFileInst
     const trimmed = line.trim();
     if (!fenceChar && atBoundary && trimmed !== "") {
       const next = lines[i + 1];
-      const nextInsMatch = next !== undefined ? /^Instructions from:[ \t]+(.+)$/.exec(next) : null;
-      if (/^New instructions apply from:[ \t]*$/.test(line) && nextInsMatch) {
-        flushOpen();
-        open = { kind: "replace", rawPath: nextInsMatch[1]!.trim(), header: "New instructions apply from:", lines: [] };
-        i += 1;
-        atBoundary = false;
-        continue;
-      }
-      if (/^The instructions changed:[ \t]*$/.test(line) && nextInsMatch) {
-        flushOpen();
-        open = { kind: "replace", rawPath: nextInsMatch[1]!.trim(), header: "The instructions changed:", lines: [] };
-        i += 1;
-        atBoundary = false;
-        continue;
-      }
-      const diffMatch = /^The instructions from (.+) changed\. Here's the diff:[ \t]*$/.exec(line);
-      if (diffMatch) {
-        flushOpen();
-        open = { kind: "diff", rawPath: diffMatch[1]!.trim(), lines: [] };
-        atBoundary = false;
-        continue;
-      }
-      const removeMatch = /^The instructions from (.+) no longer apply\.[ \t]*$/.exec(line);
-      if (removeMatch) {
-        flushOpen();
-        events.push({ kind: "remove", rawPath: removeMatch[1]!.trim() });
-        atBoundary = false;
-        continue;
-      }
-      if (/^Previously loaded instructions no longer apply\.[ \t]*$/.test(line)) {
-        flushOpen();
-        events.push({ kind: "clear-all" });
-        atBoundary = false;
-        continue;
-      }
-      if (/^The previous working directory instructions no longer apply\.[ \t]*$/.test(line)) {
-        flushOpen();
-        events.push({ kind: "clear-cwd" });
-        atBoundary = false;
-        continue;
-      }
-      const bareInsMatch = /^Instructions from:[ \t]+(.+)$/.exec(line);
-      if (bareInsMatch) {
-        flushOpen();
-        open = { kind: "replace", rawPath: bareInsMatch[1]!.trim(), isCwd: true, lines: [] };
-        atBoundary = false;
-        continue;
-      }
-      if (isNonFileSystemUpdateHeader(line)) {
+      const nextIns = next !== undefined ? /^Instructions from:[ \t]+(.+)$/.exec(next) : null;
+      const header = /^New instructions apply from:[ \t]*$/.test(line) ? "New instructions apply from:"
+        : /^The instructions changed:[ \t]*$/.test(line) ? "The instructions changed:" : undefined;
+      const diff = /^The instructions from (.+) changed\. Here's the diff:[ \t]*$/.exec(line);
+      const remove = /^The instructions from (.+) no longer apply\.[ \t]*$/.exec(line);
+      const bare = /^Instructions from:[ \t]+(.+)$/.exec(line);
+      const clear = /^Previously loaded instructions no longer apply\.[ \t]*$/.test(line) ? "clear-all" as const
+        : /^The previous working directory instructions no longer apply\.[ \t]*$/.test(line) ? "clear-cwd" as const : undefined;
+      if ((header && nextIns) || diff || remove || bare || clear || isNonFileSystemUpdateHeader(line)) {
         flushOpen();
         atBoundary = false;
+        if (header && nextIns) { open = { kind: "replace", rawPath: nextIns[1]!.trim(), header, lines: [] }; i += 1; }
+        else if (diff) open = { kind: "diff", rawPath: diff[1]!.trim(), lines: [] };
+        else if (remove) events.push({ kind: "remove", rawPath: remove[1]!.trim() });
+        else if (bare) open = { kind: "replace", rawPath: bare[1]!.trim(), isCwd: true, lines: [] };
+        else if (clear) events.push({ kind: clear });
         continue;
       }
     }
@@ -938,13 +904,11 @@ function parsePromptFileInstructionEvents(msgs: readonly any[]): ParsedFileInstr
   const events: ParsedFileInstructionEvent[] = [];
   for (const msg of msgs) {
     if (msg?.role !== "user") continue;
-    const texts: string[] = [];
-    if (typeof msg.content === "string") texts.push(msg.content);
-    else if (Array.isArray(msg.content)) {
-      for (const part of msg.content) {
-        if (part?.type === "text" && typeof part.text === "string") texts.push(part.text);
-      }
-    }
+    const texts = typeof msg.content === "string"
+      ? [msg.content]
+      : Array.isArray(msg.content)
+        ? msg.content.flatMap((part: any) => (part?.type === "text" && typeof part.text === "string" ? [part.text] : []))
+        : [];
     for (const text of texts) {
       let matchedSystemUpdate = false;
       SYSTEM_UPDATE_CONTENT_RE.lastIndex = 0;
@@ -956,10 +920,7 @@ function parsePromptFileInstructionEvents(msgs: readonly any[]): ParsedFileInstr
       const trimmed = text.trim();
       if (!trimmed.startsWith("Instructions from: ") || trimmed.startsWith("[OpenCode session instructions]")) continue;
       for (const chunk of trimmed.split(LATE_INSTRUCTION_SPLIT_RE)) {
-        const clean = chunk.trim();
-        if (!clean) continue;
-        const nl = clean.indexOf("\n");
-        const firstLine = nl === -1 ? clean : clean.slice(0, nl);
+        const clean = chunk.trim(), nl = clean.indexOf("\n"), firstLine = nl === -1 ? clean : clean.slice(0, nl);
         if (!firstLine.startsWith("Instructions from: ")) continue;
         const rawPath = firstLine.slice(19).trim();
         if (!rawPath) continue;
@@ -1329,16 +1290,9 @@ export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: n
   }
   const rawInputTotal = inputTotal;
   let reasoning = rawReasoning;
-  let outputTotal: number | undefined, text: number | undefined;
-  if (rawOutput !== undefined && reasoning !== undefined && rawOutput < reasoning) {
-    outputTotal = rawOutput + reasoning; text = rawOutput;
-  } else if (rawOutput !== undefined) {
-    outputTotal = rawOutput; text = Math.max(0, outputTotal - (reasoning ?? 0));
-  } else if (reasoning !== undefined) {
-    outputTotal = reasoning; text = 0;
-  } else {
-    outputTotal = undefined; text = undefined;
-  }
+  const foldedOutput = rawOutput !== undefined && reasoning !== undefined && rawOutput < reasoning ? rawOutput + reasoning : undefined;
+  let outputTotal = foldedOutput ?? rawOutput ?? reasoning;
+  let text = foldedOutput !== undefined ? rawOutput : outputTotal === undefined ? undefined : Math.max(0, outputTotal - (reasoning ?? 0));
   const rawOutputTotal = outputTotal;
   const ctxUsed = typeof activeContextUsed === "number" && Number.isFinite(activeContextUsed) && activeContextUsed > 0 ? Math.round(activeContextUsed) : undefined;
   const scaleCachesInto = (total: number, rawBase: number) => {
@@ -1358,28 +1312,17 @@ export function buildUsage(raw?: AcpPromptResult["usage"], activeContextUsed?: n
       outputTotal = Math.min(ctxUsed, Math.round(rawOutputTotal * scale));
       inputTotal = ctxUsed - outputTotal;
       scaleCachesInto(inputTotal, rawInputTotal);
-      if (reasoning !== undefined) {
-        reasoning = Math.min(outputTotal, Math.round(reasoning * (outputTotal / rawOutputTotal)));
-        text = Math.max(0, outputTotal - reasoning);
-      } else {
-        text = outputTotal;
-      }
+      reasoning = reasoning !== undefined ? Math.min(outputTotal, Math.round(reasoning * (outputTotal / rawOutputTotal))) : undefined;
+      text = reasoning !== undefined ? Math.max(0, outputTotal - reasoning) : outputTotal;
     } else if (rawInputTotal !== undefined && rawInputTotal > 0) {
       inputTotal = ctxUsed;
       scaleCachesInto(ctxUsed, rawInputTotal);
     } else if (rawOutputTotal !== undefined && rawOutputTotal > 0) {
-      if (rawOutputTotal <= ctxUsed) {
-        inputTotal = ctxUsed - rawOutputTotal;
-        noCache = inputTotal;
-        cacheRead = cacheWrite = undefined;
-      } else {
-        inputTotal = ctxUsed;
-        noCache = ctxUsed;
-        cacheRead = cacheWrite = undefined;
-        outputTotal = 0;
-        text = 0;
-        reasoning = reasoning !== undefined ? 0 : undefined;
-      }
+      const fits = rawOutputTotal <= ctxUsed;
+      inputTotal = fits ? ctxUsed - rawOutputTotal : ctxUsed;
+      noCache = inputTotal;
+      cacheRead = cacheWrite = undefined;
+      if (!fits) { outputTotal = 0; text = 0; reasoning = reasoning !== undefined ? 0 : undefined; }
     } else {
       inputTotal = ctxUsed;
       noCache = ctxUsed;
@@ -1452,24 +1395,28 @@ function formatTaskLinkBullets(
   tasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
   totalCount: number,
 ): string[] {
-  const items: string[] = [];
-  for (const task of tasks) {
-    if (typeof task.sessionID === "string" && OPENCODE_SESSION_ID_RE.test(task.sessionID)) {
-      items.push(`> - \`${task.sessionID}\``);
-      continue;
-    }
+  const items = tasks.flatMap((task) => {
+    if (typeof task.sessionID === "string" && OPENCODE_SESSION_ID_RE.test(task.sessionID)) return [`> - \`${task.sessionID}\``];
     const rawTitle = typeof task.description === "string" && task.description.trim() ? task.description : task.agent;
     const collapsed = typeof rawTitle === "string" ? rawTitle.replace(/\s+/g, " ").trim() : "";
-    if (!collapsed) continue;
+    if (!collapsed) return [];
     const chars = Array.from(collapsed);
-    const truncated = chars.length > 60 ? `${chars.slice(0, 59).join("")}…` : collapsed;
-    const safeTitle = truncated.replace(/([\\`*_[\]<>#~|!$])/g, "\\$1");
-    items.push(`> - ${safeTitle}`);
-  }
+    const safeTitle = (chars.length > 60 ? `${chars.slice(0, 59).join("")}…` : collapsed).replace(/([\\`*_[\]<>#~|!$])/g, "\\$1");
+    return [`> - ${safeTitle}`];
+  });
   if (items.length === 0) return [];
   const visible = items.slice(0, 5);
   if (totalCount > visible.length) visible.push(`> - + ${totalCount - visible.length} more`);
   return visible;
+}
+
+function formatTaskBullets(
+  header: string,
+  tasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
+  totalCount = tasks.length,
+): string {
+  const bullets = formatTaskLinkBullets(tasks, totalCount);
+  return bullets.length > 0 ? [header, ">", ...bullets].join("\n") : header;
 }
 
 function formatSubagentBatchWaitingStatus(
@@ -1477,9 +1424,7 @@ function formatSubagentBatchWaitingStatus(
   remainingCount: number,
   runningTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }>,
 ): string {
-  const header = `> **Background tasks** · \`${finished} done\` · \`${remainingCount} running\``;
-  const bullets = formatTaskLinkBullets(runningTasks, remainingCount);
-  return bullets.length > 0 ? [header, ">", ...bullets].join("\n") : header;
+  return formatTaskBullets(`> **Background tasks** · \`${finished} done\` · \`${remainingCount} running\``, runningTasks, remainingCount);
 }
 
 const RESTART_RESUME_NOTICE_PREFIX = "The server restarted while you were working";
@@ -1503,30 +1448,23 @@ function isRestartOrReloadResumePrompt(prompt: readonly any[], trailing = extrac
 function formatSubagentRestartWaitingStatus(
   tasks: ReadonlyArray<{ readonly sessionID?: string; readonly description?: string }>,
 ): string {
-  const header = `> **${tasks.length === 1 ? "Background task" : "Background tasks"}** · \`${tasks.length} running\``;
-  const bullets = formatTaskLinkBullets(tasks, tasks.length);
-  return bullets.length > 0 ? `${header}\n>\n${bullets.join("\n")}` : header;
+  return formatTaskBullets(`> **${tasks.length === 1 ? "Background task" : "Background tasks"}** · \`${tasks.length} running\``, tasks);
 }
+
+const SUPPRESSED_BG_META = {
+  reload: ["resuming", "Interrupted by a plugin reload or server restart; resuming automatically."],
+  active: ["running", "Still running in the background."],
+  cancelled: ["cancelled", "Cancelled earlier."],
+  duplicate: ["already shown", "Update was already shown above."],
+} as const;
 
 function formatSuppressedBackgroundStatus(
   reason: "reload" | "active" | "cancelled" | "duplicate" | undefined,
   suppressedTasks: ReadonlyArray<{ readonly sessionID?: string; readonly agent?: string; readonly description?: string }> = [],
 ): string {
+  const [badge, detail] = SUPPRESSED_BG_META[reason ?? "duplicate"];
   const label = suppressedTasks.length > 1 ? "Background tasks" : "Background task";
-  const badge = reason === "reload" ? "resuming" : reason === "active" ? "running" : reason === "cancelled" ? "cancelled" : "already shown";
-  const detail = reason === "reload"
-    ? "Interrupted by a plugin reload or server restart; resuming automatically."
-    : reason === "active"
-      ? "Still running in the background."
-      : reason === "cancelled"
-        ? "Cancelled earlier."
-        : "Update was already shown above.";
-  const bullets = formatTaskLinkBullets(suppressedTasks, suppressedTasks.length);
-  return [
-    `> **${label}** · \`${badge}\``,
-    `> ${detail}`,
-    ...(bullets.length > 0 ? [">", ...bullets] : []),
-  ].join("\n");
+  return formatTaskBullets(`> **${label}** · \`${badge}\`\n> ${detail}`, suppressedTasks);
 }
 
 function filterSettledBackgroundPrompt(
@@ -1602,41 +1540,32 @@ function filterSettledBackgroundPrompt(
   let sawActive = false;
   let sawCancelled = false;
   let replaceIdx = 0;
+  const suppress = (sessionID: string, description: string | undefined, k: string, isTrailing: boolean, reason?: "reload" | "active" | "cancelled"): string => {
+    nextCounts.set(k, (nextCounts.get(k) ?? 0) + 1);
+    if (isTrailing) { strippedInTrailing = true; recordSuppressedTask(sessionID, description); }
+    if (reason === "reload") sawReload = true;
+    else if (reason === "active") sawActive = true;
+    else if (reason === "cancelled") sawCancelled = true;
+    return "";
+  };
   const replaceBlocks = (text: string, isTrailing: boolean): string => {
     SUBAGENT_BG_RESULT_RE.lastIndex = 0;
     return text.replace(SUBAGENT_BG_RESULT_RE, (full: string, attrText: string) => {
       const a = parseBgAttrs(attrText ?? "");
       if (a.kind !== "subagent" || !a.sessionID) return full;
-      const currentReplaceIdx = isTrailing ? replaceIdx++ : -1;
-      const k = `${a.sessionID}:${a.state ?? ""}`;
+      const sid = a.sessionID, currentReplaceIdx = isTrailing ? replaceIdx++ : -1;
+      const k = `${sid}:${a.state ?? ""}`;
       const q = remainingQuota.get(k) ?? 0;
       if (q > 0) {
         remainingQuota.set(k, q - 1);
-        nextCounts.set(k, (nextCounts.get(k) ?? 0) + 1);
-        if (isTrailing) {
-          strippedInTrailing = true;
-          recordSuppressedTask(a.sessionID, a.description);
-        }
-        return "";
+        return suppress(sid, a.description, k, isTrailing);
       }
-      if (isTrailing && a.state === "cancelled" && (lastTerminalIdx.get(a.sessionID) ?? -1) > currentReplaceIdx) {
-        nextCounts.set(k, (nextCounts.get(k) ?? 0) + 1);
-        strippedInTrailing = true;
-        recordSuppressedTask(a.sessionID, a.description);
-        sawCancelled = true;
-        return "";
+      if (isTrailing && a.state === "cancelled" && (lastTerminalIdx.get(sid) ?? -1) > currentReplaceIdx) {
+        return suppress(sid, a.description, k, true, "cancelled");
       }
-      if (isTrailing && (settled.has(a.sessionID) || (a.state === "cancelled" && suppressedCancelled.has(a.sessionID)))) {
-        if (a.state === "cancelled" && suppressedCancelled.has(a.sessionID)) {
-          const reason = suppressedCancelledReasons.get(a.sessionID);
-          if (reason === "reload") sawReload = true;
-          else if (reason === "active") sawActive = true;
-          else sawCancelled = true;
-        }
-        nextCounts.set(k, (nextCounts.get(k) ?? 0) + 1);
-        strippedInTrailing = true;
-        recordSuppressedTask(a.sessionID, a.description);
-        return "";
+      if (isTrailing && (settled.has(sid) || (a.state === "cancelled" && suppressedCancelled.has(sid)))) {
+        const reason = a.state === "cancelled" && suppressedCancelled.has(sid) ? suppressedCancelledReasons.get(sid) ?? "cancelled" : undefined;
+        return suppress(sid, a.description, k, true, reason);
       }
       return full;
     });
@@ -1777,22 +1706,16 @@ function awaitAbortableRace<T>(promise: Promise<T> | undefined, signal: AbortSig
 }
 
 const SESSION_NOT_FOUND_RE = /\bnot\s*found\b|does\s+not\s+exist|no\s+such\s+session|unknown\s+session|\b404\b/i;
+const isHttpNotFoundStatus = (value: unknown): boolean => value === 404 || value === "404";
 
 const isSessionNotFoundError = (err: unknown): boolean => {
   if (!err || typeof err !== "object") return typeof err === "string" && SESSION_NOT_FOUND_RE.test(err);
   const rec = err as Record<string, unknown>;
   if (
-    rec.status === 404 || rec.status === "404" ||
-    rec.statusCode === 404 || rec.statusCode === "404" ||
-    rec.code === 404 || rec.code === "404" ||
-    rec.acpCode === 404 || rec.acpCode === "404" ||
-    rec.code === "NOT_FOUND" ||
-    rec._tag === "SessionNotFoundError" ||
-    rec._tag === "Session.NotFoundError" ||
-    rec.name === "SessionNotFoundError"
-  ) {
-    return true;
-  }
+    isHttpNotFoundStatus(rec.status) || isHttpNotFoundStatus(rec.statusCode) || isHttpNotFoundStatus(rec.code)
+    || isHttpNotFoundStatus(rec.acpCode) || rec.code === "NOT_FOUND" || rec._tag === "SessionNotFoundError"
+    || rec._tag === "Session.NotFoundError" || rec.name === "SessionNotFoundError"
+  ) return true;
   const msg = err instanceof Error ? err.message : typeof rec.message === "string" ? rec.message : String(err ?? "");
   return SESSION_NOT_FOUND_RE.test(msg);
 };
@@ -1821,13 +1744,8 @@ const isPostSaveTurnActivity = (msg: unknown, savedAt: number): boolean => {
         if (p.type === "tool-call" || p.type === "tool_call" || p.type === "tool") { hasToolCall = true; break; }
         if (typeof p.text === "string") texts.push(p.text);
       }
-      if (!hasToolCall) {
-        const joined = texts.join("").trim();
-        if (joined && RELOAD_NOTICE_TEXTS.has(joined)) return false;
-      }
-    } else if (typeof rec.text === "string" && rec.text.trim() && RELOAD_NOTICE_TEXTS.has(rec.text.trim())) {
-      return false;
-    }
+      if (!hasToolCall && RELOAD_NOTICE_TEXTS.has(texts.join("").trim())) return false;
+    } else if (typeof rec.text === "string" && RELOAD_NOTICE_TEXTS.has(rec.text.trim())) return false;
     return true;
   }
   if (rec.type === "synthetic") {
@@ -1856,6 +1774,18 @@ export function formatDuplicateConnectionsWarning(
   const parts = dupGroups.map((g) => `${methodLabel(g.methodID)} (${describeGroup(g).detail})`);
   return scrubSecrets(`Duplicate accounts found: ${parts.join("; ")}. Remove extra accounts in Provider settings or with /connect.`);
 }
+
+function normalizeKnownAcpSessionIds(items: readonly unknown[], exclude?: string): string[] {
+  const seen = new Set<string>();
+  return items.flatMap((item) => {
+    if (typeof item !== "string") return [];
+    const id = item.trim();
+    if (!id || id === exclude || seen.has(id)) return [];
+    seen.add(id);
+    return [id];
+  });
+}
+
 export class AgySessionBridge {
   private sessions = new Map<string, BridgeSession>();
   private catalog: readonly AcpDiscoveredModel[] = [];
@@ -2157,9 +2087,7 @@ export class AgySessionBridge {
   }
 
   async resolveAuth(options?: { readonly bypassCache?: boolean; readonly activeConnection?: any }): Promise<ResolvedBridgeAuth> {
-    if (!options?.bypassCache && this.cachedAuth && Date.now() - this.cachedAuth.at < AUTH_CACHE_TTL_MS) {
-      return this.cachedAuth.value;
-    }
+    if (!options?.bypassCache && this.cachedAuth && Date.now() - this.cachedAuth.at < AUTH_CACHE_TTL_MS) return this.cachedAuth.value;
     const generation = ++this.authGeneration;
     const cache = (resolved: ResolvedBridgeAuth): ResolvedBridgeAuth => {
       if (generation === this.authGeneration) this.cachedAuth = { value: resolved, at: Date.now() };
@@ -2898,26 +2826,19 @@ export class AgySessionBridge {
   setSessionInstructions = (sid: string, ins: string | undefined) => { this.getOrCreateSession(sid).openCodeInstructions = ins?.trim() || undefined; };
   private getSkillCatalogGeneration = (): number =>
     this.skillCatalogGeneration + (this.skillBridgeHost ? this.skillBridgeHost.getCatalogGeneration() : 0);
+  private clearSessionSkills(s: BridgeSession, includeEntries = false): void {
+    s.resolvedOpenCodeSkills = s.resolvedOpenCodeSkillsGeneration = s.resolvedOpenCodeSkillsCwd = undefined;
+    if (includeEntries) s.openCodeSkillsSignature = s.openCodeSkills = undefined;
+  }
   setSessionSkills(sid: string, skills: readonly OpenCodeSkillEntry[]) {
     const s = this.getOrCreateSession(sid);
-    if (skills.length === 0) {
-      s.openCodeSkills = undefined;
-      s.openCodeSkillsSignature = undefined;
-      s.resolvedOpenCodeSkills = undefined;
-      s.resolvedOpenCodeSkillsGeneration = undefined;
-      s.resolvedOpenCodeSkillsCwd = undefined;
-      return;
-    }
+    if (skills.length === 0) { this.clearSessionSkills(s, true); return; }
     const nextSig = skillEntriesSignature(skills);
     const gen = this.getSkillCatalogGeneration();
     const unchanged = s.openCodeSkillsSignature === nextSig && s.resolvedOpenCodeSkillsGeneration === gen;
     s.openCodeSkills = skills;
     s.openCodeSkillsSignature = nextSig;
-    if (!unchanged) {
-      s.resolvedOpenCodeSkills = undefined;
-      s.resolvedOpenCodeSkillsGeneration = undefined;
-      s.resolvedOpenCodeSkillsCwd = undefined;
-    }
+    if (!unchanged) this.clearSessionSkills(s);
   }
   private async resolveSessionSkillsCached(s: BridgeSession, entries: readonly OpenCodeSkillEntry[], cwd: string, precomputedSig?: string): Promise<readonly ResolvedOpenCodeSkill[]> {
     if (entries.length === 0) return [];
@@ -3059,36 +2980,31 @@ export class AgySessionBridge {
       void prewarmCodeModeRuntime().catch(() => {});
     }
     const servers: AcpMcpServer[] = [], eagerServerNames: string[] = [];
-    let subagentWarning = this.bridgeOptions.subagentWarning, subagentServerAttached = false, skillServerAttached = false, worktreeServerAttached = false, hasPluginHostedMcp = false;
+    let subagentWarning = this.bridgeOptions.subagentWarning, hasPluginHostedMcp = false;
     type AttachResult = { readonly srv?: AcpMcpServer; readonly attached: boolean };
-    const attach = async (host: { readonly revokeSession: (id: string) => Promise<void> }, include: boolean, build: () => Promise<AcpMcpServer | undefined>, setW: (w: string | undefined) => void): Promise<AttachResult> => {
+    const attach = async (host: { readonly revokeSession: (id: string) => Promise<void> } | undefined, include: boolean, build: () => Promise<AcpMcpServer | undefined>, setW: (w: string | undefined) => void): Promise<AttachResult> => {
+      if (!host) return { attached: false };
       if (!include) { setW(undefined); await host.revokeSession(sessionID).catch(() => {}); return { attached: false }; }
       try {
         const srv = await build(); setW(undefined);
-        if (srv) return { srv, attached: true };
-        return { attached: false };
+        return srv ? { srv, attached: true } : { attached: false };
       } catch (err) { setW(scrubSecrets(err instanceof Error ? err.message : String(err))); await host.revokeSession(sessionID).catch(() => {}); return { attached: false }; }
     };
-    const attachHost = (host: { readonly revokeSession: (id: string) => Promise<void> } | undefined, include: boolean, build: () => Promise<AcpMcpServer | undefined>, setW: (w: string | undefined) => void): Promise<AttachResult> =>
-      host ? attach(host, include, build, setW) : Promise.resolve<AttachResult>({ attached: false });
     const [codeRes, skillRes, worktreeRes, subagentRes] = await Promise.all([
-      attachHost(this.codeModeHost, this.codeModeEnabled, () => this.codeModeHost!.buildMcpServer(sessionID, cwd), (w) => { this.codeModeWarning = w; }),
-      attachHost(this.skillBridgeHost, this.skillsEnabled && includeSkills, () => this.skillBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.skillBridgeWarning = w; }),
-      attachHost(this.worktreeBridgeHost, this.worktreesEnabled && includeWorktrees, () => this.worktreeBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.worktreeBridgeWarning = w; }),
-      attachHost(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent), (w) => { subagentWarning = w ?? this.bridgeOptions.subagentWarning; this.subagentWarning = subagentWarning ? scrubSecrets(subagentWarning) : undefined; }),
+      attach(this.codeModeHost, this.codeModeEnabled, () => this.codeModeHost!.buildMcpServer(sessionID, cwd), (w) => { this.codeModeWarning = w; }),
+      attach(this.skillBridgeHost, this.skillsEnabled && includeSkills, () => this.skillBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.skillBridgeWarning = w; }),
+      attach(this.worktreeBridgeHost, this.worktreesEnabled && includeWorktrees, () => this.worktreeBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.worktreeBridgeWarning = w; }),
+      attach(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent), (w) => { subagentWarning = w ?? this.bridgeOptions.subagentWarning; this.subagentWarning = subagentWarning ? scrubSecrets(subagentWarning) : undefined; }),
     ]);
     for (const res of [codeRes, skillRes, worktreeRes, subagentRes]) {
       if (res.srv) { servers.push(res.srv); eagerServerNames.push(res.srv.name); hasPluginHostedMcp = true; }
     }
-    skillServerAttached = skillRes.attached;
-    worktreeServerAttached = worktreeRes.attached;
-    subagentServerAttached = subagentRes.attached;
     if (includeMcpForward && this.bridgeOptions.getOpenCodeMcpServers) {
       const fwd = buildForwardedMcpServers(this.bridgeOptions.getOpenCodeMcpServers(), this.bridgeOptions.mcpForward);
       servers.push(...fwd.servers); this.forwardedMcpNames = fwd.names;
     } else if (includeMcpForward) this.forwardedMcpNames = [];
     this.subagentWarning = subagentWarning ? scrubSecrets(subagentWarning) : undefined;
-    return { servers, eagerServerNames: eagerServerNames as readonly string[], subagentWarning, subagentServerAttached, skillServerAttached, worktreeServerAttached, hasPluginHostedMcp };
+    return { servers, eagerServerNames: eagerServerNames as readonly string[], subagentWarning, subagentServerAttached: subagentRes.attached, skillServerAttached: skillRes.attached, worktreeServerAttached: worktreeRes.attached, hasPluginHostedMcp };
   }
 
   private refreshCodeModeRuntimeDiagnosticAsync(): Promise<void> {
@@ -3109,18 +3025,11 @@ export class AgySessionBridge {
     } else {
       const runtimeError = !this.codeModeHost.nodeBinary ? (() => {
         if (this.hasInjectedResolveCodeModeRuntimeDiagnostic) {
-          try {
-            const rt = this.resolveCodeModeRuntimeFn();
-            return !rt.path && rt.error ? scrubSecrets(rt.error) : undefined;
-          } catch (err) {
-            return scrubSecrets(err instanceof Error ? err.message : String(err));
-          }
+          try { return codeModeRuntimeError(this.resolveCodeModeRuntimeFn()); }
+          catch (err) { return scrubSecrets(err instanceof Error ? err.message : String(err)); }
         }
         const cached = this.cachedCodeModeRuntimeDiagnostic;
-        if (cached && Date.now() - cached.at < 60_000) {
-          const rt = cached.diagnostic;
-          return !rt.path && rt.error ? scrubSecrets(rt.error) : undefined;
-        }
+        if (cached && Date.now() - cached.at < 60_000) return codeModeRuntimeError(cached.diagnostic);
         void this.refreshCodeModeRuntimeDiagnosticAsync();
         return undefined;
       })() : undefined;
@@ -3372,47 +3281,43 @@ export class AgySessionBridge {
       return initial;
     }
     const bucket = initial.bucket;
-    const existingProbe = this.quotaRecoveryProbeByBucket.get(bucket);
-    if (existingProbe) {
-      await awaitAbortableRace(existingProbe, options?.signal);
-      if (options?.signal?.aborted) return undefined;
-      return this.cooldownForModel(modelID);
-    }
-    const now = Date.now();
-    const intervalMs = this.bridgeOptions.quotaRecoveryCheckIntervalMs ?? QUOTA_RECOVERY_PROBE_INTERVAL_MS;
-    if (initial.startedAt !== undefined && now < initial.startedAt + COOLDOWN_MIN_MS) return initial;
-    if (initial.lastQuotaCheckAt !== undefined && now - initial.lastQuotaCheckAt < intervalMs) return initial;
-    let probe!: Promise<void>;
-    probe = (async () => {
-      try {
-        const auth = await this.resolveAuth().catch(() => undefined);
-        if (this.disposed) return;
-        if (this.getGlobalBlockState(auth?.identity).kind !== "none") return;
-        const current = this.cooldownsByBucket.get(bucket);
-        const stampAt = Date.now();
-        if (!current || current.until <= stampAt || current.kind === "unavailable") return;
-        this.cooldownsByBucket.set(bucket, { ...current, lastQuotaCheckAt: stampAt });
-        this.persistCooldowns(stampAt);
+    let probe = this.quotaRecoveryProbeByBucket.get(bucket);
+    if (!probe) {
+      const now = Date.now();
+      const intervalMs = this.bridgeOptions.quotaRecoveryCheckIntervalMs ?? QUOTA_RECOVERY_PROBE_INTERVAL_MS;
+      if (initial.startedAt !== undefined && now < initial.startedAt + COOLDOWN_MIN_MS) return initial;
+      if (initial.lastQuotaCheckAt !== undefined && now - initial.lastQuotaCheckAt < intervalMs) return initial;
+      probe = (async () => {
         try {
-          const snap = await this.bridgeOptions.fetchQuotaForRecovery!({
-            auth,
-            signal: this.disposeAbort.signal,
-            timeoutMs: 10_000,
-          });
+          const auth = await this.resolveAuth().catch(() => undefined);
           if (this.disposed) return;
-          if (auth?.identity && this.lastAuthIdentity && auth.identity !== this.lastAuthIdentity) return;
-          this.reconcileCooldownsFromQuota(snap.buckets, { fetchedAtMs: snap.fetchedAtMs ?? Date.now() });
-        } catch (err) {
-          if (this.disposed || this.disposeAbort.signal.aborted || isAbortError(err)) return;
-          this.recordUsageFailure(err, { authMethod: auth?.method, apiKey: auth?.apiKey, identity: auth?.identity });
+          if (this.getGlobalBlockState(auth?.identity).kind !== "none") return;
+          const current = this.cooldownsByBucket.get(bucket);
+          const stampAt = Date.now();
+          if (!current || current.until <= stampAt || current.kind === "unavailable") return;
+          this.cooldownsByBucket.set(bucket, { ...current, lastQuotaCheckAt: stampAt });
+          this.persistCooldowns(stampAt);
+          try {
+            const snap = await this.bridgeOptions.fetchQuotaForRecovery!({
+              auth,
+              signal: this.disposeAbort.signal,
+              timeoutMs: 10_000,
+            });
+            if (this.disposed) return;
+            if (auth?.identity && this.lastAuthIdentity && auth.identity !== this.lastAuthIdentity) return;
+            this.reconcileCooldownsFromQuota(snap.buckets, { fetchedAtMs: snap.fetchedAtMs ?? Date.now() });
+          } catch (err) {
+            if (this.disposed || this.disposeAbort.signal.aborted || isAbortError(err)) return;
+            this.recordUsageFailure(err, { authMethod: auth?.method, apiKey: auth?.apiKey, identity: auth?.identity });
+          }
+        } finally {
+          if (this.quotaRecoveryProbeByBucket.get(bucket) === probe) {
+            this.quotaRecoveryProbeByBucket.delete(bucket);
+          }
         }
-      } finally {
-        if (this.quotaRecoveryProbeByBucket.get(bucket) === probe) {
-          this.quotaRecoveryProbeByBucket.delete(bucket);
-        }
-      }
-    })();
-    this.quotaRecoveryProbeByBucket.set(bucket, probe);
+      })();
+      this.quotaRecoveryProbeByBucket.set(bucket, probe);
+    }
     await awaitAbortableRace(probe, options?.signal);
     if (options?.signal?.aborted) return undefined;
     return this.cooldownForModel(modelID);
@@ -3438,8 +3343,7 @@ export class AgySessionBridge {
   }
 
   getAcpSessionIds(sessionID: string): readonly string[] {
-    if (!sessionID) return [];
-    const s = this.sessions.get(sessionID);
+    const s = sessionID ? this.sessions.get(sessionID) : undefined;
     if (!s) return [];
     const ids = s.knownAcpSessionIds ? [...s.knownAcpSessionIds] : [];
     if (s.acpSessionId && !ids.includes(s.acpSessionId)) ids.push(s.acpSessionId);
@@ -3448,31 +3352,13 @@ export class AgySessionBridge {
 
   private async loadStoredKnownAcpSessionIds(sessionID: string): Promise<string[]> {
     const raw = await this.storeGet<unknown>(`${KEY_PREFIX.knownSessions}${sessionID}`);
-    if (!Array.isArray(raw)) return [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const item of raw) {
-      if (typeof item !== "string") continue;
-      const id = item.trim();
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      out.push(id);
-    }
-    return out.slice(-KNOWN_ACP_SESSION_IDS_MAX);
+    return Array.isArray(raw) ? normalizeKnownAcpSessionIds(raw).slice(-KNOWN_ACP_SESSION_IDS_MAX) : [];
   }
 
   private async recordKnownAcpSessionId(s: BridgeSession, acpSessionId: string, existing?: readonly string[]): Promise<void> {
     const id = acpSessionId.trim();
     if (!id) return;
-    const seen = new Set<string>();
-    const next: string[] = [];
-    for (const raw of [...(existing ?? []), ...(s.knownAcpSessionIds ?? [])]) {
-      if (typeof raw !== "string") continue;
-      const trimmed = raw.trim();
-      if (!trimmed || trimmed === id || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      next.push(trimmed);
-    }
+    const next = normalizeKnownAcpSessionIds([...(existing ?? []), ...(s.knownAcpSessionIds ?? [])], id);
     next.push(id);
     while (next.length > KNOWN_ACP_SESSION_IDS_MAX) next.shift();
     s.knownAcpSessionIds = next;
