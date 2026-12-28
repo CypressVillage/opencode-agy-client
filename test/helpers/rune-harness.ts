@@ -40,6 +40,7 @@ interface RuneHarnessOptions {
   themeDark?: boolean;
   markFirstDelayAuto?: boolean;
   stringifyMemoVersion?: boolean;
+  strictRpc?: boolean;
   workspaceDirectory?: string;
 }
 
@@ -109,6 +110,8 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
   const workspaceDirectory = options.workspaceDirectory ?? "C:\\ws";
   const rpcCalls: { rpcId: string; method: string; input: any; options: any }[] = [];
   const rpcHandlers = new Map<string, (input: any, options: any) => Promise<any>>();
+  const strictRpc = options.strictRpc !== false;
+  rpcHandlers.set("reset", async () => rpcOutput({}));
   const toasts: { level: string; args: any[] }[] = [];
   const toastShows: { spec: any; dismissed: boolean; Dismiss(): void }[] = [];
   const dialogOpens: { id: string; data: any }[] = [];
@@ -126,6 +129,8 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
   const signals: { fireCount: number; versionReads: number }[] = [];
   const taskHandles: RuneTaskHandle[] = [];
   const taskWaits: number[] = [];
+  const taskErrors: unknown[] = [];
+  const memoCache = new Map<string, { version: unknown; value: unknown }>();
   const storeApis = new Map<string, { Get(): any; Set(next: any): void }>();
   const storeMemories = new Map<string, { Get(): any; Set(next: any): void }>();
   const storeMemorySetCounts = new Map<string, number>();
@@ -219,7 +224,9 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       taskHandles.push(handle);
       void Promise.resolve()
         .then(run)
-        .catch(() => {});
+        .catch((error) => {
+          taskErrors.push(error);
+        });
       return handle;
     },
     wait(seconds: number) {
@@ -288,7 +295,11 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
       async RpcAsync(rpcId: string, method: string, input: any, opts: any) {
         rpcCalls.push({ rpcId, method, input, options: opts });
         const handler = rpcHandlers.get(method);
-        return handler ? await handler(input, opts) : rpcOutput({});
+        if (!handler) {
+          if (strictRpc) throw new Error(`Rune harness has no handler for RPC method "${method}"`);
+          return rpcOutput({});
+        }
+        return await handler(input, opts);
       },
       async RequestAsync(method: string, reqPath: string, body: any, opts: any) {
         requestCalls.push({ method, path: reqPath, body, options: opts });
@@ -556,7 +567,11 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     },
     Memo: (key: string, version: string, fn: () => any) => {
       memoCalls.push({ key, version: options.stringifyMemoVersion ? String(version) : version });
-      return fn();
+      const cached = memoCache.get(key);
+      if (cached && cached.version === version) return cached.value;
+      const value = fn();
+      memoCache.set(key, { version, value });
+      return value;
     },
   };
 
@@ -607,6 +622,7 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
   };
 
   function boot() {
+    memoCache.clear();
     const moduleObject: { exports: any } = { exports: {} };
     const pluginModule = { defineWindow: (setup: (value: any) => void) => ({ setup }) };
     const fakeRequire = (specifier: string) => {
@@ -664,8 +680,10 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     popoverCloses,
     commands,
     dialogs,
+    task,
     taskHandles,
     taskWaits,
+    taskErrors,
     sessions,
     modelBadgesCalls,
     modelListCallCount: () => modelListCalls,
@@ -732,6 +750,7 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     },
     dispose(includeHostCleanup = true) {
       disposedFlag = true;
+      memoCache.clear();
       if (disposingHandler) disposingHandler();
       if (includeHostCleanup) for (const disconnect of hostDisconnects.splice(0)) disconnect();
     },
