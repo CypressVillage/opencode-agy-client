@@ -25,12 +25,19 @@ export function getRootMcpNamespace(name: string): string {
 
 export const normalizeMcpNamespace = (serverName: string): string => serverName.replace(/[^a-zA-Z0-9_-]+/g, "_");
 
+function matchesReservedMcpName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return true;
+  const root = getRootMcpNamespace(lower);
+  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some((candidate) => RESERVED_MCP_NAMES.has(candidate));
+}
+
 export function isReservedOrBuiltinMcpName(name: string): boolean {
   const lower = name.trim().toLowerCase();
   if (!lower) return true;
-  if (RESERVED_MCP_NAMES.has(lower) || CODE_MODE_BUILTIN_NAMES.has(lower)) return true;
+  if (matchesReservedMcpName(lower)) return true;
   const root = getRootMcpNamespace(lower);
-  return RESERVED_MCP_NAMES.has(root) || CODE_MODE_BUILTIN_NAMES.has(root);
+  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some((candidate) => CODE_MODE_BUILTIN_NAMES.has(candidate));
 }
 const CODE_MODE_LOCAL_MCP_PROTOCOLS = new Set(["legacy", "auto", "2026-07-28"]);
 type CodeModeLocalMcpProtocol = "legacy" | "auto" | "2026-07-28";
@@ -524,7 +531,7 @@ function collectEligibleMcpEntries(
 ): Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> {
   const targets: Array<CodeModeProxiedMcpTarget | EligibleHttpMcpEntry> = [];
   for (const [name, config] of entries) {
-    if (typeof name !== "string" || !name || !isSafeMcpIdentifier(name) || RESERVED_MCP_NAMES.has(name.toLowerCase()) || denySet.has(name) || (!options.allowAll && !allowSet.has(name))) continue;
+    if (typeof name !== "string" || !name || !isSafeMcpIdentifier(name) || matchesReservedMcpName(name) || denySet.has(name) || (!options.allowAll && !allowSet.has(name))) continue;
     if (!config || typeof config !== "object" || config.disabled === true || (options.respectCodeModeFlag && config.codemode === false)) continue;
 
     if (config.type === "local") {
@@ -589,7 +596,7 @@ export function resolveCodeModeMcpTargets(
     remoteCodeMode: true,
     respectCodeModeFlag: true,
     allowAll,
-  }).filter((t) => !CODE_MODE_BUILTIN_NAMES.has(t.name.toLowerCase()));
+  }).filter((t) => !isReservedOrBuiltinMcpName(t.name));
 
   const configuredNames = new Set<string>();
   for (const [rawName] of entries) {

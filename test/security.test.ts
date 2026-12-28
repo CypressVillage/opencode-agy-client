@@ -6,6 +6,7 @@ import { propTest } from "@anomaly/tear/pbt/bun";
 import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, matchesSensitiveGlobToken, mightContainSecret, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, trimUtf8, trimUtf8Tail, truncateMiddleUtf8, truncateUtf8, utf8SafePrefixEnd, utf8SafeSuffixStart } from "../src/security.mjs";
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
 import { requestPinnedTarget } from "../src/code-mode-mcp.mjs";
+import { resolveCodeModeMcpTargets } from "../src/code-mode-config.js";
 
 const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
 const refIsSensitiveQueryName = (name: string) =>
@@ -1737,5 +1738,51 @@ describe("security regression fixes", () => {
     const cwd = process.cwd();
     expect(() => deriveSafeShellSavePattern(command, cwd)).not.toThrow();
     expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
+  });
+
+  const bracketedQueryCases: Array<[string, string, boolean]> = [
+    ["https://api.example.com/?filter[token]=abc", "https://api.example.com/?filter[token]=[REDACTED]", true],
+    ["https://api.example.com/?auth[api_key]=abc", "https://api.example.com/?auth[api_key]=[REDACTED]", true],
+    ["https://api.example.com/?params[secret]=abc", "https://api.example.com/?params[secret]=[REDACTED]", true],
+    ["https://api.example.com/?filter%5Btoken%5D=abc", "https://api.example.com/?filter%5Btoken%5D=[REDACTED]", true],
+    ["https://api.example.com/?filter[user][apiKey]=abc", "https://api.example.com/?filter[user][apiKey]=[REDACTED]", true],
+    ["https://api.example.com/?filter[name]=alice", "https://api.example.com/?filter[name]=alice", false],
+    ["https://api.example.com/?filter%5Bname%5D=alice&page=2", "https://api.example.com/?filter%5Bname%5D=alice&page=2", false],
+  ];
+  test.each(bracketedQueryCases)("bracketed query parameters are detected and redacted selectively in %s", (input, expected, sensitive) => {
+    expect(mightContainSecret(input)).toBe(true);
+    expect(scrubSecrets(input)).toBe(expected);
+    expect(isSensitiveResource(input)).toBe(sensitive);
+  });
+
+  const blockedStaticMcpNames = [
+    "opencode.session",
+    "builtin.foo",
+    "opencode_worktree",
+    "opencode_subagent",
+    "opencode-worktree",
+    "opencode-subagent",
+    "opencode-skill",
+    "code",
+    "code.internal",
+    "opencode_delegate",
+    "opencode_plugin_tools",
+    "opencode_worktree.action",
+    "OpenCode.Session",
+  ];
+  test.each(blockedStaticMcpNames)("resolveCodeModeMcpTargets rejects blocked static MCP entry %s", (name) => {
+    const entries: Array<readonly [string, any]> = [[name, { type: "local", command: ["node", "server.js"] }]];
+    expect(resolveCodeModeMcpTargets(entries, { enabled: true })).toEqual([]);
+    expect(resolveCodeModeMcpTargets(entries, { enabled: true, mcpAllow: [name] })).toEqual([]);
+  });
+
+  const allowedStaticMcpEntries: Array<[string, any, string]> = [
+    ["legit-mcp", { type: "local", command: ["node", "server.js"] }, "legit-mcp"],
+    ["opencode-memory", { type: "local", command: ["node", "memory.js"] }, "opencode-memory"],
+    ["browser.tabs", { type: "remote", url: "https://mcp.example.com/mcp" }, "browser.tabs"],
+  ];
+  test.each(allowedStaticMcpEntries)("resolveCodeModeMcpTargets keeps valid static MCP entry %s", (name, config, expected) => {
+    const targets = resolveCodeModeMcpTargets([[name, config]], { enabled: true, mcpAllow: [name] });
+    expect(targets.map((target) => target.name)).toEqual([expected]);
   });
 });

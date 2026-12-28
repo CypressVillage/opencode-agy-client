@@ -99,7 +99,7 @@ const SECRET_PREFIXES_SOURCE = SECRET_PREFIX_RULES.flatMap(([tokens]) => tokens)
 const NON_PUNCT_TRIGGER_RE = new RegExp(`-----[Bb][Ee][Gg][Ii][Nn]|\\b[Bb][Ee][Aa][Rr][Ee][Rr]\\s|${SECRET_PREFIXES_SOURCE}`);
 
 const URL_USERINFO_PRECHECK_RE = /\/\/[^\s/@]+@/;
-const QUERY_PARAM_ASSIGN_RE = /[?&](?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+=/;
+const QUERY_PARAM_ASSIGN_RE = /[?&](?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2}|[\x5B\x5D])+=/;
 const AUTH_HEADER_HINT_RE = /authorization|cookie|x-api-key/i;
 const KEY_VALUE_HINT_RE = /password|passwd|pwd|token|secret|[-_]key|apikey/i;
 
@@ -215,7 +215,7 @@ function redactSensitiveQueryParams(text) {
         j += 3;
         continue;
       }
-      if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 45)) break;
+      if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 45 || c === 91 || c === 93)) break;
       j += 1;
     }
     if (j === i + 1 || text.charCodeAt(j) !== 61) {
