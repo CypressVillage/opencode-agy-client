@@ -63,7 +63,13 @@ import {
   buildPermissionStopNotice,
   classifyPermissionAssertError,
 } from "../src/session-permissions.js";
-import { serializeCappedToolInput } from "../src/session-tools.js";
+import {
+  deriveCodeModeSummary,
+  deriveToolTitle,
+  normalizeToolInput,
+  scrubUnknownValueBounded,
+  serializeCappedToolInput,
+} from "../src/session-tools.js";
 import {
   createAcpApiCallError,
   mapAcpStopReason,
@@ -5463,5 +5469,62 @@ describe("binary quota cache generation guards", () => {
     let freshFailCalls = 0;
     await expect(fetchAgyQuotaStructured({ ...base, apiKey: "stale-fail", usageRunner: async () => { freshFailCalls += 1; throw new Error("fresh failure"); } })).rejects.toThrow("fresh failure");
     expect(freshFailCalls).toBe(1);
+  });
+});
+
+describe("session-tools secret key scrubbing and code mode summary hardening", () => {
+  const githubSecret = `ghp_${"a".repeat(16)}`;
+  const skSecret = `sk-proj-${"b".repeat(16)}`;
+
+  test("object keys are scrubbed in serializeCappedToolInput and scrubUnknownValueBounded without mutating input", () => {
+    const parseJsonObject = (text: string): Record<string, unknown> => {
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected JSON object");
+      return parsed as Record<string, unknown>;
+    };
+    const input = { first: 1, [githubSecret]: "value", nested: { [githubSecret]: [{ [githubSecret]: githubSecret }, "tail"] } };
+    const before = JSON.stringify(input);
+    const expected = { first: 1, "[REDACTED]": "value", nested: { "[REDACTED]": [{ "[REDACTED]": "[REDACTED]" }, "tail"] } };
+    const runners: ReadonlyArray<readonly [string, (value: unknown) => unknown]> = [
+      ["serializeCappedToolInput", (value) => parseJsonObject(serializeCappedToolInput(value))],
+      ["scrubUnknownValueBounded", scrubUnknownValueBounded],
+    ];
+    for (const [name, run] of runners) {
+      const out = run(input) as Record<string, unknown>;
+      expect({ name, out }).toEqual({ name, out: expected });
+      expect({ name, keys: Object.keys(out) }).toEqual({ name, keys: ["first", "[REDACTED]", "nested"] });
+      expect(JSON.stringify(input)).toBe(before);
+    }
+  });
+
+  test("normalizeToolInput treats Object prototype property names as unknown display names", () => {
+    const cases: ReadonlyArray<readonly [string, Record<string, unknown>, Record<string, unknown>]> = [
+      ["constructor", { a: 1 }, { a: 1 }],
+      ["toString", { a: 1 }, { a: 1 }],
+      ["__proto__", { a: 1 }, { a: 1 }],
+      ["constructor", { Path: "src/app.ts", CommandLine: "echo hi", IsDaemon: true }, { path: "src/app.ts", command: "echo hi", IsDaemon: true }],
+    ];
+    for (const [displayName, raw, expected] of cases) {
+      const before = JSON.stringify(raw);
+      expect({ displayName, out: normalizeToolInput(raw, displayName) }).toEqual({ displayName, out: expected });
+      expect(JSON.stringify(raw)).toBe(before);
+    }
+  });
+
+  test("deriveCodeModeSummary scrubs and caps call-derived and comment summaries", () => {
+    const longName = "tool_".repeat(30);
+    const cases: ReadonlyArray<readonly [string, string | undefined]> = [
+      [`// ${githubSecret} ${"c".repeat(150)}`, `[REDACTED] ${"c".repeat(109)}`],
+      [`tools["${skSecret}"]()`, "[REDACTED]"],
+      [`tools["${longName}"]()`, longName.slice(0, 120)],
+      ["tools.read(); tools.grep()", "read + grep"],
+      [`tools.read(); tools["${skSecret}"]()`, "read + [REDACTED]"],
+    ];
+    for (const [code, expected] of cases) {
+      const summary = deriveCodeModeSummary(code);
+      expect({ code, summary }).toEqual({ code, summary: expected });
+      if (summary !== undefined) expect(summary.length).toBeLessThanOrEqual(120);
+    }
+    expect(deriveToolTitle({ sessionUpdate: "tool_call", rawInput: { code: `tools["${skSecret}"]()` } }, "execute", true)).toBe("[REDACTED]");
   });
 });

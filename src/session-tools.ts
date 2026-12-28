@@ -131,7 +131,7 @@ export function deriveCodeModeSummary(code: string): string | undefined {
   }
   if (calls.length < 4 && /\bsearch\s*\(/.test(code) && !seen.has("search")) calls.push("search");
   if (calls.length < 4 && /\bfetch\s*\(/.test(code) && !seen.has("fetch")) calls.push("fetch");
-  return calls.length > 0 ? calls.join(" + ") : undefined;
+  return calls.length > 0 ? cap120(calls.join(" + ")) : undefined;
 }
 
 export function deriveToolTitle(update: AcpSessionUpdate, fallbackName: string, isCodeMode = false, codeModeSummary?: string | null): string {
@@ -189,7 +189,8 @@ export function normalizeToolInput(raw: unknown, displayName?: string, codeModeS
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
   const obj = raw as Record<string, unknown>, out: Record<string, unknown> = { ...obj }, summary = strField(obj, "toolSummary");
   delete out.toolSummary;
-  for (const [target, sources] of (displayName && INPUT_MOVES[displayName]) ?? DEFAULT_INPUT_MOVES) {
+  const moves = displayName && Object.hasOwn(INPUT_MOVES, displayName) ? INPUT_MOVES[displayName] : DEFAULT_INPUT_MOVES;
+  for (const [target, sources] of moves) {
     let chosen: unknown;
     for (const k of sources) { if (chosen === undefined && obj[k] !== undefined) chosen = obj[k]; delete out[k]; }
     if (out[target] === undefined && chosen !== undefined) out[target] = chosen;
@@ -202,7 +203,7 @@ export function normalizeToolInput(raw: unknown, displayName?: string, codeModeS
     const inc = typeof obj.Includes === "string" ? obj.Includes.trim() : Array.isArray(obj.Includes) && obj.Includes.length === 1 && typeof obj.Includes[0] === "string" ? obj.Includes[0].trim() : "";
     if (inc) { out.include = inc; delete out.Includes; }
   }
-  for (const k of (displayName && INPUT_DELETES[displayName]) ?? []) delete out[k];
+  for (const k of displayName && Object.hasOwn(INPUT_DELETES, displayName) ? INPUT_DELETES[displayName] : []) delete out[k];
   if (displayName === "execute") {
     if (out.description === undefined && summary) out.description = summary;
     if (out.description === undefined && typeof out.code === "string") {
@@ -336,13 +337,16 @@ function mapStrings(value: unknown, fn: (s: string) => string, depth = 0, seen =
       }
       return out ?? value;
     }
-    let out: Record<string, unknown> | undefined;
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const entries = Object.entries(value as Record<string, unknown>);
+    let out: Array<[string, unknown]> | undefined;
+    for (let i = 0; i < entries.length; i++) {
+      const [k, v] = entries[i];
+      const mappedKey = fn(k);
       const next = mapStrings(v, fn, depth + 1, seen);
-      if (next !== v && !out) out = { ...(value as Record<string, unknown>) };
-      if (out) out[k] = next;
+      if (!out && (mappedKey !== k || next !== v)) out = entries.slice(0, i);
+      if (out) out.push([mappedKey, next]);
     }
-    return out ?? value;
+    return out ? Object.fromEntries(out) : value;
   } finally {
     seen.delete(value);
   }
