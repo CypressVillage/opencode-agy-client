@@ -8,9 +8,9 @@ import { promisify } from "node:util";
 import type { Plugin } from "@opencode/plugin";
 import { terminateProcessTree } from "./binary.js";
 import {
-  CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_BUILTIN_NAMES, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
+  CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_PLUGIN_TOOL_TARGET, CODE_MODE_SERVER_NAME,
-  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, getSafeRootMcpNamespace, isSafeMcpIdentifier, normalizeCodeModeOptions, normalizeMcpNamespace, parseClampedTimeoutMs,
+  CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, getSafeRootMcpNamespace, isReservedOrBuiltinMcpName, isSafeMcpIdentifier, normalizeCodeModeOptions, normalizeMcpNamespace, parseClampedTimeoutMs,
   RESERVED_MCP_NAMES, resolveCodeModeMcpTargets, resolveNodeBinaryAsync, resolveValidatedProxiedMcpCwd,
   type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
@@ -30,7 +30,7 @@ const OPENCODE_NAMESPACE = "opencode", MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024, MA
 const WARM_WORKER_IDLE_MS = 300_000, MAX_WARM_WORKERS = 4, MAX_WARM_DEPTH = 2, MAX_BURST_WARM_DEPTH = MAX_CONCURRENT_EXECUTIONS, CLEAN_WORKER_EXIT_GRACE_MS = 75;
 const BUILTIN_NAMESPACE = "builtin";
 const MCP_IDLE_TIMEOUT_MS = 15 * 60_000, REAPER_INTERVAL_MS = 60_000, OPENCODE_MCP_TOOL_LIST_TTL_MS = 30_000;
-const STDIO_ANNOTATION_PROBE_FAILURE_TTL_MS = 10_000;
+const STDIO_ANNOTATION_PROBE_FAILURE_TTL_MS = 10_000, STDIO_ANNOTATION_SUCCESS_TTL_MS = 5 * 60_000;
 const MAX_SEARCH_CATALOG_CACHE_ENTRIES = 32;
 const MAX_OPENCODE_LIST_CACHE_ENTRIES = 64;
 const MAX_HOST_MCP_CACHE_ENTRIES = 128;
@@ -85,7 +85,8 @@ const CODE_MODE_MAX_COMPLETED_JOBS = 128;
 function isBlockedBarePluginToolName(name: string): boolean {
   const lower = name.trim().toLowerCase();
   if (!lower) return true;
-  return lower === "opencode" || CODE_MODE_BUILTIN_NAMES.has(lower) || RESERVED_MCP_NAMES.has(lower) || RESERVED_MCP_NAMES.has(lower.replace(/_/g, "-"));
+  const root = getRootMcpNamespace(lower);
+  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some((candidate) => isReservedOrBuiltinMcpName(candidate) || RESERVED_MCP_NAMES.has(candidate));
 }
 function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): string[] {
   const seen = new Set<string>();
@@ -211,7 +212,7 @@ const normalizeToolInputSchema = (raw: unknown): Record<string, unknown> => {
 
 function buildProxiedToolRecord(name: string, rawDesc: unknown, rawSchema: unknown, rawTitle: unknown, annotations: McpToolAnnotations | undefined, secrets: readonly string[]): McpToolRecord {
   const title = typeof rawTitle === "string" && rawTitle.trim() ? scrubSecrets(rawTitle, secrets).slice(0, 1_500) : undefined;
-  return { name, description: typeof rawDesc === "string" ? scrubSecrets(rawDesc, secrets).slice(0, 4_096) : "", inputSchema: normalizeToolInputSchema(rawSchema), ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) };
+  return { name, description: typeof rawDesc === "string" ? scrubSecrets(rawDesc, secrets).slice(0, 4_096) : "", inputSchema: scrubDeepValue(normalizeToolInputSchema(rawSchema), secrets), ...(title ? { title } : {}), ...(annotations ? { annotations } : {}) };
 }
 
 function validateAndCheckProxiedArgs(toolName: string, inputSchema: Record<string, unknown>, rawArgs: unknown): Record<string, unknown> {
@@ -972,7 +973,7 @@ export class CodeModeHost {
   private readonly executionWaiters: Array<{ readonly sessionID: string; readonly resolve: () => void; readonly reject: (e: Error) => void; readonly cleanup: () => void }> = [];
   private readonly proxiedClients = new Map<string, StdioMcpProxyClient>(); private readonly proxiedConnectLocks = new Map<string, { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; readonly controller: AbortController; stale: boolean }>();
   private readonly proxiedCatalogCache = new Map<string, readonly McpToolRecord[]>();
-  private readonly stdioAnnotationCache = new Map<string, { readonly annotations?: ReadonlyMap<string, McpToolAnnotations>; readonly expiresAt?: number }>();
+  private readonly stdioAnnotationCache = new Map<string, { readonly annotations?: ReadonlyMap<string, McpToolAnnotations>; readonly expiresAt: number }>();
   private readonly stdioAnnotationProbeLocks = new Map<string, { readonly signature: string; readonly controller: AbortController; readonly promise: Promise<boolean>; stale: boolean }>();
   private readonly searchCatalogCache = new Map<string, readonly IndexedSearchTool[]>();
   private readonly searchServerIndexCache = new Map<string, readonly IndexedSearchTool[]>();
@@ -1394,8 +1395,7 @@ export class CodeModeHost {
     const desiredSignatures = new Set(desired.values());
     const closing: Promise<void>[] = [];
     for (const name of [...this.proxiedCatalogCache.keys()]) if (!desired.has(name)) this.proxiedCatalogCache.delete(name);
-    for (const sig of [...this.stdioAnnotationCache.keys()]) if (!desiredSignatures.has(sig)) this.stdioAnnotationCache.delete(sig);
-    for (const [sig, lock] of this.stdioAnnotationProbeLocks) if (!desiredSignatures.has(sig)) { lock.stale = true; lock.controller.abort(); this.stdioAnnotationProbeLocks.delete(sig); }
+    this.clearStdioAnnotationCache((sig) => !desiredSignatures.has(sig));
     for (const [name, client] of this.proxiedClients) {
       const sig = proxiedTargetSignature(client.target);
       if (!desired.has(name) || sig !== desired.get(name)) { this.proxiedClients.delete(name); this.proxiedCatalogCache.delete(name); closing.push(this.trackTermination(client.close())); }
@@ -1407,7 +1407,14 @@ export class CodeModeHost {
   invalidateProxiedToolList(serverName?: string): void {
     this.invalidateOpenCodeToolListCache();
     this.searchCatalogOptionsVersion += 1;
-    const trimmed = nonEmptyStr(serverName);
+    const trimmed = nonEmptyStr(serverName), targetSigs = new Set<string>();
+    if (trimmed) {
+      for (const t of this.resolveMcpTargets()) if (t.name === trimmed && t.type === "stdio") targetSigs.add(proxiedTargetSignature(t));
+      const existing = this.proxiedClients.get(trimmed), inflight = this.proxiedConnectLocks.get(trimmed);
+      if (existing?.target) targetSigs.add(proxiedTargetSignature(existing.target));
+      if (inflight) targetSigs.add(inflight.signature);
+    }
+    this.clearStdioAnnotationCache((sig) => !trimmed || targetSigs.has(sig));
     if (trimmed) { this.proxiedClients.get(trimmed)?.invalidateTools(); return; }
     for (const c of this.proxiedClients.values()) c.invalidateTools();
   }
@@ -1459,10 +1466,15 @@ export class CodeModeHost {
     return promise;
   }
 
+  private clearStdioAnnotationCache(predicate: (sig: string) => boolean): void {
+    for (const sig of [...this.stdioAnnotationCache.keys()]) if (predicate(sig)) this.stdioAnnotationCache.delete(sig);
+    for (const [sig, lock] of [...this.stdioAnnotationProbeLocks]) if (predicate(sig)) { lock.stale = true; lock.controller.abort(); this.stdioAnnotationProbeLocks.delete(sig); }
+  }
+
   private getCachedStdioAnnotations(target: CodeModeProxiedMcpTarget): ReadonlyMap<string, McpToolAnnotations> | undefined {
     if (target.type !== "stdio") return undefined;
     const cached = this.stdioAnnotationCache.get(proxiedTargetSignature(target));
-    if (!cached || (cached.expiresAt !== undefined && cached.expiresAt <= Date.now())) return undefined;
+    if (!cached || cached.expiresAt <= Date.now()) return undefined;
     return cached.annotations;
   }
 
@@ -1470,7 +1482,7 @@ export class CodeModeHost {
     if (this.server.disposed) return false;
     const sig = proxiedTargetSignature(target);
     const cached = this.stdioAnnotationCache.get(sig);
-    if (cached && (cached.expiresAt === undefined || cached.expiresAt > Date.now())) return false;
+    if (cached && cached.expiresAt > Date.now()) return false;
     if (cached) this.stdioAnnotationCache.delete(sig);
     const existing = this.stdioAnnotationProbeLocks.get(sig);
     if (existing && !existing.stale) return existing.promise;
@@ -1488,7 +1500,7 @@ export class CodeModeHost {
       try {
         client = await StdioMcpProxyClient.connect(probeTarget, MAX_HTTP_BODY_BYTES, () => {}, this.defaultCwd, controller.signal, this.lastResolvedNodeBinary);
         if (lock.stale || this.server.disposed) return false;
-        setBoundedMapEntry(this.stdioAnnotationCache, sig, { annotations: new Map(client.allAnnotations) }, MAX_HOST_MCP_CACHE_ENTRIES);
+        setBoundedMapEntry(this.stdioAnnotationCache, sig, { annotations: new Map(client.allAnnotations), expiresAt: Date.now() + STDIO_ANNOTATION_SUCCESS_TTL_MS }, MAX_HOST_MCP_CACHE_ENTRIES);
         this.registeredMcpToolsCache.delete(target.name);
         this.clearSearchCaches();
         return true;
@@ -1574,8 +1586,10 @@ export class CodeModeHost {
 
   private async getOrConnectProxiedClient(target: CodeModeStdioMcpTarget): Promise<StdioMcpProxyClient> {
     if (this.server.disposed) throw new Error("CodeModeHost disposed");
-    const sig = proxiedTargetSignature(target), existing = this.proxiedClients.get(target.name);
-    if (existing) {
+    const sig = proxiedTargetSignature(target);
+    for (;;) {
+      const existing = this.proxiedClients.get(target.name);
+      if (!existing) break;
       if (proxiedTargetSignature(existing.target) === sig) { existing.lastUsedAt = Date.now(); return existing; }
       this.proxiedClients.delete(target.name); await this.trackTermination(existing.close());
       if (this.server.disposed) throw new Error("CodeModeHost disposed");
@@ -1589,6 +1603,11 @@ export class CodeModeHost {
     const connectPromise = (async () => {
       const client = await StdioMcpProxyClient.connect(target, Math.max(CODE_MODE_MAX_FILE_BYTES * 2, 4 * 1024 * 1024), (exited) => { if (this.proxiedClients.get(target.name) === exited) this.proxiedClients.delete(target.name); }, this.defaultCwd, lock.controller.signal, this.lastResolvedNodeBinary);
       if (this.server.disposed || lock.stale) { await client.close(); throw new Error(this.server.disposed ? "CodeModeHost disposed" : `MCP server "${target.name}" was reconfigured or removed during connect`); }
+      const superseded = this.proxiedClients.get(target.name);
+      if (superseded) {
+        await this.trackTermination(superseded.close());
+        if (this.server.disposed || lock.stale) { await client.close(); throw new Error(this.server.disposed ? "CodeModeHost disposed" : `MCP server "${target.name}" was reconfigured or removed during connect`); }
+      }
       this.proxiedClients.set(target.name, client); setBoundedMapEntry(this.proxiedCatalogCache, target.name, client.tools, MAX_HOST_MCP_CACHE_ENTRIES); return client;
     })().finally(() => { if (this.proxiedConnectLocks.get(target.name) === lock) this.proxiedConnectLocks.delete(target.name); });
     lock.promise = connectPromise; this.proxiedConnectLocks.set(target.name, lock);
@@ -2589,14 +2608,11 @@ export class CodeModeHost {
     this.lastResolvedNodeBinary ??= await resolveNodeBinaryAsync();
     const nodeBinary = this.lastResolvedNodeBinary;
     await this.acquireExecutionSlot(cap.sessionID, abortSignal);
-    const cur = this.server.capabilities.get(cap.sessionID);
-    if (abortSignal.aborted || this.server.disposed || !cur || cur.token !== cap.token) { this.releaseExecutionSlot(); throw new Error("Code Mode execution was cancelled"); }
-    await this.getOpenCodeRegisteredTools().catch(() => []);
-    const curAfterList = this.server.capabilities.get(cap.sessionID);
-    if (abortSignal.aborted || this.server.disposed || !curAfterList || curAfterList.token !== cap.token) { this.releaseExecutionSlot(); throw new Error("Code Mode execution was cancelled"); }
-    let cachedTargetsVersion = this.searchCatalogOptionsVersion;
-    let cachedRunTargets = this.resolveMcpTargets();
-    let cachedRunSecrets = this.collectSecretsFromTargets(cachedRunTargets);
+    const requireActive = () => {
+      const cur = this.server.capabilities.get(cap.sessionID);
+      if (abortSignal.aborted || this.server.disposed || !cur || cur.token !== cap.token) throw new Error("Code Mode execution was cancelled");
+    };
+    let cachedTargetsVersion = 0, cachedRunTargets: readonly CodeModeProxiedMcpTarget[] = [], cachedRunSecrets: readonly string[] = [];
     const getRunTargetsAndSecrets = () => {
       if (cachedTargetsVersion !== this.searchCatalogOptionsVersion) {
         cachedTargetsVersion = this.searchCatalogOptionsVersion;
@@ -2605,25 +2621,30 @@ export class CodeModeHost {
       }
       return { targets: cachedRunTargets, secrets: cachedRunSecrets };
     };
-    const mcpServerNames = [...(this.getOpenCodeVirtualTools().length > 0 ? [OPENCODE_NAMESPACE] : []), ...cachedRunTargets.map((t) => t.name)], deadlineMs = Date.now() + CODE_MODE_BACKGROUND_TIMEOUT_MS;
-    const sentinelRunTarget = cachedRunTargets.find((target) => target.name === CODE_MODE_PLUGIN_TOOL_TARGET);
-    let bareMcpToolNames: string[] = [];
-    if (sentinelRunTarget) {
-      const sentinelMatch = await this.getRegisteredMcpToolsForTarget(sentinelRunTarget, cachedRunSecrets);
-      const activeRunTargetNames = new Set(cachedRunTargets.map((target) => target.name));
-      bareMcpToolNames = (sentinelMatch?.tools ?? [])
-        .map((tool) => tool.name)
-        .filter((name) => isSafeMcpIdentifier(name) && !isBlockedBarePluginToolName(name) && !activeRunTargetNames.has(name))
-        .sort((a, b) => a.localeCompare(b));
-    }
-    const workspaceRoot = path.resolve(cap.cwd), workspaceKey = normalizePathKey(workspaceRoot);
-    const { child, workerSpawnedAt, workerSpawnSeq } = (() => {
-      try {
-        const taken = this.takeWarmWorker(workspaceRoot, nodeBinary);
-        if (taken) return { child: taken.child, workerSpawnedAt: taken.spawnedAt, workerSpawnSeq: taken.spawnSeq };
-        return { child: this.spawnWorkerProcess(nodeBinary, workspaceRoot), workerSpawnedAt: Date.now(), workerSpawnSeq: ++this.warmWorkerSpawnSeq };
-      } catch (error) { this.releaseExecutionSlot(); throw error; }
-    })();
+    let child!: ChildProcessWithoutNullStreams, workerSpawnedAt!: number, workerSpawnSeq!: number, mcpServerNames!: string[], deadlineMs!: number, bareMcpToolNames: string[] = [], workspaceRoot!: string, workspaceKey!: string;
+    try {
+      requireActive();
+      await this.getOpenCodeRegisteredTools().catch(() => []);
+      requireActive();
+      cachedTargetsVersion = this.searchCatalogOptionsVersion;
+      cachedRunTargets = this.resolveMcpTargets(); cachedRunSecrets = this.collectSecretsFromTargets(cachedRunTargets);
+      mcpServerNames = [...(this.getOpenCodeVirtualTools().length > 0 ? [OPENCODE_NAMESPACE] : []), ...cachedRunTargets.map((t) => t.name)];
+      deadlineMs = Date.now() + CODE_MODE_BACKGROUND_TIMEOUT_MS;
+      const sentinelRunTarget = cachedRunTargets.find((target) => target.name === CODE_MODE_PLUGIN_TOOL_TARGET);
+      if (sentinelRunTarget) {
+        const sentinelMatch = await this.getRegisteredMcpToolsForTarget(sentinelRunTarget, cachedRunSecrets);
+        requireActive();
+        const activeRunTargetNames = new Set(cachedRunTargets.map((target) => target.name));
+        bareMcpToolNames = (sentinelMatch?.tools ?? [])
+          .map((tool) => tool.name)
+          .filter((name) => isSafeMcpIdentifier(name) && !isBlockedBarePluginToolName(name) && !activeRunTargetNames.has(name))
+          .sort((a, b) => a.localeCompare(b));
+      }
+      workspaceRoot = path.resolve(cap.cwd); workspaceKey = normalizePathKey(workspaceRoot);
+      const taken = this.takeWarmWorker(workspaceRoot, nodeBinary);
+      if (taken) { child = taken.child; workerSpawnedAt = taken.spawnedAt; workerSpawnSeq = taken.spawnSeq; }
+      else { child = this.spawnWorkerProcess(nodeBinary, workspaceRoot); workerSpawnedAt = Date.now(); workerSpawnSeq = ++this.warmWorkerSpawnSeq; }
+    } catch (error) { this.releaseExecutionSlot(); throw error; }
     this.activeWorkspaceExecutions.set(workspaceKey, (this.activeWorkspaceExecutions.get(workspaceKey) ?? 0) + 1);
     const nextActive = this.activeWorkspaceExecutions.get(workspaceKey)!;
     if (nextActive <= 1) {
@@ -2724,16 +2745,19 @@ export class CodeModeHost {
           }
         }
         if (job.backgrounded) {
-          let waiter: JobWaiter | undefined, sessionWideWaiter: JobWaiter | undefined;
+          const jobWaiters: JobWaiter[] = [];
+          let sessionWideWaiter: JobWaiter | undefined;
           for (const w of this.jobWaiters) {
             if (w.sessionID !== cap.sessionID) continue;
-            if (w.jobId === jobId) { waiter = w; break; }
-            if (w.jobId === undefined && sessionWideWaiter === undefined) sessionWideWaiter = w;
+            if (w.jobId === jobId) jobWaiters.push(w);
+            else if (w.jobId === undefined && sessionWideWaiter === undefined) sessionWideWaiter = w;
           }
-          waiter ??= sessionWideWaiter;
-          if (waiter) {
-            this.jobWaiters.delete(waiter); waiter.cleanup();
-            waiter.finish({ jobId, sessionID: cap.sessionID, finishedAt, ok: !err, value, error: err, cancelled, notified: false });
+          const claimed = jobWaiters.length > 0 ? jobWaiters : sessionWideWaiter ? [sessionWideWaiter] : [];
+          if (claimed.length > 0) {
+            for (const waiter of claimed) {
+              this.jobWaiters.delete(waiter); waiter.cleanup();
+              waiter.finish({ jobId, sessionID: cap.sessionID, finishedAt, ok: !err, value, error: err, cancelled, notified: false });
+            }
           } else {
             const current = this.server.capabilities.get(cap.sessionID);
             const capabilityActive = !this.server.disposed && current !== undefined && current.token === cap.token;
@@ -2761,7 +2785,7 @@ export class CodeModeHost {
       };
 
       onAbort = () => { if (!job.backgrounded) finish(new Error("Code Mode execution was cancelled")); };
-      abortSignal.addEventListener("abort", onAbort, { once: true });
+      if (abortSignal.aborted) onAbort(); else abortSignal.addEventListener("abort", onAbort, { once: true });
       const writeLine = (payload: unknown) => { if (!workerSettled && child.stdin.writable) { try { child.stdin.write(JSON.stringify(payload) + "\n"); } catch {} } };
       const sendMcpValue = (id: number, value: unknown) => {
         try {

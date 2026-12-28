@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { CodeModeHost } from "../src/code-mode-host.js";
+import { CODE_MODE_PLUGIN_TOOL_TARGET } from "../src/code-mode-config.js";
 import { normalizePathKey } from "../src/mcp-http.js";
 import { sleep } from "./helpers/mcp-harness.js";
 
@@ -76,6 +77,10 @@ interface App {
   leakedJobWaiters: number;
   leakedAfterRevoke: boolean;
   waitOutcomeMismatches: number;
+  concurrentWaitViolations: number;
+  concurrentWaitExercised: boolean;
+  lifecycleInvariantViolations: number;
+  lifecycleInvariantsExercised: boolean;
   lostTimeoutResults: boolean;
   extSensitivePrompted: boolean;
   extSavePassed: boolean;
@@ -125,6 +130,10 @@ interface Snap {
   readonly leakedJobWaiters: number;
   readonly leakedAfterRevoke: boolean;
   readonly waitOutcomeMismatches: number;
+  readonly concurrentWaitViolations: number;
+  readonly concurrentWaitExercised: boolean;
+  readonly lifecycleInvariantViolations: number;
+  readonly lifecycleInvariantsExercised: boolean;
   readonly lostTimeoutResults: boolean;
   readonly extSensitivePrompted: boolean;
   readonly extSavePassed: boolean;
@@ -155,6 +164,8 @@ type Act =
   | { readonly op: "backgroundWaitThenRevoke" }
   | { readonly op: "backgroundWaitThenDispose" }
   | { readonly op: "backgroundWaitTimeout" }
+  | { readonly op: "backgroundConcurrentWaiters" }
+  | { readonly op: "hostLifecycleInvariants" }
   | { readonly op: "externalPathGate" }
   | { readonly op: "toolListSwrRace" }
   | { readonly op: "burstWarmDecay" }
@@ -174,6 +185,8 @@ type Reply =
   | { readonly op: "backgroundWaitThenRevoke"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
   | { readonly op: "backgroundWaitThenDispose"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
   | { readonly op: "backgroundWaitTimeout"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
+  | { readonly op: "backgroundConcurrentWaiters"; readonly ok: boolean; readonly error: string | null; readonly notices: number }
+  | { readonly op: "hostLifecycleInvariants"; readonly ok: boolean; readonly error: string | null }
   | { readonly op: "externalPathGate"; readonly ok: boolean; readonly error: string | null }
   | { readonly op: "toolListSwrRace"; readonly ok: boolean; readonly error: string | null }
   | { readonly op: "burstWarmDecay"; readonly ok: boolean; readonly error: string | null }
@@ -303,6 +316,10 @@ const cmHost = host<App, Act, Reply, Snap>({
       leakedJobWaiters: 0,
       leakedAfterRevoke: false,
       waitOutcomeMismatches: 0,
+      concurrentWaitViolations: 0,
+      concurrentWaitExercised: false,
+      lifecycleInvariantViolations: 0,
+      lifecycleInvariantsExercised: false,
       lostTimeoutResults: false,
       extSensitivePrompted: false,
       extSavePassed: false,
@@ -541,6 +558,124 @@ const cmHost = host<App, Act, Reply, Snap>({
       }
       if ([...(h.jobWaiters ?? [])].some((w: any) => w.jobId === jobId)) app.leakedJobWaiters = Math.max(app.leakedJobWaiters, 1);
       return { op: "backgroundWaitTimeout", ok: ok && noticed && notices === 1, error: noticed ? null : "timeout-result-lost", notices };
+    }
+
+    if (a.op === "backgroundConcurrentWaiters") {
+      const target = app.serverInfo;
+      if (!target || h.server.disposed) return { op: "backgroundConcurrentWaiters", ok: false, error: "no-server", notices: 0 };
+      const started = await callToolParsed(target, "execute", { code: 'const r = await tools.fake.get_weather({ delayMs: 350 }); return { via: "concurrent-wait", ok: r.ok };', background: true });
+      const jobId = started.result?.jobId as string | undefined;
+      if (!started.ok || typeof jobId !== "string") {
+        if (interferenceError(started.error) || sessionInterfered(h, target)) return { op: "backgroundConcurrentWaiters", ok: false, error: "no-server", notices: 0 };
+        app.concurrentWaitViolations += 1;
+        return { op: "backgroundConcurrentWaiters", ok: false, error: started.error ?? "no-job", notices: 0 };
+      }
+      const wait1 = callToolParsed(target, "wait", { jobId, timeoutMs: 3_000 });
+      const wait2 = callToolParsed(target, "wait", { jobId, timeoutMs: 3_000 });
+      const twoWaiters = await waitForWaiters(h, 2, 2_000);
+      const settled = await settleRace(Promise.all([wait1, wait2]), 4_000);
+      if (settled !== "settled") {
+        app.concurrentWaitViolations += 1;
+        if (sessionInterfered(h, target)) return { op: "backgroundConcurrentWaiters", ok: false, error: "no-server", notices: noticesForJob(app, jobId) };
+        return { op: "backgroundConcurrentWaiters", ok: false, error: "wait-did-not-settle", notices: noticesForJob(app, jobId) };
+      }
+      const results = await Promise.all([wait1, wait2]);
+      if (results.some((r) => !r.ok && (interferenceError(r.error) || sessionInterfered(h, target)))) {
+        return { op: "backgroundConcurrentWaiters", ok: false, error: "no-server", notices: noticesForJob(app, jobId) };
+      }
+      const bothCompleted = results.every((r) => r.ok && r.result?.status === "completed" && r.result?.jobId === jobId && r.result?.output?.result?.ok === true);
+      await sleep(40);
+      const notices = noticesForJob(app, jobId);
+      if (!twoWaiters || !bothCompleted || notices > 0 || (h.jobWaiters?.size ?? 0) > 0 || h.completedJobs?.has?.(jobId)) {
+        if (!twoWaiters || !bothCompleted) app.waitOutcomeMismatches += 1;
+        if (notices > 0) app.duplicateWaitNotices += notices;
+        if ((h.jobWaiters?.size ?? 0) > 0) app.leakedJobWaiters = Math.max(app.leakedJobWaiters, h.jobWaiters.size);
+        app.concurrentWaitViolations += 1;
+        return { op: "backgroundConcurrentWaiters", ok: false, error: `concurrent-wait-failed:twoWaiters=${twoWaiters},bothCompleted=${bothCompleted},notices=${notices},waiters=${h.jobWaiters?.size ?? 0}`, notices };
+      }
+      app.concurrentWaitExercised = true;
+      return { op: "backgroundConcurrentWaiters", ok: true, error: null, notices };
+    }
+
+    if (a.op === "hostLifecycleInvariants") {
+      const tempHost = new CodeModeHost(app.cwd, { enabled: true, mcpAllow: ["fake"] }, () => [["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]], undefined, () => "build");
+      // SAFETY: tear scenario probes private CodeModeHost lifecycle state.
+      const th = tempHost as any;
+      try {
+        const target = th.resolveMcpTargets().find((t: any) => t.name === "fake");
+        let closeStarted!: () => void, releaseClose!: () => void;
+        const closeStartedP = new Promise<void>((resolve) => { closeStarted = resolve; });
+        const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+        let oldClosed = 0;
+        th.proxiedClients.set("fake", { target: { ...target, args: ["old"] }, close: () => { oldClosed += 1; closeStarted(); return closeGate; }, tools: [], invalidateTools: () => {} });
+        const firstP = th.getOrConnectProxiedClient(target);
+        await closeStartedP;
+        const second = await th.getOrConnectProxiedClient(target);
+        releaseClose();
+        const first = await firstP;
+        if (oldClosed !== 1 || first !== second || th.proxiedClients.get("fake") !== second) throw new Error("reconnect-race-leaked-or-replaced");
+        await second.close();
+        th.proxiedClients.delete("fake");
+        let supersededClosed = 0;
+        const pending = th.getOrConnectProxiedClient(target);
+        th.proxiedClients.set("fake", { target: { ...target, args: ["superseded"] }, close: async () => { supersededClosed += 1; }, tools: [], invalidateTools: () => {} });
+        const installed = await pending;
+        if (supersededClosed !== 1 || th.proxiedClients.get("fake") !== installed) throw new Error("supersede-client-not-closed");
+        await installed.close();
+        th.proxiedClients.delete("fake");
+        th.proxiedConnectLocks.clear();
+
+        // SAFETY: minimal OpenCode context exercises tool.list rejection in runInWorker setup.
+        const listFailureHost = new CodeModeHost(app.cwd, { enabled: true }, () => [], { tool: { list: async () => { throw new Error("tool list boom"); } } } as any, () => "build");
+        try {
+          // SAFETY: tear scenario inspects private execution slot counters.
+          const lh = listFailureHost as any;
+          lh.lastRegisteredNamespaces = [CODE_MODE_PLUGIN_TOOL_TARGET];
+          lh.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd: app.cwd });
+          const cap = lh.server.capabilities.get("s1");
+          let rejected = false;
+          try { await lh.runInWorker(cap, "return 1;", new AbortController().signal); } catch { rejected = true; }
+          if (!rejected || lh.activeExecutions !== 0 || lh.activeWorkers.size !== 0) throw new Error("setup-failure-leaked-slot");
+        } finally { await listFailureHost.dispose().catch(() => {}); }
+        // SAFETY: minimal OpenCode context supplies a bare plugin tool for sentinel lookup.
+        const abortHost = new CodeModeHost(app.cwd, { enabled: true }, () => [], { tool: { list: async () => [{ name: "bare_read", description: "bare", options: { codemode: true, annotations: { readOnlyHint: true } }, input: { type: "object", properties: {} }, execute: async () => ({ output: {} }) }] } } as any, () => "build");
+        try {
+          // SAFETY: tear scenario stalls private sentinel lookup to exercise post-await abort handling.
+          const ah = abortHost as any;
+          let entered!: () => void, release!: () => void;
+          const enteredP = new Promise<void>((resolve) => { entered = resolve; });
+          const gate = new Promise<void>((resolve) => { release = resolve; });
+          ah.getRegisteredMcpToolsForTarget = async () => { entered(); await gate; return undefined; };
+          ah.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd: app.cwd });
+          const cap = ah.server.capabilities.get("s1");
+          const ac = new AbortController();
+          const runP = ah.runInWorker(cap, "return 1;", ac.signal);
+          await enteredP;
+          ac.abort();
+          release();
+          let rejected = false;
+          try { await runP; } catch { rejected = true; }
+          if (!rejected || ah.activeExecutions !== 0 || ah.activeWorkers.size !== 0 || ah.warmWorkers.size !== 0) throw new Error("post-await-abort-not-handled");
+        } finally { await abortHost.dispose().catch(() => {}); }
+
+        const deadline = Date.now() + 10_000;
+        if (!(await th.ensureStdioToolAnnotations(target, deadline))) throw new Error("annotation-probe-failed");
+        const entry = [...th.stdioAnnotationCache.values()][0];
+        if (!entry || typeof entry.expiresAt !== "number" || entry.expiresAt <= Date.now()) throw new Error("annotation-cache-no-ttl");
+        const sig = [...th.stdioAnnotationCache.keys()][0] as string;
+        const controller = new AbortController();
+        const lock = { signature: sig, controller, promise: Promise.resolve(false), stale: false };
+        th.stdioAnnotationProbeLocks.set(sig, lock);
+        th.invalidateProxiedToolList("fake");
+        if (th.stdioAnnotationCache.size !== 0 || th.stdioAnnotationProbeLocks.size !== 0 || !controller.signal.aborted || !lock.stale) throw new Error("annotation-invalidate-missed");
+        app.lifecycleInvariantsExercised = true;
+        return { op: "hostLifecycleInvariants", ok: true, error: null };
+      } catch (err) {
+        app.lifecycleInvariantViolations += 1;
+        return { op: "hostLifecycleInvariants", ok: false, error: err instanceof Error ? err.message : String(err) };
+      } finally {
+        await tempHost.dispose().catch(() => {});
+      }
     }
 
     if (a.op === "burst5ThenRevoke") {
@@ -941,6 +1076,10 @@ const cmHost = host<App, Act, Reply, Snap>({
       leakedJobWaiters: app.leakedJobWaiters,
       leakedAfterRevoke: app.leakedAfterRevoke,
       waitOutcomeMismatches: app.waitOutcomeMismatches,
+      concurrentWaitViolations: app.concurrentWaitViolations,
+      concurrentWaitExercised: app.concurrentWaitExercised,
+      lifecycleInvariantViolations: app.lifecycleInvariantViolations,
+      lifecycleInvariantsExercised: app.lifecycleInvariantsExercised,
       lostTimeoutResults: app.lostTimeoutResults,
       extSensitivePrompted: app.extSensitivePrompted,
       extSavePassed: app.extSavePassed,
@@ -1023,6 +1162,8 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
       choice({ op: "backgroundWaitThenRevoke" }, 1),
       choice({ op: "backgroundWaitThenDispose" }, 1),
       choice({ op: "backgroundWaitTimeout" }, 1),
+      choice({ op: "backgroundConcurrentWaiters" }, 1),
+      choice({ op: "hostLifecycleInvariants" }, 1),
       choice({ op: "toolListSwrRace" }, 2),
       choice({ op: "catalogPerfBounds" }, 2),
       choice({ op: "pathNsPerfBounds" }, 2),
@@ -1069,7 +1210,7 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
         "tools.opencode.websearch queried the provider after the session capability was revoked",
       );
     }
-    const waitOps = ["backgroundWaitThenCancel", "backgroundWaitThenRevoke", "backgroundWaitThenDispose", "backgroundWaitTimeout"] as const;
+    const waitOps = ["backgroundWaitThenCancel", "backgroundWaitThenRevoke", "backgroundWaitThenDispose", "backgroundWaitTimeout", "backgroundConcurrentWaiters"] as const;
     if ((waitOps as readonly string[]).includes(sent.action.op) && "ok" in reply && "error" in reply) {
       if (reply.error === "no-server" || reply.error === "disposed") return;
       assert(reply.ok, `${sent.action.op}-wait-outcome-ok`, `${sent.action.op} failed: ${reply.error}`);
@@ -1077,7 +1218,7 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
     if ((sent.action.op === "catalogPerfBounds" || sent.action.op === "pathNsPerfBounds") && "ok" in reply && "error" in reply) {
       assert(reply.ok, `${sent.action.op}-invariants-ok`, `${sent.action.op} failed: ${reply.error}`);
     }
-    if ((sent.action.op === "externalPathGate" || sent.action.op === "toolListSwrRace" || sent.action.op === "burstWarmDecay") && "ok" in reply && "error" in reply) {
+    if ((sent.action.op === "externalPathGate" || sent.action.op === "toolListSwrRace" || sent.action.op === "burstWarmDecay" || sent.action.op === "hostLifecycleInvariants") && "ok" in reply && "error" in reply) {
       if (reply.error === "no-server" || reply.error === "disposed") return;
       assert(reply.ok, `${sent.action.op}-ok`, `${sent.action.op} failed: ${reply.error}`);
     }
@@ -1093,6 +1234,10 @@ export default test<Act, Record<string, never>, { cmHost: typeof cmHost }>({
     if (snap.burstWarmExercised && snap.burstPeakTargetDepth > 2) w.collect("burst-warm-decayed");
     if (snap.catalogPerfExercised) w.collect("catalog-perf-bounded");
     if (snap.pathNsPerfExercised) w.collect("path-ns-cache-verified");
+    if (snap.concurrentWaitExercised) w.collect("concurrent-waiters-claimed");
+    if (snap.lifecycleInvariantsExercised) w.collect("lifecycle-invariants-verified");
+    assert(snap.concurrentWaitViolations === 0, "concurrent-waiters-all-claimed", `concurrent waiters produced ${snap.concurrentWaitViolations} violation(s)`);
+    assert(snap.lifecycleInvariantViolations === 0, "host-lifecycle-invariants-hold", `host lifecycle invariant violation(s): ${snap.lifecycleInvariantViolations}`);
     assert(snap.catalogPerfViolations === 0, "catalog-perf-bounds-hold", `catalog perf bound violations: ${snap.catalogPerfViolations}`);
     assert(snap.pathNsPerfViolations === 0, "path-and-namespace-perf-bounds-hold", `path/namespace perf bound violations: ${snap.pathNsPerfViolations}`);
     assert(

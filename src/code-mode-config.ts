@@ -181,7 +181,7 @@ function lookupRuntimeProbe(binaryPath: string, stat: fs.Stats | undefined): { r
 
 function finishRuntimeProbe(binaryPath: string, cacheKey: string | undefined, stdout: unknown, ok: boolean): CodeModeRuntimeProbeResult {
   const result = runtimeProbeResultFromVersion(binaryPath, typeof stdout === "string" ? stdout : "", ok);
-  if (cacheKey) codeModeRuntimeCache.set(cacheKey, result);
+  if (cacheKey && (result.ok || result.version)) codeModeRuntimeCache.set(cacheKey, result);
   return result;
 }
 

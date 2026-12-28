@@ -8140,4 +8140,325 @@ describe("namespace-less OpenCode plugin tools", () => {
       { type: "registered", name: "darkline" },
     ]);
   });
+
+  test("Bug 8: getOrConnectProxiedClient rejoins or closes raced clients without leaking orphans", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["fake"] },
+      () => [["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]],
+      undefined,
+      () => "build",
+    );
+    // SAFETY: test probes private CodeModeHost proxied-client race state.
+    const hostAny = host as any;
+    try {
+      const target = hostAny.resolveMcpTargets().find((t: any) => t.name === "fake");
+      expect(target).toBeDefined();
+      let closeStarted!: () => void, releaseClose!: () => void;
+      const closeStartedP = new Promise<void>((resolve) => { closeStarted = resolve; });
+      const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+      let closed = 0;
+      hostAny.proxiedClients.set("fake", {
+        target: { ...target, args: ["old"] },
+        close: () => { closed += 1; closeStarted(); return closeGate; },
+        tools: [],
+        invalidateTools: () => {},
+      });
+      const firstP = hostAny.getOrConnectProxiedClient(target);
+      await closeStartedP;
+      const second = await hostAny.getOrConnectProxiedClient(target);
+      releaseClose();
+      const first = await firstP;
+      expect(closed).toBe(1);
+      expect(first === second).toBe(true);
+      expect(hostAny.proxiedClients.get("fake") === second).toBe(true);
+
+      await second.close();
+      hostAny.proxiedClients.delete("fake");
+      let supersededClosed = 0;
+      const superseded = {
+        target: { ...target, args: ["superseded"] },
+        close: async () => { supersededClosed += 1; },
+        tools: [],
+        invalidateTools: () => {},
+      };
+      const pending = hostAny.getOrConnectProxiedClient(target);
+      hostAny.proxiedClients.set("fake", superseded);
+      const installed = await pending;
+      expect(supersededClosed).toBe(1);
+      expect(hostAny.proxiedClients.get("fake") === installed).toBe(true);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  }, 15_000);
+
+  test("Bug 9: runInWorker releases execution slots on setup rejection and checks abort after sentinel lookup", async () => {
+    const cwd = process.cwd();
+    const failing = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      // SAFETY: minimal OpenCode context exercises tool.list rejection in runInWorker setup.
+      { tool: { list: async () => { throw new Error("tool list boom"); } } } as any,
+      () => "build",
+    );
+    try {
+      // SAFETY: test inspects private execution slot counters on the host.
+      const hostAny = failing as any;
+      hostAny.lastRegisteredNamespaces = [CODE_MODE_PLUGIN_TOOL_TARGET];
+      hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd });
+      const cap = hostAny.server.capabilities.get("s1");
+      await expect(hostAny.runInWorker(cap, "return 1;", new AbortController().signal)).rejects.toThrow("tool list boom");
+      expect(hostAny.activeExecutions).toBe(0);
+      expect(hostAny.activeWorkers.size).toBe(0);
+    } finally {
+      await failing.dispose().catch(() => {});
+    }
+
+    const slow = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => [],
+      // SAFETY: minimal OpenCode context supplies a bare plugin tool for sentinel lookup.
+      {
+        tool: {
+          list: async () => [{
+            name: "bare_read", description: "bare", options: { codemode: true, annotations: { readOnlyHint: true } },
+            input: { type: "object", properties: {} }, execute: async () => ({ output: {} }),
+          }],
+        },
+      } as any,
+      () => "build",
+    );
+    try {
+      // SAFETY: test stalls private sentinel lookup to exercise post-await abort handling.
+      const hostAny = slow as any;
+      let entered!: () => void, release!: () => void;
+      const enteredP = new Promise<void>((resolve) => { entered = resolve; });
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      hostAny.getRegisteredMcpToolsForTarget = async () => { entered(); await gate; return undefined; };
+      hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd });
+      const cap = hostAny.server.capabilities.get("s1");
+      const ac = new AbortController();
+      const runP = hostAny.runInWorker(cap, "return 1;", ac.signal);
+      await enteredP;
+      ac.abort();
+      release();
+      await expect(runP).rejects.toThrow("cancelled");
+      expect(hostAny.activeExecutions).toBe(0);
+      expect(hostAny.activeWorkers.size).toBe(0);
+      expect(hostAny.warmWorkers.size).toBe(0);
+    } finally {
+      await slow.dispose().catch(() => {});
+    }
+  }, 15_000);
+
+  test("Bug 10: stdio annotation cache entries expire and invalidate with stale probes", async () => {
+    const cwd = process.cwd();
+    const entries: Array<readonly [string, any]> = [
+      ["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }],
+      ["fakealt", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "alt" } }],
+    ];
+    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["fake", "fakealt"] }, () => entries, undefined, () => "build");
+    // SAFETY: test inspects private annotation cache and probe lock maps.
+    const hostAny = host as any;
+    try {
+      const targets = hostAny.resolveMcpTargets();
+      const fake = targets.find((t: any) => t.name === "fake");
+      const fakealt = targets.find((t: any) => t.name === "fakealt");
+      expect(fake).toBeDefined();
+      expect(fakealt).toBeDefined();
+      const deadline = Date.now() + 10_000;
+      expect(await hostAny.ensureStdioToolAnnotations(fake, deadline)).toBe(true);
+      expect(await hostAny.ensureStdioToolAnnotations(fakealt, deadline)).toBe(true);
+      expect(hostAny.stdioAnnotationCache.size).toBe(2);
+      for (const entry of hostAny.stdioAnnotationCache.values()) {
+        expect(typeof entry.expiresAt).toBe("number");
+        expect(entry.expiresAt).toBeGreaterThan(Date.now());
+      }
+      for (const entry of hostAny.stdioAnnotationCache.values()) entry.expiresAt = Date.now() - 1;
+      expect(hostAny.getCachedStdioAnnotations(fake)).toBeUndefined();
+      expect(await hostAny.ensureStdioToolAnnotations(fake, deadline)).toBe(true);
+      expect(await hostAny.ensureStdioToolAnnotations(fakealt, deadline)).toBe(true);
+      expect(hostAny.stdioAnnotationCache.size).toBe(2);
+
+      const locks = new Map<string, { readonly controller: AbortController; readonly lock: any }>();
+      for (const sig of hostAny.stdioAnnotationCache.keys()) {
+        const controller = new AbortController();
+        const lock = { signature: sig, controller, promise: Promise.resolve(false), stale: false };
+        hostAny.stdioAnnotationProbeLocks.set(sig, lock);
+        locks.set(sig, { controller, lock });
+      }
+      host.invalidateProxiedToolList("fake");
+      expect(hostAny.getCachedStdioAnnotations(fake)).toBeUndefined();
+      expect(hostAny.getCachedStdioAnnotations(fakealt)).toBeDefined();
+      expect(hostAny.stdioAnnotationCache.size).toBe(1);
+      expect(hostAny.stdioAnnotationProbeLocks.size).toBe(1);
+      const remainingSig = [...hostAny.stdioAnnotationCache.keys()][0] as string;
+      const removedSig = [...locks.keys()].find((sig) => sig !== remainingSig)!;
+      expect(locks.get(removedSig)!.controller.signal.aborted).toBe(true);
+      expect(locks.get(removedSig)!.lock.stale).toBe(true);
+      expect(locks.get(remainingSig)!.lock.stale).toBe(false);
+
+      host.invalidateProxiedToolList();
+      expect(hostAny.stdioAnnotationCache.size).toBe(0);
+      expect(hostAny.stdioAnnotationProbeLocks.size).toBe(0);
+      expect(locks.get(remainingSig)!.controller.signal.aborted).toBe(true);
+
+      expect(await hostAny.ensureStdioToolAnnotations(fake, deadline)).toBe(true);
+      expect(await hostAny.ensureStdioToolAnnotations(fakealt, deadline)).toBe(true);
+      entries[0] = ["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "alt" } }];
+      await host.reconcileProxiedClients();
+      expect(hostAny.getCachedStdioAnnotations(fake)).toBeUndefined();
+      expect(hostAny.getCachedStdioAnnotations(fakealt)).toBeDefined();
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  }, 20_000);
+
+  test("Bug 34: concurrent wait({ jobId }) callers on one background job all receive its result", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const started = await runExecute(
+        target,
+        'await tools.fake.get_weather({ delayMs: 350 }); return { shared: true };',
+        { background: true },
+      );
+      expect(started.ok).toBe(true);
+      const jobId = started.result.jobId as string;
+      const wait1 = runWait(target, { jobId, timeoutMs: 4_000 });
+      const wait2 = runWait(target, { jobId, timeoutMs: 4_000 });
+      // SAFETY: test waits for two private job waiters to register before completion.
+      await waitForJobWaiters(s.host as any, 2);
+      const [first, second] = await Promise.all([wait1, wait2]);
+      const expected = { status: "completed", jobId, output: { result: { shared: true } } };
+      expect(first.ok).toBe(true);
+      expect(second.ok).toBe(true);
+      expect(first.result).toEqual(expected);
+      expect(second.result).toEqual(expected);
+      await sleep(80);
+      expect(s.state.syntheticCalls.length).toBe(0);
+      // SAFETY: test inspects private job waiter and completed-job maps.
+      const hostAny = s.host as any;
+      expect(hostAny.jobWaiters.size).toBe(0);
+      expect(hostAny.completedJobs.size).toBe(0);
+      expect(hostAny.activeJobs.size).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+});
+
+describe("Round 2b regressions: runtime probe cache, dotted bare names, proxied schema scrubbing", () => {
+  test("transient runtime probe failures are not cached permanently while successful probes are reused", async () => {
+    const nodeNames = process.platform === "win32" ? ["node.exe", "node"] : ["node"];
+    let nodeBin = process.execPath;
+    for (const rawDir of (process.env.PATH ?? "").split(path.delimiter)) {
+      const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
+      if (!dir) continue;
+      const candidate = nodeNames.map((name) => path.join(dir, name)).find((p) => fs.existsSync(p));
+      if (candidate) { nodeBin = candidate; break; }
+    }
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-runtime-probe-cache-"));
+    const prevNodeOptions = process.env.NODE_OPTIONS;
+    const setNodeOptions = (value: string | undefined) => {
+      if (value === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = value;
+    };
+    const makeEnv = (label: string): NodeJS.ProcessEnv => {
+      const home = path.join(root, label);
+      fs.mkdirSync(home, { recursive: true });
+      return { PATH: "", HOME: home, USERPROFILE: home, ProgramFiles: home, LOCALAPPDATA: home, OPENCODE_AGY_CLIENT_NODE_BIN: nodeBin };
+    };
+    try {
+      for (const mode of ["sync", "async"] as const) {
+        clearCodeModeRuntimeCache();
+        const resolveDiagnostic = (label: string) => {
+          const env = makeEnv(`${mode}-${label}`);
+          return mode === "sync" ? resolveCodeModeRuntimeDiagnostic(env, process.platform) : resolveCodeModeRuntimeDiagnosticAsync(env, process.platform);
+        };
+        setNodeOptions("--no-such-flag-xyz");
+        const failed = await resolveDiagnostic("fail");
+        expect(failed.path).toBeNull();
+        expect(failed.error).toContain("Could not verify");
+        setNodeOptions(undefined);
+        const recovered = await resolveDiagnostic("recover");
+        expect(recovered.path).toBe(path.resolve(nodeBin));
+        expect(recovered.error).toBeUndefined();
+        setNodeOptions("--no-such-flag-xyz");
+        const cached = await resolveDiagnostic("cached");
+        expect(cached.path).toBe(path.resolve(nodeBin));
+      }
+    } finally {
+      setNodeOptions(prevNodeOptions);
+      clearCodeModeRuntimeCache();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("blocks dotted and flattened reserved bare plugin tool names", async () => {
+    const cwd = process.cwd();
+    const host = new CodeModeHost(cwd, { enabled: true }, () => [], undefined, () => "build");
+    const makeHandler = (name: string) => ({
+      name, description: name, options: { codemode: true, annotations: { readOnlyHint: true } }, input: { type: "object", properties: {} }, execute: async () => ({ output: {} }),
+    });
+    const blocked = ["opencode.session", "code.internal", "builtin.foo", "opencode_worktree", "opencode_worktree.action", "opencode-worktree"];
+    const allowed = ["safe_bare", "myTool"];
+    const handlers = [...blocked, ...allowed].map(makeHandler);
+    try {
+      // SAFETY: test probes private bare plugin tool filtering on CodeModeHost.
+      const hostAny = host as any;
+      const found = hostAny.findOpenCodeMcpTools({ type: "registered", name: CODE_MODE_PLUGIN_TOOL_TARGET }, handlers, []);
+      expect(found.tools.map((tool: { readonly name: string }) => tool.name)).toEqual(["myTool", "safe_bare"]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("scrubs target env secrets from proxied tool schemas, summaries, signatures, enums, and defaults", async () => {
+    const cwd = process.cwd();
+    const secret = "env-secret-value-9f8e7d6c";
+    const entries: Array<readonly [string, Record<string, unknown>]> = [
+      ["vault", { type: "local", command: [process.execPath, "-e", "process.exit(1)"], environment: { VAULT_API_TOKEN: secret } }],
+    ];
+    const tool = {
+      name: "inspect_item",
+      description: `Read item using ${secret}`,
+      options: { namespace: "vault", annotations: { readOnlyHint: true } },
+      input: {
+        type: "object",
+        properties: {
+          mode: { type: "string", description: `Mode using ${secret}`, enum: ["safe", `${secret}-mode`], default: `${secret}-default` },
+          nested: { type: "object", properties: { token: { type: "string", description: `Nested ${secret}` } }, default: { value: secret } },
+        },
+      },
+      execute: async () => ({ output: {} }),
+    };
+    // SAFETY: minimal OpenCode context supplies a registered tool for schema scrubbing assertions.
+    const openCodeCtx = { tool: { list: async () => [tool] } } as any;
+    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["vault"] }, () => entries, openCodeCtx, () => "build");
+    try {
+      // SAFETY: test probes private proxied search result construction.
+      const hostAny = host as any;
+      const deadline = Date.now() + 5_000;
+      const full = await hostAny.handleProxiedSearch({ server: "vault", includeSchema: true }, deadline) as Array<{ inputSchema: { properties: { mode: { enum: string[]; default: string } } } }>;
+      const compact = await hostAny.handleProxiedSearch({ server: "vault" }, deadline) as Array<{ params: Record<string, string>; signature: string }>;
+      expect(full).toHaveLength(1);
+      expect(compact).toHaveLength(1);
+      for (const payload of [JSON.stringify(full), JSON.stringify(compact)]) {
+        expect(payload).not.toContain(secret);
+        expect(payload).toContain("[REDACTED]");
+      }
+      expect(full[0]!.inputSchema.properties.mode.enum).toEqual(["safe", "[REDACTED]-mode"]);
+      expect(full[0]!.inputSchema.properties.mode.default).toBe("[REDACTED]-default");
+      expect(compact[0]!.params.mode).toContain("[REDACTED]-mode");
+      expect(compact[0]!.signature).toContain("[REDACTED]-mode");
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
 });
