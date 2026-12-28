@@ -324,7 +324,7 @@ export function buildAgySpawnEnv(
   overrides?: NodeJS.ProcessEnv,
 ): Record<string, string | undefined> {
   const isWin = platform === "win32", env: Record<string, string | undefined> = overrides ? { ...source, ...overrides } : { ...source };
-  const method = resolveExplicitAcpAuthMethod(source, configuredMethod, platform);
+  const method = resolveExplicitAcpAuthMethod(env, configuredMethod, platform);
   const doomed = new Set(["OPENCODE_AGY_QUOTA_BRIDGE_TOKEN"]);
   if (method !== "gemini-api-key") {
     doomed.add("GEMINI_API_KEY");
@@ -400,7 +400,7 @@ export const shortenQuotaGroup = (group: string, fallback = ""): string =>
   /gemini/i.test(group) ? "Gemini" : /claude|gpt/i.test(group) ? "Claude/GPT" : group.trim() || fallback;
 export const normalizeQuotaWindow = (window: string): string => {
   const s = stripRemainingSuffix(window.trim()).trim();
-  return /five\s*hour|5\s*h(?:our)?/i.test(s) ? "5h" : /week/i.test(s) ? "Weekly" : s;
+  return /\bfive\s*hour\b|\b5\s*h(?:our)?\b/i.test(s) ? "5h" : /week/i.test(s) ? "Weekly" : s;
 };
 
 const parseResetTimeIso = (raw: string | undefined): string | undefined => {
@@ -584,8 +584,9 @@ interface AgyQuotaInFlightEntry {
 }
 const agyQuotaInFlight = new Map<string, AgyQuotaInFlightEntry>();
 const agyQuotaFailureCache = new Map<string, { readonly expiresAtMs: number; readonly message: string }>();
+let agyQuotaCacheGeneration = 0;
 
-export function clearAgyQuotaCache(): void { agyQuotaCache.clear(); agyQuotaLastSeen.clear(); agyQuotaFailureCache.clear(); }
+export function clearAgyQuotaCache(): void { agyQuotaCacheGeneration += 1; agyQuotaCache.clear(); agyQuotaLastSeen.clear(); agyQuotaFailureCache.clear(); agyQuotaInFlight.clear(); }
 
 export function shouldFallbackToPlainAgyUsage(error: unknown): boolean {
   if (error instanceof AgyNotFoundError) return false;
@@ -660,6 +661,7 @@ export async function fetchAgyQuotaStructured(options?: {
   };
 
   const startInFlightFetch = (): AgyQuotaInFlightEntry => {
+    const generation = agyQuotaCacheGeneration;
     const env = buildAgySpawnEnv(process.env, process.platform, authMethod, options?.apiKey);
     const controller = new AbortController();
     const runUsage = options?.usageRunner ?? ((args: readonly string[]) => runAgyUsage(binary, args, options?.cwd, env, timeoutMs, options?.apiKey, controller.signal));
@@ -680,12 +682,14 @@ export async function fetchAgyQuotaStructured(options?: {
           const now = nowMs();
           if (parsedJson) text = formatParsedAgyUsage(parsedJson, now);
           const snapshot: AgyQuotaSnapshot = { buckets, ...(text !== undefined ? { text } : {}), fetchedAtMs: now };
-          setBoundedMapEntry(agyQuotaLastSeen, lastSeenKey, { fetchedAtMs: now, snapshot }, MAX_QUOTA_CACHE_ENTRIES);
-          agyQuotaFailureCache.delete(cacheKey);
-          if (cacheTtlMs > 0) setBoundedMapEntry(agyQuotaCache, cacheKey, { expiresAtMs: now + cacheTtlMs, snapshot }, MAX_QUOTA_CACHE_ENTRIES);
+          if (generation === agyQuotaCacheGeneration) {
+            setBoundedMapEntry(agyQuotaLastSeen, lastSeenKey, { fetchedAtMs: now, snapshot }, MAX_QUOTA_CACHE_ENTRIES);
+            agyQuotaFailureCache.delete(cacheKey);
+            if (cacheTtlMs > 0) setBoundedMapEntry(agyQuotaCache, cacheKey, { expiresAtMs: now + cacheTtlMs, snapshot }, MAX_QUOTA_CACHE_ENTRIES);
+          }
           return snapshot;
         } catch (err) {
-          if (!controller.signal.aborted && !isAbortError(err) && !(err instanceof AgyNotFoundError) && failureTtlMs > 0) setBoundedMapEntry(agyQuotaFailureCache, cacheKey, { expiresAtMs: nowMs() + failureTtlMs, message: err instanceof Error ? err.message : String(err) }, MAX_QUOTA_CACHE_ENTRIES);
+          if (generation === agyQuotaCacheGeneration && !controller.signal.aborted && !isAbortError(err) && !(err instanceof AgyNotFoundError) && failureTtlMs > 0) setBoundedMapEntry(agyQuotaFailureCache, cacheKey, { expiresAtMs: nowMs() + failureTtlMs, message: err instanceof Error ? err.message : String(err) }, MAX_QUOTA_CACHE_ENTRIES);
           throw err;
         }
       })(),

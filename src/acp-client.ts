@@ -543,7 +543,7 @@ export class AcpProcess {
   closeSession = (sessionId: string, timeoutMs = 5_000) => this.request("session/close", { sessionId }, timeoutMs).catch(() => undefined);
 
   async authenticateIfConfigured(authMethod?: string): Promise<boolean> {
-    const methodId = resolveExplicitAcpAuthMethod(this.options.env ?? process.env, authMethod ?? this.options.authMethod);
+    const methodId = resolveExplicitAcpAuthMethod({ ...process.env, ...this.options.env }, authMethod ?? this.options.authMethod);
     if (!methodId) return false;
     await this.authenticate(methodId);
     return true;
@@ -558,7 +558,7 @@ export class AcpProcess {
   }
 
   async authenticate(explicitMethodId?: string): Promise<any | undefined> {
-    const env = this.options.env ?? process.env;
+    const env = { ...process.env, ...this.options.env };
     const methodId = explicitMethodId ?? resolveExplicitAcpAuthMethod(env, this.options.authMethod) ?? "oauth-personal";
     if (this._authMethods && this._authMethods.length > 0 && !this._authMethods.some((m) => m.id === methodId)) {
       throw new Error(`ACP auth method "${methodId}" is unavailable (available: ${this._authMethods.map((m) => m.id).join(", ")})`);

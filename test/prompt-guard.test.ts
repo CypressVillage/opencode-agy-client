@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { APICallError } from "@ai-sdk/provider";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
+import { AcpProcess } from "../src/acp-client.js";
 import { createNdjsonLineParser } from "../src/mcp-http.js";
 import {
   annotateRunningSubagentResults,
@@ -47,6 +48,7 @@ import {
   getLastSeenAgyQuotaAsync,
   isKnownAcpAuthMethod,
   normalizeAcpAuthMethod,
+  normalizeQuotaWindow,
   resolveAgyBinary,
   resolveAgyBinaryAsync,
   resolveAgyBinaryDiagnostic,
@@ -5312,5 +5314,154 @@ describe("bridges perf and parity regressions", () => {
     ];
     const multiBlock = buildPlainTextHandoffBlock(multi, { mode: "delta", maxChars: 280 }) as { text: string };
     expect(multiBlock.text).toContain("earlier external turns omitted");
+  });
+});
+
+describe("acp core and binary regression fixes", () => {
+  test("AcpProcess authenticate resolves process env under partial overlay and honors explicit gemini-api-key", async () => {
+    const script = `
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let nl;
+  while ((nl = buf.indexOf("\\n")) !== -1) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "authenticate") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { methodId: msg.params.methodId } }) + "\\n");
+    }
+  }
+});
+`;
+    const savedKey = process.env.GEMINI_API_KEY;
+    const savedMethod = process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+    let proc: AcpProcess | undefined;
+    try {
+      process.env.GEMINI_API_KEY = "process-key";
+      process.env.ANTIGRAVITY_ACP_AUTH_METHOD = "gemini-api-key";
+      proc = new AcpProcess({ command: process.execPath, args: ["-e", script], env: { OPENCODE_SESSION_ID: "partial-overlay" } });
+      expect(await proc.authenticate()).toEqual({ methodId: "gemini-api-key" });
+      expect(await proc.authenticateIfConfigured()).toBe(true);
+      expect(await proc.authenticate("gemini-api-key")).toEqual({ methodId: "gemini-api-key" });
+    } finally {
+      await proc?.dispose(0);
+      if (savedKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = savedKey;
+      if (savedMethod === undefined) delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD;
+      else process.env.ANTIGRAVITY_ACP_AUTH_METHOD = savedMethod;
+    }
+  });
+
+  test("buildAgySpawnEnv resolves auth method from merged env overrides", () => {
+    const cases = [
+      {
+        name: "override enables gemini-api-key and keeps overlay key",
+        source: { ANTIGRAVITY_ACP_AUTH_METHOD: "oauth-personal", GEMINI_API_KEY: "source-key" },
+        overrides: { ANTIGRAVITY_ACP_AUTH_METHOD: "gemini-api-key", GEMINI_API_KEY: "overlay-key" },
+        platform: "linux" as const,
+        expectedKey: "overlay-key",
+      },
+      {
+        name: "override selects oauth-personal and strips source key",
+        source: { ANTIGRAVITY_ACP_AUTH_METHOD: "gemini-api-key", GEMINI_API_KEY: "source-key" },
+        overrides: { ANTIGRAVITY_ACP_AUTH_METHOD: "oauth-personal" },
+        platform: "linux" as const,
+        expectedKey: undefined,
+      },
+      {
+        name: "win32 override strips lowercase key",
+        source: { ANTIGRAVITY_ACP_AUTH_METHOD: "gemini-api-key", gemini_api_key: "source-key" },
+        overrides: { ANTIGRAVITY_ACP_AUTH_METHOD: "oauth-personal" },
+        platform: "win32" as const,
+        expectedKey: undefined,
+      },
+    ];
+    for (const c of cases) {
+      const env = buildAgySpawnEnv(c.source, c.platform, undefined, undefined, c.overrides);
+      expect({ name: c.name, key: env.GEMINI_API_KEY ?? env.gemini_api_key }).toEqual({ name: c.name, key: c.expectedKey });
+    }
+  });
+
+  test("normalizeQuotaWindow anchors 5h matching against larger numbers", () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ["5 Hour Remaining", "5h"],
+      ["5h", "5h"],
+      ["five hour Remaining", "5h"],
+      ["15 hours Remaining", "15 hours"],
+      ["15h", "15h"],
+      ["Weekly", "Weekly"],
+    ];
+    for (const [input, expected] of cases) expect({ input, window: normalizeQuotaWindow(input) }).toEqual({ input, window: expected });
+  });
+});
+
+describe("binary quota cache generation guards", () => {
+  let prevAgyBin: string | undefined;
+  beforeEach(() => {
+    prevAgyBin = process.env.AGY_BIN;
+    process.env.AGY_BIN = process.execPath;
+    clearAgyQuotaCache();
+  });
+  afterEach(() => {
+    clearAgyQuotaCache();
+    if (prevAgyBin === undefined) delete process.env.AGY_BIN;
+    else process.env.AGY_BIN = prevAgyBin;
+  });
+
+  test("clearAgyQuotaCache detaches in-flight fetches so new callers start fresh", async () => {
+    await resolveAgyBinaryAsync();
+    const base = { authMethod: "oauth-personal", apiKey: "gen-key", agyVersion: "1.6.0", cacheTtlMs: 60_000, failureCacheTtlMs: 60_000, nowMs: () => 4_000_000 };
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const startedGate = new Promise<void>((resolve) => { started = resolve; });
+    const stale = fetchAgyQuotaStructured({ ...base, usageRunner: async () => { started(); await gate; return jsonUsage("Stale"); } });
+    await startedGate;
+    clearAgyQuotaCache();
+    let freshCalls = 0;
+    const fresh = fetchAgyQuotaStructured({ ...base, usageRunner: async () => { freshCalls += 1; return jsonUsage("Fresh"); } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    release();
+    const [staleSnap, freshSnap] = await Promise.all([stale, fresh]);
+    expect(freshCalls).toBe(1);
+    expect(staleSnap.buckets[0]?.group).toBe("Stale");
+    expect(freshSnap.buckets[0]?.group).toBe("Fresh");
+  });
+
+  test("stale success and failure completions do not repopulate cleared quota caches", async () => {
+    await resolveAgyBinaryAsync();
+    const base = { authMethod: "oauth-personal", agyVersion: "1.6.0", cacheTtlMs: 60_000, failureCacheTtlMs: 60_000, nowMs: () => 5_000_000 };
+    let releaseSuccess!: () => void;
+    const successGate = new Promise<void>((resolve) => { releaseSuccess = resolve; });
+    let successStarted!: () => void;
+    const successStartedGate = new Promise<void>((resolve) => { successStarted = resolve; });
+    const staleSuccess = fetchAgyQuotaStructured({ ...base, apiKey: "stale-success", usageRunner: async () => { successStarted(); await successGate; return jsonUsage("StaleSuccess"); } });
+    await successStartedGate;
+    clearAgyQuotaCache();
+    releaseSuccess();
+    expect((await staleSuccess).buckets[0]?.group).toBe("StaleSuccess");
+    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "stale-success", nowMs: 5_000_000, maxAgeMs: 60_000 })).toBeUndefined();
+    let freshSuccessCalls = 0;
+    const freshSuccess = await fetchAgyQuotaStructured({ ...base, apiKey: "stale-success", usageRunner: async () => { freshSuccessCalls += 1; return jsonUsage("FreshSuccess"); } });
+    expect(freshSuccessCalls).toBe(1);
+    expect(freshSuccess.buckets[0]?.group).toBe("FreshSuccess");
+
+    clearAgyQuotaCache();
+    let releaseFail!: () => void;
+    const failGate = new Promise<void>((resolve) => { releaseFail = resolve; });
+    let failStarted!: () => void;
+    const failStartedGate = new Promise<void>((resolve) => { failStarted = resolve; });
+    const staleFail = fetchAgyQuotaStructured({ ...base, apiKey: "stale-fail", usageRunner: async () => { failStarted(); await failGate; throw new Error("stale failure"); } });
+    await failStartedGate;
+    clearAgyQuotaCache();
+    releaseFail();
+    await expect(staleFail).rejects.toThrow("stale failure");
+    expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "stale-fail", nowMs: 5_000_000, maxAgeMs: 60_000 })).toBeUndefined();
+    let freshFailCalls = 0;
+    await expect(fetchAgyQuotaStructured({ ...base, apiKey: "stale-fail", usageRunner: async () => { freshFailCalls += 1; throw new Error("fresh failure"); } })).rejects.toThrow("fresh failure");
+    expect(freshFailCalls).toBe(1);
   });
 });
