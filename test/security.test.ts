@@ -3,7 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
-import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, mightContainSecret, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, trimUtf8, trimUtf8Tail, truncateMiddleUtf8, truncateUtf8, utf8SafePrefixEnd, utf8SafeSuffixStart } from "../src/security.mjs";
+import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, matchesSensitiveGlobToken, mightContainSecret, scrubDeepValue, scrubSecrets, suggestNames, toPosixPath, trimUtf8, trimUtf8Tail, truncateMiddleUtf8, truncateUtf8, utf8SafePrefixEnd, utf8SafeSuffixStart } from "../src/security.mjs";
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
 import { requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 
@@ -1694,4 +1694,48 @@ test("UTF-8 truncation helpers preserve code point boundaries and marker budgets
   expect(truncateUtf8("abcdefghij", 9, "...")).toBe("abc...hij");
   expect(truncateUtf8("abcdefghij", 3, "....")).toBe("abc");
   expect(truncateUtf8("abcdefgh", 7, "...")).toBe("ab...gh");
+});
+
+describe("security regression fixes", () => {
+  const globOptions = { targets: [".env", "secret", "token"], skipDoubleStar: true, checkRelativePath: true };
+  const globCases: Array<[string, boolean]> = [
+    ["[z-a]", false],
+    ["[z-a]*", false],
+    ["foo*/secret/config.json", true],
+    ["token/*.txt", true],
+    ["[.]env", true],
+    ["src/*.ts", false],
+    ["foo/*.ts", false],
+  ];
+  test.each(globCases)("matchesSensitiveGlobToken handles %s", (raw, expected) => {
+    expect(() => matchesSensitiveGlobToken(raw, globOptions)).not.toThrow();
+    expect(matchesSensitiveGlobToken(raw, globOptions)).toBe(expected);
+  });
+
+  const resourceUrlCases: Array<[string, boolean]> = [
+    ["file:/etc/shadow", true],
+    ["file:\\etc\\passwd", true],
+    ["https:/example.com/?token=abc", true],
+    ["https:/user:pass@host", true],
+    ["http:\\example.com\\?api_key=abc", true],
+    ["file:///tmp/notes.txt?secret=abc", true],
+    ["file:/tmp/notes.txt", false],
+    ["https:/example.com/docs/guide.md", false],
+    ["https:/example.com/?page=1", false],
+  ];
+  test.each(resourceUrlCases)("isSensitiveResource handles %s", (resource, expected) => {
+    expect(isSensitiveResource(resource)).toBe(expected);
+  });
+
+  const savePatternCases: Array<[string, string | undefined]> = [
+    ["cat [z-a]", "cat *"],
+    ["cat foo*/secrets/config.json", undefined],
+    ["cat src/*.ts", "cat *"],
+    ["cat foo/*.ts", "cat *"],
+  ];
+  test.each(savePatternCases)("deriveSafeShellSavePattern handles %s", (command, expected) => {
+    const cwd = process.cwd();
+    expect(() => deriveSafeShellSavePattern(command, cwd)).not.toThrow();
+    expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
+  });
 });

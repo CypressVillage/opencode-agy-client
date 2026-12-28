@@ -502,22 +502,29 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
 
 function globSegmentRegExp(segment, checkRelativePath) {
   const star = checkRelativePath ? "[^/]*" : ".*", single = checkRelativePath ? "[^/]" : ".";
-  let pattern = "";
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i];
-    if (ch === "*") pattern += star;
-    else if (ch === "?") pattern += single;
-    else if (ch === "[") {
-      const end = segment.indexOf("]", i + 1);
-      if (end > i + 1) {
-        let body = segment.slice(i + 1, end);
-        if (body.startsWith("!") || body.startsWith("^")) body = `^${body.slice(1)}`;
-        pattern += `[${body.replaceAll("\\", "\\\\")}]`;
-        i = end;
-      } else pattern += "\\[";
-    } else pattern += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const buildPattern = (allowCharacterClasses) => {
+    let pattern = "";
+    for (let i = 0; i < segment.length; i += 1) {
+      const ch = segment[i];
+      if (ch === "*") pattern += star;
+      else if (ch === "?") pattern += single;
+      else if (ch === "[" && allowCharacterClasses) {
+        const end = segment.indexOf("]", i + 1);
+        if (end > i + 1) {
+          let body = segment.slice(i + 1, end);
+          if (body.startsWith("!") || body.startsWith("^")) body = `^${body.slice(1)}`;
+          pattern += `[${body.replaceAll("\\", "\\\\")}]`;
+          i = end;
+        } else pattern += "\\[";
+      } else pattern += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+    return pattern;
+  };
+  try {
+    return new RegExp(`^${buildPattern(true)}$`, "i");
+  } catch {
+    return new RegExp(`^${buildPattern(false)}$`, "i");
   }
-  return new RegExp(`^${pattern}$`, "i");
 }
 
 /**
@@ -528,9 +535,15 @@ function globSegmentRegExp(segment, checkRelativePath) {
 export function matchesSensitiveGlobToken(raw, { targets, skipDoubleStar = false, checkRelativePath = false }) {
   if (!/[*?[\]]/.test(raw)) return false;
   for (const segment of raw.replaceAll("\\", "/").split("/")) {
-    if (!/[*?[\]]/.test(segment) || (skipDoubleStar && segment === "**")) continue;
-    const re = globSegmentRegExp(segment, checkRelativePath);
-    if (targets.some((target) => re.test(target))) return true;
+    if (!segment || (skipDoubleStar && segment === "**")) continue;
+    if (/[*?[\]]/.test(segment)) {
+      const re = globSegmentRegExp(segment, checkRelativePath);
+      if (targets.some((target) => re.test(target))) return true;
+    } else {
+      const lowerSegment = segment.toLowerCase();
+      if (targets.some((target) => target.toLowerCase() === lowerSegment)) return true;
+      if (checkRelativePath && isSensitiveRelativePath(segment, { blockGitDir: true })) return true;
+    }
   }
   return false;
 }
@@ -541,7 +554,8 @@ const EXTERNAL_SENSITIVE_OPTIONS = Object.freeze({ allowDrivePrefix: true, block
 function inspectSensitiveResource(resource) {
   let value = String(resource ?? "").trim();
   if (!value) return { blocked: false, relative: undefined };
-  if (/^https?:\/\//i.test(value)) {
+  if (/^https?:/i.test(value)) {
+    value = value.replace(/^(https?:)[\\/]*/i, "$1//");
     const portVarMatch = SHELL_PORT_VAR_URL_RE.exec(value);
     const portVarName = portVarMatch ? (portVarMatch[2] ?? portVarMatch[3] ?? portVarMatch[4] ?? "") : "";
     const parseable = portVarMatch && portVarName && !isSensitiveQueryName(portVarName)
@@ -559,9 +573,12 @@ function inspectSensitiveResource(resource) {
     } catch {
       return { blocked: true, relative: undefined };
     }
-  } else if (/^file:\/\//i.test(value)) {
+  } else if (/^file:/i.test(value)) {
     try {
-      value = decodeURIComponent(new URL(value).pathname);
+      const url = new URL(value);
+      if (url.username || url.password) return { blocked: true, relative: undefined };
+      if ([...url.searchParams.keys()].some(isSensitiveQueryName)) return { blocked: true, relative: undefined };
+      value = decodeURIComponent(url.pathname);
     } catch {
       return { blocked: true, relative: undefined };
     }
