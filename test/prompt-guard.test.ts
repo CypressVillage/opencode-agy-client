@@ -78,6 +78,44 @@ import {
 } from "../src/session-errors.js";
 import { jsonUsage, withTempDir } from "./helpers/mcp-harness.js";
 
+const textPart = (text: string) => ({ type: "text", text });
+const userMessage = (text: string) => ({ role: "user", content: [textPart(text)] });
+const acpAssistant = (content: any[]) => ({
+  role: "assistant",
+  providerMetadata: { "agy-client": { acp: true } },
+  content,
+});
+const acpReplyText = (text: string) => acpAssistant([textPart(text)]);
+const systemMessage = (text: string) => ({ role: "system", content: [textPart(text)] });
+const toolCallPart = (toolCallId: string) => ({
+  type: "tool-call",
+  toolCallId,
+  toolName: "read",
+  input: { path: `${toolCallId}.ts` },
+  providerExecuted: true,
+});
+const toolResultMessage = (toolCallId: string) => ({
+  role: "tool",
+  content: [{ type: "tool-result", toolCallId, toolName: "read", output: { status: "ok" } }],
+});
+const savedCheckpoints = (prompt: readonly any[]) =>
+  fingerprintPromptGroups(prompt).map(({ hash, role }) => ({ hash, role }));
+const mediaPrompt = (filename: string, mediaType: string, data: string) => ({
+  role: "user",
+  content: [{ type: "file", mediaType, filename, data }],
+});
+const buildHistoryPrompt = (
+  turns: number,
+  ops: { system?: string; userText?: (i: number) => string; assistantText?: (i: number) => string; assistant?: (text: string) => any } = {},
+) => {
+  const prompt: any[] = ops.system === undefined ? [] : [systemMessage(ops.system)];
+  const assistant = ops.assistant ?? acpReplyText;
+  const userText = ops.userText ?? ((i) => `turn-${i}`);
+  const assistantText = ops.assistantText ?? ((i) => `reply-${i}`);
+  for (let i = 0; i < turns; i++) prompt.push(userMessage(userText(i)), assistant(assistantText(i)));
+  return prompt;
+};
+
 const ndjsonFragment = gen.constantFrom(
   "hello",
   "café",
@@ -359,26 +397,6 @@ describe("decideHistorySync interrupted turn handling", () => {
   });
 });
 
-const acpAssistant = (content: any[]) => ({
-  role: "assistant",
-  providerMetadata: { "agy-client": { acp: true } },
-  content,
-});
-const userMessage = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
-const toolCallPart = (toolCallId: string) => ({
-  type: "tool-call",
-  toolCallId,
-  toolName: "read",
-  input: { path: `${toolCallId}.ts` },
-  providerExecuted: true,
-});
-const toolResultMessage = (toolCallId: string) => ({
-  role: "tool",
-  content: [{ type: "tool-result", toolCallId, toolName: "read", output: { status: "ok" } }],
-});
-const savedCheckpoints = (prompt: readonly any[]) =>
-  fingerprintPromptGroups(prompt).map(({ hash, role }) => ({ hash, role }));
-
 describe("findSafeSyncBoundary", () => {
   const user1 = userMessage("read both files");
   const assistantCalls = acpAssistant([toolCallPart("tc_a"), toolCallPart("tc_b")]);
@@ -493,11 +511,7 @@ describe("tool-boundary history safety", () => {
   });
 
   test("capHistoryWindowAtToolBoundary keeps bounded windows and saved user boundaries intact", () => {
-    const prompt: any[] = [];
-    for (let i = 0; i < 700; i++) {
-      prompt.push(userMessage(`turn-${i}`));
-      prompt.push(acpAssistant([{ type: "text", text: `reply-${i}` }]));
-    }
+    const prompt = buildHistoryPrompt(700);
     const window = buildHistoryCheckpointWindow(prompt);
     expect(window.prefixCount).toBeGreaterThan(0);
     expect(capHistoryWindowAtToolBoundary(prompt, window)).toEqual(window);
@@ -592,56 +606,20 @@ describe("quota error parsing, classification, and cooldown duration formatting"
 
   test("classifyQuotaError distinguishes unavailable/zero-quota, allowance, and burst errors", () => {
     const fixedNow = Date.parse("2026-12-12T03:00:00.000Z");
-
-    expect(
-      classifyQuotaError(
-        "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-2.5-pro. Please retry in 10s.",
-        fixedNow,
-      ),
-    ).toEqual({ kind: "unavailable", retrySeconds: 10 });
-
-    expect(
-      classifyQuotaError("This model is not available on your current plan. Upgrade to a paid tier.", fixedNow),
-    ).toEqual({ kind: "unavailable" });
-
-    expect(classifyQuotaError("5-hour usage limit reached. Please retry in 5h18m24s.", fixedNow)).toEqual({
-      kind: "allowance",
-      retrySeconds: 19_104,
-    });
-
-    expect(classifyQuotaError("5-hour usage limit reached", fixedNow)).toEqual({
-      kind: "allowance",
-    });
-
-    expect(classifyQuotaError("Individual quota reached", fixedNow)).toEqual({
-      kind: "allowance",
-    });
-
-    expect(classifyQuotaError("third-party quota reached", fixedNow)).toEqual({
-      kind: "allowance",
-    });
-
-    expect(classifyQuotaError("rate limit: third-party quota reached", fixedNow)).toEqual({
-      kind: "allowance",
-    });
-
-    expect(classifyQuotaError("RESOURCE_EXHAUSTED (code 429): RetryDelay: 19104s", fixedNow)).toEqual({
-      kind: "allowance",
-      retrySeconds: 19_104,
-    });
-
-    expect(
-      classifyQuotaError("Quota exceeded for quota metric 'Generate Content API requests per minute'. Retry in 15s.", fixedNow),
-    ).toEqual({ kind: "burst", retrySeconds: 15 });
-
-    expect(classifyQuotaError("Too many requests (code 429), try again in 120s", fixedNow)).toEqual({
-      kind: "burst",
-      retrySeconds: 120,
-    });
-
-    expect(classifyQuotaError("API error (attempt 1): RESOURCE_EXHAUSTED (code 429)", fixedNow)).toEqual({
-      kind: "burst",
-    });
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-2.5-pro. Please retry in 10s.", { kind: "unavailable", retrySeconds: 10 }],
+      ["This model is not available on your current plan. Upgrade to a paid tier.", { kind: "unavailable" }],
+      ["5-hour usage limit reached. Please retry in 5h18m24s.", { kind: "allowance", retrySeconds: 19_104 }],
+      ["5-hour usage limit reached", { kind: "allowance" }],
+      ["Individual quota reached", { kind: "allowance" }],
+      ["third-party quota reached", { kind: "allowance" }],
+      ["rate limit: third-party quota reached", { kind: "allowance" }],
+      ["RESOURCE_EXHAUSTED (code 429): RetryDelay: 19104s", { kind: "allowance", retrySeconds: 19_104 }],
+      ["Quota exceeded for quota metric 'Generate Content API requests per minute'. Retry in 15s.", { kind: "burst", retrySeconds: 15 }],
+      ["Too many requests (code 429), try again in 120s", { kind: "burst", retrySeconds: 120 }],
+      ["API error (attempt 1): RESOURCE_EXHAUSTED (code 429)", { kind: "burst" }],
+    ];
+    for (const [text, expected] of cases) expect(classifyQuotaError(text, fixedNow)).toEqual(expected);
   });
 
   test("formatCooldownDuration produces readable compact durations", () => {
@@ -716,15 +694,10 @@ describe("bounded history checkpoints", () => {
     content: [{ type: "text", text, providerOptions: { "agy-client": { acp: true } } }],
   });
   const externalReply = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] });
-
-  const buildPrompt = (turns: number) => {
-    const prompt: any[] = [];
-    for (let i = 0; i < turns; i++) {
-      prompt.push({ role: "user", content: [{ type: "text", text: `turn-${i}` }] });
-      prompt.push(acpReply(`reply-${i}`));
-    }
-    return prompt;
-  };
+  const buildPrompt = (turns: number) => buildHistoryPrompt(turns, { assistant: acpReply });
+  const optionsFor = (window: { prefixCount: number; prefixDigest: string; prefixMessages: number }) => ({
+    interrupted: false, prefixCount: window.prefixCount, prefixDigest: window.prefixDigest, prefixMessages: window.prefixMessages,
+  });
 
   test("sessions with more than 512 groups round-trip without duplicate catch-up handoffs", () => {
     const prompt = buildPrompt(700);
@@ -736,24 +709,14 @@ describe("bounded history checkpoints", () => {
 
     // Reload: only the persisted window survives, then the ACP reply for the last turn arrives.
     const priorPrompt = [...prompt, acpReply("final")];
-    const decision = decideHistorySync(priorPrompt, window.checkpoints, {
-      interrupted: false,
-      prefixCount: window.prefixCount,
-      prefixDigest: window.prefixDigest,
-      prefixMessages: window.prefixMessages,
-    });
+    const decision = decideHistorySync(priorPrompt, window.checkpoints, optionsFor(window));
     expect(decision).toEqual({ kind: "continue" });
   });
 
   test("bounded checkpoints still detect prefix edits and external tail turns", () => {
     const prompt = buildPrompt(600);
     const window = buildHistoryCheckpointWindow(prompt, { savedPrefix: [] });
-    const options = {
-      interrupted: false,
-      prefixCount: window.prefixCount,
-      prefixDigest: window.prefixDigest,
-      prefixMessages: window.prefixMessages,
-    };
+    const options = optionsFor(window);
 
     const priorPrompt = [...prompt, acpReply("final")];
     const edited = [...priorPrompt];
@@ -787,12 +750,7 @@ describe("bounded history checkpoints", () => {
     const window = buildHistoryCheckpointWindow(prompt, { savedPrefix: [] });
     const nextTurn = [...prompt, acpReply("final"), { role: "user", content: [{ type: "text", text: "next" }] }];
     const priorPrompt = extractPriorPromptMessages(nextTurn);
-    expect(decideHistorySync(priorPrompt, window.checkpoints, {
-      interrupted: false,
-      prefixCount: window.prefixCount,
-      prefixDigest: window.prefixDigest,
-      prefixMessages: window.prefixMessages,
-    })).toEqual({ kind: "continue" });
+    expect(decideHistorySync(priorPrompt, window.checkpoints, optionsFor(window))).toEqual({ kind: "continue" });
   });
 });
 
@@ -1000,12 +958,7 @@ propTest(
     expect(result.retrySeconds).toBe(expectedRetry);
     expect("retrySeconds" in result).toBe(expectedRetry !== undefined);
   })
-    .example([
-      {
-        text: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-2.5-pro. Please retry in 10s.",
-        expectedKind: "unavailable",
-      },
-    ])
+    .example([{ text: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 0, model: gemini-2.5-pro. Please retry in 10s.", expectedKind: "unavailable" }])
     .example([{ text: "5-hour usage limit reached. Please retry in 5h18m24s.", expectedKind: "allowance" }])
     .example([{ text: "RESOURCE_EXHAUSTED (code 429): RetryDelay: 19104s", expectedKind: "allowance" }])
     .example([{ text: "Too many requests (code 429), try again in 120s", expectedKind: "burst" }]),
@@ -1015,41 +968,20 @@ const breakerMessageCase = gen.oneOf(
   gen
     .tuple(
       gen.constantFrom("", "API error: ", "PERMISSION_DENIED: "),
-      gen.constantFrom(
-        "disabled in this account for violation of Terms of Service",
-        "DISABLED IN THIS ACCOUNT FOR VIOLATION OF TERMS OF SERVICE",
-      ),
+      gen.constantFrom("disabled in this account for violation of Terms of Service", "DISABLED IN THIS ACCOUNT FOR VIOLATION OF TERMS OF SERVICE"),
       gen.constantFrom("", " (code 403)", " — contact support"),
     )
-    .map(([pre, core, post]) => ({
-      message: `${pre}${core}${post}`,
-      expectedTos: true,
-      expectedGlobal: true,
-    })),
+    .map(([pre, core, post]) => ({ message: `${pre}${core}${post}`, expectedTos: true, expectedGlobal: true })),
   gen
     .tuple(
       gen.constantFrom("API error ", "Upstream "),
       gen.constantFrom("(code 403)", "PERMISSION_DENIED", "permission_denied"),
       gen.constantFrom("", ": access denied"),
     )
-    .map(([pre, core, post]) => ({
-      message: `${pre}${core}${post}`,
-      expectedTos: false,
-      expectedGlobal: true,
-    })),
+    .map(([pre, core, post]) => ({ message: `${pre}${core}${post}`, expectedTos: false, expectedGlobal: true })),
   gen
-    .constantFrom(
-      "RESOURCE_EXHAUSTED (code 429)",
-      "5-hour usage limit reached",
-      "Rate limit exceeded",
-      "Temporary 503 failure",
-      "",
-    )
-    .map((message) => ({
-      message,
-      expectedTos: false,
-      expectedGlobal: false,
-    })),
+    .constantFrom("RESOURCE_EXHAUSTED (code 429)", "5-hour usage limit reached", "Rate limit exceeded", "Temporary 503 failure", "")
+    .map((message) => ({ message, expectedTos: false, expectedGlobal: false })),
 );
 
 propTest(
@@ -1061,13 +993,7 @@ propTest(
     expect(isGlobal).toBe(expectedGlobal);
     if (isTos) expect(isGlobal).toBe(true);
   })
-    .example([
-      {
-        message: "Antigravity has been disabled in this account for violation of Terms of Service",
-        expectedTos: true,
-        expectedGlobal: true,
-      },
-    ])
+    .example([{ message: "Antigravity has been disabled in this account for violation of Terms of Service", expectedTos: true, expectedGlobal: true }])
     .example([{ message: "API error (attempt 1): PERMISSION_DENIED (code 403)", expectedTos: false, expectedGlobal: true }])
     .example([{ message: "RESOURCE_EXHAUSTED (code 429)", expectedTos: false, expectedGlobal: false }]),
 );
@@ -1295,97 +1221,28 @@ const upstreamSecretGen = gen
   )
   .map(([prefix, body]) => ({ full: `${prefix}${body}`, secret: body }));
 
+const upstreamErrorSpec = (template: string, statusCode: number, errorCode: string, expectNoRetryAfter = false) => ({
+  template,
+  statusCode,
+  errorCode,
+  expectNoRetryAfter,
+});
 const upstreamErrorSpecGen = gen.constantFrom(
-  {
-    template: "prompt is too long for this model",
-    statusCode: 400,
-    errorCode: "context_length_exceeded",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "413 payload too large",
-    statusCode: 413,
-    errorCode: "request_too_large",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "Request blocked by content filtering",
-    statusCode: 400,
-    errorCode: "content_policy_violation",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "disabled in this account for violation of Terms of Service. Retry in 60s.",
-    statusCode: 403,
-    errorCode: "permission_denied",
-    expectNoRetryAfter: true,
-  },
-  {
-    template: "PERMISSION_DENIED (code 403)",
-    statusCode: 403,
-    errorCode: "permission_denied",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "401 unauthenticated: invalid api key",
-    statusCode: 401,
-    errorCode: "authentication_error",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "RESOURCE_EXHAUSTED (code 429): Too many requests, retry in 15s",
-    statusCode: 429,
-    errorCode: "rate_limit_exceeded",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "429 5-hour usage limit reached, retry in 600s",
-    statusCode: 429,
-    errorCode: "insufficient_quota",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "503 service unavailable",
-    statusCode: 503,
-    errorCode: "overloaded_error",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "529 overloaded",
-    statusCode: 529,
-    errorCode: "overloaded_error",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "504 gateway timeout",
-    statusCode: 504,
-    errorCode: "server_error",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "404 unknown model key",
-    statusCode: 404,
-    errorCode: "model_not_found",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "400 INVALID_ARGUMENT",
-    statusCode: 400,
-    errorCode: "invalid_request_error",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "upstream 502 failure",
-    statusCode: 502,
-    errorCode: "server_error",
-    expectNoRetryAfter: false,
-  },
-  {
-    template: "unexpected upstream failure",
-    statusCode: 500,
-    errorCode: "server_error",
-    expectNoRetryAfter: false,
-  },
+  upstreamErrorSpec("prompt is too long for this model", 400, "context_length_exceeded"),
+  upstreamErrorSpec("413 payload too large", 413, "request_too_large"),
+  upstreamErrorSpec("Request blocked by content filtering", 400, "content_policy_violation"),
+  upstreamErrorSpec("disabled in this account for violation of Terms of Service. Retry in 60s.", 403, "permission_denied", true),
+  upstreamErrorSpec("PERMISSION_DENIED (code 403)", 403, "permission_denied"),
+  upstreamErrorSpec("401 unauthenticated: invalid api key", 401, "authentication_error"),
+  upstreamErrorSpec("RESOURCE_EXHAUSTED (code 429): Too many requests, retry in 15s", 429, "rate_limit_exceeded"),
+  upstreamErrorSpec("429 5-hour usage limit reached, retry in 600s", 429, "insufficient_quota"),
+  upstreamErrorSpec("503 service unavailable", 503, "overloaded_error"),
+  upstreamErrorSpec("529 overloaded", 529, "overloaded_error"),
+  upstreamErrorSpec("504 gateway timeout", 504, "server_error"),
+  upstreamErrorSpec("404 unknown model key", 404, "model_not_found"),
+  upstreamErrorSpec("400 INVALID_ARGUMENT", 400, "invalid_request_error"),
+  upstreamErrorSpec("upstream 502 failure", 502, "server_error"),
+  upstreamErrorSpec("unexpected upstream failure", 500, "server_error"),
 );
 
 const upstreamErrorCase = gen
@@ -1448,32 +1305,18 @@ propTest(
       expect(out.responseHeaders?.["retry-after"]).toBeUndefined();
     }
   })
-    .example([
-      {
-        spec: {
-          template: "disabled in this account for violation of Terms of Service. Retry in 60s.",
-          statusCode: 403,
-          errorCode: "permission_denied",
-          expectNoRetryAfter: true,
-        },
-        secret: { full: "Bearer SuperSecretToken1234567890abcd", secret: "SuperSecretToken1234567890abcd" },
-        wrapper: "error",
-        directRetryAfter: undefined,
-      },
-    ])
-    .example([
-      {
-        spec: {
-          template: "RESOURCE_EXHAUSTED (code 429): Too many requests, retry in 15s",
-          statusCode: 429,
-          errorCode: "rate_limit_exceeded",
-          expectNoRetryAfter: false,
-        },
-        secret: { full: "ghp_1234567890abcdef1234567890abcd", secret: "1234567890abcdef1234567890abcd" },
-        wrapper: "non-retryable-api-error",
-        directRetryAfter: 15.2,
-      },
-    ]),
+    .example([{
+      spec: upstreamErrorSpec("disabled in this account for violation of Terms of Service. Retry in 60s.", 403, "permission_denied", true),
+      secret: { full: "Bearer SuperSecretToken1234567890abcd", secret: "SuperSecretToken1234567890abcd" },
+      wrapper: "error",
+      directRetryAfter: undefined,
+    }])
+    .example([{
+      spec: upstreamErrorSpec("RESOURCE_EXHAUSTED (code 429): Too many requests, retry in 15s", 429, "rate_limit_exceeded"),
+      secret: { full: "ghp_1234567890abcdef1234567890abcd", secret: "1234567890abcdef1234567890abcd" },
+      wrapper: "non-retryable-api-error",
+      directRetryAfter: 15.2,
+    }]),
 );
 
 const interruptedHistoryCase = gen
@@ -1906,15 +1749,7 @@ propTest(
 );
 
 test("buildThinPromptBlocks supports inline audio, embedded audio/video resources, and oversized media placeholders", () => {
-  const audioData = "data:audio/mpeg;base64,QUJDRA==";
-  const videoData = "data:video/mp4;base64,RUZHSA==";
-  const audioPrompt = [
-    {
-      role: "user",
-      content: [{ type: "file", mediaType: "audio/mpeg", filename: "clip.mp3", data: audioData }],
-    },
-  ];
-
+  const audioPrompt = [mediaPrompt("clip.mp3", "audio/mpeg", "data:audio/mpeg;base64,QUJDRA==")];
   expect(buildThinPromptBlocks(audioPrompt, { audio: true })).toEqual([
     { type: "audio", data: "QUJDRA==", mimeType: "audio/mpeg" },
   ]);
@@ -1928,12 +1763,7 @@ test("buildThinPromptBlocks supports inline audio, embedded audio/video resource
     { type: "audio", data: "QUJDRA==", mimeType: "audio/mpeg" },
   ]);
 
-  const videoPrompt = [
-    {
-      role: "user",
-      content: [{ type: "file", mediaType: "video/mp4", filename: "movie.mp4", data: videoData }],
-    },
-  ];
+  const videoPrompt = [mediaPrompt("movie.mp4", "video/mp4", "data:video/mp4;base64,RUZHSA==")];
   expect(buildThinPromptBlocks(videoPrompt, { embeddedContext: true })).toEqual([
     {
       type: "resource",
@@ -1942,50 +1772,45 @@ test("buildThinPromptBlocks supports inline audio, embedded audio/video resource
   ]);
 
   const oversized = `data:audio/mpeg;base64,${"A".repeat(28_000_004)}`;
-  const oversizedPrompt = [
-    {
-      role: "user",
-      content: [{ type: "file", mediaType: "audio/mpeg", filename: "large.mp3", data: oversized }],
-    },
-  ];
-  expect(buildThinPromptBlocks(oversizedPrompt, { audio: true })).toEqual([
+  expect(buildThinPromptBlocks([mediaPrompt("large.mp3", "audio/mpeg", oversized)], { audio: true })).toEqual([
     { type: "text", text: "[Attached file: large.mp3 (audio/mpeg)]" },
   ]);
 });
 
 test("buildThinPromptBlocks accepts 15 MiB inline PDF, audio, and video under ACP media caps", () => {
   const payload = "A".repeat(20_971_520);
-  const pdfBlocks = buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType: "application/pdf", filename: "big.pdf", data: `data:application/pdf;base64,${payload}` }] }]);
-  expect(pdfBlocks).toHaveLength(1);
-  expect(pdfBlocks[0]?.type).toBe("resource");
-  const pdfBlob = (pdfBlocks[0] as { resource: { blob?: string } }).resource.blob;
-  expect(pdfBlob?.length).toBe(20_971_520);
+  const pdf = buildThinPromptBlocks([mediaPrompt("big.pdf", "application/pdf", `data:application/pdf;base64,${payload}`)]);
+  expect(pdf).toHaveLength(1);
+  expect(pdf[0]?.type).toBe("resource");
+  expect((pdf[0] as { resource: { blob?: string } }).resource.blob?.length).toBe(20_971_520);
 
-  const audioBlocks = buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType: "audio/mpeg", filename: "big.mp3", data: `data:audio/mpeg;base64,${payload}` }] }], { audio: true });
-  expect(audioBlocks).toHaveLength(1);
-  expect(audioBlocks[0]?.type).toBe("audio");
-  expect((audioBlocks[0] as { data?: string }).data?.length).toBe(20_971_520);
+  const audio = buildThinPromptBlocks([mediaPrompt("big.mp3", "audio/mpeg", `data:audio/mpeg;base64,${payload}`)], { audio: true });
+  expect(audio).toHaveLength(1);
+  expect(audio[0]?.type).toBe("audio");
+  expect((audio[0] as { data?: string }).data?.length).toBe(20_971_520);
 
-  const videoBlocks = buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType: "video/mp4", filename: "big.mp4", data: `data:video/mp4;base64,${payload}` }] }]);
-  expect(videoBlocks).toHaveLength(1);
-  expect(videoBlocks[0]?.type).toBe("resource");
-  expect((videoBlocks[0] as { resource: { blob?: string } }).resource.blob?.length).toBe(20_971_520);
+  const video = buildThinPromptBlocks([mediaPrompt("big.mp4", "video/mp4", `data:video/mp4;base64,${payload}`)]);
+  expect(video).toHaveLength(1);
+  expect(video[0]?.type).toBe("resource");
+  expect((video[0] as { resource: { blob?: string } }).resource.blob?.length).toBe(20_971_520);
 });
 
 test("buildThinPromptBlocks rejects single inline image and PDF over the per-item ACP cap with a notice", () => {
   const payload = "A".repeat(28_000_004);
-  expect(buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType: "image/png", filename: "big.png", data: `data:image/png;base64,${payload}` }] }])).toEqual([
-    { type: "text", text: "[Attached file: big.png (image/png)]" },
-  ]);
-  expect(buildThinPromptBlocks([{ role: "user", content: [{ type: "file", mediaType: "application/pdf", filename: "big.pdf", data: `data:application/pdf;base64,${payload}` }] }])).toEqual([
-    { type: "text", text: "[Attached file: big.pdf (application/pdf)]" },
-  ]);
+  for (const [filename, mediaType] of [["big.png", "image/png"], ["big.pdf", "application/pdf"]]) {
+    const prompt = mediaPrompt(filename, mediaType, `data:${mediaType};base64,${payload}`);
+    expect(buildThinPromptBlocks([prompt])).toEqual([
+      { type: "text", text: `[Attached file: ${filename} (${mediaType})]` },
+    ]);
+  }
 });
 
 test("buildThinPromptBlocks caps cumulative inline media at the total ACP budget with a notice", () => {
   const payload = "A".repeat(20_971_520);
-  const imagePart = (filename: string) => ({ type: "file", mediaType: "image/png", filename, data: `data:image/png;base64,${payload}` });
-  const blocks = buildThinPromptBlocks([{ role: "user", content: [imagePart("one.png"), imagePart("two.png"), imagePart("three.png")] }]);
+  const imageParts = ["one.png", "two.png", "three.png"].map(
+    (filename) => mediaPrompt(filename, "image/png", `data:image/png;base64,${payload}`).content[0],
+  );
+  const blocks = buildThinPromptBlocks([{ role: "user", content: imageParts }]);
   expect(blocks).toHaveLength(3);
   expect(blocks[0]?.type).toBe("image");
   expect(blocks[1]?.type).toBe("image");
@@ -2205,25 +2030,13 @@ propTest(
 
 describe("sanitizeForNonAcpModel v2 tool-call shapes", () => {
   test("rewrites canonical v2 id/name tool-call and embedded tool-result parts without providerMetadata", () => {
-    const messages: any[] = [
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "tool-call",
-            id: "call-v2-1",
-            name: "read_file",
-            input: { path: "README.md" },
-          },
-          {
-            type: "tool-result",
-            id: "call-v2-1",
-            name: "read_file",
-            output: { type: "text", value: "hello world" },
-          },
-        ],
-      },
-    ];
+    const messages: any[] = [{
+      role: "assistant",
+      content: [
+        { type: "tool-call", id: "call-v2-1", name: "read_file", input: { path: "README.md" } },
+        { type: "tool-result", id: "call-v2-1", name: "read_file", output: { type: "text", value: "hello world" } },
+      ],
+    }];
 
     sanitizeForNonAcpModel(messages);
 
@@ -2236,18 +2049,8 @@ describe("sanitizeForNonAcpModel v2 tool-call shapes", () => {
   });
 
   test("leaves non-embedded v2 tool-call parts untouched when providerMetadata is absent", () => {
-    const toolCall = {
-      type: "tool-call",
-      id: "call-ext-1",
-      name: "read",
-      input: { path: "package.json" },
-    };
-    const toolResult = {
-      type: "tool-result",
-      id: "call-ext-1",
-      name: "read",
-      output: { type: "text", value: "{}" },
-    };
+    const toolCall = { type: "tool-call", id: "call-ext-1", name: "read", input: { path: "package.json" } };
+    const toolResult = { type: "tool-result", id: "call-ext-1", name: "read", output: { type: "text", value: "{}" } };
     const messages: any[] = [
       { role: "assistant", content: [toolCall] },
       { role: "tool", content: [toolResult] },
@@ -2261,19 +2064,8 @@ describe("sanitizeForNonAcpModel v2 tool-call shapes", () => {
 
   test("returns identical rewritten text across repeated calls over the same historical tool parts", () => {
     const tokenSecret = `ghp_${"D".repeat(24)}`;
-    const toolCallPart = {
-      type: "tool-call",
-      toolCallId: "call-memo-1",
-      toolName: "acp_read",
-      providerExecuted: true,
-      input: { path: "src/example.ts", auth: `token=${tokenSecret}` },
-    };
-    const toolResultPart = {
-      type: "tool-result",
-      toolCallId: "call-memo-1",
-      toolName: "acp_read",
-      output: { type: "text", value: `const key = "${tokenSecret}";\nok` },
-    };
+    const toolCallPart = { type: "tool-call", toolCallId: "call-memo-1", toolName: "acp_read", providerExecuted: true, input: { path: "src/example.ts", auth: `token=${tokenSecret}` } };
+    const toolResultPart = { type: "tool-result", toolCallId: "call-memo-1", toolName: "acp_read", output: { type: "text", value: `const key = "${tokenSecret}";\nok` } };
     const historyMsg = { role: "assistant", content: [toolCallPart, toolResultPart] };
     const firstPass = [historyMsg];
     const secondPass = [historyMsg];
@@ -2383,16 +2175,11 @@ const summarizedHistoryCase = gen
 propTest(
   "decideHistorySync summarized-prefix branch verifies digest stability, catches edits, and handles external tails",
   property(summarizedHistoryCase, ({ turns, maxEntries, withSystem, scenario, marker }) => {
-    const prompt: any[] = [];
-    if (withSystem) prompt.push({ role: "system", content: [{ type: "text", text: "system base" }] });
-    for (let i = 0; i < turns; i++) {
-      prompt.push({ role: "user", content: [{ type: "text", text: `${marker} user ${i}` }] });
-      prompt.push({
-        role: "assistant",
-        providerMetadata: { "agy-client": { acp: true } },
-        content: [{ type: "text", text: `${marker} reply ${i}` }],
-      });
-    }
+    const prompt = buildHistoryPrompt(turns, {
+      system: withSystem ? "system base" : undefined,
+      userText: (i) => `${marker} user ${i}`,
+      assistantText: (i) => `${marker} reply ${i}`,
+    });
     const window = buildHistoryCheckpointWindow(prompt, { savedPrefix: [], maxEntries });
     expect(window.prefixCount).toBe(2 * turns - maxEntries);
     expect(window.prefixCount).toBeGreaterThan(0);
@@ -2649,124 +2436,116 @@ describe("subagent background-result capping and state=running banner", () => {
   });
 });
 
-describe("resolveAgyBinary memoization and Windows early exit", () => {
-  test("returns first Windows agy.exe immediately, memoizes positive hits within the TTL, and rescans after invalidation", () => {
+const writeAgyFile = (dir: string, name = "agy.exe") => {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, name.endsWith(".cmd") ? "@echo off\r\n" : "");
+  return file;
+};
+const windowsLookupEnv = (root: string, pathValue: string, pathext: string | false = ".EXE", extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
+  PATH: pathValue,
+  ...(pathext === false ? {} : { PATHEXT: pathext }),
+  LOCALAPPDATA: path.join(root, "empty-local"),
+  USERPROFILE: path.join(root, "empty-home"),
+  HOME: path.join(root, "empty-home"),
+  ...extra,
+});
+const withAgyBinaryTempDir = async (prefix: string, run: (root: string) => unknown) => {
+  clearAgyBinaryCache();
+  await withTempDir(prefix, async (root) => {
+    try { await run(root); } finally { clearAgyBinaryCache(); }
+  });
+};
+
+const withWindowsAgyEnv = async (
+  prefix: string,
+  run: (ctx: {
+    dir: (name: string) => string;
+    env: (pathValue: string, extra?: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
+    clock: { advance: (ms: number) => void };
+  }) => unknown,
+) => {
+  clearAgyBinaryCache();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const realNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  const emptyHome = path.join(root, "empty-home");
+  fs.mkdirSync(emptyHome, { recursive: true });
+  fs.mkdirSync(path.join(root, "empty-local"), { recursive: true });
+  const dir = (name: string) => {
+    const value = path.join(root, name);
+    fs.mkdirSync(value, { recursive: true });
+    return value;
+  };
+  const env = (pathValue: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv =>
+    windowsLookupEnv(root, pathValue, ".EXE", extra);
+  try {
+    await run({ dir, env, clock: { advance: (ms: number) => { now += ms; } } });
+  } finally {
+    Date.now = realNow;
     clearAgyBinaryCache();
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-cache-"));
-    try {
-      const dir1 = path.join(root, "dir1");
-      const dir2 = path.join(root, "dir2");
-      fs.mkdirSync(dir1, { recursive: true });
-      fs.mkdirSync(dir2, { recursive: true });
-      const exe1 = path.join(dir1, "agy.exe");
-      const exe2 = path.join(dir2, "agy.exe");
-      fs.writeFileSync(exe1, "");
-      fs.writeFileSync(exe2, "");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+};
 
-      const env: NodeJS.ProcessEnv = {
-        PATH: `${dir1}${path.delimiter}${dir2}`,
-        PATHEXT: ".EXE;.CMD",
-      };
-
-      expect(resolveAgyBinary(env, "win32")).toBe(exe1);
-      // Second call hits memoized positive cache
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe1, error: null });
-
-      // Positive hits are memoized for a short TTL without re-statting; clearing the cache
-      // (TTL expiry / ENOENT invalidation) forces a rescan to dir2.
+describe("resolveAgyBinary memoization and Windows early exit", () => {
+  test("returns first Windows agy.exe immediately, memoizes positive hits within the TTL, and rescans after invalidation", async () => {
+    await withWindowsAgyEnv("agy-bin-cache-", ({ dir, env }) => {
+      const dir1 = dir("dir1");
+      const dir2 = dir("dir2");
+      const exe1 = writeAgyFile(dir1);
+      const exe2 = writeAgyFile(dir2);
+      const winEnv = env(`${dir1}${path.delimiter}${dir2}`, { PATHEXT: ".EXE;.CMD" });
+      expect(resolveAgyBinary(winEnv, "win32")).toBe(exe1);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: exe1, error: null });
       fs.unlinkSync(exe1);
       clearAgyBinaryCache();
-      expect(resolveAgyBinary(env, "win32")).toBe(exe2);
-    } finally {
-      clearAgyBinaryCache();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      expect(resolveAgyBinary(winEnv, "win32")).toBe(exe2);
+    });
   });
 
-  test("caches negative lookup results for 5s and clears immediately via clearAgyBinaryCache", () => {
-    clearAgyBinaryCache();
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-neg-"));
-    const realNow = Date.now;
-    try {
-      let now = 1_000_000;
-      Date.now = () => now;
-      const binDir = path.join(root, "bin");
-      fs.mkdirSync(binDir, { recursive: true });
-      const env: NodeJS.ProcessEnv = {
-        PATH: binDir,
-        PATHEXT: ".EXE",
-        LOCALAPPDATA: path.join(root, "empty-local"),
-        USERPROFILE: path.join(root, "empty-home"),
-        HOME: path.join(root, "empty-home"),
-      };
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
-
-      const exe = path.join(binDir, "agy.exe");
-      fs.writeFileSync(exe, "");
-      // Still cached as missing inside the 5s negative TTL.
-      now += 4_999;
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
-
-      // Explicit cache clear immediately drops negative cache.
+  test("caches negative lookup results for 5s and clears immediately via clearAgyBinaryCache", async () => {
+    await withWindowsAgyEnv("agy-bin-neg-", ({ dir, env, clock }) => {
+      const binDir = dir("bin");
+      const winEnv = env(binDir);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: null, error: null });
+      const exe = writeAgyFile(binDir);
+      clock.advance(4_999);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: null, error: null });
       clearAgyBinaryCache();
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
-
-      // Re-populate negative cache and confirm expiry after 5s.
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: exe, error: null });
       fs.unlinkSync(exe);
       clearAgyBinaryCache();
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: null, error: null });
       fs.writeFileSync(exe, "");
-      now += 4_999;
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
-      now += 1;
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
-    } finally {
-      Date.now = realNow;
-      clearAgyBinaryCache();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      clock.advance(4_999);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: null, error: null });
+      clock.advance(1);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: exe, error: null });
+    });
   });
 
   test("short-circuits Windows native tiers before shims, extensionless fallback, and shim diagnostic", async () => {
-    clearAgyBinaryCache();
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-tiers-"));
-    try {
-      const dir1 = path.join(root, "shim-first"), dir2 = path.join(root, "other-native");
-      fs.mkdirSync(dir1, { recursive: true });
-      fs.mkdirSync(dir2, { recursive: true });
-      const cmdPath = path.join(dir1, "agy.cmd"), barePath = path.join(dir1, "agy"), comPath = path.join(dir2, "agy.com");
-      fs.writeFileSync(cmdPath, "@echo off\r\n");
-      fs.writeFileSync(barePath, "");
-      fs.writeFileSync(comPath, "");
-      const env: NodeJS.ProcessEnv = {
-        PATH: `${dir1}${path.delimiter}${dir2}`,
-        PATHEXT: ".CMD;.EXE;.COM",
-        LOCALAPPDATA: path.join(root, "empty-local"),
-        USERPROFILE: path.join(root, "empty-home"),
-        HOME: path.join(root, "empty-home"),
-      };
-
-      // .com native wins over an earlier .cmd shim and bare extensionless agy regardless of PATHEXT order.
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: comPath, error: null });
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: comPath, error: null });
-
-      // Extensionless native beats the .cmd shim once .com is gone.
+    await withWindowsAgyEnv("agy-bin-tiers-", async ({ dir, env }) => {
+      const dir1 = dir("shim-first");
+      const dir2 = dir("other-native");
+      writeAgyFile(dir1, "agy.cmd");
+      const barePath = writeAgyFile(dir1, "agy");
+      const comPath = writeAgyFile(dir2, "agy.com");
+      const winEnv = env(`${dir1}${path.delimiter}${dir2}`, { PATHEXT: ".CMD;.EXE;.COM" });
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: comPath, error: null });
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: comPath, error: null });
       fs.unlinkSync(comPath);
       clearAgyBinaryCache();
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: barePath, error: null });
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: barePath, error: null });
-
-      // Only a shim remains: both pipelines return the native-required shim diagnostic.
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: barePath, error: null });
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: barePath, error: null });
       fs.unlinkSync(barePath);
       clearAgyBinaryCache();
-      const shimOnly = resolveAgyBinaryDiagnostic(env, "win32");
+      const shimOnly = resolveAgyBinaryDiagnostic(winEnv, "win32");
       expect(shimOnly.path).toBeNull();
       expect(shimOnly.error).toContain("Found an agy shim");
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual(shimOnly);
-    } finally {
-      clearAgyBinaryCache();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual(shimOnly);
+    });
   });
 });
 
@@ -2800,303 +2579,169 @@ describe("legacy oauth-business normalization in binary auth helpers", () => {
 
 describe("resolveAgyBinaryDiagnosticAsync memoization, in-flight dedupe, and Windows .exe precedence", () => {
   test("resolves async, reuses the shared cache, dedupes in-flight calls, and clears caches and in-flight entries", async () => {
-    clearAgyBinaryCache();
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-async-"));
-    try {
-      const dir1 = path.join(root, "dir1");
-      const dir2 = path.join(root, "dir2");
-      fs.mkdirSync(dir1, { recursive: true });
-      fs.mkdirSync(dir2, { recursive: true });
-      const exe1 = path.join(dir1, "agy.exe");
-      const exe2 = path.join(dir2, "agy.exe");
-      fs.writeFileSync(exe1, "");
-      fs.writeFileSync(exe2, "");
-      const env: NodeJS.ProcessEnv = { PATH: `${dir1}${path.delimiter}${dir2}`, PATHEXT: ".EXE;.CMD" };
-
-      const first = resolveAgyBinaryDiagnosticAsync(env, "win32");
-      const second = resolveAgyBinaryDiagnosticAsync(env, "win32");
+    await withWindowsAgyEnv("agy-bin-async-", async ({ dir, env }) => {
+      const dir1 = dir("dir1");
+      const dir2 = dir("dir2");
+      const exe1 = writeAgyFile(dir1);
+      const exe2 = writeAgyFile(dir2);
+      const winEnv = env(`${dir1}${path.delimiter}${dir2}`, { PATHEXT: ".EXE;.CMD" });
+      const first = resolveAgyBinaryDiagnosticAsync(winEnv, "win32");
+      const second = resolveAgyBinaryDiagnosticAsync(winEnv, "win32");
       expect(second).toBe(first);
       await expect(first).resolves.toEqual({ path: exe1, error: null });
-      await expect(resolveAgyBinaryAsync(env, "win32")).resolves.toBe(exe1);
-
+      await expect(resolveAgyBinaryAsync(winEnv, "win32")).resolves.toBe(exe1);
       fs.unlinkSync(exe1);
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: exe1, error: null });
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe1, error: null });
-
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: exe1, error: null });
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: exe1, error: null });
       clearAgyBinaryCache();
-      await expect(resolveAgyBinaryAsync(env, "win32")).resolves.toBe(exe2);
-    } finally {
-      clearAgyBinaryCache();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      await expect(resolveAgyBinaryAsync(winEnv, "win32")).resolves.toBe(exe2);
+    });
   });
 
   test("clearAgyBinaryCache drops an in-flight async lookup so a new lookup starts fresh", async () => {
-    clearAgyBinaryCache();
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-async-clear-"));
-    try {
-      const binDir = path.join(root, "bin");
-      fs.mkdirSync(binDir, { recursive: true });
-      const env: NodeJS.ProcessEnv = {
-        PATH: binDir,
-        PATHEXT: ".EXE",
-        LOCALAPPDATA: path.join(root, "empty-local"),
-        USERPROFILE: path.join(root, "empty-home"),
-        HOME: path.join(root, "empty-home"),
-      };
-      const staleLookup = resolveAgyBinaryDiagnosticAsync(env, "win32");
+    await withWindowsAgyEnv("agy-bin-async-clear-", async ({ dir, env }) => {
+      const winEnv = env(dir("bin"));
+      const staleLookup = resolveAgyBinaryDiagnosticAsync(winEnv, "win32");
       clearAgyBinaryCache();
-      const freshLookup = resolveAgyBinaryDiagnosticAsync(env, "win32");
+      const freshLookup = resolveAgyBinaryDiagnosticAsync(winEnv, "win32");
       expect(freshLookup).not.toBe(staleLookup);
       await expect(freshLookup).resolves.toEqual({ path: null, error: null });
       await staleLookup;
-    } finally {
-      clearAgyBinaryCache();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    });
   });
 
   test("prefers a later Windows agy.exe over an earlier shim, and caches negative async lookups", async () => {
-    clearAgyBinaryCache();
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-async-exe-"));
-    const realNow = Date.now;
-    try {
-      const shimDir = path.join(root, "shim");
-      const binDir = path.join(root, "bin");
-      fs.mkdirSync(shimDir, { recursive: true });
-      fs.mkdirSync(binDir, { recursive: true });
-      fs.writeFileSync(path.join(shimDir, "agy.cmd"), "@echo off\r\n");
-      const exe = path.join(binDir, "agy.exe");
-      fs.writeFileSync(exe, "");
-      const env: NodeJS.ProcessEnv = {
-        PATH: `${shimDir}${path.delimiter}${binDir}`,
-        PATHEXT: ".EXE;.CMD",
-        LOCALAPPDATA: path.join(root, "empty-local"),
-        USERPROFILE: path.join(root, "empty-home"),
-        HOME: path.join(root, "empty-home"),
-      };
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: exe, error: null });
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
-
-      let now = 2_000_000;
-      Date.now = () => now;
+    await withWindowsAgyEnv("agy-bin-async-exe-", async ({ dir, env, clock }) => {
+      const shimDir = dir("shim");
+      const binDir = dir("bin");
+      writeAgyFile(shimDir, "agy.cmd");
+      const exe = writeAgyFile(binDir);
+      const winEnv = env(`${shimDir}${path.delimiter}${binDir}`, { PATHEXT: ".EXE;.CMD" });
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: exe, error: null });
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: exe, error: null });
       clearAgyBinaryCache();
       fs.unlinkSync(exe);
-      const negativeEnv: NodeJS.ProcessEnv = { ...env, PATH: binDir };
+      const negativeEnv = env(binDir, { PATHEXT: ".EXE;.CMD" });
       await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: null, error: null });
       fs.writeFileSync(exe, "");
-      now += 4_999;
+      clock.advance(4_999);
       await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: null, error: null });
-      now += 1;
+      clock.advance(1);
       await expect(resolveAgyBinaryDiagnosticAsync(negativeEnv, "win32")).resolves.toEqual({ path: exe, error: null });
-    } finally {
-      Date.now = realNow;
-      clearAgyBinaryCache();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    });
   });
 
   test("expires positive cache at 30s TTL for sync and async lookups after unlink", async () => {
-    clearAgyBinaryCache();
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-pos-ttl-"));
-    const realNow = Date.now;
-    try {
-      const binDir = path.join(root, "bin");
-      const emptyHome = path.join(root, "empty-home");
-      fs.mkdirSync(binDir, { recursive: true });
-      fs.mkdirSync(emptyHome, { recursive: true });
-      const exe = path.join(binDir, "agy.exe");
-      const env: NodeJS.ProcessEnv = {
-        PATH: binDir,
-        PATHEXT: ".EXE",
-        LOCALAPPDATA: path.join(root, "empty-local"),
-        USERPROFILE: emptyHome,
-        HOME: emptyHome,
-      };
-
-      let now = 3_000_000;
-      Date.now = () => now;
-
-      fs.writeFileSync(exe, "");
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+    await withWindowsAgyEnv("agy-bin-pos-ttl-", async ({ dir, env, clock }) => {
+      const binDir = dir("bin");
+      const exe = writeAgyFile(binDir);
+      const winEnv = env(binDir);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: exe, error: null });
       fs.unlinkSync(exe);
-      now += 29_999;
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
-      now += 1;
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
-
+      clock.advance(29_999);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: exe, error: null });
+      clock.advance(1);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: null, error: null });
       clearAgyBinaryCache();
       fs.writeFileSync(exe, "");
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: exe, error: null });
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: exe, error: null });
       fs.unlinkSync(exe);
-      now += 29_999;
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: exe, error: null });
-      now += 1;
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: null, error: null });
-    } finally {
-      Date.now = realNow;
-      clearAgyBinaryCache();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      clock.advance(29_999);
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: exe, error: null });
+      clock.advance(1);
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: null, error: null });
+    });
   });
 
   test("refreshes checkedAt on expired-TTL fast-path re-stat without rescanning higher-priority PATH", async () => {
-    clearAgyBinaryCache();
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-restat-"));
-    const realNow = Date.now;
-    try {
-      const highDir = path.join(root, "high");
-      const lowDir = path.join(root, "low");
-      const emptyHome = path.join(root, "empty-home");
-      fs.mkdirSync(highDir, { recursive: true });
-      fs.mkdirSync(lowDir, { recursive: true });
-      fs.mkdirSync(emptyHome, { recursive: true });
+    await withWindowsAgyEnv("agy-bin-restat-", async ({ dir, env, clock }) => {
+      const highDir = dir("high");
+      const lowDir = dir("low");
       const highExe = path.join(highDir, "agy.exe");
-      const lowExe = path.join(lowDir, "agy.exe");
-      const env: NodeJS.ProcessEnv = {
-        PATH: `${highDir}${path.delimiter}${lowDir}`,
-        PATHEXT: ".EXE",
-        LOCALAPPDATA: path.join(root, "empty-local"),
-        USERPROFILE: emptyHome,
-        HOME: emptyHome,
-      };
-
-      let now = 4_000_000;
-      Date.now = () => now;
-
-      // Sync fast-path re-stat refreshes checkedAt and keeps lowExe over a newly created highExe.
-      fs.writeFileSync(lowExe, "");
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: lowExe, error: null });
-      fs.writeFileSync(highExe, "");
-      now += 30_000;
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: lowExe, error: null });
+      const lowExe = writeAgyFile(lowDir);
+      const winEnv = env(`${highDir}${path.delimiter}${lowDir}`);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: lowExe, error: null });
+      writeAgyFile(highDir);
+      clock.advance(30_000);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: lowExe, error: null });
       fs.unlinkSync(lowExe);
-      now += 29_999;
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: lowExe, error: null });
-      now += 1;
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: highExe, error: null });
-
-      // Async fast-path re-stat refreshes checkedAt and keeps lowExe until it is unlinked and expires again.
+      clock.advance(29_999);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: lowExe, error: null });
+      clock.advance(1);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: highExe, error: null });
       clearAgyBinaryCache();
       fs.unlinkSync(highExe);
       fs.writeFileSync(lowExe, "");
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: lowExe, error: null });
-      fs.writeFileSync(highExe, "");
-      now += 30_000;
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: lowExe, error: null });
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: lowExe, error: null });
+      writeAgyFile(highDir);
+      clock.advance(30_000);
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: lowExe, error: null });
       fs.unlinkSync(lowExe);
-      now += 29_999;
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: lowExe, error: null });
-      now += 1;
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: highExe, error: null });
-    } finally {
-      Date.now = realNow;
-      clearAgyBinaryCache();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      clock.advance(29_999);
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: lowExe, error: null });
+      clock.advance(1);
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: highExe, error: null });
+    });
   });
 
   test("caches AGY_BIN overrides, reports AGY_BIN diagnostic on expired miss, and shares in-flight async lookups with sync", async () => {
-    clearAgyBinaryCache();
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-override-"));
-    const realNow = Date.now;
-    try {
-      const overrideDir = path.join(root, "override");
-      const onPathDir = path.join(root, "onpath");
-      const emptyHome = path.join(root, "empty-home");
-      fs.mkdirSync(overrideDir, { recursive: true });
-      fs.mkdirSync(onPathDir, { recursive: true });
-      fs.mkdirSync(emptyHome, { recursive: true });
+    await withWindowsAgyEnv("agy-bin-override-", async ({ dir, env, clock }) => {
+      const overrideDir = dir("override");
+      const onPathDir = dir("onpath");
       const overrideExe = path.join(overrideDir, "agy.exe");
-      const env: NodeJS.ProcessEnv = {
-        AGY_BIN: overrideExe,
-        PATH: onPathDir,
-        PATHEXT: ".EXE",
-        LOCALAPPDATA: path.join(root, "empty-local"),
-        USERPROFILE: emptyHome,
-        HOME: emptyHome,
-      };
-
-      let now = 5_000_000;
-      Date.now = () => now;
-
-      // Sync cache hit within 30s, then AGY_BIN diagnostic on expiry after unlink.
-      fs.writeFileSync(overrideExe, "");
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: overrideExe, error: null });
+      const winEnv = env(onPathDir, { AGY_BIN: overrideExe });
+      writeAgyFile(overrideDir);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: overrideExe, error: null });
       fs.unlinkSync(overrideExe);
-      now += 29_999;
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: overrideExe, error: null });
-      now += 1;
-      const syncMiss = resolveAgyBinaryDiagnostic(env, "win32");
+      clock.advance(29_999);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: overrideExe, error: null });
+      clock.advance(1);
+      const syncMiss = resolveAgyBinaryDiagnostic(winEnv, "win32");
       expect(syncMiss.path).toBeNull();
       expect(syncMiss.error).toContain("AGY_BIN");
-
-      // Async revalidation on stale valid AGY_BIN and AGY_BIN diagnostic on stale deleted AGY_BIN.
       clearAgyBinaryCache();
       fs.writeFileSync(overrideExe, "");
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: overrideExe, error: null });
-      now += 30_000;
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: overrideExe, error: null });
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: overrideExe, error: null });
+      clock.advance(30_000);
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: overrideExe, error: null });
       fs.unlinkSync(overrideExe);
-      now += 30_000;
-      const asyncMiss = await resolveAgyBinaryDiagnosticAsync(env, "win32");
+      clock.advance(30_000);
+      const asyncMiss = await resolveAgyBinaryDiagnosticAsync(winEnv, "win32");
       expect(asyncMiss.path).toBeNull();
       expect(asyncMiss.error).toContain("AGY_BIN");
-
-      // In-flight async deduplication and sync cache sharing for AGY_BIN.
       clearAgyBinaryCache();
       fs.writeFileSync(overrideExe, "");
-      const p1 = resolveAgyBinaryDiagnosticAsync(env, "win32");
-      const p2 = resolveAgyBinaryDiagnosticAsync(env, "win32");
+      const p1 = resolveAgyBinaryDiagnosticAsync(winEnv, "win32");
+      const p2 = resolveAgyBinaryDiagnosticAsync(winEnv, "win32");
       expect(p2).toBe(p1);
       const [r1, r2] = await Promise.all([p1, p2]);
       expect(r1).toEqual({ path: overrideExe, error: null });
       expect(r2).toEqual({ path: overrideExe, error: null });
       fs.unlinkSync(overrideExe);
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: overrideExe, error: null });
-    } finally {
-      Date.now = realNow;
-      clearAgyBinaryCache();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: overrideExe, error: null });
+    });
   });
 
   test("hands off sync negative cache entries to async lookup at the 5s expiry boundary", async () => {
-    clearAgyBinaryCache();
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bin-neg-handoff-"));
-    const realNow = Date.now;
-    try {
-      const binDir = path.join(root, "bin");
-      const emptyHome = path.join(root, "empty-home");
-      fs.mkdirSync(binDir, { recursive: true });
-      fs.mkdirSync(emptyHome, { recursive: true });
+    await withWindowsAgyEnv("agy-bin-neg-handoff-", async ({ dir, env, clock }) => {
+      const binDir = dir("bin");
       const exe = path.join(binDir, "agy.exe");
-      const env: NodeJS.ProcessEnv = {
-        PATH: binDir,
-        PATHEXT: ".EXE",
-        LOCALAPPDATA: path.join(root, "empty-local"),
-        USERPROFILE: emptyHome,
-        HOME: emptyHome,
-      };
-
-      let now = 6_000_000;
-      Date.now = () => now;
-
-      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
-      fs.writeFileSync(exe, "");
-      now += 4_999;
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: null, error: null });
-      now += 1;
-      await expect(resolveAgyBinaryDiagnosticAsync(env, "win32")).resolves.toEqual({ path: exe, error: null });
-    } finally {
-      Date.now = realNow;
-      clearAgyBinaryCache();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      const winEnv = env(binDir);
+      expect(resolveAgyBinaryDiagnostic(winEnv, "win32")).toEqual({ path: null, error: null });
+      writeAgyFile(binDir);
+      clock.advance(4_999);
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: null, error: null });
+      clock.advance(1);
+      await expect(resolveAgyBinaryDiagnosticAsync(winEnv, "win32")).resolves.toEqual({ path: exe, error: null });
+    });
   });
 });
 
 describe("fetchAgyQuotaStructured stale-while-revalidate", () => {
+  const swrRequest = (authMethod: string, now: () => number, usageRunner: NonNullable<QuotaOptions["usageRunner"]>, extra: Partial<QuotaOptions> = {}): QuotaOptions => ({
+    authMethod, cacheTtlMs: 60_000, staleWhileRevalidateMs: 120_000, nowMs: now, usageRunner, ...extra,
+  });
+
   test("returns stale snapshot immediately within window and triggers single-flight background refresh", async () => {
     clearAgyQuotaCache();
     let now = 1_000_000;
@@ -3114,36 +2759,19 @@ describe("fetchAgyQuotaStructured stale-while-revalidate", () => {
       return bgPromise;
     };
 
-    const first = await fetchAgyQuotaStructured({
-      authMethod: "swr-test-1",
-      cacheTtlMs: 60_000,
-      staleWhileRevalidateMs: 120_000,
-      nowMs: () => now,
-      usageRunner,
-    });
+    const request = swrRequest("swr-test-1", () => now, usageRunner);
+    const first = await fetchAgyQuotaStructured(request);
     expect(first.buckets[0]?.percentRemaining).toBe(80);
     expect(calls).toBe(1);
 
     // Advance past TTL (60s) but inside SWR window (60s + 120s)
     now += 90_000;
-    const stale1 = await fetchAgyQuotaStructured({
-      authMethod: "swr-test-1",
-      cacheTtlMs: 60_000,
-      staleWhileRevalidateMs: 120_000,
-      nowMs: () => now,
-      usageRunner,
-    });
+    const stale1 = await fetchAgyQuotaStructured(request);
     expect(stale1.buckets[0]?.percentRemaining).toBe(80);
     expect(calls).toBe(2);
 
     // Second concurrent call within SWR window coalesces and does not spawn another refresh
-    const stale2 = await fetchAgyQuotaStructured({
-      authMethod: "swr-test-1",
-      cacheTtlMs: 60_000,
-      staleWhileRevalidateMs: 120_000,
-      nowMs: () => now,
-      usageRunner,
-    });
+    const stale2 = await fetchAgyQuotaStructured(request);
     expect(stale2.buckets[0]?.percentRemaining).toBe(80);
     expect(calls).toBe(2);
 
@@ -3151,13 +2779,7 @@ describe("fetchAgyQuotaStructured stale-while-revalidate", () => {
     resolveBg("Gemini\t5h\t65%\n");
     await new Promise((r) => setTimeout(r, 10));
 
-    const fresh = await fetchAgyQuotaStructured({
-      authMethod: "swr-test-1",
-      cacheTtlMs: 60_000,
-      staleWhileRevalidateMs: 120_000,
-      nowMs: () => now,
-      usageRunner,
-    });
+    const fresh = await fetchAgyQuotaStructured(request);
     expect(fresh.buckets[0]?.percentRemaining).toBe(65);
     expect(calls).toBe(2);
     clearAgyQuotaCache();
@@ -3172,38 +2794,19 @@ describe("fetchAgyQuotaStructured stale-while-revalidate", () => {
       return `Gemini\t5h\t${calls === 1 ? 90 : 50}%\n`;
     };
 
-    const initial = await fetchAgyQuotaStructured({
-      authMethod: "swr-test-2",
-      cacheTtlMs: 60_000,
-      staleWhileRevalidateMs: 120_000,
-      nowMs: () => now,
-      usageRunner,
-    });
+    const request = swrRequest("swr-test-2", () => now, usageRunner);
+    const initial = await fetchAgyQuotaStructured(request);
     expect(initial.buckets[0]?.percentRemaining).toBe(90);
     expect(calls).toBe(1);
 
     // Advance into SWR window with canBackgroundRefresh: () => false -> zero background spawn
     now += 90_000;
-    const paused = await fetchAgyQuotaStructured({
-      authMethod: "swr-test-2",
-      cacheTtlMs: 60_000,
-      staleWhileRevalidateMs: 120_000,
-      canBackgroundRefresh: () => false,
-      nowMs: () => now,
-      usageRunner,
-    });
+    const paused = await fetchAgyQuotaStructured({ ...request, canBackgroundRefresh: () => false });
     expect(paused.buckets[0]?.percentRemaining).toBe(90);
     expect(calls).toBe(1);
 
     // forceRefresh: true bypasses stale window and fetches fresh synchronously
-    const forced = await fetchAgyQuotaStructured({
-      authMethod: "swr-test-2",
-      cacheTtlMs: 60_000,
-      staleWhileRevalidateMs: 120_000,
-      forceRefresh: true,
-      nowMs: () => now,
-      usageRunner,
-    });
+    const forced = await fetchAgyQuotaStructured({ ...request, forceRefresh: true });
     expect(forced.buckets[0]?.percentRemaining).toBe(50);
     expect(calls).toBe(2);
     clearAgyQuotaCache();
@@ -3220,6 +2823,7 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
     const sortedCanonical = members.map((member) => canonicalJson(member)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     return createHash("sha256").update(`{"members":[${sortedCanonical.join(",")}],"role":${JSON.stringify(role)}}`).digest("hex");
   };
+  const membersFor = (texts: readonly string[]) => texts.map((text) => [{ type: "text", text }]);
 
   test("group hashes are bit-for-bit identical to the legacy sha256Hex({role, members}) digest across roles and nested keys", () => {
     const nestedInput = { z: 1, nested: { b: 2, a: [{ y: true, x: null }] }, a: "first" };
@@ -3248,16 +2852,12 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
   test("multi-member user group hashes sort members by canonical JSON regardless of message order", () => {
     const second = userMessage("second");
     const alpha = userMessage("alpha");
-    const members = [
-      [{ type: "text", text: "second" }],
-      [{ type: "text", text: "alpha" }],
-    ];
+    const members = [[{ type: "text", text: "second" }], [{ type: "text", text: "alpha" }]];
     expect(fingerprintPromptGroups([second, alpha])).toEqual([{ hash: legacyGroupHash("user", members), role: "user", start: 0, end: 2 }]);
     expect(fingerprintPromptGroups([alpha, second])[0]?.hash).toBe(legacyGroupHash("user", members));
   });
 
   test("consecutive user groups match canonical hashes for k=1, k=5, and k=60 without a saved prefix", () => {
-    const membersFor = (texts: readonly string[]) => texts.map((text) => [{ type: "text", text }]);
     for (const k of [1, 5, 60]) {
       const texts = Array.from({ length: k }, (_, i) => `u-${String(k - 1 - i).padStart(2, "0")}`);
       const prompt = texts.map((text) => userMessage(text));
@@ -3271,7 +2871,6 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
   });
 
   test("consecutive user groups match canonical hashes with unsorted and duplicate members and a non-matching saved prefix", () => {
-    const membersFor = (texts: readonly string[]) => texts.map((text) => [{ type: "text", text }]);
     const texts = ["zebra", "alpha", "zebra", "middle", "alpha", "zebra"];
     const prompt = texts.map((text) => userMessage(text));
     const members = membersFor(texts);
@@ -3285,7 +2884,6 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
   });
 
   test("a saved user prefix that splits a consecutive run mid-way preserves both group hashes", () => {
-    const membersFor = (texts: readonly string[]) => texts.map((text) => [{ type: "text", text }]);
     const texts = ["zebra", "alpha", "zebra", "middle", "alpha"];
     const prompt = texts.map((text) => userMessage(text));
     const firstMembers = membersFor(texts.slice(0, 2));
@@ -3313,143 +2911,103 @@ describe("groupHash single-canonical digests and incremental fingerprint extensi
   };
 
   test("incremental append matches a full fingerprint across trailing shapes, system placements, and fallbacks", () => {
-    const replyPrior = () => [userMessage("first"), acpAssistant([{ type: "text", text: "reply" }])];
-    const systemMessage = (text: string) => ({ role: "system", content: [{ type: "text", text }] });
+    const replyPrior = () => [userMessage("first"), acpReplyText("reply")];
+    const first = userMessage("first");
+    type Groups = ReturnType<typeof fingerprintPromptGroups>;
     type Case = {
-      prior: unknown[];
-      effective: unknown[];
-      savedPrefix?: Array<{ hash: string; role: string }>;
-      check?: (extended: ReturnType<typeof fingerprintPromptGroups>, priorGroups: ReturnType<typeof fingerprintPromptGroups>, effective: unknown[]) => void;
+      prior: () => unknown[];
+      effective: (prior: any[]) => unknown[];
+      savedPrefix?: () => Array<{ hash: string; role: string }>;
+      check?: (extended: Groups, priorGroups: Groups, effective: unknown[]) => void;
     };
-    const cases: Array<() => Case> = [
-      () => {
-        const prior = replyPrior();
-        return {
-          prior,
-          effective: [...prior, userMessage("next")],
-          check: (extended, priorGroups, effective) => {
-            expect(extended.slice(0, priorGroups.length)).toEqual(priorGroups);
-            expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: prior.length, end: effective.length });
-          },
-        };
+    const cases: Case[] = [
+      {
+        prior: replyPrior,
+        effective: (prior) => [...prior, userMessage("next")],
+        check: (extended, priorGroups, effective) => {
+          expect(extended.slice(0, priorGroups.length)).toEqual(priorGroups);
+          expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 2, end: effective.length });
+        },
       },
-      () => {
-        const prior = replyPrior();
-        return {
-          prior,
-          effective: [...prior, userMessage("second"), userMessage("third")],
-          check: (extended, priorGroups, effective) => {
-            expect(extended).toHaveLength(priorGroups.length + 1);
-            expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: prior.length, end: effective.length });
-          },
-        };
+      {
+        prior: replyPrior,
+        effective: (prior) => [...prior, userMessage("second"), userMessage("third")],
+        check: (extended, priorGroups, effective) => {
+          expect(extended).toHaveLength(priorGroups.length + 1);
+          expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 2, end: effective.length });
+        },
       },
-      () => {
-        const prior = [userMessage("run tool"), acpAssistant([toolCallPart("tc_media")]), toolResultMessage("tc_media")];
-        return {
-          prior,
-          effective: [...prior, toolMediaUser],
-          check: (extended, priorGroups, effective) => {
-            expect(extended).toHaveLength(priorGroups.length);
-            expect(extended[extended.length - 1]?.hash).not.toBe(priorGroups[priorGroups.length - 1]?.hash);
-            expect(extended[extended.length - 1]).toMatchObject({ role: "tool", end: effective.length });
-          },
-        };
+      {
+        prior: () => [userMessage("run tool"), acpAssistant([toolCallPart("tc_media")]), toolResultMessage("tc_media")],
+        effective: (prior) => [...prior, toolMediaUser],
+        check: (extended, priorGroups, effective) => {
+          expect(extended).toHaveLength(priorGroups.length);
+          expect(extended[extended.length - 1]?.hash).not.toBe(priorGroups[priorGroups.length - 1]?.hash);
+          expect(extended[extended.length - 1]).toMatchObject({ role: "tool", end: effective.length });
+        },
       },
-      () => {
-        const first = userMessage("one");
-        const prior = [first];
-        return {
-          prior,
-          effective: [first, userMessage("two"), userMessage("three")],
-          check: (extended, _priorGroups, effective) => {
-            expect(extended).toEqual([{ ...fingerprintPromptGroups(effective)[0], start: 0, end: 3 }]);
-          },
-        };
+      {
+        prior: () => [userMessage("one")],
+        effective: (prior) => [prior[0], userMessage("two"), userMessage("three")],
+        check: (extended, _priorGroups, effective) => {
+          expect(extended).toEqual([{ ...fingerprintPromptGroups(effective)[0], start: 0, end: 3 }]);
+        },
       },
-      () => {
-        const prior = replyPrior();
-        return {
-          prior,
-          effective: [...prior, toolMediaUser, userMessage("after media")],
-          check: (extended, _priorGroups, effective) => {
-            expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: prior.length, end: effective.length });
-          },
-        };
+      {
+        prior: replyPrior,
+        effective: (prior) => [...prior, toolMediaUser, userMessage("after media")],
+        check: (extended, _priorGroups, effective) => {
+          expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 2, end: effective.length });
+        },
       },
-      () => {
-        const prior = replyPrior();
-        return { prior, effective: [userMessage("first"), prior[1], userMessage("next")] };
+      { prior: replyPrior, effective: (prior) => [userMessage("first"), prior[1], userMessage("next")] },
+      { prior: replyPrior, effective: (prior) => [userMessage("edited"), prior[1], userMessage("next")] },
+      { prior: replyPrior, effective: (prior) => [prior[0]] },
+      {
+        prior: () => [first, userMessage("second"), acpReplyText("reply")],
+        effective: (prior) => [...prior, userMessage("third")],
+        savedPrefix: () => savedCheckpoints([first]),
+        check: (_extended, priorGroups) => {
+          expect(priorGroups).toHaveLength(3);
+        },
       },
-      () => {
-        const prior = replyPrior();
-        const editedFirst = [{ role: "user", content: [{ type: "text", text: "edited" }] }, prior[1], userMessage("next")];
-        return { prior, effective: editedFirst };
+      {
+        prior: replyPrior,
+        effective: (prior) => [systemMessage("system prompt"), ...prior, userMessage("next")],
+        check: (extended, priorGroups) => {
+          expect(extended.slice(0, priorGroups.length)).toEqual(
+            priorGroups.map((g) => ({ ...g, start: g.start + 1, end: g.end + 1 })),
+          );
+          expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 3, end: 4 });
+        },
       },
-      () => {
-        const prior = replyPrior();
-        return { prior, effective: [prior[0]] };
+      {
+        prior: replyPrior,
+        effective: (prior) => [systemMessage("system one"), systemMessage("system two"), ...prior, userMessage("next")],
+        check: (extended, priorGroups) => {
+          expect(extended.slice(0, priorGroups.length)).toEqual(
+            priorGroups.map((g) => ({ ...g, start: g.start + 2, end: g.end + 2 })),
+          );
+          expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 4, end: 5 });
+        },
       },
-      () => {
-        const first = userMessage("first");
-        const savedPrefix = fingerprintPromptGroups([first]).map(({ hash, role }) => ({ hash, role }));
-        const prior = [first, userMessage("second"), acpAssistant([{ type: "text", text: "reply" }])];
-        return {
-          prior,
-          effective: [...prior, userMessage("third")],
-          savedPrefix,
-          check: (_extended, priorGroups) => {
-            expect(priorGroups).toHaveLength(3);
-          },
-        };
+      {
+        prior: replyPrior,
+        effective: (prior) => [systemMessage("system prompt"), prior[0], systemMessage("mid system"), prior[1], userMessage("next")],
       },
-      () => {
-        const prior = replyPrior();
-        return {
-          prior,
-          effective: [systemMessage("system prompt"), ...prior, userMessage("next")],
-          check: (extended, priorGroups) => {
-            expect(extended.slice(0, priorGroups.length)).toEqual(
-              priorGroups.map((g) => ({ ...g, start: g.start + 1, end: g.end + 1 })),
-            );
-            expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 3, end: 4 });
-          },
-        };
-      },
-      () => {
-        const prior = replyPrior();
-        return {
-          prior,
-          effective: [systemMessage("system one"), systemMessage("system two"), ...prior, userMessage("next")],
-          check: (extended, priorGroups) => {
-            expect(extended.slice(0, priorGroups.length)).toEqual(
-              priorGroups.map((g) => ({ ...g, start: g.start + 2, end: g.end + 2 })),
-            );
-            expect(extended[extended.length - 1]).toMatchObject({ role: "user", start: 4, end: 5 });
-          },
-        };
-      },
-      () => {
-        const prior = replyPrior();
-        return {
-          prior,
-          effective: [systemMessage("system prompt"), prior[0], systemMessage("mid system"), prior[1], userMessage("next")],
-        };
-      },
-      () => {
-        const prior = replyPrior();
-        return {
-          prior,
-          effective: [systemMessage("system prompt"), userMessage("first"), prior[1], userMessage("next")],
-        };
+      {
+        prior: replyPrior,
+        effective: (prior) => [systemMessage("system prompt"), userMessage("first"), prior[1], userMessage("next")],
       },
     ];
-    for (const build of cases) {
-      const { prior, effective, savedPrefix, check } = build();
+    for (const c of cases) {
+      const prior = c.prior();
+      const savedPrefix = c.savedPrefix?.();
+      const effective = c.effective(prior);
       const priorGroups = fingerprintPromptGroups(prior, savedPrefix);
       const extended = extendPromptGroupFingerprints(effective, prior, priorGroups, savedPrefix);
       expect(extended).toEqual(fingerprintPromptGroups(effective, savedPrefix));
-      check?.(extended, priorGroups, effective);
+      c.check?.(extended, priorGroups, effective);
     }
   });
 
@@ -3637,117 +3195,91 @@ describe("buildPlainTextHandoffBlock backward assembly", () => {
   const DELTA_HEADER = "[Context from external-provider turns since your last Antigravity reply (plain text only)]";
   const DELTA_FOOTER = "[End external-provider context]";
   const DELTA_MARKER = "[... earlier external turns omitted to stay within handoff budget ...]";
+  const render = (messages: any[], options: { mode: "full" | "delta"; maxChars?: number }) =>
+    (buildPlainTextHandoffBlock(messages, options) as { text: string }).text;
+  const fullMax = (body: number) => FULL_HEADER.length + FULL_FOOTER.length + body;
+  const deltaMax = (body: number) => DELTA_HEADER.length + DELTA_FOOTER.length + body;
 
   test("fits-all output is unchanged", () => {
-    const block = buildPlainTextHandoffBlock(
-      [userMessage("hello"), acpAssistant([{ type: "text", text: "hi there" }])],
-      { mode: "full" },
-    ) as { text: string };
-    expect(block.text).toBe(`${FULL_HEADER}\n[Historical user]: hello\n[Historical assistant]: hi there\n${FULL_FOOTER}`);
+    expect(render([userMessage("hello"), acpReplyText("hi there")], { mode: "full" })).toBe(
+      `${FULL_HEADER}\n[Historical user]: hello\n[Historical assistant]: hi there\n${FULL_FOOTER}`,
+    );
   });
 
   test("single-entry overflow truncates the sole entry to the budget", () => {
     const maxChars = 200;
     const budget = maxChars - (DELTA_HEADER.length + DELTA_FOOTER.length + 2);
     const entry = `[Historical user]: ${"a".repeat(500)}`;
-    const block = buildPlainTextHandoffBlock([userMessage("a".repeat(500))], { mode: "delta", maxChars }) as { text: string };
-    expect(block.text).toBe(`${DELTA_HEADER}\n${entry.slice(0, budget - "... [truncated]".length)}... [truncated]\n${DELTA_FOOTER}`);
+    expect(render([userMessage("a".repeat(500))], { mode: "delta", maxChars })).toBe(
+      `${DELTA_HEADER}\n${entry.slice(0, budget - "... [truncated]".length)}... [truncated]\n${DELTA_FOOTER}`,
+    );
   });
 
   test("full mode keeps the head entry and the fitting tail with the omission marker", () => {
     const headEntry = "[Historical user]: HEAD";
     const middleText = "m".repeat(80);
     const tailEntry = "[Historical user]: TAIL";
-    const messages = [userMessage("HEAD"), acpAssistant([{ type: "text", text: middleText }]), acpAssistant([{ type: "text", text: middleText }]), userMessage("TAIL")];
-    const block = buildPlainTextHandoffBlock(messages, { mode: "full", maxChars: FULL_HEADER.length + FULL_FOOTER.length + 2 + 160 }) as { text: string };
-    expect(block.text).toBe(`${FULL_HEADER}\n${[headEntry, FULL_MARKER, tailEntry].join("\n")}\n${FULL_FOOTER}`);
+    const messages = [userMessage("HEAD"), acpReplyText(middleText), acpReplyText(middleText), userMessage("TAIL")];
+    expect(render(messages, { mode: "full", maxChars: fullMax(162) })).toBe(
+      `${FULL_HEADER}\n${[headEntry, FULL_MARKER, tailEntry].join("\n")}\n${FULL_FOOTER}`,
+    );
   });
 
   test("delta mode keeps only the fitting tail with the omission marker", () => {
     const tailEntry = "[Historical user]: TAIL";
-    const messages = [userMessage("OLD"), acpAssistant([{ type: "text", text: "m".repeat(80) }]), userMessage("TAIL")];
-    const block = buildPlainTextHandoffBlock(messages, { mode: "delta", maxChars: DELTA_HEADER.length + DELTA_FOOTER.length + 2 + 140 }) as { text: string };
-    expect(block.text).toBe(`${DELTA_HEADER}\n${[DELTA_MARKER, tailEntry].join("\n")}\n${DELTA_FOOTER}`);
+    const messages = [userMessage("OLD"), acpReplyText("m".repeat(80)), userMessage("TAIL")];
+    expect(render(messages, { mode: "delta", maxChars: deltaMax(142) })).toBe(
+      `${DELTA_HEADER}\n${[DELTA_MARKER, tailEntry].join("\n")}\n${DELTA_FOOTER}`,
+    );
   });
 
   test("tb <= 20 falls back to truncating the last entry to the whole budget", () => {
     const lastEntry = `[Historical assistant]: ${"L".repeat(100)}`;
-    const messages = [userMessage("first entry"), acpAssistant([{ type: "text", text: "L".repeat(100) }])];
+    const messages = [userMessage("first entry"), acpReplyText("L".repeat(100))];
     const expectedBody = `${lastEntry.slice(0, 48 - "... [truncated]".length)}... [truncated]`;
-    const full = buildPlainTextHandoffBlock(messages, { mode: "full", maxChars: FULL_HEADER.length + FULL_FOOTER.length + 50 }) as { text: string };
-    expect(full.text).toBe(`${FULL_HEADER}\n${expectedBody}\n${FULL_FOOTER}`);
-    const delta = buildPlainTextHandoffBlock(messages, { mode: "delta", maxChars: DELTA_HEADER.length + DELTA_FOOTER.length + 50 }) as { text: string };
-    expect(delta.text).toBe(`${DELTA_HEADER}\n${expectedBody}\n${DELTA_FOOTER}`);
+    expect(render(messages, { mode: "full", maxChars: fullMax(50) })).toBe(`${FULL_HEADER}\n${expectedBody}\n${FULL_FOOTER}`);
+    expect(render(messages, { mode: "delta", maxChars: deltaMax(50) })).toBe(`${DELTA_HEADER}\n${expectedBody}\n${DELTA_FOOTER}`);
   });
 
   test("huge histories do not render discarded middle messages", () => {
     const reads = new Array<number>(200).fill(0);
     const messages = Array.from({ length: 200 }, (_, i) => {
       const message: any = { role: "user" };
-      Object.defineProperty(message, "content", {
-        enumerable: true,
-        get: () => {
-          reads[i] += 1;
-          return `message-${i} ${"x".repeat(40)}`;
-        },
-      });
+      Object.defineProperty(message, "content", { enumerable: true, get: () => { reads[i] += 1; return `message-${i} ${"x".repeat(40)}`; } });
       return message;
     });
-    const block = buildPlainTextHandoffBlock(messages, { mode: "full", maxChars: FULL_HEADER.length + FULL_FOOTER.length + 2 + 300 }) as { text: string };
+    const text = render(messages, { mode: "full", maxChars: fullMax(302) });
     expect(reads[0]).toBeGreaterThan(0);
     expect(reads[199]).toBeGreaterThan(0);
     expect(reads[100]).toBe(0);
-    expect(block.text).toContain("message-0");
-    expect(block.text).toContain("message-199");
-    expect(block.text).toContain(FULL_MARKER);
-    expect(block.text).not.toContain("message-100");
+    expect(text).toContain("message-0");
+    expect(text).toContain("message-199");
+    expect(text).toContain(FULL_MARKER);
+    expect(text).not.toContain("message-100");
   });
 
   test("FULL_HANDOFF_MAX_CHARS is 256_000 and full mode retains >64k while capping at 256k", () => {
     expect(FULL_HANDOFF_MAX_CHARS).toBe(256_000);
-    const mediumMessages = [
-      userMessage(`START-${"a".repeat(30_000)}`),
-      acpAssistant([{ type: "text", text: `MIDDLE-${"b".repeat(40_000)}` }]),
-      userMessage(`END-${"c".repeat(30_000)}`),
-    ];
-    const medium = buildPlainTextHandoffBlock(mediumMessages, { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS }) as { text: string };
-    expect(medium.text.length).toBeGreaterThan(64_000);
-    expect(medium.text).toContain("MIDDLE-");
-    expect(medium.text).not.toContain(FULL_MARKER);
-
-    const largeMessages = [
-      userMessage(`HEAD-${"h".repeat(120_000)}`),
-      acpAssistant([{ type: "text", text: `DROP-${"d".repeat(120_000)}` }]),
-      userMessage(`TAIL-${"t".repeat(120_000)}`),
-    ];
-    const large = buildPlainTextHandoffBlock(largeMessages, { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS }) as { text: string };
-    expect(large.text.length).toBeLessThanOrEqual(FULL_HANDOFF_MAX_CHARS);
-    expect(large.text).toContain(FULL_MARKER);
+    const mediumMessages = [userMessage(`START-${"a".repeat(30_000)}`), acpReplyText(`MIDDLE-${"b".repeat(40_000)}`), userMessage(`END-${"c".repeat(30_000)}`)];
+    const medium = render(mediumMessages, { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS });
+    expect(medium.length).toBeGreaterThan(64_000);
+    expect(medium).toContain("MIDDLE-");
+    expect(medium).not.toContain(FULL_MARKER);
+    const largeMessages = [userMessage(`HEAD-${"h".repeat(120_000)}`), acpReplyText(`DROP-${"d".repeat(120_000)}`), userMessage(`TAIL-${"t".repeat(120_000)}`)];
+    const large = render(largeMessages, { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS });
+    expect(large.length).toBeLessThanOrEqual(FULL_HANDOFF_MAX_CHARS);
+    expect(large).toContain(FULL_MARKER);
   });
 });
 
 describe("summarized history checkpoint prefix reuse", () => {
-  const toolMediaMsg = (name: string) => ({
-    role: "user",
-    content: [
-      { type: "text", text: `Attached media from tool result: ${name}` },
-      { type: "file", mediaType: "image/png", filename: name, data: "abcd" },
-    ],
-  });
-  const localStatusMsg = (text: string) => ({
-    role: "assistant",
-    providerMetadata: { "agy-client": { localStatus: true } },
-    content: [{ type: "text", text }],
-  });
-  const systemMsg = (text: string) => ({ role: "system", content: [{ type: "text", text }] });
+  const toolMediaMsg = (name: string) => ({ role: "user", content: [textPart(`Attached media from tool result: ${name}`), mediaPrompt(name, "image/png", "abcd").content[0]] });
+  const localStatusMsg = (text: string) => ({ role: "assistant", providerMetadata: { "agy-client": { localStatus: true } }, content: [textPart(text)] });
+  const systemMsg = systemMessage;
   const emptyMsg = { role: "assistant", content: [] };
 
   test("buildHistoryCheckpointWindow with precomputed groups matches ungrouped computation across prefix shapes", () => {
-    const singlePrompt: any[] = [];
-    for (let i = 0; i < 12; i++) {
-      singlePrompt.push(userMessage(`u-${i}`));
-      singlePrompt.push(acpAssistant([{ type: "text", text: `a-${i}` }]));
-    }
+    const singlePrompt = buildHistoryPrompt(12, { userText: (i) => `u-${i}`, assistantText: (i) => `a-${i}` });
     const mergedUsersPrompt: any[] = [
       userMessage("u-a"),
       userMessage("u-b"),
@@ -3903,11 +3435,7 @@ describe("summarized history checkpoint prefix reuse", () => {
   });
 
   test("decideHistorySync without fullGroups stops reading after prefixMessages + 1 eligible messages", () => {
-    const prompt: any[] = [];
-    for (let i = 0; i < 6; i++) {
-      prompt.push(userMessage(`u-${i}`));
-      prompt.push(acpAssistant([{ type: "text", text: `a-${i}` }]));
-    }
+    const prompt = buildHistoryPrompt(6, { userText: (i) => `u-${i}`, assistantText: (i) => `a-${i}` });
     const saved = buildHistoryCheckpointWindow(prompt, { maxEntries: 2 });
     expect(saved.prefixMessages).toBe(10);
 
@@ -4208,119 +3736,26 @@ describe("decideHistorySync slice-free tool-call boundary checks", () => {
 });
 
 describe("summarizeTitleFromMessages local title extraction", () => {
+  const titleOf = (content: any) => summarizeTitleFromMessages([{ role: "user", content }]);
+  const textTitle = (text: string) => titleOf([{ type: "text", text }]);
+
   test("parses standard <message> prompts and OpenCode v2 <conversation> regeneration prompts cleanly", () => {
-    expect(
-      summarizeTitleFromMessages([
-        {
-          role: "user",
-          content: [{ type: "text", text: "Here is the first message of the conversation:\n<message>\nFix OAuth redirect loop\n</message>" }],
-        },
-      ]),
-    ).toBe("Fix OAuth redirect loop");
-
-    expect(
-      summarizeTitleFromMessages([
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text:
-                "Here is the conversation so far:\n<conversation>\nOriginal request:\nRefactor session bridge error handling\n\nRecent conversation:\nUser: Refactor session bridge error handling\nAssistant: Sure, updating session-bridge.ts now.\n</conversation>",
-            },
-          ],
-        },
-      ]),
-    ).toBe("Refactor session bridge error handling");
-
-    expect(
-      summarizeTitleFromMessages([
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text:
-                "<conversation>\nOriginal request:\nFix line 1\nand line 2\n\nRecent conversation:\nUser: Follow-up detail\n</conversation>",
-            },
-          ],
-        },
-      ]),
-    ).toBe("Fix line 1 and line 2");
-
-    expect(
-      summarizeTitleFromMessages([
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text:
-                "Here is the conversation so far:\n<conversation>\nOriginal request:\nUnclosed conversation prompt for title refresh\n\nRecent conversation:\nUser: More context",
-            },
-          ],
-        },
-      ]),
-    ).toBe("Unclosed conversation prompt for title refresh");
-
-    expect(
-      summarizeTitleFromMessages([
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text:
-                "Here is the conversation so far:\n<conversation>\nRecent conversation:\nUser: Investigate flaky tear model tests\nAssistant: Looking at the seed now.\n</conversation>",
-            },
-          ],
-        },
-      ]),
-    ).toBe("Investigate flaky tear model tests");
-
-    // Nested tags inside content must not confuse outer prompt detection.
-    expect(
-      summarizeTitleFromMessages([
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text:
-                "Here is the conversation so far:\n<conversation>\nOriginal request:\nParse <message> wrapper cleanly\n\nRecent conversation:\nUser: Done\n</conversation>",
-            },
-          ],
-        },
-      ]),
-    ).toBe("Parse <message> wrapper cleanly");
-
-    expect(
-      summarizeTitleFromMessages([
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text: "Here is the first message of the conversation:\n<message>\nHandle <conversation> tag in parser\n</message>",
-            },
-          ],
-        },
-      ]),
-    ).toBe("Handle <conversation> tag in parser");
-
-    // Long original request is truncated at a word boundary within 60 chars.
-    const longTitle = summarizeTitleFromMessages([
-      {
-        role: "user",
-        content: [
-          {
-            type: "text",
-            text:
-              "Here is the conversation so far:\n<conversation>\nOriginal request:\nImplement typed APICallError classification across all hard upstream failure paths in session bridge\n\nRecent conversation:\nUser: Thanks\n</conversation>",
-          },
-        ],
-      },
-    ]);
+    expect(textTitle("Here is the first message of the conversation:\n<message>\nFix OAuth redirect loop\n</message>")).toBe("Fix OAuth redirect loop");
+    expect(textTitle("Here is the conversation so far:\n<conversation>\nOriginal request:\nRefactor session bridge error handling\n\nRecent conversation:\nUser: Refactor session bridge error handling\nAssistant: Sure, updating session-bridge.ts now.\n</conversation>")).toBe(
+      "Refactor session bridge error handling",
+    );
+    expect(textTitle("<conversation>\nOriginal request:\nFix line 1\nand line 2\n\nRecent conversation:\nUser: Follow-up detail\n</conversation>")).toBe("Fix line 1 and line 2");
+    expect(textTitle("Here is the conversation so far:\n<conversation>\nOriginal request:\nUnclosed conversation prompt for title refresh\n\nRecent conversation:\nUser: More context")).toBe(
+      "Unclosed conversation prompt for title refresh",
+    );
+    expect(textTitle("Here is the conversation so far:\n<conversation>\nRecent conversation:\nUser: Investigate flaky tear model tests\nAssistant: Looking at the seed now.\n</conversation>")).toBe(
+      "Investigate flaky tear model tests",
+    );
+    expect(textTitle("Here is the conversation so far:\n<conversation>\nOriginal request:\nParse <message> wrapper cleanly\n\nRecent conversation:\nUser: Done\n</conversation>")).toBe(
+      "Parse <message> wrapper cleanly",
+    );
+    expect(textTitle("Here is the first message of the conversation:\n<message>\nHandle <conversation> tag in parser\n</message>")).toBe("Handle <conversation> tag in parser");
+    const longTitle = textTitle("Here is the conversation so far:\n<conversation>\nOriginal request:\nImplement typed APICallError classification across all hard upstream failure paths in session bridge\n\nRecent conversation:\nUser: Thanks\n</conversation>");
     expect(longTitle).toBeDefined();
     expect(longTitle!.length).toBeLessThanOrEqual(60);
     expect(longTitle!.endsWith("...")).toBe(true);
@@ -4331,72 +3766,17 @@ describe("summarizeTitleFromMessages local title extraction", () => {
   test("ignores attached <skill_content> blocks in multi-part and single-string messages while keeping skill-only fallbacks", () => {
     const skill1 = '<skill_content name="docx">\n# DOCX skill\nLong guide\n</skill_content>';
     const skill2 = '<skill_content name="xlsx">\n# XLSX skill\nTable guide\n</skill_content>';
-
-    // Multi-part: non-skill text wins over attached skill blocks.
-    expect(
-      summarizeTitleFromMessages([
-        {
-          role: "user",
-          content: [
-            { type: "text", text: skill1 },
-            { type: "text", text: "Summarize Q4 budget report" },
-          ],
-        },
-      ]),
-    ).toBe("Summarize Q4 budget report");
-
-    // Multi-part: skill-only message still yields a non-empty fallback.
-    const skillOnlyMulti = summarizeTitleFromMessages([
-      {
-        role: "user",
-        content: [
-          { type: "text", text: "   " },
-          { type: "text", text: skill1 },
-          { type: "text", text: skill2 },
-        ],
-      },
-    ]);
+    expect(titleOf([{ type: "text", text: skill1 }, { type: "text", text: "Summarize Q4 budget report" }])).toBe("Summarize Q4 budget report");
+    const skillOnlyMulti = titleOf([{ type: "text", text: "   " }, { type: "text", text: skill1 }, { type: "text", text: skill2 }]);
     expect(skillOnlyMulti).toBeDefined();
     expect(skillOnlyMulti!.length).toBeGreaterThan(0);
     expect(skillOnlyMulti!.length).toBeLessThanOrEqual(60);
-
-    // Single-string <message> wrapping embedded <skill_content> + request.
+    expect(titleOf(`Here is the first message of the conversation:\n<message>\n${skill1}\nDraft release notes\n</message>`)).toBe("Draft release notes");
     expect(
-      summarizeTitleFromMessages([
-        {
-          role: "user",
-          content: `Here is the first message of the conversation:\n<message>\n${skill1}\nDraft release notes\n</message>`,
-        },
-      ]),
-    ).toBe("Draft release notes");
-
-    // Single-string <conversation> wrapping embedded <skill_content> in Original request.
-    expect(
-      summarizeTitleFromMessages([
-        {
-          role: "user",
-          content: `Here is the conversation so far:\n<conversation>\nOriginal request:\n${skill1}\nAudit auth callback flow\n\nRecent conversation:\nUser: Audit auth callback flow\n</conversation>`,
-        },
-      ]),
+      titleOf(`Here is the conversation so far:\n<conversation>\nOriginal request:\n${skill1}\nAudit auth callback flow\n\nRecent conversation:\nUser: Audit auth callback flow\n</conversation>`),
     ).toBe("Audit auth callback flow");
-
-    // Single-string raw text with embedded <skill_content> + request.
-    expect(
-      summarizeTitleFromMessages([
-        {
-          role: "user",
-          content: `${skill1}\nFix Windows path escaping`,
-        },
-      ]),
-    ).toBe("Fix Windows path escaping");
-
-    // Single-string skill-only message keeps a non-empty fallback.
-    const skillOnlySingle = summarizeTitleFromMessages([
-      {
-        role: "user",
-        content: skill1,
-      },
-    ]);
+    expect(titleOf(`${skill1}\nFix Windows path escaping`)).toBe("Fix Windows path escaping");
+    const skillOnlySingle = titleOf(skill1);
     expect(skillOnlySingle).toBeDefined();
     expect(skillOnlySingle!.length).toBeGreaterThan(0);
     expect(skillOnlySingle!.length).toBeLessThanOrEqual(60);
@@ -4404,80 +3784,52 @@ describe("summarizeTitleFromMessages local title extraction", () => {
 });
 
 describe("typed APICallError emission for hard upstream failures", () => {
-  test("toUpstreamApiCallError classifies overflow, auth, ToS, quota, overload, and generic failures as non-retryable APICallError", () => {
-    const overflow = toUpstreamApiCallError(new Error("INVALID_ARGUMENT: input token count exceeds the maximum allowed context length"));
-    expect(APICallError.isInstance(overflow)).toBe(true);
-    expect(overflow.statusCode).toBe(400);
-    expect(overflow.isRetryable).toBe(false);
-    expect(overflow.responseBody).toContain("context_length_exceeded");
+  const classificationCases: Array<[string, string, number, { responseCode?: string; retryAfter?: string | null; isInstance?: boolean }]> = [
+    ["overflow", "INVALID_ARGUMENT: input token count exceeds the maximum allowed context length", 400, { responseCode: "context_length_exceeded", isInstance: true }],
+    ["payload", "HTTP 413 Payload Too Large", 413, {}],
+    ["auth", "401 UNAUTHENTICATED: invalid api key", 401, { responseCode: "authentication_error" }],
+    ["tos", "Antigravity is disabled in this account for violation of Terms of Service.", 403, { retryAfter: null }],
+    ["overloaded", "503 UNAVAILABLE: model overloaded, please retry in 45s", 503, { retryAfter: "45" }],
+    ["crash", "agy acp exited (code=1, signal=null): crashed in 5s", 500, { retryAfter: null }],
+  ];
+  test.each(classificationCases)("toUpstreamApiCallError classifies %s failures as non-retryable APICallError", (_name, message, statusCode, extra) => {
+    const out = toUpstreamApiCallError(new Error(message));
+    if (extra.isInstance) expect(APICallError.isInstance(out)).toBe(true);
+    expect(out.statusCode).toBe(statusCode);
+    expect(out.isRetryable).toBe(false);
+    if (extra.responseCode) expect(out.responseBody).toContain(extra.responseCode);
+    if (extra.retryAfter === null) expect(out.responseHeaders?.["retry-after"]).toBeUndefined();
+    else if (extra.retryAfter !== undefined) expect(out.responseHeaders?.["retry-after"]).toBe(extra.retryAfter);
+  });
 
-    const payload = toUpstreamApiCallError(new Error("HTTP 413 Payload Too Large"));
-    expect(payload.statusCode).toBe(413);
-    expect(payload.isRetryable).toBe(false);
-
-    const auth = toUpstreamApiCallError(new Error("401 UNAUTHENTICATED: invalid api key"));
-    expect(auth.statusCode).toBe(401);
-    expect(auth.isRetryable).toBe(false);
-    expect(auth.responseBody).toContain("authentication_error");
-
-    const tos = toUpstreamApiCallError(new Error("Antigravity is disabled in this account for violation of Terms of Service."));
-    expect(tos.statusCode).toBe(403);
-    expect(tos.isRetryable).toBe(false);
-    expect(tos.responseHeaders?.["retry-after"]).toBeUndefined();
-
-    const overloaded = toUpstreamApiCallError(new Error("503 UNAVAILABLE: model overloaded, please retry in 45s"));
-    expect(overloaded.statusCode).toBe(503);
-    expect(overloaded.isRetryable).toBe(false);
-    expect(overloaded.responseHeaders?.["retry-after"]).toBe("45");
-
-    const crash = toUpstreamApiCallError(new Error("agy acp exited (code=1, signal=null): crashed in 5s"));
-    expect(crash.statusCode).toBe(500);
-    expect(crash.isRetryable).toBe(false);
-    expect(crash.responseHeaders?.["retry-after"]).toBeUndefined();
-
-    // Retryable APICallError inputs are coerced to non-retryable to preserve zero-retry compliance.
-    const coerced = toUpstreamApiCallError(
-      new APICallError({
-        message: "upstream 429",
-        url: "acp://agy",
-        requestBodyValues: {},
-        statusCode: 429,
-        isRetryable: true,
-      }),
-    );
+  test("coerces retryable APICallError inputs and scrubs secrets", () => {
+    const coerced = toUpstreamApiCallError(new APICallError({ message: "upstream 429", url: "acp://agy", requestBodyValues: {}, statusCode: 429, isRetryable: true }));
     expect(coerced.statusCode).toBe(429);
     expect(coerced.isRetryable).toBe(false);
-
-    // Secrets are scrubbed from APICallError message and responseBody.
-    const scrubbed = createAcpApiCallError({
-      message: "Authorization: Bearer sk-secret-token-1234567890 failed",
-      statusCode: 401,
-      errorCode: "authentication_error",
-    });
+    const scrubbed = createAcpApiCallError({ message: "Authorization: Bearer sk-secret-token-1234567890 failed", statusCode: 401, errorCode: "authentication_error" });
     expect(scrubbed.message).not.toContain("sk-secret-token-1234567890");
     expect(scrubbed.responseBody).not.toContain("sk-secret-token-1234567890");
   });
 });
 
 describe("OpenCode v2 permission rejection continuation", () => {
-  test("classifies Tool.Error wrapping Permission.BlockedError as blocked with the policy reason", () => {
-    const classified = classifyPermissionAssertError({
-      _tag: "Tool.Error",
-      message: "Permission denied: edit",
-      error: { _tag: "Permission.BlockedError", message: "Permission denied: edit" },
-    });
-    expect(classified.kind).toBe("blocked");
-    expect(classified.message).toBe("Permission denied: edit");
-  });
-
-  test("classifies Tool.Error wrapping Permission.CorrectedError as corrected with the feedback", () => {
-    const classified = classifyPermissionAssertError({
-      _tag: "Tool.Error",
-      message: "Use staging",
-      error: { _tag: "Permission.CorrectedError", feedback: "Use staging" },
-    });
-    expect(classified.kind).toBe("corrected");
-    expect(classified.message).toBe("Use staging");
+  test.each([
+    [
+      "classifies Tool.Error wrapping Permission.BlockedError as blocked with the policy reason",
+      { _tag: "Tool.Error", message: "Permission denied: edit", error: { _tag: "Permission.BlockedError", message: "Permission denied: edit" } },
+      "blocked",
+      "Permission denied: edit",
+    ],
+    [
+      "classifies Tool.Error wrapping Permission.CorrectedError as corrected with the feedback",
+      { _tag: "Tool.Error", message: "Use staging", error: { _tag: "Permission.CorrectedError", feedback: "Use staging" } },
+      "corrected",
+      "Use staging",
+    ],
+  ])("%s", (_name, input, kind, message) => {
+    const classified = classifyPermissionAssertError(input);
+    expect(classified.kind).toBe(kind);
+    expect(classified.message).toBe(message);
   });
 
   test("fails closed to declined for unknown errors", () => {
@@ -4536,7 +3888,16 @@ propTest(
   ),
 );
 
-describe("binary quota cache", () => {
+type QuotaOptions = NonNullable<Parameters<typeof fetchAgyQuotaStructured>[0]>;
+const quotaRequest = (overrides: Record<string, unknown>): QuotaOptions =>
+  ({ authMethod: "oauth-personal", agyVersion: "1.6.0", ...overrides }) as QuotaOptions;
+const abortRejection = (promise: Promise<unknown>) => promise.then(() => undefined, (err) => err);
+const deferred = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => { resolve = r; });
+  return { promise, resolve };
+};
+const useProcessExecPathAgyBin = () => {
   let prevAgyBin: string | undefined;
   beforeEach(() => {
     prevAgyBin = process.env.AGY_BIN;
@@ -4548,15 +3909,16 @@ describe("binary quota cache", () => {
     if (prevAgyBin === undefined) delete process.env.AGY_BIN;
     else process.env.AGY_BIN = prevAgyBin;
   });
+};
+
+describe("binary quota cache", () => {
+  useProcessExecPathAgyBin();
 
   test("caches successes and failures until TTL expiry and never caches AgyNotFoundError", async () => {
     let now = 1_000_000;
     let calls = 0;
-    const base = { authMethod: "oauth-personal", apiKey: "alpha-key", agyVersion: "1.6.0", cacheTtlMs: 1000, failureCacheTtlMs: 500, nowMs: () => now };
-    const runner = async () => {
-      calls += 1;
-      return jsonUsage("Gemini");
-    };
+    const base = quotaRequest({ apiKey: "alpha-key", cacheTtlMs: 1000, failureCacheTtlMs: 500, nowMs: () => now });
+    const runner = async () => { calls += 1; return jsonUsage("Gemini"); };
     const first = await fetchAgyQuotaStructured({ ...base, usageRunner: runner });
     expect(first.buckets).toEqual([{ group: "Gemini", window: "5 Hour", percentRemaining: 75, resetTimeIso: "2026-12-12T05:00:00.000Z" }]);
     expect(await fetchAgyQuotaStructured({ ...base, usageRunner: runner })).toBe(first);
@@ -4567,11 +3929,7 @@ describe("binary quota cache", () => {
 
     clearAgyQuotaCache();
     let failCalls = 0;
-    const failingRunner = async () => {
-      failCalls += 1;
-      throw new Error("RESOURCE_EXHAUSTED (code 429)");
-    };
-    const failBase = { ...base, apiKey: "beta-key", usageRunner: failingRunner };
+    const failBase = { ...base, apiKey: "beta-key", usageRunner: async () => { failCalls += 1; throw new Error("RESOURCE_EXHAUSTED (code 429)"); } };
     await expect(fetchAgyQuotaStructured(failBase)).rejects.toThrow("RESOURCE_EXHAUSTED (code 429)");
     await expect(fetchAgyQuotaStructured(failBase)).rejects.toThrow("RESOURCE_EXHAUSTED (code 429)");
     expect(failCalls).toBe(1);
@@ -4581,11 +3939,7 @@ describe("binary quota cache", () => {
 
     clearAgyQuotaCache();
     let notFoundCalls = 0;
-    const notFoundRunner = async () => {
-      notFoundCalls += 1;
-      throw new AgyNotFoundError("agy");
-    };
-    const notFoundBase = { ...base, apiKey: "gamma-key", usageRunner: notFoundRunner };
+    const notFoundBase = { ...base, apiKey: "gamma-key", usageRunner: async () => { notFoundCalls += 1; throw new AgyNotFoundError("agy"); } };
     await expect(fetchAgyQuotaStructured(notFoundBase)).rejects.toBeInstanceOf(AgyNotFoundError);
     await expect(fetchAgyQuotaStructured(notFoundBase)).rejects.toBeInstanceOf(AgyNotFoundError);
     expect(notFoundCalls).toBe(2);
@@ -4593,17 +3947,13 @@ describe("binary quota cache", () => {
 
   test("pre-aborted signal rejects without invoking usageRunner or caching failure", async () => {
     let calls = 0;
-    const usageRunner = async () => {
-      calls += 1;
-      return jsonUsage("Gemini");
-    };
-    const base = { authMethod: "oauth-personal", apiKey: "pre-aborted-key", agyVersion: "1.6.0", cacheTtlMs: 0, failureCacheTtlMs: 10_000, nowMs: () => 5_000, usageRunner };
+    const base = quotaRequest({
+      apiKey: "pre-aborted-key", cacheTtlMs: 0, failureCacheTtlMs: 10_000, nowMs: () => 5_000,
+      usageRunner: async () => { calls += 1; return jsonUsage("Gemini"); },
+    });
     const controller = new AbortController();
     controller.abort();
-    const rejection = await fetchAgyQuotaStructured({ ...base, signal: controller.signal }).then(
-      () => undefined,
-      (err) => err,
-    );
+    const rejection = await abortRejection(fetchAgyQuotaStructured({ ...base, signal: controller.signal }));
     expect(rejection).toBeInstanceOf(Error);
     expect((rejection as Error).name).toBe("AbortError");
     expect(calls).toBe(0);
@@ -4613,25 +3963,17 @@ describe("binary quota cache", () => {
   });
 
   test("aborting one coalesced caller rejects it while the remaining caller resolves", async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const { promise: gate, resolve: release } = deferred();
     let calls = 0;
-    const usageRunner = async () => {
-      calls += 1;
-      await gate;
-      return jsonUsage("Gemini");
-    };
-    const base = { authMethod: "oauth-personal", apiKey: "coalesced-abort-key", agyVersion: "1.6.0", cacheTtlMs: 0, failureCacheTtlMs: 10_000, nowMs: () => 6_000, usageRunner };
+    const base = quotaRequest({
+      apiKey: "coalesced-abort-key", cacheTtlMs: 0, failureCacheTtlMs: 10_000, nowMs: () => 6_000,
+      usageRunner: async () => { calls += 1; await gate; return jsonUsage("Gemini"); },
+    });
     const controller = new AbortController();
     const first = fetchAgyQuotaStructured({ ...base, signal: controller.signal });
     const second = fetchAgyQuotaStructured(base);
     controller.abort();
-    const rejection = await first.then(
-      () => undefined,
-      (err) => err,
-    );
+    const rejection = await abortRejection(first);
     expect(rejection).toBeInstanceOf(Error);
     expect((rejection as Error).name).toBe("AbortError");
     expect(calls).toBe(1);
@@ -4643,17 +3985,12 @@ describe("binary quota cache", () => {
 
   test("coalesces concurrent fetches and isolates cache and last-seen keys by auth and fingerprint", async () => {
     let now = 2_000_000;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const { promise: gate, resolve: release } = deferred();
     let coalescedCalls = 0;
-    const coalescedRunner = async () => {
-      coalescedCalls += 1;
-      await gate;
-      return jsonUsage("Gemini");
-    };
-    const coalescedBase = { authMethod: "oauth-personal", apiKey: "alpha-key", agyVersion: "1.6.0", cacheTtlMs: 5000, nowMs: () => now, usageRunner: coalescedRunner };
+    const coalescedBase = quotaRequest({
+      apiKey: "alpha-key", cacheTtlMs: 5000, nowMs: () => now,
+      usageRunner: async () => { coalescedCalls += 1; await gate; return jsonUsage("Gemini"); },
+    });
     const p1 = fetchAgyQuotaStructured(coalescedBase);
     const p2 = fetchAgyQuotaStructured(coalescedBase);
     release();
@@ -4663,12 +4000,11 @@ describe("binary quota cache", () => {
 
     clearAgyQuotaCache();
     let seq = 0;
-    const isolatedRunner = async () => jsonUsage(`Gemini #${++seq}`);
-    const isolatedBase = { ...coalescedBase, usageRunner: isolatedRunner };
-    const authA = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "alpha-key" });
-    expect(await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "alpha-key" })).toBe(authA);
+    const isolatedBase = quotaRequest({ cacheTtlMs: 5000, nowMs: () => now, usageRunner: async () => jsonUsage(`Gemini #${++seq}`) });
+    const authA = await fetchAgyQuotaStructured({ ...isolatedBase, apiKey: "alpha-key" });
+    expect(await fetchAgyQuotaStructured({ ...isolatedBase, apiKey: "alpha-key" })).toBe(authA);
     const authB = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "gemini-api-key", apiKey: "alpha-key" });
-    const keyB = await fetchAgyQuotaStructured({ ...isolatedBase, authMethod: "oauth-personal", apiKey: "beta-key" });
+    const keyB = await fetchAgyQuotaStructured({ ...isolatedBase, apiKey: "beta-key" });
     expect(seq).toBe(3);
     expect(authA.buckets[0].group).toBe("Gemini #1");
     expect(authB.buckets[0].group).toBe("Gemini #2");
@@ -4694,33 +4030,13 @@ describe("binary quota cache", () => {
   });
 
   test("parses counted and unavailable buckets into text while leaving metered buckets unchanged", async () => {
-    const payload = JSON.stringify({
-      command: {
-        data: {
-          groups: [
-            {
-              name: "Gemini",
-              buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.5, reset_time: "2026-12-12T05:00:00Z" }],
-            },
-            {
-              name: "Claude",
-              buckets: [
-                { name: "Weekly Remaining", remaining_amount: 5, reset_time: "2026-12-19T05:00:00Z" },
-                { name: "5 Hour Remaining" },
-              ],
-            },
-          ],
-        },
-      },
-    });
-    const snapshot = await fetchAgyQuotaStructured({
-      authMethod: "oauth-personal",
-      apiKey: "counted-key",
-      agyVersion: "1.5.29",
-      cacheTtlMs: 0,
-      nowMs: () => 1_000,
-      usageRunner: async () => payload,
-    });
+    const payload = JSON.stringify({ command: { data: { groups: [
+      { name: "Gemini", buckets: [{ name: "5 Hour Remaining", remaining_fraction: 0.5, reset_time: "2026-12-12T05:00:00Z" }] },
+      { name: "Claude", buckets: [{ name: "Weekly Remaining", remaining_amount: 5, reset_time: "2026-12-19T05:00:00Z" }, { name: "5 Hour Remaining" }] },
+    ] } } });
+    const snapshot = await fetchAgyQuotaStructured(quotaRequest({
+      apiKey: "counted-key", agyVersion: "1.5.29", cacheTtlMs: 0, nowMs: () => 1_000, usageRunner: async () => payload,
+    }));
     expect(snapshot.buckets).toEqual([
       { group: "Gemini", window: "5 Hour", percentRemaining: 50, resetTimeIso: "2026-12-12T05:00:00.000Z" },
     ]);
@@ -4731,37 +4047,22 @@ describe("binary quota cache", () => {
   });
 
   test("renders informational-only plans and non-TSV response text as a readable quota section", async () => {
-    const infoPayload = JSON.stringify({
-      command: {
-        data: {
-          groups: [
-            { name: "Workspace", description: "Workspace plan includes managed model access.", buckets: [] },
-          ],
-        },
-      },
-    });
-    const infoSnapshot = await fetchAgyQuotaStructured({
-      authMethod: "oauth-personal",
-      apiKey: "info-key",
-      agyVersion: "1.5.29",
-      cacheTtlMs: 0,
-      nowMs: () => 2_000,
-      usageRunner: async () => infoPayload,
-    });
+    const infoPayload = JSON.stringify({ command: { data: { groups: [
+      { name: "Workspace", description: "Workspace plan includes managed model access.", buckets: [] },
+    ] } } });
+    const infoSnapshot = await fetchAgyQuotaStructured(quotaRequest({
+      apiKey: "info-key", agyVersion: "1.5.29", cacheTtlMs: 0, nowMs: () => 2_000, usageRunner: async () => infoPayload,
+    }));
     expect(infoSnapshot.buckets).toEqual([]);
     expect(infoSnapshot.text).toContain("## Antigravity Quota");
     expect(infoSnapshot.text).toContain("### Workspace");
     expect(infoSnapshot.text).toContain("Workspace plan includes managed model access.");
     expect(infoSnapshot.text).not.toContain("No Antigravity quota data available.");
 
-    const responseSnapshot = await fetchAgyQuotaStructured({
-      authMethod: "oauth-personal",
-      apiKey: "response-key",
-      agyVersion: "1.5.29",
-      cacheTtlMs: 0,
-      nowMs: () => 3_000,
+    const responseSnapshot = await fetchAgyQuotaStructured(quotaRequest({
+      apiKey: "response-key", agyVersion: "1.5.29", cacheTtlMs: 0, nowMs: () => 3_000,
       usageRunner: async () => JSON.stringify({ response: "Team plan: unlimited standard usage." }),
-    });
+    }));
     expect(responseSnapshot.buckets).toEqual([]);
     expect(responseSnapshot.text).toContain("## Antigravity Quota");
     expect(responseSnapshot.text).toContain("Team plan: unlimited standard usage.");
@@ -4780,61 +4081,38 @@ describe("binary quota cache", () => {
 
 describe("server polish shell and push hooks", () => {
   test("searchWindowsPathForAgy deduplicates normalized PATH directories and matches PATHEXT case-insensitively", async () => {
-    clearAgyBinaryCache();
-    await withTempDir("agy-win-path-dedup-", async (root) => {
+    await withAgyBinaryTempDir("agy-win-path-dedup-", async (root) => {
       const binDir = path.join(root, "BinDir");
       fs.mkdirSync(binDir, { recursive: true });
       const statSpy = spyOn(fs, "statSync");
-      const env: NodeJS.ProcessEnv = {
-        PATH: `${binDir}${path.delimiter}${binDir}${path.sep}${path.delimiter}${binDir.toLowerCase()}`,
-        pathext: ".exe;.cmd",
-        LOCALAPPDATA: path.join(root, "empty-local"),
-        USERPROFILE: path.join(root, "empty-home"),
-        HOME: path.join(root, "empty-home"),
-      };
+      const env = windowsLookupEnv(root, `${binDir}${path.delimiter}${binDir}${path.sep}${path.delimiter}${binDir.toLowerCase()}`, false, { pathext: ".exe;.cmd" });
       try {
         expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
-        const checkedInBin = statSpy.mock.calls.filter(([p]) => {
-          const s = String(p).toLowerCase();
-          return s.startsWith(binDir.toLowerCase());
-        });
+        const checkedInBin = statSpy.mock.calls.filter(([p]) => String(p).toLowerCase().startsWith(binDir.toLowerCase()));
         expect(checkedInBin.length).toBe(4);
       } finally {
         statSpy.mockRestore();
-        clearAgyBinaryCache();
       }
     });
   });
 
   test("resolveAgyBinaryDiagnostic memoizes positive hits within the TTL without re-statting", async () => {
-    clearAgyBinaryCache();
-    await withTempDir("agy-bin-ttl-", async (root) => {
+    await withAgyBinaryTempDir("agy-bin-ttl-", async (root) => {
       const binDir = path.join(root, "bin");
       fs.mkdirSync(binDir, { recursive: true });
       const exe = path.join(binDir, "agy.exe");
       fs.writeFileSync(exe, "");
-      const env: NodeJS.ProcessEnv = {
-        PATH: binDir,
-        PATHEXT: ".EXE",
-        LOCALAPPDATA: path.join(root, "empty-local"),
-        USERPROFILE: path.join(root, "empty-home"),
-        HOME: path.join(root, "empty-home"),
-      };
-      try {
-        expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
-        fs.unlinkSync(exe);
-        expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
-        clearAgyBinaryCache();
-        expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
-      } finally {
-        clearAgyBinaryCache();
-      }
+      const env = windowsLookupEnv(root, binDir);
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+      fs.unlinkSync(exe);
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: exe, error: null });
+      clearAgyBinaryCache();
+      expect(resolveAgyBinaryDiagnostic(env, "win32")).toEqual({ path: null, error: null });
     });
   });
 
   test("resolveAgyBinaryDiagnostic resolves POSIX ~/.local/bin and HOMEBREW_PREFIX fallbacks with isolated cache keys", async () => {
-    clearAgyBinaryCache();
-    await withTempDir("agy-bin-posix-", async (root) => {
+    await withAgyBinaryTempDir("agy-bin-posix-", async (root) => {
       const homeA = path.join(root, "home-a");
       const homeAgy = path.join(homeA, ".local", "bin", "agy");
       const brewB = path.join(root, "brew-b");
@@ -4849,44 +4127,32 @@ describe("server polish shell and push hooks", () => {
         fs.chmodSync(homeAgy, 0o755);
         fs.chmodSync(brewAgy, 0o755);
       }
-      try {
-        expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: homeA }, "darwin")).toEqual({ path: homeAgy, error: null });
-        expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: emptyHome, HOMEBREW_PREFIX: brewB }, "darwin")).toEqual({ path: brewAgy, error: null });
-        expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: emptyHome, HOMEBREW_PREFIX: brewB }, "linux")).toEqual({ path: brewAgy, error: null });
-        if (process.platform !== "win32") {
-          const nonExecHome = path.join(root, "non-exec-home");
-          const nonExecAgy = path.join(nonExecHome, ".local", "bin", "agy");
-          fs.mkdirSync(path.dirname(nonExecAgy), { recursive: true });
-          fs.writeFileSync(nonExecAgy, "");
-          fs.chmodSync(nonExecAgy, 0o644);
-          expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: nonExecHome, HOMEBREW_PREFIX: brewB }, "linux")).toEqual({ path: brewAgy, error: null });
-        }
-      } finally {
-        clearAgyBinaryCache();
+      expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: homeA }, "darwin")).toEqual({ path: homeAgy, error: null });
+      expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: emptyHome, HOMEBREW_PREFIX: brewB }, "darwin")).toEqual({ path: brewAgy, error: null });
+      expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: emptyHome, HOMEBREW_PREFIX: brewB }, "linux")).toEqual({ path: brewAgy, error: null });
+      if (process.platform !== "win32") {
+        const nonExecHome = path.join(root, "non-exec-home");
+        const nonExecAgy = path.join(nonExecHome, ".local", "bin", "agy");
+        fs.mkdirSync(path.dirname(nonExecAgy), { recursive: true });
+        fs.writeFileSync(nonExecAgy, "");
+        fs.chmodSync(nonExecAgy, 0o644);
+        expect(resolveAgyBinaryDiagnostic({ PATH: "", HOME: nonExecHome, HOMEBREW_PREFIX: brewB }, "linux")).toEqual({ path: brewAgy, error: null });
       }
     });
   });
 
   test("resolveAgyBinaryDiagnostic rejects Windows .cmd shim when native agy.exe is absent", async () => {
-    clearAgyBinaryCache();
-    await withTempDir("agy-bin-win-shim-", async (root) => {
+    await withAgyBinaryTempDir("agy-bin-win-shim-", async (root) => {
       const shimDir = path.join(root, "shim");
       const emptyDir = path.join(root, "empty");
       const shimPath = path.join(shimDir, "agy.cmd");
       fs.mkdirSync(shimDir, { recursive: true });
       fs.mkdirSync(emptyDir, { recursive: true });
       fs.writeFileSync(shimPath, "@echo off\r\n");
-      try {
-        const diagnostic = resolveAgyBinaryDiagnostic(
-          { PATH: shimDir, HOME: emptyDir, USERPROFILE: emptyDir, LOCALAPPDATA: emptyDir },
-          "win32",
-        );
-        expect(diagnostic.path).toBeNull();
-        expect(diagnostic.error).toContain("native agy.exe");
-        expect(diagnostic.error).toContain(shimPath);
-      } finally {
-        clearAgyBinaryCache();
-      }
+      const diagnostic = resolveAgyBinaryDiagnostic({ PATH: shimDir, HOME: emptyDir, USERPROFILE: emptyDir, LOCALAPPDATA: emptyDir }, "win32");
+      expect(diagnostic.path).toBeNull();
+      expect(diagnostic.error).toContain("native agy.exe");
+      expect(diagnostic.error).toContain(shimPath);
     });
   });
 
@@ -5203,60 +4469,32 @@ describe("core performance and classification regressions", () => {
     clearAgyQuotaCache();
     let now = 5_000;
     const tsv = (label: string) => `${label}\t5 Hour Remaining\t80\t2026-12-12T05:00:00Z\n`;
+    const request = quotaRequest({ authMethod: "gemini-api-key", agyVersion: "1.5.0", nowMs: () => now });
     for (let i = 0; i < 20; i++) {
       now += 10;
-      await fetchAgyQuotaStructured({
-        authMethod: "gemini-api-key",
-        apiKey: `key-${i}`,
-        agyVersion: "1.5.0",
-        nowMs: () => now,
-        usageRunner: async () => tsv(`G${i}`),
-      });
+      await fetchAgyQuotaStructured({ ...request, apiKey: `key-${i}`, usageRunner: async () => tsv(`G${i}`) });
     }
-    const oldest = await getLastSeenAgyQuotaAsync({ authMethod: "gemini-api-key", apiKey: "key-0", nowMs: now, maxAgeMs: 60_000 });
-    const newest = await getLastSeenAgyQuotaAsync({ authMethod: "gemini-api-key", apiKey: "key-19", nowMs: now, maxAgeMs: 60_000 });
+    const lastSeen = (apiKey: string) => getLastSeenAgyQuotaAsync({ authMethod: "gemini-api-key", apiKey, nowMs: now, maxAgeMs: 60_000 });
+    const oldest = await lastSeen("key-0");
+    const newest = await lastSeen("key-19");
     expect(oldest).toBeUndefined();
     expect(newest?.snapshot.buckets[0]?.group).toBe("G19");
 
     let refetchedOldest = false;
-    await fetchAgyQuotaStructured({
-      authMethod: "gemini-api-key",
-      apiKey: "key-0",
-      agyVersion: "1.5.0",
-      nowMs: () => now,
-      usageRunner: async () => { refetchedOldest = true; return tsv("G0-fresh"); },
-    });
+    await fetchAgyQuotaStructured({ ...request, apiKey: "key-0", usageRunner: async () => { refetchedOldest = true; return tsv("G0-fresh"); } });
     expect(refetchedOldest).toBe(true);
 
     for (let i = 0; i < 20; i++) {
-      await expect(fetchAgyQuotaStructured({
-        authMethod: "gemini-api-key",
-        apiKey: `fail-${i}`,
-        agyVersion: "1.5.0",
-        nowMs: () => now,
-        usageRunner: async () => { throw new Error(`err-${i}`); },
-      })).rejects.toThrow(`err-${i}`);
+      await expect(fetchAgyQuotaStructured({ ...request, apiKey: `fail-${i}`, usageRunner: async () => { throw new Error(`err-${i}`); } })).rejects.toThrow(`err-${i}`);
     }
-    await expect(fetchAgyQuotaStructured({
-      authMethod: "gemini-api-key",
-      apiKey: "fail-0",
-      agyVersion: "1.5.0",
-      nowMs: () => now,
-      usageRunner: async () => { throw new Error("err-0-fresh"); },
-    })).rejects.toThrow("err-0-fresh");
+    await expect(fetchAgyQuotaStructured({ ...request, apiKey: "fail-0", usageRunner: async () => { throw new Error("err-0-fresh"); } })).rejects.toThrow("err-0-fresh");
 
-    const explicit = await getLastSeenAgyQuotaAsync({
-      binary: "missing-binary-for-test",
-      authMethod: "gemini-api-key",
-      apiKey: "key-19",
-      nowMs: now,
-      maxAgeMs: 60_000,
-    });
+    const explicit = await getLastSeenAgyQuotaAsync({ binary: "missing-binary-for-test", authMethod: "gemini-api-key", apiKey: "key-19", nowMs: now, maxAgeMs: 60_000 });
     expect(explicit).toBeUndefined();
 
     const syncSpy = spyOn(fs, "statSync");
     try {
-      const hit = await getLastSeenAgyQuotaAsync({ authMethod: "gemini-api-key", apiKey: "key-19", nowMs: now, maxAgeMs: 60_000 });
+      const hit = await lastSeen("key-19");
       expect(hit?.snapshot.buckets[0]?.group).toBe("G19");
       expect(syncSpy).not.toHaveBeenCalled();
     } finally {
@@ -5405,32 +4643,20 @@ process.stdin.on("data", (chunk) => {
 });
 
 describe("binary quota cache generation guards", () => {
-  let prevAgyBin: string | undefined;
-  beforeEach(() => {
-    prevAgyBin = process.env.AGY_BIN;
-    process.env.AGY_BIN = process.execPath;
-    clearAgyQuotaCache();
-  });
-  afterEach(() => {
-    clearAgyQuotaCache();
-    if (prevAgyBin === undefined) delete process.env.AGY_BIN;
-    else process.env.AGY_BIN = prevAgyBin;
-  });
+  useProcessExecPathAgyBin();
 
   test("clearAgyQuotaCache detaches in-flight fetches so new callers start fresh", async () => {
     await resolveAgyBinaryAsync();
-    const base = { authMethod: "oauth-personal", apiKey: "gen-key", agyVersion: "1.6.0", cacheTtlMs: 60_000, failureCacheTtlMs: 60_000, nowMs: () => 4_000_000 };
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    let started!: () => void;
-    const startedGate = new Promise<void>((resolve) => { started = resolve; });
-    const stale = fetchAgyQuotaStructured({ ...base, usageRunner: async () => { started(); await gate; return jsonUsage("Stale"); } });
-    await startedGate;
+    const base = quotaRequest({ apiKey: "gen-key", cacheTtlMs: 60_000, failureCacheTtlMs: 60_000, nowMs: () => 4_000_000 });
+    const gate = deferred();
+    const started = deferred();
+    const stale = fetchAgyQuotaStructured({ ...base, usageRunner: async () => { started.resolve(); await gate.promise; return jsonUsage("Stale"); } });
+    await started.promise;
     clearAgyQuotaCache();
     let freshCalls = 0;
     const fresh = fetchAgyQuotaStructured({ ...base, usageRunner: async () => { freshCalls += 1; return jsonUsage("Fresh"); } });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    release();
+    gate.resolve();
     const [staleSnap, freshSnap] = await Promise.all([stale, fresh]);
     expect(freshCalls).toBe(1);
     expect(staleSnap.buckets[0]?.group).toBe("Stale");
@@ -5439,15 +4665,13 @@ describe("binary quota cache generation guards", () => {
 
   test("stale success and failure completions do not repopulate cleared quota caches", async () => {
     await resolveAgyBinaryAsync();
-    const base = { authMethod: "oauth-personal", agyVersion: "1.6.0", cacheTtlMs: 60_000, failureCacheTtlMs: 60_000, nowMs: () => 5_000_000 };
-    let releaseSuccess!: () => void;
-    const successGate = new Promise<void>((resolve) => { releaseSuccess = resolve; });
-    let successStarted!: () => void;
-    const successStartedGate = new Promise<void>((resolve) => { successStarted = resolve; });
-    const staleSuccess = fetchAgyQuotaStructured({ ...base, apiKey: "stale-success", usageRunner: async () => { successStarted(); await successGate; return jsonUsage("StaleSuccess"); } });
-    await successStartedGate;
+    const base = quotaRequest({ cacheTtlMs: 60_000, failureCacheTtlMs: 60_000, nowMs: () => 5_000_000 });
+    const successGate = deferred();
+    const successStarted = deferred();
+    const staleSuccess = fetchAgyQuotaStructured({ ...base, apiKey: "stale-success", usageRunner: async () => { successStarted.resolve(); await successGate.promise; return jsonUsage("StaleSuccess"); } });
+    await successStarted.promise;
     clearAgyQuotaCache();
-    releaseSuccess();
+    successGate.resolve();
     expect((await staleSuccess).buckets[0]?.group).toBe("StaleSuccess");
     expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "stale-success", nowMs: 5_000_000, maxAgeMs: 60_000 })).toBeUndefined();
     let freshSuccessCalls = 0;
@@ -5456,14 +4680,12 @@ describe("binary quota cache generation guards", () => {
     expect(freshSuccess.buckets[0]?.group).toBe("FreshSuccess");
 
     clearAgyQuotaCache();
-    let releaseFail!: () => void;
-    const failGate = new Promise<void>((resolve) => { releaseFail = resolve; });
-    let failStarted!: () => void;
-    const failStartedGate = new Promise<void>((resolve) => { failStarted = resolve; });
-    const staleFail = fetchAgyQuotaStructured({ ...base, apiKey: "stale-fail", usageRunner: async () => { failStarted(); await failGate; throw new Error("stale failure"); } });
-    await failStartedGate;
+    const failGate = deferred();
+    const failStarted = deferred();
+    const staleFail = fetchAgyQuotaStructured({ ...base, apiKey: "stale-fail", usageRunner: async () => { failStarted.resolve(); await failGate.promise; throw new Error("stale failure"); } });
+    await failStarted.promise;
     clearAgyQuotaCache();
-    releaseFail();
+    failGate.resolve();
     await expect(staleFail).rejects.toThrow("stale failure");
     expect(getLastSeenAgyQuota({ authMethod: "oauth-personal", apiKey: "stale-fail", nowMs: 5_000_000, maxAgeMs: 60_000 })).toBeUndefined();
     let freshFailCalls = 0;
