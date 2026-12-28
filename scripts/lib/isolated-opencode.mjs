@@ -28,21 +28,43 @@ export function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+export function deleteEnvKeys(env, keys, platform = process.platform) {
+  if (platform === "win32") {
+    const targets = new Set(keys.map((key) => key.toLowerCase()));
+    for (const key of Object.keys(env)) {
+      if (targets.has(key.toLowerCase())) delete env[key];
+    }
+    return;
+  }
+  for (const key of keys) delete env[key];
+}
+
 export function findNpmCli() {
   const binDir = path.dirname(process.execPath);
   const candidates = [
     path.join(binDir, "node_modules", "npm", "bin", "npm-cli.js"),
     path.join(binDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
   ];
+  for (const dir of (process.env.PATH || "").split(path.delimiter).filter(Boolean)) {
+    candidates.push(path.join(dir, "node_modules", "npm", "bin", "npm-cli.js"));
+  }
   return candidates.find((candidate) => existsSync(candidate));
 }
 
 // Run npm-cli.js through node directly so shell stays false (Windows .cmd EINVAL guard).
 export function runNpm(npmArgs, options = {}) {
-  const opts = { encoding: "utf8", shell: false, windowsHide: true, ...options };
+  const opts = { encoding: "utf8", ...options, shell: false, windowsHide: true };
   const npmCli = findNpmCli();
   if (npmCli) return spawnSync(process.execPath, [npmCli, ...npmArgs], opts);
-  return spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", npmArgs, opts);
+  if (process.platform === "win32") {
+    return {
+      status: null,
+      error: Object.assign(new Error("npm-cli.js not found beside node or on PATH (cannot invoke npm.cmd with shell: false)"), { code: "ENOENT" }),
+      stdout: "",
+      stderr: "",
+    };
+  }
+  return spawnSync("npm", npmArgs, opts);
 }
 
 function isInsideDir(root, target) {
@@ -482,7 +504,7 @@ export function createIsolatedHarness(options = {}) {
   };
 
   const isolatedEnv = { ...process.env };
-  for (const key of [
+  deleteEnvKeys(isolatedEnv, [
     "OPENCODE_CONFIG",
     "OPENCODE_CONFIG_DIR",
     "OPENCODE_CONFIG_CONTENT",
@@ -492,9 +514,14 @@ export function createIsolatedHarness(options = {}) {
     "GOOGLE_APPLICATION_CREDENTIALS",
     "OPENCODE_AGY_QUOTA_BRIDGE_PORT",
     "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
-  ]) {
-    delete isolatedEnv[key];
-  }
+  ]);
+  deleteEnvKeys(isolatedEnv, [
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "OPENCODE_PASSWORD",
+  ]);
   isolatedEnv.XDG_CONFIG_HOME = path.join(probeRoot, "config");
   isolatedEnv.XDG_DATA_HOME = path.join(probeRoot, "data");
   isolatedEnv.XDG_CACHE_HOME = path.join(probeRoot, "cache");

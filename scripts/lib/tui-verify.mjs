@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { errorMessage, findNpmCli, samePath, sleep } from "./isolated-opencode.mjs";
+import { deleteEnvKeys, errorMessage, findNpmCli, samePath, sleep } from "./isolated-opencode.mjs";
 
 const USAGE = `Usage: node scripts/lib/tui-verify.mjs [--help | --run-json <config>]
 
@@ -135,8 +135,14 @@ async function installTuiTest(tuiRunnerDir, redact) {
     throw new Error(`npm CLI not found beside node at ${npmCli}`);
   }
   const env = { ...process.env };
-  delete env.OPENCODE_PASSWORD;
-  delete env.GOOGLE_APPLICATION_CREDENTIALS;
+  deleteEnvKeys(env, [
+    "OPENCODE_PASSWORD",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENCODE_AGY_QUOTA_BRIDGE_PORT",
+    "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
+  ]);
   const args = [npmCli, "install", "--no-audit", "--no-fund", "--no-package-lock", "@microsoft/tui-test"];
   return await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, {
@@ -450,8 +456,13 @@ if (invokedDirectly) {
     console.error(unknown.length > 0 ? `error: unknown flag "${unknown[0]}" (expected only --run-json <config> or --help)` : "error: expected --run-json <config> or --help");
     process.exit(1);
   }
-  const opts = JSON.parse(readFileSync(args[1], "utf8"));
-  const result = await runTuiVerification(opts);
+  let result;
+  try {
+    const opts = JSON.parse(readFileSync(args[1], "utf8"));
+    result = await runTuiVerification(opts);
+  } catch (error) {
+    result = { ok: false, error: errorMessage(error) };
+  }
   process.stdout.write(`${JSON.stringify(result)}\n`);
   process.exit(result.ok ? 0 : 1);
 }
