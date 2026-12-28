@@ -72,6 +72,14 @@ export function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSi
   map.set(key, value);
 }
 
+export function singleFlight<K, T>(map: Map<K, Promise<T>>, key: K, fn: () => Promise<T>): Promise<T> {
+  let promise = map.get(key);
+  if (promise) return promise;
+  promise = fn().finally(() => { if (map.get(key) === promise) map.delete(key); });
+  map.set(key, promise);
+  return promise;
+}
+
 export function mcpObjectSchema(
   properties: Record<string, unknown>,
   required: readonly string[] = [],
@@ -200,29 +208,13 @@ export async function dispatchMcpRpc(options: {
 export function assertCapabilityActive<TCap extends McpSessionCapability>(
   registry: McpCapabilityRegistry<TCap>,
   capability: TCap,
-  onDisposed: () => Error,
-  onRevoked: () => Error,
-): void;
-export function assertCapabilityActive<TCap extends McpSessionCapability>(
-  registry: McpCapabilityRegistry<TCap>,
-  capability: TCap,
-  disposedLabel: string,
-  revokedLabel?: string,
-): void;
-export function assertCapabilityActive<TCap extends McpSessionCapability>(
-  registry: McpCapabilityRegistry<TCap>,
-  capability: TCap,
-  onDisposedOrLabel: (() => Error) | string,
-  onRevokedOrLabel?: (() => Error) | string,
+  onDisposed: (() => Error) | string,
+  onRevoked?: (() => Error) | string,
 ): void {
-  const onDisposed = () => (typeof onDisposedOrLabel === "string" ? new Error(onDisposedOrLabel) : onDisposedOrLabel());
-  const onRevoked = () =>
-    typeof onRevokedOrLabel === "function"
-      ? onRevokedOrLabel()
-      : new Error(typeof onRevokedOrLabel === "string" ? onRevokedOrLabel : String(onDisposedOrLabel));
-  if (registry.disposed) throw onDisposed();
+  if (registry.disposed) throw typeof onDisposed === "function" ? onDisposed() : new Error(onDisposed);
   const current = registry.capabilities.get(capability.sessionID);
-  if (!current || current.token !== capability.token) throw onRevoked();
+  if (current && current.token === capability.token) return;
+  throw typeof onRevoked === "function" ? onRevoked() : new Error(typeof onRevoked === "string" ? onRevoked : String(onDisposed));
 }
 
 export function revokeSessionCapability<TCap extends McpSessionCapability>(
@@ -289,35 +281,13 @@ export function listenLoopback(server: http.Server, port: number, label = "Loopb
 }
 
 export async function closeNodeHttpServer(server: http.Server, timeoutMs = 1_000): Promise<void> {
-  try {
-    (server as any).closeIdleConnections?.();
-  } catch {}
+  const closeAll = () => { try { server.closeAllConnections?.(); } catch {} };
+  try { server.closeIdleConnections?.(); } catch {}
   await new Promise<void>((resolve) => {
-    const graceMs = Math.max(0, Math.min(100, timeoutMs));
-    const graceTimer = setTimeout(() => {
-      try {
-        (server as any).closeAllConnections?.();
-      } catch {}
-    }, graceMs);
-    graceTimer.unref?.();
-    const timer = setTimeout(() => {
-      try {
-        (server as any).closeAllConnections?.();
-      } catch {}
-      resolve();
-    }, timeoutMs);
-    timer.unref?.();
-    try {
-      server.close(() => {
-        clearTimeout(graceTimer);
-        clearTimeout(timer);
-        resolve();
-      });
-    } catch {
-      clearTimeout(graceTimer);
-      clearTimeout(timer);
-      resolve();
-    }
+    const timers = [setTimeout(closeAll, Math.max(0, Math.min(100, timeoutMs))), setTimeout(() => { closeAll(); resolve(); }, timeoutMs)];
+    for (const t of timers) t.unref?.();
+    const finish = () => { for (const t of timers) clearTimeout(t); resolve(); };
+    try { server.close(finish); } catch { finish(); }
   });
 }
 
@@ -401,17 +371,16 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     },
   ): Promise<AcpHttpMcpServer | undefined> {
     const cwd = path.resolve(options.cwd);
+    const { sessionID, serverName, canReuse, create, ...rest } = options;
     return this.issueSessionServer({
-      sessionID: options.sessionID,
-      serverName: options.serverName,
-      ...(options.returnUndefinedOnDisposed !== undefined ? { returnUndefinedOnDisposed: options.returnUndefinedOnDisposed } : {}),
-      ...(options.tokenEncoding ? { tokenEncoding: options.tokenEncoding } : {}),
-      ...(options.onBeforeRotate ? { onBeforeRotate: options.onBeforeRotate } : {}),
-      canReuse: options.canReuse ?? ((existing) => {
+      ...rest,
+      sessionID,
+      serverName,
+      canReuse: canReuse ?? ((existing) => {
         const existingCwd = (existing as { readonly cwd?: unknown }).cwd;
         return typeof existingCwd === "string" && normalizePathKey(existingCwd) === normalizePathKey(cwd);
       }),
-      create: options.create ? (base) => options.create!({ ...base, cwd }) : (base) => ({ ...base, cwd }) as unknown as TCap,
+      create: (base) => (create ? create({ ...base, cwd }) : ({ ...base, cwd } as unknown as TCap)),
     });
   }
 
@@ -426,19 +395,13 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
     let cap: TCap;
     try {
       await this.ensureStarted();
-      if (this.isDisposed) return failOrUndefined();
       cap = await this.issueCapability(options);
     } catch (err) {
       if (options.returnUndefinedOnDisposed && this.isDisposed) return undefined;
       throw err;
     }
     if (this.isDisposed) return failOrUndefined();
-    return {
-      type: "http",
-      name: options.serverName,
-      url: this.urlForSession(options.sessionID),
-      headers: [{ name: "Authorization", value: `Bearer ${cap.token}` }],
-    };
+    return { type: "http", name: options.serverName, url: this.urlForSession(options.sessionID), headers: [{ name: "Authorization", value: `Bearer ${cap.token}` }] };
   }
 
   async ensureStarted(): Promise<number> {
@@ -473,10 +436,7 @@ export class LoopbackMcpHttpServer<TCap extends McpSessionCapability> {
   }
 
   private abortInFlightRequests(): void {
-    for (const [key, controllers] of [...this.inFlightRequests]) {
-      this.inFlightRequests.delete(key);
-      for (const ac of [...controllers]) ac.abort();
-    }
+    for (const [key, controllers] of [...this.inFlightRequests]) { this.inFlightRequests.delete(key); for (const ac of [...controllers]) ac.abort(); }
   }
 
   dispose(): Promise<void> {
@@ -614,54 +574,34 @@ export function createNdjsonLineParser(
   onLine: (line: string) => void,
   options?: { readonly maxBytes?: number; readonly onOverflow?: () => void },
 ): { push(chunk: Buffer): void } {
-  const decoder = new StringDecoder("utf8");
-  let chunks: string[] = [];
-  let pendingBytes = 0;
-  const maxBytes = options?.maxBytes;
+  const decoder = new StringDecoder("utf8"), maxBytes = options?.maxBytes;
+  let chunks: string[] = [], pendingBytes = 0;
   const utf8Bytes = (s: string) => Buffer.byteLength(s, "utf8");
-  const exceedsMax = (s: string, limit: number) =>
-    s.length > limit || (s.length * 3 > limit && utf8Bytes(s) > limit);
-  const reset = () => {
-    chunks = [];
-    pendingBytes = 0;
+  const exceedsMax = (s: string, limit: number) => s.length > limit || (s.length * 3 > limit && utf8Bytes(s) > limit);
+  const reset = () => { chunks = []; pendingBytes = 0; };
+  const append = (s: string, accumulate = true) => {
+    chunks.push(s);
+    pendingBytes = accumulate ? pendingBytes + utf8Bytes(s) : utf8Bytes(s);
+    if (maxBytes !== undefined && pendingBytes > maxBytes) { reset(); options?.onOverflow?.(); }
   };
   return {
     push(chunk: Buffer) {
       const decoded = decoder.write(chunk);
       if (decoded.length === 0) return;
       let cursor = 0;
-      let nl = decoded.indexOf("\n", cursor);
-      if (nl === -1) {
-        chunks.push(decoded);
-        pendingBytes += utf8Bytes(decoded);
-        if (maxBytes !== undefined && pendingBytes > maxBytes) {
-          reset();
-          options?.onOverflow?.();
-        }
-        return;
-      }
+      let nl = decoded.indexOf("\n");
+      if (nl === -1) return append(decoded);
       while (nl !== -1) {
         const segment = decoded.slice(cursor, nl);
         cursor = nl + 1;
         const rawLine = chunks.length > 0 ? (chunks.push(segment), chunks.join("")) : segment;
         reset();
         const line = rawLine.trim();
-        if (maxBytes !== undefined && exceedsMax(line, maxBytes)) {
-          options?.onOverflow?.();
-          return;
-        }
+        if (maxBytes !== undefined && exceedsMax(line, maxBytes)) { options?.onOverflow?.(); return; }
         if (line.length > 0) onLine(line);
         nl = decoded.indexOf("\n", cursor);
       }
-      if (cursor < decoded.length) {
-        const tail = decoded.slice(cursor);
-        chunks.push(tail);
-        pendingBytes = utf8Bytes(tail);
-        if (maxBytes !== undefined && pendingBytes > maxBytes) {
-          reset();
-          options?.onOverflow?.();
-        }
-      }
+      if (cursor < decoded.length) append(decoded.slice(cursor), false);
     },
   };
 }

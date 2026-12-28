@@ -140,57 +140,39 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const send = (status: number, payload: unknown) => writeJsonHttpResponse(res, status, payload, true);
+    const fail = (status: number, error: string) => send(status, { error });
+    let apiKey: string | undefined;
+    const scrub = (text: string) => scrubSecrets(text, apiKey ? [apiKey] : undefined);
     try {
-      if (!isLoopbackHostHeader(req.headers.host)) return send(403, { error: "Forbidden host" });
-      if (!isAllowedLoopbackOrigin(req.headers.origin)) return send(403, { error: "Forbidden origin" });
-      if (!verifyBearerAuthorization(req.headers.authorization, tokenHash)) return send(401, { error: "Unauthorized" });
-
+      if (!isLoopbackHostHeader(req.headers.host)) return fail(403, "Forbidden host");
+      if (!isAllowedLoopbackOrigin(req.headers.origin)) return fail(403, "Forbidden origin");
+      if (!verifyBearerAuthorization(req.headers.authorization, tokenHash)) return fail(401, "Unauthorized");
       let pathname: string;
-      try {
-        pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-      } catch {
-        return send(404, { error: "Not found" });
-      }
-      if (pathname !== "/quota") return send(404, { error: "Not found" });
-      if (req.method !== "GET") return send(405, { error: "Method not allowed" });
+      try { pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname; } catch { return fail(404, "Not found"); }
+      if (pathname !== "/quota") return fail(404, "Not found");
+      if (req.method !== "GET") return fail(405, "Method not allowed");
 
-      const liveAuth = typeof options.getAuthMethod === "function" ? options.getAuthMethod() : undefined;
-      let authMethod = liveAuth ?? options.authMethod;
-      let apiKey: string | undefined;
-      let authIdentity: string | undefined;
-      if (typeof options.resolveAuth === "function") {
-        const resolved = await options.resolveAuth().catch(() => undefined);
-        if (resolved) {
-          authMethod = resolved.authMethod ?? authMethod;
-          apiKey = resolved.apiKey;
-          authIdentity = resolved.identity;
-        }
+      let authMethod = options.getAuthMethod?.() ?? options.authMethod, authIdentity: string | undefined;
+      const resolved = await options.resolveAuth?.().catch(() => undefined);
+      if (resolved) {
+        authMethod = resolved.authMethod ?? authMethod;
+        apiKey = resolved.apiKey;
+        authIdentity = resolved.identity;
       }
       if (typeof options.getQuotaPauseReason === "function") {
         let pauseReason: string | undefined;
-        try {
-          pauseReason = await options.getQuotaPauseReason(authIdentity);
-        } catch {
-          return send(503, { error: "Quota bridge paused: could not verify whether a quota cooldown or account block is active." });
-        }
-        if (typeof pauseReason === "string" && pauseReason.trim()) {
-          return send(503, { error: scrubSecrets(pauseReason.trim(), apiKey ? [apiKey] : undefined) });
-        }
+        try { pauseReason = await options.getQuotaPauseReason(authIdentity); }
+        catch { return fail(503, "Quota bridge paused: could not verify whether a quota cooldown or account block is active."); }
+        if (typeof pauseReason === "string" && pauseReason.trim()) return fail(503, scrub(pauseReason.trim()));
       }
-      if (closed) return send(503, { error: "Quota bridge is closing." });
+      if (closed) return fail(503, "Quota bridge is closing.");
       try {
         const cacheTtlMs = options.cacheTtlMs ?? 60_000;
         const snapshot = await fetchAgyQuotaStructured({
-          authMethod,
-          apiKey,
-          cwd: options.cwd,
-          agyVersion: options.getAgyVersion(),
-          timeoutMs: options.timeoutMs ?? 10_000,
-          cacheTtlMs,
-          staleWhileRevalidateMs: cacheTtlMs > 0 ? 120_000 : 0,
-          canBackgroundRefresh: () => !closed,
+          authMethod, apiKey, cwd: options.cwd, agyVersion: options.getAgyVersion(), timeoutMs: options.timeoutMs ?? 10_000,
+          cacheTtlMs, staleWhileRevalidateMs: cacheTtlMs > 0 ? 120_000 : 0, canBackgroundRefresh: () => !closed,
         });
-        if (snapshot.buckets.length === 0) return send(503, { error: "No quota buckets returned by agy usage" });
+        if (snapshot.buckets.length === 0) return fail(503, "No quota buckets returned by agy usage");
         const payload = toQuotaV1Payload(snapshot.buckets);
         if (snapshot !== lastEmittedSnapshot) {
           lastEmittedSnapshot = snapshot;
@@ -200,10 +182,10 @@ export async function startAgyQuotaBridge(options: AgyQuotaBridgeOptions): Promi
       } catch (err) {
         lastEmittedSnapshot = undefined;
         fireCallback(options.onQuotaError, err);
-        return send(502, { error: scrubSecrets(err instanceof Error ? err.message : String(err), apiKey ? [apiKey] : undefined) });
+        return fail(502, scrub(err instanceof Error ? err.message : String(err)));
       }
     } catch {
-      send(500, { error: "Internal server error" });
+      fail(500, "Internal server error");
     }
   };
 
