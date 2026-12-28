@@ -357,10 +357,11 @@ export async function runMcpDisposeAction(
   host: { dispose(): Promise<void>; getStatusInfo(): { readonly activeSessions: number; readonly enabled: boolean } },
   getInternal: () => any,
 ): Promise<McpDisposeResult> {
+  const serverBefore = getInternal()?.server;
   await host.dispose();
   const internal = getInternal();
   const status = host.getStatusInfo();
-  const listening = Boolean(internal.server?.listening);
+  const listening = Boolean(serverBefore?.listening || internal.server?.listening);
   const boundPort = Number(internal.boundPort ?? 0);
   const disposedFlag = Boolean(internal.disposed);
   const clean = !listening && boundPort === 0 && disposedFlag;

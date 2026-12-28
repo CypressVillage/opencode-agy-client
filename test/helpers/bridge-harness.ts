@@ -150,7 +150,7 @@ export function createFakeAcpCapabilities() {
 }
 
 export function makeFakeAcpProc(overrides: Record<string, any> = {}) {
-  return {
+  const proc: Record<string, any> = {
     isClosed: false,
     agentVersion: "1.6.0",
     ...createFakeAcpCapabilities(),
@@ -163,15 +163,18 @@ export function makeFakeAcpProc(overrides: Record<string, any> = {}) {
     closeSession: async () => {},
     rebindHandlers: () => {},
     setMcpServers: () => {},
-    dispose: async () => {},
+    dispose: async () => { proc.isClosed = true; },
     ...overrides,
   };
+  return proc;
 }
 
 export function makeTestActiveTurn(overrides: Record<string, unknown> = {}) {
   return {
+    modelID: "gemini-4-neon",
     partSeq: 0,
     activeNativeTools: new Map(),
+    codeModeExecutions: new Map(),
     emittedStepCallIds: new Set(),
     pendingStepCallIds: new Set(),
     resolvedQuestionsByCallId: new Map(),
