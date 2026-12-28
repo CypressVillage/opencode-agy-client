@@ -571,7 +571,11 @@ function normalizeTurnResult(result, extraMessages = []) {
   const idle = normalizeIdle(raw.idle ?? latestMessage(messages, "idle"), raw);
   let reply = typeof raw.reply === "string" ? raw.reply.trim() : "";
   if (!reply) reply = extractAssistantText(assistant);
-  if (!reply && typeof raw.text === "string") reply = raw.text.trim();
+  const isHttpEnvelope = raw.status !== undefined
+    || raw.ok !== undefined
+    || raw.headers !== undefined
+    || Array.isArray(raw.messages);
+  if (!reply && !isHttpEnvelope && typeof raw.text === "string") reply = raw.text.trim();
   return { raw, messages, assistant, idle, reply };
 }
 
@@ -1911,7 +1915,9 @@ async function scenarioPermissionGuards(ctx) {
         subagentSecretGlobDenied: secretGlobDenied,
       };
     } catch (error) {
-      if (isSoftMissError(error)) return { status: "skipped", reason: error.message };
+      if (isSoftMissError(error) && !isExplicit(ctx, "permission-guards")) {
+        return { status: "skipped", reason: error.message };
+      }
       throw error;
     }
   });
@@ -1942,7 +1948,10 @@ async function assertChildProvider(ctx, childSessions, expectedProviderID, label
         providers.push(message.model.split("/")[0]);
       }
     }
-    if (providers.length > 0 && !providers.includes(expectedProviderID)) {
+    if (providers.length === 0) {
+      throw new Error(`${label}: child session ${childId} did not record any providerID`);
+    }
+    if (!providers.includes(expectedProviderID)) {
       throw new Error(`${label}: child ${childId} ran on provider(s) ${JSON.stringify([...new Set(providers)])}; expected ${JSON.stringify(expectedProviderID)}`);
     }
   }

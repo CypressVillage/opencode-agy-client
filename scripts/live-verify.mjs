@@ -11,6 +11,7 @@ import {
   extractSubagentsState,
   findOpenCodeExeOnWindows,
   resolveCrossModel,
+  samePath,
 } from "./lib/isolated-opencode.mjs";
 import {
   SCENARIO_DESCRIPTIONS,
@@ -350,6 +351,23 @@ async function main() {
         `scenario ${failedScenario.id ?? "unknown"} failed${failedScenario.error ? `: ${failedScenario.error}` : ""}`,
       );
     }
+    const explicitIds = new Set(options.scenarios);
+    const skippedExplicit = results.filter(
+      (result) => result.status === "skipped" && (explicitIds.has(result.id) || explicitIds.has(result.name)),
+    );
+    const allSkipped = results.length > 0 && results.every((result) => result.status === "skipped");
+    if (skippedExplicit.length > 0 || allSkipped) {
+      const skipped = skippedExplicit.length > 0 ? skippedExplicit : results;
+      const detail = skipped
+        .map((result) => {
+          const id = result.id ?? result.name ?? "unknown";
+          const reason = typeof result.reason === "string" && result.reason ? `: ${result.reason}` : "";
+          return `${id}${reason}`;
+        })
+        .join("; ");
+      const label = skippedExplicit.length > 0 ? "explicit scenario" : "scenario run";
+      throw new Error(`${label} skipped: ${detail}`);
+    }
 
     harness.isAlive();
     const statusCall = await harness.rpc("status", {});
@@ -431,7 +449,7 @@ function isCleanupOk(summary) {
   );
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && samePath(process.argv[1], fileURLToPath(import.meta.url))) {
   const exitCode = await main();
   process.exit(exitCode);
 }
