@@ -55,6 +55,7 @@ interface SubagentRun {
   lastAssistantCount?: number; childSessionID?: string; promptDispatched?: boolean; detached: boolean; succeeded: boolean; childSettled: boolean;
   abortCode?: string; abortMessage?: string; settlePromise?: Promise<void>; completionPromise?: Promise<void>;
 }
+type ChildGuardRun = Readonly<Pick<SubagentRun, "parentSessionID" | "parentCwd" | "readOnly" | "childSessionID">> & { readonly model: { readonly providerID: string } };
 type ValidatedSubagentInput =
   | { readonly action: "run"; readonly description: string; readonly prompt: string; readonly agent?: string; readonly model?: SubagentModel; readonly sessionID?: string }
   | { readonly action: "cancel"; readonly sessionID: string };
@@ -74,7 +75,10 @@ const AGENT_ID_PATTERN = /^[A-Za-z0-9._-]+$/, SESSION_ID_PATTERN = /^[A-Za-z0-9.
 const ACP_BRAIN_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 
 const READ_SEARCH_ACTIONS = new Set(["read", "glob", "grep", "list", "search", "find"]);
-const EDIT_ACTIONS = new Set(["edit", "write", "patch", "delete", "move", "apply_patch", "multiedit"]);
+const EDIT_ACTIONS = new Set([
+  "edit", "write", "patch", "delete", "move", "apply_patch", "multiedit",
+  "edit_file", "write_file", "replace_file_content", "write_to_file", "multi_replace_file_content",
+]);
 const BLOCKED_SUBAGENT_NAMES = new Set([
   "task", "subagent", "subagent_run", "subagent_status", "subagent_cancel", "delegate",
   "opencode-subagent", "opencode_subagent", "opencode_agy_client.subagent",
@@ -108,7 +112,7 @@ const BLOCKED_AGY_CHILD_ANTIGRAVITY_ACTIONS = new Set([
 ]);
 const AGY_EXECUTABLE_BASENAME_RE = /^agy(?:\.(?:exe|cmd|bat|ps1))?$/i;
 const SHELL_ENV_ASSIGNMENT_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const SHELL_WRAPPER_KEYWORDS = new Set(["env", "command", "exec", "nohup", "nice", "time", "timeout", "sudo", "start-process"]);
+const SHELL_WRAPPER_KEYWORDS = new Set(["env", "command", "exec", "nohup", "nice", "time", "timeout", "sudo", "start-process", "eval", "iex", "invoke-expression"]);
 const SHELL_WRAPPER_OPTION_TOKEN_RE = /^(?:--|-{1,2}[A-Za-z0-9].*)$/;
 const SHELL_WRAPPER_VALUE_OPTIONS = new Set([
   "-u", "--user", "-g", "--group", "-n", "-s", "--signal", "-k", "--kill-after", "-c", "--close-from", "-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user",
@@ -122,7 +126,16 @@ const PATTERN_OPTION_NAMES = new Set(["--match", "--regexp", "--pattern", "-patt
 const SEARCH_SHORT_VALUE_FLAGS = new Set(["-g", "-t", "-T", "-A", "-B", "-C", "-m", "-f", "-d"]);
 const SEARCH_LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--type-not", "--max-count", "--include", "--exclude", "--exclude-dir", "--directories", "--file", "-path", "-literalpath"]);
 const MAX_SHELL_RECURSION_DEPTH = 4;
-const SENSITIVE_GLOB_BASENAME_RE = /^(?:\.env|\.envrc|\.netrc|\.npmrc|\.pgpass|\.pypirc|\.htpasswd|\.my\.cnf|\.git-credentials|\.vault-token|id_(?:rsa|dsa|ecdsa|ed25519)|credentials?|secrets?|auth|token|oauth_creds|service[-_]?account|application_default_credentials)(?:[.\-_].*)?$/i;
+const ANSI_C_ESCAPES: Readonly<Record<string, string>> = {
+  a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+};
+const SENSITIVE_GLOB_NAMES = [
+  ".env", ".envrc", ".git", ".git-credentials", ".htpasswd", ".my.cnf", ".netrc", ".npmrc", ".pgpass", ".pypirc", ".vault-token",
+  ".agy", ".antigravity", ".aws", ".azure", ".docker", ".gemini", ".gnupg", ".kube", ".secrets", ".ssh",
+  "application_default_credentials", "auth", "credential", "credentials", "gcloud", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa",
+  "known_hosts", "ntuser.dat", "oauth_creds", "secret", "secrets", "service-account", "service_account", "token",
+] as const;
+const SENSITIVE_GLOB_PROBES = SENSITIVE_GLOB_NAMES.flatMap((name) => [name, `${name}.local`]);
 
 export function isBlockedSubagentName(name: string, namespace?: string): boolean {
   const ns = (namespace ?? "").trim().toLowerCase().replace(BLOCKED_HASH_SUFFIX_RE, "$1");
@@ -228,6 +241,54 @@ function parseShell(command: string): ShellSegment[] {
   let i = 0;
   while (i < length) {
     const ch = command[i]!;
+    if (ch === "$" && command[i + 1] === '"') {
+      const word = ensureCurrent();
+      word.raw += "$";
+      i += 1;
+      continue;
+    }
+    if (ch === "$" && command[i + 1] === "'") {
+      const word = ensureCurrent();
+      word.quoted = true;
+      word.quoteChar ??= "'";
+      word.raw += "$'";
+      i += 2;
+      while (i < length && command[i] !== "'") {
+        const c = command[i]!;
+        if (c !== "\\" || i + 1 >= length) {
+          word.raw += c;
+          word.value += c;
+          i += 1;
+          continue;
+        }
+        const next = command[i + 1]!;
+        const hexMax = next === "x" ? 2 : next === "u" ? 4 : next === "U" ? 8 : 0;
+        if (hexMax > 0) {
+          let end = i + 2;
+          while (end < length && end - (i + 2) < hexMax && /[0-9a-fA-F]/.test(command[end]!)) end += 1;
+          if (end > i + 2) {
+            word.raw += command.slice(i, end);
+            const code = Number.parseInt(command.slice(i + 2, end), 16);
+            word.value += String.fromCodePoint(code <= 0x10ffff ? code : 0xfffd);
+            i = end;
+            continue;
+          }
+        }
+        if (next >= "0" && next <= "7") {
+          let end = i + 2;
+          while (end < length && end - (i + 1) < 3 && command[end]! >= "0" && command[end]! <= "7") end += 1;
+          word.raw += command.slice(i, end);
+          word.value += String.fromCharCode(Number.parseInt(command.slice(i + 1, end), 8) & 0xff);
+          i = end;
+          continue;
+        }
+        word.raw += c + next;
+        word.value += ANSI_C_ESCAPES[next] ?? (c + next);
+        i += 2;
+      }
+      if (i < length) { word.raw += command[i]!; i += 1; }
+      continue;
+    }
     if (ch === "'") {
       const word = ensureCurrent();
       word.quoted = true;
@@ -385,6 +446,13 @@ function scanShellWrappers(words: readonly ShellWord[]): ShellWrapperScan {
     const wrapper = word.value.toLowerCase();
     if (!SHELL_WRAPPER_KEYWORDS.has(wrapper)) return { index: i, startProcessAgy, nestedCommands };
     i += 1;
+    if (wrapper === "eval" || wrapper === "iex" || wrapper === "invoke-expression") {
+      const rest = words.slice(i);
+      while (rest.length > 0 && (wrapper === "eval" ? rest[0]!.value === "--" : /^-(?:c|command)$/i.test(rest[0]!.value))) rest.shift();
+      const nested = rest.length === 1 ? rest[0]!.value : rest.map((token) => token.raw).join(" ");
+      if (nested.trim()) nestedCommands.push(nested);
+      return { index: words.length, startProcessAgy, nestedCommands };
+    }
     while (i < words.length) {
       const option = words[i]!;
       const value = option.value;
@@ -471,15 +539,31 @@ function nestedShellCommandStrings(words: readonly ShellWord[], execIndex: numbe
   return [];
 }
 
+function globSegmentToRegExp(segment: string): RegExp {
+  let source = "^";
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (ch === "*") source += "[^/]*";
+    else if (ch === "?") source += "[^/]";
+    else if (ch === "[") {
+      const end = segment.indexOf("]", i + 1);
+      if (end > i + 1) {
+        let body = segment.slice(i + 1, end);
+        if (body.startsWith("!") || body.startsWith("^")) body = `^${body.slice(1)}`;
+        source += `[${body.replace(/\\/g, "\\\\")}]`;
+        i = end;
+      } else source += "\\[";
+    } else source += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`${source}$`, "i");
+}
+
 function isSensitiveGlobToken(token: string): boolean {
   if (!/[*?\[]/.test(token)) return false;
   for (const segment of token.replaceAll("\\", "/").split("/")) {
-    for (const fragment of segment.split(/[*?]|\[[^\]]*\]/)) {
-      if (!fragment) continue;
-      if (isSensitiveRelativePath(fragment, { blockGitDir: true })) return true;
-      const base = fragment.replace(/[. ]+$/, "");
-      if (base.length > 0 && SENSITIVE_GLOB_BASENAME_RE.test(base)) return true;
-    }
+    if (!segment || segment === "**") continue;
+    const re = globSegmentToRegExp(segment);
+    if (SENSITIVE_GLOB_PROBES.some((name) => re.test(name))) return true;
   }
   return false;
 }
@@ -509,7 +593,9 @@ function redactAllowedStepOutputPaths(text: string, isAllowedPath: (candidate: s
 function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string) => boolean): boolean {
   const cleaned = token.replace(/^["'`]+|["'`,;]+$/g, "");
   if (!cleaned) return false;
-  const cands = cleaned.includes("\\") ? [cleaned, cleaned.replace(/\\(.)/g, "$1")] : [cleaned];
+  const cands = [cleaned];
+  if (cleaned.includes("\\")) cands.push(cleaned.replace(/\\(.)/g, "$1"));
+  if (cleaned.includes("^")) for (const cand of [...cands]) cands.push(cand.replace(/\^(.)?/g, "$1"));
   for (const cand of cands) {
     if (isAllowedPath?.(cand)) return false;
     const eq = cand.indexOf("=");
@@ -632,6 +718,23 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
   return exempt;
 }
 
+const AGY_RESOLVER_COMMANDS = new Set(["which", "where", "where.exe", "type", "get-command"]);
+
+function isAgyResolverCommand(command: string): boolean {
+  for (const segment of parseShell(command)) {
+    const words = segment.words;
+    if (words.length === 0) continue;
+    let index = 0;
+    while (index < words.length && !words[index]!.quoted && SHELL_ENV_ASSIGNMENT_TOKEN_RE.test(words[index]!.value)) index += 1;
+    const base = executableBasename(words[index]?.value ?? "");
+    const rest = words.slice(index + 1);
+    if (base === "command" ? rest.some((word) => /^-[vV]$/.test(word.value)) : AGY_RESOLVER_COMMANDS.has(base)) {
+      if (rest.some((word) => isAgyExecutableToken(word.value))) return true;
+    }
+  }
+  return false;
+}
+
 function scanShellSegments(
   command: string,
   target: "agy" | "sensitive" | "either",
@@ -652,7 +755,10 @@ function scanShellSegments(
     }
     const wrapperScan = scanShellWrappers(words);
     const execIndex = wrapperScan.index;
-    if (checkAgy && (wrapperScan.startProcessAgy || (execIndex < words.length && isAgyExecutableToken(words[execIndex]!.value)))) {
+    if (checkAgy && (
+      wrapperScan.startProcessAgy
+      || (execIndex < words.length && (isAgyExecutableToken(words[execIndex]!.value) || words[execIndex]!.substitutions.some((sub) => isAgyResolverCommand(sub))))
+    )) {
       return { kind: "agy" };
     }
     if (checkSensitive) {
@@ -711,6 +817,7 @@ function isChildSessionBusy(child: any): boolean {
   const idle = typeof child?.time?.idle === "number" && Number.isFinite(child.time.idle) ? child.time.idle : undefined;
   return idle === undefined || busy > idle;
 }
+const isReadOnlySubagent = (readOnly: unknown, agent: string): boolean => readOnly === true || agent === "explore";
 function normalizeRunDescription(description: string): string { return description.trim().replace(/\s+/g, " ").toLowerCase(); }
 function hashSubagentPrompt(prompt: string): string { return crypto.createHash("sha256").update(prompt.trim()).digest("hex").slice(0, 24); }
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -975,7 +1082,7 @@ export class SubagentBroker {
   private readonly childRuns = new Map<string, SubagentRun>();
   private readonly settledChildren = new Map<string, number>();
   private readonly reloadCancelledChildren = new Map<string, number>();
-  private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly readOnly: boolean; readonly savedAt: number; readonly promptHash?: string }>();
+  private readonly pendingReloadRuns = new Map<string, { readonly parentSessionID: string; readonly sessionID: string; readonly agent: string; readonly description: string; readonly readOnly: boolean; readonly parentCwd: string; readonly providerID: string; readonly savedAt: number; readonly promptHash?: string }>();
   private readonly reconcileInFlight = new Map<string, Promise<{ readonly listed: any[]; readonly listAttempted: boolean }>>();
   private hydrationPromise?: Promise<void>;
   private readonly completedRuns = new Map<string, { readonly parentSessionID: string; readonly status: "completed" | "failed" | "cancelled"; readonly finishedAt: number }>();
@@ -1221,7 +1328,9 @@ export class SubagentBroker {
               sessionID: childID,
               agent,
               description: nonEmpty(item.description) || "Resumed subagent task",
-              readOnly: item.readOnly === true || agent === "explore",
+              readOnly: isReadOnlySubagent(item.readOnly, agent),
+              parentCwd: nonEmpty(item.parentCwd) || this.workspaceRoot,
+              providerID: parseModelObject(item.model)?.providerID ?? "",
               savedAt: now,
               ...(nonEmpty(item.promptHash) ? { promptHash: nonEmpty(item.promptHash) } : {}),
             });
@@ -1331,7 +1440,7 @@ export class SubagentBroker {
         const parentAgent = nonEmpty((parentInfo as any)?.agent) || "build";
         const parentCwd = nonEmpty((parentInfo as any)?.location?.directory) || this.workspaceRoot;
         if (this.disposed || this.childRuns.has(child.id)) continue;
-        const run = this.beginRun({ parentSessionID, parentAgent, cwd: parentCwd }, description, { id: agent, model, readOnly: Boolean(subMeta.readOnly), description: "" }, { runID: nonEmpty(subMeta.runID) || undefined, continueSessionID: child.id, childSessionID: child.id, detached: true, promptHash });
+        const run = this.beginRun({ parentSessionID, parentAgent, cwd: parentCwd }, description, { id: agent, model, readOnly: isReadOnlySubagent(subMeta.readOnly, agent), description: "" }, { runID: nonEmpty(subMeta.runID) || undefined, continueSessionID: child.id, childSessionID: child.id, detached: true, promptHash });
         run.promptDispatched = true;
         this.pendingReloadRuns.delete(child.id);
         run.completionPromise = this.completeBackgroundRun(run, child.id, 0);
@@ -1388,7 +1497,7 @@ export class SubagentBroker {
     const deliveredAfterLastAssistant = new Set<string>();
     const scanText = (text: string) => {
       for (const tag of parseBackgroundResultTags(text)) {
-        if (tag.kind === "subagent" && tag.sessionID) deliveredAfterLastAssistant.add(tag.sessionID);
+        if (tag.kind === "subagent" && tag.sessionID && tag.state !== "running") deliveredAfterLastAssistant.add(tag.sessionID);
       }
     };
     if (lastAssistantIdx >= 0) {
@@ -1397,6 +1506,7 @@ export class SubagentBroker {
     if (Array.isArray(options?.prompt)) {
       for (let i = options.prompt.length - 1; i >= 0; i--) {
         const promptMsg: any = options.prompt[i];
+        if (promptMsg?.role === "system" || promptMsg?.type === "system") continue;
         if (promptMsg?.role !== "user" && promptMsg?.type !== "user") break;
         scanText(extractText(promptMsg));
       }
@@ -1453,10 +1563,16 @@ export class SubagentBroker {
     return this.completedRuns.get(childSessionID)?.parentSessionID === parentSessionID;
   }
 
-  isChildSession = (sessionID: string): boolean => Boolean(sessionID && (this.childRuns.has(sessionID) || this.pendingReloadRuns.has(sessionID)));
+  private resolveGuardedChildRun(sessionID: string): ChildGuardRun | undefined {
+    const active = this.childRuns.get(sessionID);
+    if (active) return active;
+    const pending = this.pendingReloadRuns.get(sessionID);
+    return pending ? { parentSessionID: pending.parentSessionID, parentCwd: pending.parentCwd, readOnly: pending.readOnly, model: { providerID: pending.providerID }, childSessionID: pending.sessionID } : undefined;
+  }
 
-  isReadOnlyChildSession = (sessionID: string): boolean =>
-    this.childRuns.get(sessionID)?.readOnly === true || this.pendingReloadRuns.get(sessionID)?.readOnly === true;
+  isChildSession = (sessionID: string): boolean => Boolean(sessionID && this.resolveGuardedChildRun(sessionID));
+
+  isReadOnlyChildSession = (sessionID: string): boolean => this.resolveGuardedChildRun(sessionID)?.readOnly === true;
 
   private pruneMapByAge<V>(map: Map<string, V>, ttlMs: number, getTime: (val: V) => number = (v) => v as unknown as number): void {
     const now = Date.now();
@@ -1917,7 +2033,7 @@ export class SubagentBroker {
           const existingMessages = (await this.ctx.session.context({ sessionID: childSessionID }).catch(() => [])) as any[];
           const assistantMessages = Array.isArray(existingMessages) ? existingMessages.filter((m) => m?.type === "assistant") : [];
           const priorCount = assistantMessages.length;
-          const run = this.beginRun({ parentSessionID, parentAgent: nonEmpty(parent.agent) || "build", cwd: parentCwd }, nonEmpty(item.description) || "Resumed subagent task", { id: agent, model, readOnly: Boolean(item.readOnly), description: "" }, { runID: nonEmpty(item.runID) || undefined, continueSessionID: childSessionID, childSessionID, detached: true, awaitingBackground: awaitingBackground && !isShutdown, promptHash: nonEmpty(item.promptHash) || undefined, persistedSavedAt: itemSavedAt });
+          const run = this.beginRun({ parentSessionID, parentAgent: nonEmpty(parent.agent) || "build", cwd: parentCwd }, nonEmpty(item.description) || "Resumed subagent task", { id: agent, model, readOnly: isReadOnlySubagent(item.readOnly, agent), description: "" }, { runID: nonEmpty(item.runID) || undefined, continueSessionID: childSessionID, childSessionID, detached: true, awaitingBackground: awaitingBackground && !isShutdown, promptHash: nonEmpty(item.promptHash) || undefined, persistedSavedAt: itemSavedAt });
           run.promptDispatched = true;
           if (awaitingBackground && !isShutdown) {
             const restoredJobs: Array<readonly [string, BackgroundJobEntry]> = [];
@@ -2105,6 +2221,13 @@ export class SubagentBroker {
     const child = await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined);
     if (!child || child.id !== childSessionID) throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" was not found`);
     if (child.time?.archived) throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" is archived`);
+    const dir = child.location?.directory;
+    if (typeof dir === "string" && dir.trim()) {
+      const canonical = await canonicalizePathAsync(dir);
+      if (!isPathInsideRoot(this.workspaceRoot, canonical) || (expectedRun && !isPathInsideRoot(expectedRun.parentCwd, canonical))) {
+        throw new SubagentFailure("INVALID_INPUT", `OpenCode subagent child session "${childSessionID}" is outside the workspace`);
+      }
+    }
     const meta = isRecord(child.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent : undefined;
     if (child.parentID !== parentSessionID || meta?.parentSessionID !== parentSessionID) throw new SubagentFailure("DEPTH_LIMIT", `Session "${childSessionID}" is not an OpenCode subagent child of this parent session`);
     const active = this.childRuns.get(child.id);
@@ -2511,17 +2634,17 @@ export class SubagentBroker {
     if (drift) throw new SubagentFailure(drift.code, drift.message);
   }
 
-  private isDeniedAction = (lowerAction: string, namespace: string, run: SubagentRun) => {
+  private isDeniedAction = (lowerAction: string, namespace: string, run: ChildGuardRun) => {
     if (run.model.providerID.toLowerCase() === ACP_PROVIDER_ID && lowerAction.startsWith("antigravity.") && !namespace) {
       const suffix = lowerAction.slice("antigravity.".length);
       if (BLOCKED_AGY_CHILD_ANTIGRAVITY_ACTIONS.has(lowerAction) || isBlockedSubagentName(suffix)) return "blocked" as const;
-      return run.readOnly && (EDIT_ACTIONS.has(suffix) || suffix === "write_file" || suffix === "edit_file") ? ("readonly" as const) : undefined;
+      return run.readOnly && EDIT_ACTIONS.has(suffix) ? ("readonly" as const) : undefined;
     }
     return (isBlockedSubagentName(lowerAction, namespace) || lowerAction === "agy") ? "blocked" as const
       : (run.readOnly && EDIT_ACTIONS.has(lowerAction)) ? "readonly" as const : undefined;
   };
 
-  private childStepOutputIds(run: SubagentRun): readonly string[] {
+  private childStepOutputIds(run: ChildGuardRun): readonly string[] {
     if (run.model.providerID.toLowerCase() !== ACP_PROVIDER_ID || !run.childSessionID) return [];
     const ids = this.getChildAcpSessionIDs?.(run.childSessionID);
     if (Array.isArray(ids) && ids.length > 0) return ids.filter((id): id is string => typeof id === "string" && id.length > 0);
@@ -2529,19 +2652,19 @@ export class SubagentBroker {
     return single ? [single] : [];
   }
 
-  private childStepOutputMatcher(run: SubagentRun): ((candidate: string) => boolean) | undefined {
+  private childStepOutputMatcher(run: ChildGuardRun): ((candidate: string) => boolean) | undefined {
     const ids = this.childStepOutputIds(run);
     if (ids.length === 0) return undefined;
     return (candidate: string) => ids.some((id) => isChildStepOutputPath(run.parentCwd, candidate, id, this.homeDir));
   }
 
-  private async isChildStepOutputPathForRun(run: SubagentRun, candidate: string): Promise<boolean> {
+  private async isChildStepOutputPathForRun(run: ChildGuardRun, candidate: string): Promise<boolean> {
     if (!candidate.toLowerCase().includes(".system_generated")) return false;
     for (const id of this.childStepOutputIds(run)) if (await isChildStepOutputPathAsync(run.parentCwd, candidate, id, this.homeDir)) return true;
     return false;
   }
 
-  private async buildShellStepOutputMatcher(run: SubagentRun, commands: readonly string[]): Promise<(candidate: string) => boolean> {
+  private async buildShellStepOutputMatcher(run: ChildGuardRun, commands: readonly string[]): Promise<(candidate: string) => boolean> {
     const sources = commands.filter((c) => c.toLowerCase().includes(".system_generated"));
     if (sources.length === 0) return () => false;
     const baseMatcher = this.childStepOutputMatcher(run);
@@ -2572,7 +2695,7 @@ export class SubagentBroker {
 
   private async evaluatePermission(event: any): Promise<void> {
     try {
-      const run = this.childRuns.get(event.sessionID);
+      const run = this.resolveGuardedChildRun(event.sessionID);
       if (event.action === SUBAGENT_PERMISSION_ACTION) {
         if (run) { event.effect = "deny"; event.message = "OpenCode subagent child sessions cannot start another subagent."; }
         else if (event.effect !== "deny" && event.effect !== "allow") {
@@ -2660,13 +2783,13 @@ export class SubagentBroker {
 
   private prepareChildContext(event: any): void {
     try {
-      const run = this.childRuns.get(event.sessionID);
+      const run = this.resolveGuardedChildRun(event.sessionID);
       if (run && isRecord(event.tools)) for (const n of Object.keys(event.tools)) if (this.isDeniedAction(n.toLowerCase(), "", run)) delete event.tools[n];
     } catch {}
   }
 
   private async beforeTool(event: any): Promise<void> {
-    const run = this.childRuns.get(event.sessionID);
+    const run = this.resolveGuardedChildRun(event.sessionID);
     if (!run) return;
     const rawTool = String(event.tool ?? "unknown"), lower = rawTool.toLowerCase(), toolName = sanitizeText(rawTool, [], 120) || "unknown";
     const denied = this.isDeniedAction(lower, nonEmpty(event.info?.options?.namespace), run)

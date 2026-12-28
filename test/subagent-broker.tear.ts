@@ -73,6 +73,7 @@ interface BrokerApp {
   maxConcurrentInterruptedWrites: number;
   discoveryFaultIssue: string | null;
   discoveryFaultProbes: number;
+  readonly hookRefs: Partial<Record<"evaluate" | "context" | "beforeTool", (event: any) => any>>;
 }
 
 interface BrokerSnapshot {
@@ -393,7 +394,10 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
         if (child) flushWaiters(child);
         await yieldTick();
       },
-      hook: async () => registerHook(),
+      hook: async (name?: string, cb?: (event: any) => any) => {
+        if (name === "context" && cb) app.hookRefs.context = cb;
+        return registerHook();
+      },
     },
     permission: {
       async assert(input?: { readonly metadata?: Record<string, unknown> }): Promise<void> {
@@ -409,10 +413,16 @@ function makeBrokerContext(app: BrokerApp): BrokerContext {
       async reply(): Promise<void> {
         await yieldTick();
       },
-      hook: async () => registerHook(),
+      hook: async (_name?: string, cb?: (event: any) => any) => {
+        if (cb) app.hookRefs.evaluate = cb;
+        return registerHook();
+      },
     },
     tool: {
-      hook: async () => registerHook(),
+      hook: async (_name?: string, cb?: (event: any) => any) => {
+        if (cb) app.hookRefs.beforeTool = cb;
+        return registerHook();
+      },
     },
     agent: {
       async list(): Promise<{ data: any[] }> {
@@ -515,6 +525,7 @@ function createBrokerApp(): BrokerApp {
     maxConcurrentInterruptedWrites: 0,
     discoveryFaultIssue: null,
     discoveryFaultProbes: 0,
+    hookRefs: {},
   };
   app.broker = new SubagentBroker(makeBrokerContext(app), process.cwd());
   app.broker.setOnParentRunsDrained((parentID) => {
@@ -668,11 +679,13 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         local.sessions.set(childID, child);
         await local.broker.reconcileActiveRuns("p1");
         const pending = await local.broker.findPendingParentSubagentWork("p1");
-        const adopted = (local.broker as any).childRuns.has(childID) && local.broker.hasActiveRuns("p1");
+        const broker: any = local.broker;
+        const adopted = broker.childRuns.has(childID) && local.broker.hasActiveRuns("p1");
         const foundPending = pending.some((p) => p.sessionID === childID);
         const promptsBeforeIdle = local.childPromptCounts.get(childID) ?? 0;
-        if (!adopted || !foundPending || promptsBeforeIdle !== 0) {
-          app.reconcileBusyChildIssue ??= `adopted=${adopted} foundPending=${foundPending} prompts=${promptsBeforeIdle}`;
+        const readOnly = broker.childRuns.get(childID)?.readOnly === true && local.broker.isReadOnlyChildSession(childID);
+        if (!adopted || !foundPending || promptsBeforeIdle !== 0 || !readOnly) {
+          app.reconcileBusyChildIssue ??= `adopted=${adopted} foundPending=${foundPending} prompts=${promptsBeforeIdle} readOnly=${readOnly}`;
           return { op: "reconcileBusyChild", ok: false };
         }
         child.time = { busy: busyTs, idle: busyTs + 1 };
@@ -797,30 +810,80 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         messages: [],
         waiters: [],
       };
+      const broker: any = local.broker;
+      const ctx: any = broker.ctx;
+      const originalGet = ctx.session.get.bind(ctx.session);
+      let holdRestore = false;
+      let releaseRestore = () => {};
+      const restoreGate = new Promise<void>((resolve) => { releaseRestore = resolve; });
+      let markRestoreGet = () => {};
+      const restoreGetStarted = new Promise<void>((resolve) => { markRestoreGet = resolve; });
+      ctx.session.get = async (input: any) => {
+        if (holdRestore && input.sessionID === childID) {
+          holdRestore = false;
+          markRestoreGet();
+          await restoreGate;
+        }
+        return originalGet(input);
+      };
+      let restoreP: Promise<void> | undefined;
       try {
         local.sessions.set(childID, child);
         local.seededResumeChildIDs.add(childID);
-        const storageKey = (local.broker as any).interruptedRunsStorageKey() as string;
+        const storageKey = broker.interruptedRunsStorageKey() as string;
         local.store.set(storageKey, {
           savedAt: busyTs - 5,
           reason: "reload",
           runs: [
-            makeSubagentRunRecord({ runID: "restore-busy-run", childSessionID: childID, description: "busy restored task" }),
+            makeSubagentRunRecord({ runID: "restore-busy-run", childSessionID: childID, agent: "explore", readOnly: false, description: "busy restored task" }),
           ],
         });
-        await Promise.all([
-          local.broker.hydrateReloadCancelledChildren(),
-          local.broker.restoreInterruptedRuns(),
-        ]);
+        await local.broker.start();
+        await local.broker.hydrateReloadCancelledChildren();
+        const pending = broker.pendingReloadRuns.has(childID) as boolean;
+        holdRestore = true;
+        restoreP = local.broker.restoreInterruptedRuns();
+        await restoreGetStarted;
+        const evaluate = local.hookRefs.evaluate;
+        const prepare = local.hookRefs.context;
+        const beforeTool = local.hookRefs.beforeTool;
+        let denied = false;
+        let stripped = false;
+        let editBlocked = false;
+        let agyBlocked = false;
+        let sensitiveBlocked = false;
+        try {
+          if (evaluate) {
+            const event: any = { sessionID: childID, action: "edit", resources: ["src/index.ts"], effect: undefined };
+            await evaluate(event);
+            denied = event.effect === "deny";
+          }
+          if (prepare) {
+            const event: any = { sessionID: childID, tools: { edit: {}, read: {} } };
+            prepare(event);
+            stripped = Object.keys(event.tools).length === 1 && "read" in event.tools;
+          }
+          if (beforeTool) {
+            try { await beforeTool({ sessionID: childID, tool: "edit", args: { path: "src/index.ts" } }); } catch { editBlocked = true; }
+            try { await beforeTool({ sessionID: childID, tool: "shell", args: { command: "agy status" } }); } catch { agyBlocked = true; }
+            try { await beforeTool({ sessionID: childID, tool: "shell", args: { command: "cat .env" } }); } catch { sensitiveBlocked = true; }
+          }
+        } catch {}
+        releaseRestore();
+        await restoreP;
         const prompted = local.promptedSeededChildIDs.has(childID) || (local.childPromptCounts.get(childID) ?? 0) > 0;
-        const attached = (local.broker as any).childRuns.has(childID);
-        if (prompted || !attached) {
-          app.restoreBusyChildIssue ??= `prompted=${prompted} attached=${attached}`;
+        const attached = broker.childRuns.has(childID);
+        const readOnly = broker.childRuns.get(childID)?.readOnly === true && local.broker.isReadOnlyChildSession(childID);
+        if (!pending || !denied || !stripped || !editBlocked || !agyBlocked || !sensitiveBlocked || !readOnly || prompted || !attached) {
+          app.restoreBusyChildIssue ??= `pending=${pending} denied=${denied} stripped=${stripped} editBlocked=${editBlocked} agyBlocked=${agyBlocked} sensitiveBlocked=${sensitiveBlocked} readOnly=${readOnly} prompted=${prompted} attached=${attached}`;
           return { op: "restoreBusyChildNoDuplicateResume", ok: false };
         }
         app.restoreBusyChildOk = true;
         return { op: "restoreBusyChildNoDuplicateResume", ok: true };
       } finally {
+        holdRestore = false;
+        releaseRestore();
+        await (restoreP ?? Promise.resolve()).catch(() => undefined);
         child.inFlightPrompts = 0;
         flushWaiters(child);
         await local.broker.dispose();

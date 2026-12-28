@@ -6505,4 +6505,375 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
       expect(harness.activeHooks).toBe(0);
     }
   });
+
+  test("child shell guard blocks ANSI-C quotes, glob bypasses, eval wrappers, caret escapes, and agy resolvers", () => {
+    for (const command of [
+      "cat $'.env'",
+      "cat $'\\x2e\\x65\\x6e\\x76'",
+      "cat $'\\056env'",
+      "cat $'\\u002eenv'",
+      'cat $".env"',
+    ]) {
+      expect(hasSensitiveShellToken(command)).toBe(true);
+    }
+    for (const command of ["$'agy' status", "$'\\x61gy' status", '$"agy" status']) {
+      expect(isAgyCommand(command)).toBe(true);
+    }
+    for (const pattern of [".e*", ".g*/config", "?env", "[.]env", ".*", ".env.*", "**/.env"]) {
+      expect(hasSensitiveShellToken(`ls ${pattern}`)).toBe(true);
+    }
+    for (const pattern of ["*.ts", "src/**/*.ts", "test/*.test.ts", "*.json", "*.md"]) {
+      expect(hasSensitiveShellToken(`ls ${pattern}`)).toBe(false);
+    }
+    for (const command of ["eval agy status", "eval 'agy status'", "iex 'agy status'", 'Invoke-Expression "agy status"', 'Invoke-Expression -Command "agy status"']) {
+      expect(isAgyCommand(command)).toBe(true);
+    }
+    for (const command of ["eval 'cat .env'", "iex 'cat .env'", "cmd /c type ^.env", "cat ^.env"]) {
+      expect(hasSensitiveShellToken(command)).toBe(true);
+    }
+    for (const command of [
+      "$(which agy) status",
+      "`command -v agy` status",
+      "$(where agy) status",
+      "$(type agy) status",
+      "$(Get-Command agy) status",
+    ]) {
+      expect(isAgyCommand(command)).toBe(true);
+    }
+    expect(isAgyCommand("$(which node) status")).toBe(false);
+    expect(isAgyCommand("eval echo ok")).toBe(false);
+  });
+
+  test("read-only child hooks reject glob bypass patterns while allowing normal globs", async () => {
+    const harness = createHarness();
+    let releaseGate = () => {};
+    let activeRun: Promise<ToolOutcome> | undefined;
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      harness.childPromptGate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      activeRun = callSubagentTool(harness, "run", { description: "glob guard task", prompt: "inspect", agent: "explore" });
+      const childID = await activeChildID(harness);
+      const beforeTool = harness.hookRefs.beforeTool!;
+      const evaluate = harness.hookRefs.evaluate!;
+      for (const pattern of [".e*", ".g*/config", "?env", "[.]env", ".*"]) {
+        await expect(beforeTool({ sessionID: childID, tool: "glob", args: { pattern } })).rejects.toThrow(/credential or secret/);
+        await expect(beforeTool({ sessionID: childID, tool: "grep", args: { pattern: "foo", include: pattern } })).rejects.toThrow(
+          /credential or secret/,
+        );
+        const event: any = { sessionID: childID, action: "glob", resources: [pattern], effect: undefined };
+        await evaluate(event);
+        expect(event.effect).toBe("deny");
+      }
+      for (const pattern of ["*.ts", "src/**/*.ts", "test/*.test.ts", "*.json", "*.md"]) {
+        await expect(beforeTool({ sessionID: childID, tool: "glob", args: { pattern } })).resolves.toBeUndefined();
+        await expect(beforeTool({ sessionID: childID, tool: "grep", args: { pattern: "foo", include: pattern } })).resolves.toBeUndefined();
+      }
+      releaseGate();
+      harness.childPromptGate = undefined;
+      expect((await activeRun).ok).toBe(true);
+    } finally {
+      releaseGate();
+      harness.childPromptGate = undefined;
+      await (activeRun ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("read-only children deny native edit aliases across agy-client and non-agy models", async () => {
+    const aliases = ["write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"];
+    const configs: Array<{ readonly harnessOptions?: HarnessOptions; readonly action: (alias: string) => string }> = [
+      { action: (alias) => alias },
+      {
+        harnessOptions: {
+          agents: [
+            { id: "build", mode: "primary", permissions: [] },
+            { id: "explore", mode: "subagent", model: { providerID: "agy-client", id: "gemini-4-neon" }, permissions: [{ action: "edit", resource: "*", effect: "deny" }] },
+          ],
+          models: [
+            { providerID: "agy-client", id: "gemini-4-neon", type: "chat" },
+            { providerID: "openai", id: "gpt-5.4", type: "chat" },
+          ],
+        },
+        action: (alias) => `antigravity.${alias}`,
+      },
+    ];
+    for (const config of configs) {
+      const harness = createHarness(config.harnessOptions);
+      let releaseGate = () => {};
+      let activeRun: Promise<ToolOutcome> | undefined;
+      try {
+        await harness.broker.start();
+        harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+        harness.childPromptGate = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        activeRun = callSubagentTool(harness, "run", { description: "readonly alias task", prompt: "inspect", agent: "explore" });
+        const childID = await activeChildID(harness);
+        expect(harness.broker.isReadOnlyChildSession(childID)).toBe(true);
+        const evaluate = harness.hookRefs.evaluate!;
+        const beforeTool = harness.hookRefs.beforeTool!;
+        const prepareContext = harness.hookRefs.context!;
+        const contextEvent: any = {
+          sessionID: childID,
+          tools: Object.fromEntries(aliases.flatMap((alias) => [[alias, {}], [config.action(alias), {}]])),
+        };
+        prepareContext(contextEvent);
+        expect(Object.keys(contextEvent.tools)).toEqual([]);
+        for (const alias of aliases) {
+          const action = config.action(alias);
+          const event: any = { sessionID: childID, action, resources: ["src/index.ts"], effect: undefined };
+          await evaluate(event);
+          expect(event.effect).toBe("deny");
+          expect(String(event.message ?? "")).toMatch(/read-only OpenCode subagent/);
+          await expect(beforeTool({ sessionID: childID, tool: action, args: { path: "src/index.ts" } })).rejects.toThrow(
+            /disabled for read-only OpenCode subagent sessions/,
+          );
+          await expect(
+            beforeTool({ sessionID: childID, tool: "other", info: { options: { permission: alias } }, args: {} }),
+          ).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
+        }
+        const metaEvent: any = { sessionID: childID, action: "other", metadata: { tool: "write_to_file" }, effect: undefined };
+        await evaluate(metaEvent);
+        if (config.action("x").startsWith("antigravity.")) {
+          expect(metaEvent.effect).toBe("deny");
+          expect(String(metaEvent.message ?? "")).toMatch(/read-only OpenCode subagent/);
+        }
+        releaseGate();
+        harness.childPromptGate = undefined;
+        expect((await activeRun).ok).toBe(true);
+      } finally {
+        releaseGate();
+        harness.childPromptGate = undefined;
+        await (activeRun ?? Promise.resolve()).catch(() => undefined);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
+
+  test("child hooks guard pending reload runs during the async restore window", async () => {
+    const harness = createHarness();
+    const broker: any = harness.broker;
+    const ctx: any = broker.ctx;
+    const childID = "resume-guard-window";
+    const now = Date.now();
+    const storageKey = broker.interruptedRunsStorageKey() as string;
+    harness.store.set(storageKey, {
+      savedAt: now,
+      runs: [makeSubagentRunRecord({ runID: "resume-guard-run", childSessionID: childID, agent: "general", readOnly: true, description: "guarded restore" })],
+    });
+    harness.sessions.set(childID, makeSubagentChildState({
+      id: childID,
+      agent: "general",
+      metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "general", runID: "resume-guard-run", model: "openai/gpt-5.4" } },
+      time: { busy: now, idle: now - 10 },
+      inFlightPrompts: 1,
+    }));
+    let holdRestore = false;
+    let releaseRestoreGate = () => {};
+    const restoreGate = new Promise<void>((resolve) => { releaseRestoreGate = resolve; });
+    let markRestoreGetStarted = () => {};
+    const restoreGetStarted = new Promise<void>((resolve) => { markRestoreGetStarted = resolve; });
+    const originalGet = ctx.session.get.bind(ctx.session);
+    ctx.session.get = async (input: any) => {
+      if (holdRestore && input.sessionID === childID) {
+        holdRestore = false;
+        markRestoreGetStarted();
+        await restoreGate;
+      }
+      return originalGet(input);
+    };
+    let restoreP: Promise<void> | undefined;
+    try {
+      await harness.broker.start();
+      await harness.broker.hydrateReloadCancelledChildren();
+      expect(broker.pendingReloadRuns.has(childID)).toBe(true);
+      holdRestore = true;
+      restoreP = harness.broker.restoreInterruptedRuns();
+      await restoreGetStarted;
+      expect(broker.childRuns.has(childID)).toBe(false);
+      const evaluate = harness.hookRefs.evaluate!;
+      const prepare = harness.hookRefs.context!;
+      const beforeTool = harness.hookRefs.beforeTool!;
+      const permEvent: any = { sessionID: childID, action: "edit", resources: ["src/index.ts"], effect: undefined };
+      await evaluate(permEvent);
+      expect(permEvent.effect).toBe("deny");
+      expect(String(permEvent.message ?? "")).toMatch(/read-only OpenCode subagent/);
+      const ctxEvent: any = { sessionID: childID, tools: { edit: {}, read: {} } };
+      prepare(ctxEvent);
+      expect(Object.keys(ctxEvent.tools)).toEqual(["read"]);
+      await expect(beforeTool({ sessionID: childID, tool: "edit", args: { path: "src/index.ts" } })).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
+      await expect(beforeTool({ sessionID: childID, tool: "shell", args: { command: "agy status" } })).rejects.toThrow(/cannot invoke agy/);
+      await expect(beforeTool({ sessionID: childID, tool: "shell", args: { command: "cat .env" } })).rejects.toThrow(/credential or secret/);
+      await expect(beforeTool({ sessionID: childID, tool: "read", args: { path: ".env" } })).rejects.toThrow(/credential or secret/);
+      await expect(beforeTool({ sessionID: childID, tool: "opencode_worktree", args: {} })).rejects.toThrow(/disabled/);
+      releaseRestoreGate();
+      await restoreP;
+    } finally {
+      holdRestore = false;
+      releaseRestoreGate();
+      await (restoreP ?? Promise.resolve()).catch(() => undefined);
+      const child = harness.sessions.get(childID) as ChildState | undefined;
+      if (child) {
+        child.inFlightPrompts = 0;
+        child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] });
+        flushWaiters(child);
+      }
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("explore read-only fallback applies to reconciled and restored runs", async () => {
+    {
+      const harness = createHarness();
+      const broker: any = harness.broker;
+      const ctx: any = broker.ctx;
+      const childID = "reconcile-explore-readonly";
+      const child = makeSubagentChildState({
+        id: childID,
+        parentID: "p1",
+        agent: "explore",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        metadata: { opencodeAgyClientSubagent: { runID: "reconcile-explore-run", parentSessionID: "p1", agent: "explore", model: "openai/gpt-5.4", description: "reconciled explore" } },
+        time: { busy: Date.now() - 1_000, idle: Date.now() - 2_000 },
+        inFlightPrompts: 1,
+      }) as ChildState;
+      harness.sessions.set(childID, child);
+      ctx.session.list = async () => ({ data: [child] });
+      try {
+        await harness.broker.start();
+        await harness.broker.reconcileActiveRuns("p1");
+        expect(harness.broker.isReadOnlyChildSession(childID)).toBe(true);
+        expect(broker.childRuns.get(childID)?.readOnly).toBe(true);
+        await expect(harness.hookRefs.beforeTool!({ sessionID: childID, tool: "edit", args: { path: "src/index.ts" } })).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
+        child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] });
+        child.inFlightPrompts = 0;
+        flushWaiters(child);
+        const deadline = Date.now() + 2_000;
+        while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline) await yieldTick();
+      } finally {
+        child.inFlightPrompts = 0;
+        flushWaiters(child);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+    {
+      const harness = createHarness();
+      const broker: any = harness.broker;
+      const childID = "restore-explore-readonly";
+      const now = Date.now();
+      const storageKey = broker.interruptedRunsStorageKey() as string;
+      harness.store.set(storageKey, {
+        savedAt: now,
+        runs: [makeSubagentRunRecord({ runID: "restore-explore-run", childSessionID: childID, agent: "explore", readOnly: false, description: "restored explore" })],
+      });
+      const child = makeSubagentChildState({
+        id: childID,
+        agent: "explore",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "restore-explore-run", model: "openai/gpt-5.4" } },
+        time: { busy: now, idle: now - 10 },
+        inFlightPrompts: 1,
+      }) as ChildState;
+      harness.sessions.set(childID, child);
+      try {
+        await harness.broker.start();
+        await harness.broker.restoreInterruptedRuns();
+        expect(broker.childRuns.get(childID)?.readOnly).toBe(true);
+        expect(harness.broker.isReadOnlyChildSession(childID)).toBe(true);
+        await expect(harness.hookRefs.beforeTool!({ sessionID: childID, tool: "edit", args: { path: "src/index.ts" } })).rejects.toThrow(/disabled for read-only OpenCode subagent sessions/);
+      } finally {
+        child.inFlightPrompts = 0;
+        child.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] });
+        flushWaiters(child);
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    }
+  });
+
+  test("run rejects continuing a child session whose location moved outside the workspace", async () => {
+    const harness = createHarness();
+    const now = Date.now();
+    const meta = (runID: string) => ({ opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID, model: "openai/gpt-5.4" } });
+    const movedID = "moved-outside-child";
+    const insideID = "inside-child";
+    harness.sessions.set(movedID, makeSubagentChildState({
+      id: movedID,
+      parentID: "p1",
+      agent: "explore",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      location: { directory: path.resolve(process.cwd(), "..") },
+      metadata: meta("moved-run"),
+      time: { idle: now - 1_000, updated: now - 1_000 },
+    }));
+    harness.sessions.set(insideID, makeSubagentChildState({
+      id: insideID,
+      parentID: "p1",
+      agent: "explore",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      metadata: meta("inside-run"),
+      time: { idle: now - 1_000, updated: now - 1_000 },
+    }));
+    try {
+      await harness.broker.start();
+      harness.cap = await harness.broker.issueCapability("p1", process.cwd(), "build");
+      const moved = await callSubagentTool(harness, "run", { description: "moved child", prompt: "work", sessionID: movedID });
+      expect(moved.ok).toBe(false);
+      expect(moved.errorCode).toBe("INVALID_INPUT");
+      const inside = await callSubagentTool(harness, "run", { description: "inside child", prompt: "work", sessionID: insideID });
+      expect(inside.ok).toBe(true);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("findPendingParentSubagentWork skips trailing system prompts and ignores running-state result tags", async () => {
+    const harness = createHarness();
+    const broker: any = harness.broker;
+    const ctx: any = broker.ctx;
+    const childID = "pending-tag-child";
+    const now = Date.now();
+    const child = makeSubagentChildState({
+      id: childID,
+      parentID: "p1",
+      agent: "reviewer",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "reviewer", description: "Tag task", model: "openai/gpt-5.4" } },
+      time: { idle: now - 1_000, updated: now - 1_000 },
+    });
+    harness.sessions.set(childID, child);
+    ctx.session.list = async () => ({ data: [child] });
+    const tag = (state: string) => `<background-result kind="subagent" sessionID="${childID}" state="${state}">done</background-result>`;
+    try {
+      const delivered = await harness.broker.findPendingParentSubagentWork("p1", {
+        prompt: [
+          { role: "user", content: [{ type: "text", text: tag("completed") }] },
+          { role: "system", content: "trailing system note" },
+        ],
+      });
+      expect(delivered).toEqual([]);
+      const runningPrompt = await harness.broker.findPendingParentSubagentWork("p1", {
+        prompt: [{ role: "user", content: [{ type: "text", text: tag("running") }] }],
+      });
+      expect(runningPrompt.map((r) => r.sessionID)).toEqual([childID]);
+      const parent = harness.sessions.get("p1");
+      parent.messages = [
+        { type: "assistant", time: { created: now - 5_000 }, content: [{ type: "text", text: "working" }] },
+        { type: "user", text: tag("running") },
+      ];
+      const runningContext = await harness.broker.findPendingParentSubagentWork("p1");
+      expect(runningContext.map((r) => r.sessionID)).toEqual([childID]);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
 });
