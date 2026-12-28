@@ -203,7 +203,8 @@ module.exports = plugin.defineWindow((ctx) => {
             const now = System.Now();
             const isBlocked = helpers.isBlockActive(block, now);
             const cBucket = isBlocked ? cooldownBucket(block, now) : 0;
-            const cachedInputKey = [serverMatches ? 1 : 0, quotaStateVersion, isBlocked ? 1 : 0, cBucket, cachedCatalogKey].join("|");
+            const mBucket = !isBlocked && state.quotaEntries.length > 0 ? Math.floor(now / 60_000) : 0;
+            const cachedInputKey = [serverMatches ? 1 : 0, quotaStateVersion, isBlocked ? 1 : 0, cBucket, mBucket, cachedCatalogKey].join("|");
             if (badgesPublished && hasCachedModels && cachedModelsGeneration === modelsChangedGeneration && cachedInputKey === lastBadgesInputKey) return;
             let models;
             if (hasCachedModels && cachedModelsGeneration === modelsChangedGeneration) {
@@ -221,7 +222,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     : "";
                 cachedModelsGeneration = modelsChangedGeneration;
             }
-            inputKey = [serverMatches ? 1 : 0, quotaStateVersion, isBlocked ? 1 : 0, cBucket, cachedCatalogKey].join("|");
+            inputKey = [serverMatches ? 1 : 0, quotaStateVersion, isBlocked ? 1 : 0, cBucket, mBucket, cachedCatalogKey].join("|");
             if (badgesPublished && inputKey === lastBadgesInputKey) return;
             try {
                 badges = helpers.buildModelQuotaBadges(
@@ -491,9 +492,10 @@ module.exports = plugin.defineWindow((ctx) => {
             if (disposed || isStaleServerKey(requestServerKey)) return false;
             state.settingsError = helpers.formatSettingsError(err);
             getToast().Error("Antigravity", state.settingsError);
+        } finally {
+            state.saving = false;
+            fireSettings();
         }
-        state.saving = false;
-        fireSettings();
         return saved;
     }
 
@@ -524,6 +526,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     async function resetAllSettings() {
         if (disposed || state.saving) return;
+        const requestServerKey = currentServerKey();
         const count = helpers.countSettingsOverrides(state.snapshot ? state.snapshot.overrides : undefined);
         const confirmed = await getDialog().ConfirmAsync({
             title: "Reset Antigravity settings",
@@ -531,7 +534,7 @@ module.exports = plugin.defineWindow((ctx) => {
             confirmLabel: "Reset all settings",
             destructive: true,
         });
-        if (confirmed && !disposed) await saveSettings("resetSettings", {}, "Settings reset to defaults.");
+        if (confirmed && !disposed && !isStaleServerKey(requestServerKey)) await saveSettings("resetSettings", {}, "Settings reset to defaults.");
     }
 
     /** @param {boolean} verbose @returns {Promise<void>} */
@@ -1328,6 +1331,11 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!state.connected && !disposed) {
             quotaSeq.next();
             quotaRefreshFlight = null;
+            if (state.quotaLoading) {
+                state.quotaLoading = false;
+                quotaStateVersion += 1;
+                fireQuota();
+            }
         }
         fireSettings();
         if (!was && state.connected && !disposed) {
@@ -1439,6 +1447,8 @@ module.exports = plugin.defineWindow((ctx) => {
         state.needsRefresh = false;
         state.saving = false;
         lastLoadedPort = -1;
+        portEditor.SetText("");
+        tokenEditor.SetText("");
         quotaStateVersion += 1;
         persistQuotaMemory();
         fireSettings();

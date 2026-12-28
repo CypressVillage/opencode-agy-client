@@ -5000,4 +5000,101 @@ describe("Rune runtime regressions", () => {
     expect(harness.storeMemory("agy-quota-state-v1").quotaSessionId).toBe("s2");
     expect(quotaCalls()).toBe(1);
   });
+
+  test("switching servers clears unsaved quota bridge port and token drafts", async () => {
+    const harness = createRuneHarness({ serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.boot();
+    await flushMicrotasks();
+    const page = harness.settingsPages[0];
+    const portEditor = findByKey(page.render(harness.view), "agy-quota-bridge-port-field").props.editor;
+    const tokenEditor = findByKey(page.render(harness.view), "agy-quota-bridge-token-field").props.editor;
+    portEditor.SetText("8080");
+    tokenEditor.SetText("u".repeat(40));
+
+    harness.switchServer("server-b");
+    expect(portEditor.Text()).toBe("");
+    expect(tokenEditor.Text()).toBe("");
+    await flushMicrotasks();
+    expect(portEditor.Text()).toBe("");
+    expect(tokenEditor.Text()).toBe("");
+  });
+
+  test("reset all skips resetSettings when the server switches during confirmation", async () => {
+    const harness = createRuneHarness({ serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload({ overrides: { gui: { quotaPill: "off" } } })));
+    harness.rpcHandlers.set("resetSettings", async () => rpcOutput(settingsPayload()));
+    harness.boot();
+    await flushMicrotasks();
+
+    const page = harness.settingsPages[0];
+    findByKey(page.renderActions(harness.view), "agy-settings-reset-button").props.onPress();
+    harness.switchServer("server-b");
+    await flushMicrotasks();
+
+    expect(harness.confirmCalls).toHaveLength(1);
+    expect(harness.rpcCalls.some((call) => call.method === "resetSettings")).toBe(false);
+  });
+
+  test("disconnect clears quota loading state so the pill stops showing loading", async () => {
+    const harness = createRuneHarness();
+    const pending: Array<(value: any) => void> = [];
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", () => new Promise((resolve) => pending.push(resolve)));
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+    const pill = harness.composerPills[0];
+    expect(pill.show({ sessionId: "s1" })?.label).toBe("AGY …");
+
+    harness.setConnected(false);
+    expect(pill.show({ sessionId: "s1" })?.label).toBe("AGY");
+  });
+
+  test("saveSettings clears saving state when the server changes mid-save", async () => {
+    const harness = createRuneHarness({ serverKey: "server-a" });
+    const pending: Array<(value: any) => void> = [];
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("updateSettings", () => new Promise((resolve) => pending.push(resolve)));
+    harness.boot();
+    await flushMicrotasks();
+    const page = harness.settingsPages[0];
+    findByKey(page.render(harness.view), "agy-gui-quota-pill-select").props.onChange({ value: "off" });
+    await flushMicrotasks();
+    expect(pending).toHaveLength(1);
+    const refreshButton = () => findByKey(page.renderActions(harness.view), "agy-settings-refresh");
+    expect(refreshButton().props.disabled).toBe(true);
+
+    harness.setServerKeyWithoutChanged("server-b");
+    pending[0]!(rpcOutput(settingsPayload({ effective: { gui: { quotaPill: "off" } } })));
+    await flushMicrotasks();
+    expect(refreshButton().props.disabled).toBe(false);
+  });
+
+  test("model quota badges refresh reset countdowns across minute buckets", async () => {
+    const resetIso = new Date(NOW + 10 * 60_000 + 30_000).toISOString();
+    const harness = createRuneHarness({ hostServices: true, serverKey: "server-a" });
+    harness.rpcHandlers.set("getSettings", async () => rpcOutput(settingsPayload()));
+    harness.rpcHandlers.set("quota", async () =>
+      rpcOutput({
+        entries: [{ name: "gemini-2.5-pro", label: "Gemini 2.5 Pro", percentRemaining: 80, resetTimeIso: resetIso }],
+        text: "",
+      }),
+    );
+    harness.sessions.routed = { id: "s1", providerId: PROVIDER_ID, modelId: "gemini-2.5-pro", directory: "C:\\ws" };
+    harness.sessions.byId.set("s1", harness.sessions.routed);
+    harness.boot();
+    await flushMicrotasks();
+    expect(harness.modelBadgesCalls.at(-1)?.[0]?.label).toBe("80% · 10m");
+
+    harness.setNow(NOW + 2 * 60_000);
+    harness.emit("rpc.agy-client.settings_changed", settingsPayload({ effective: { tui: { commands: false } } }));
+    expect(harness.modelBadgesCalls.at(-1)?.[0]?.label).toBe("80% · 8m");
+
+    harness.setNow(NOW + 3 * 60_000);
+    harness.emitPickerChanged("model");
+    expect(harness.modelBadgesCalls.at(-1)?.[0]?.label).toBe("80% · 7m");
+  });
 });
