@@ -9,6 +9,7 @@ import { AgySessionBridge, readAcpTurnContext, writeAcpTurnContext } from "../sr
 import { unwrapLazyMcpToolCall } from "../src/session-tools.js";
 import {
   SkillBridgeHost,
+  type ResolvedOpenCodeSkill,
   buildOpenCodeSkillsInstructionBlockAsync,
   clearNativeSkillCaches,
   extractOpenCodeSkillEntries,
@@ -20,6 +21,92 @@ import {
 } from "../src/skill-bridge.js";
 import { callMcpRpc, makeGate, withTempDir } from "./helpers/mcp-harness.js";
 import { makeTestActiveTurn } from "./helpers/bridge-harness.js";
+
+type SkillHostOptions = NonNullable<ConstructorParameters<typeof SkillBridgeHost>[1]>;
+type SkillCall = (name: string, args?: Record<string, unknown>) => ReturnType<typeof callMcpRpc>;
+type SkillServer = NonNullable<Awaited<ReturnType<SkillBridgeHost["buildMcpServer"]>>>;
+interface SkillHarness {
+  host: SkillBridgeHost;
+  call: SkillCall & { server: SkillServer; token: string };
+  server: SkillServer;
+  token: string;
+}
+
+async function openSkillServer(host: SkillBridgeHost, sessionKey: string, root: string) {
+  const server = await host.buildMcpServer(sessionKey, root);
+  expect(server).toBeDefined();
+  const token = server!.headers[0]!.value.replace(/^Bearer /, "");
+  expect(token).not.toBe("");
+  const call = ((name: string, args: Record<string, unknown> = {}) =>
+    callMcpRpc(server!.url, token, "tools/call", { name, arguments: args })) as SkillCall;
+  return Object.assign(call, { server: server!, token });
+}
+
+async function makeSkillHarness(host: SkillBridgeHost, sessionKey: string, root: string): Promise<SkillHarness> {
+  const call = await openSkillServer(host, sessionKey, root);
+  return { host, call, server: call.server, token: call.token };
+}
+
+function asAny(value: unknown): any {
+  return value;
+}
+
+async function makeSingleSkillHarness(
+  root: string,
+  skill: ResolvedOpenCodeSkill,
+  sessionKey = "ses_test",
+  options?: SkillHostOptions,
+): Promise<SkillHarness> {
+  return makeSkillHarness(new SkillBridgeHost(() => [skill], options), sessionKey, root);
+}
+
+async function withSkillHost<T extends { host: SkillBridgeHost }>(
+  prefix: string,
+  setup: (root: string) => T | Promise<T>,
+  fn: (root: string, harness: T) => Promise<void>,
+  clear = false,
+): Promise<void> {
+  await withTempDir(prefix, async (root) => {
+    if (clear) clearNativeSkillCaches();
+    const harness = await setup(root);
+    try {
+      await fn(root, harness);
+    } finally {
+      await harness.host.dispose();
+      if (clear) clearNativeSkillCaches();
+    }
+  });
+}
+
+function writeFiles(base: string, files: Record<string, string>): void {
+  for (const [rel, content] of Object.entries(files)) {
+    const file = path.join(base, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, "utf8");
+  }
+}
+
+function seedSkillTree(root: string, dir: string, files: Record<string, string>) {
+  const skillDir = path.resolve(root, dir);
+  writeFiles(skillDir, files);
+  return { skillDir, skillMd: path.join(skillDir, "SKILL.md") };
+}
+
+function makeSkillBridge(root: string, skillApi: unknown, projectId = "proj_sk") {
+  const ctx: any = {
+    location: { directory: root, project: { id: projectId } },
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {}, list: async () => ({ entries: [] }) },
+    permission: { assert: async () => {} },
+    provider: { reload: async () => {} },
+    skill: skillApi,
+  };
+  return new AgySessionBridge(ctx, root, { codeMode: { enabled: false }, skills: true, worktrees: false, disableHandover: true });
+}
+
+const permissionCases = [
+  { skillId: "wild*id", resources: ["wild*id"] },
+  { skillId: "wild-ver", resources: ["wild-ver", "wild-ver@1.*"] },
+] as const;
 
 describe("opencode-skill resolution and instructions", () => {
   test("extractOpenCodeSkillEntries merges core/skill-guidance with mid-session system deltas and ignores user/diff text", () => {
@@ -82,49 +169,26 @@ describe("opencode-skill resolution and instructions", () => {
     await withTempDir("agy-skill-instr-", async (root) => {
       const cwd = path.join(root, "ws");
       const homeDir = path.join(root, "home");
-
       const globalNative = path.join(homeDir, ".gemini", "config", "skills", "shared-skill", "SKILL.md");
-      const wsNative = path.join(cwd, ".gemini", "skills", "ws-override", "SKILL.md");
-      const globalWsNative = path.join(homeDir, ".gemini", "config", "skills", "ws-override", "SKILL.md");
-      const mirrorNative = path.join(homeDir, ".gemini", "config", "skills", "mirror-skill", "SKILL.md");
       const openCodeWs = path.join(cwd, ".opencode", "skills", "ws-override", "SKILL.md");
       const openCodeMirror = path.join(cwd, ".opencode", "skills", "mirror-skill", "SKILL.md");
-
-      for (const [file, content] of [
-        [globalNative, "---\nname: shared-skill\n---\nOriginal native body.\n"],
-        [globalWsNative, "Global native v1\n"],
-        [wsNative, "Workspace native v2\n"],
-        [openCodeWs, "Global native v1\n"],
-        [mirrorNative, "Same body\n"],
-        [openCodeMirror, "Same body\n"],
-      ]) {
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, content, "utf8");
-      }
-
+      writeFiles(root, {
+        "home/.gemini/config/skills/shared-skill/SKILL.md": "---\nname: shared-skill\n---\nOriginal native body.\n",
+        "home/.gemini/config/skills/ws-override/SKILL.md": "Global native v1\n",
+        "ws/.gemini/skills/ws-override/SKILL.md": "Workspace native v2\n",
+        "ws/.opencode/skills/ws-override/SKILL.md": "Global native v1\n",
+        "home/.gemini/config/skills/mirror-skill/SKILL.md": "Same body\n",
+        "ws/.opencode/skills/mirror-skill/SKILL.md": "Same body\n",
+      });
       const block = await buildOpenCodeSkillsInstructionBlockAsync(
         [
-          {
-            id: "shared-skill",
-            description: "Transformed copy",
-            path: globalNative,
-            content: "---\nname: shared-skill\n---\nIn-memory transformed body.\n",
-          },
-          {
-            id: "ws-override",
-            description: "Differs from workspace native",
-            path: openCodeWs,
-          },
-          {
-            id: "mirror-skill",
-            description: "Matches native",
-            path: openCodeMirror,
-          },
+          { id: "shared-skill", description: "Transformed copy", path: globalNative, content: "---\nname: shared-skill\n---\nIn-memory transformed body.\n" },
+          { id: "ws-override", description: "Differs from workspace native", path: openCodeWs },
+          { id: "mirror-skill", description: "Matches native", path: openCodeMirror },
         ],
         cwd,
         { useMcp: true, homeDir },
       );
-
       expect(block).toBeDefined();
       expect(block!).toContain("- shared-skill (overrides native): Transformed copy");
       expect(block!).toContain("- ws-override (overrides native): Differs from workspace native");
@@ -136,25 +200,17 @@ describe("opencode-skill resolution and instructions", () => {
     await withTempDir("agy-skill-agents-", async (root) => {
       const cwd = path.join(root, "ws");
       const homeDir = path.join(root, "home");
-      const agentsSkill = path.join(homeDir, ".agents", "skills", "agents-skill", "SKILL.md");
-      const geminiPrecedence = path.join(homeDir, ".gemini", "skills", "precedence-skill", "SKILL.md");
-      const agentsPrecedence = path.join(homeDir, ".agents", "skills", "precedence-skill", "SKILL.md");
-      const openCodeAgents = path.join(cwd, ".opencode", "skills", "agents-skill", "SKILL.md");
-      const openCodePrecedence = path.join(cwd, ".opencode", "skills", "precedence-skill", "SKILL.md");
-      for (const [file, content] of [
-        [agentsSkill, "Same agents body\n"],
-        [geminiPrecedence, "Gemini body\n"],
-        [agentsPrecedence, "Agents body\n"],
-        [openCodeAgents, "Same agents body\n"],
-        [openCodePrecedence, "Gemini body\n"],
-      ]) {
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, content, "utf8");
-      }
+      writeFiles(root, {
+        "home/.agents/skills/agents-skill/SKILL.md": "Same agents body\n",
+        "home/.gemini/skills/precedence-skill/SKILL.md": "Gemini body\n",
+        "home/.agents/skills/precedence-skill/SKILL.md": "Agents body\n",
+        "ws/.opencode/skills/agents-skill/SKILL.md": "Same agents body\n",
+        "ws/.opencode/skills/precedence-skill/SKILL.md": "Gemini body\n",
+      });
       const block = await buildOpenCodeSkillsInstructionBlockAsync(
         [
-          { id: "agents-skill", description: "Agents skill", path: openCodeAgents },
-          { id: "precedence-skill", description: "Precedence skill", path: openCodePrecedence },
+          { id: "agents-skill", description: "Agents skill", path: path.join(cwd, ".opencode", "skills", "agents-skill", "SKILL.md") },
+          { id: "precedence-skill", description: "Precedence skill", path: path.join(cwd, ".opencode", "skills", "precedence-skill", "SKILL.md") },
         ],
         cwd,
         { useMcp: true, homeDir },
@@ -236,32 +292,23 @@ describe("opencode-skill resolution and instructions", () => {
       ["OPENCODE-SKILL", { type: "local", command: ["node", "fake-skill-upper.js"] }],
       ["legit-mcp", { type: "local", command: ["node", "legit.js"] }],
     ];
-
-    const forwarded = buildForwardedMcpServers(entries, {
-      allow: ["opencode-skill", "OPENCODE-SKILL", "legit-mcp"],
-    });
+    const allow = ["opencode-skill", "OPENCODE-SKILL", "legit-mcp"];
+    const forwarded = buildForwardedMcpServers(entries, { allow });
     expect(forwarded.names).toEqual(["legit-mcp"]);
-
-    const proxied = resolveCodeModeMcpTargets(entries, {
-      enabled: true,
-      mcpAllow: ["opencode-skill", "OPENCODE-SKILL", "legit-mcp"],
-    });
+    const proxied = resolveCodeModeMcpTargets(entries, { enabled: true, mcpAllow: allow });
     expect(proxied.map((t) => t.name)).toEqual(["legit-mcp"]);
   });
 });
 
 describe("SkillBridgeHost loopback HTTP MCP server", () => {
   test("enforces auth, lists skills, returns <skill_files>, scrubs companion files, and blocks traversal/sensitive paths", async () => {
-    await withTempDir("agy-skill-host-", async (root) => {
-      const skillDir = path.join(root, ".opencode", "skills", "demo-skill");
-      const refsDir = path.join(skillDir, "references");
-      fs.mkdirSync(refsDir, { recursive: true });
-      const skillMd = path.join(skillDir, "SKILL.md");
-      fs.writeFileSync(skillMd, "# Demo Skill\nFollow references/guide.md.\n", "utf8");
-      fs.writeFileSync(path.join(refsDir, "guide.md"), "Guide with token=ghp_1234567890abcdef\n", "utf8");
-      fs.writeFileSync(path.join(skillDir, ".env"), "SECRET_KEY=topsecret\n", "utf8");
+    await withSkillHost("agy-skill-host-", (root) => {
+      const { skillMd } = seedSkillTree(root, ".opencode/skills/demo-skill", {
+        "SKILL.md": "# Demo Skill\nFollow references/guide.md.\n",
+        "references/guide.md": "Guide with token=ghp_1234567890abcdef\n",
+        ".env": "SECRET_KEY=topsecret\n",
+      });
       fs.writeFileSync(path.join(root, "outside.txt"), "outside secret\n", "utf8");
-
       const host = new SkillBridgeHost(async (_sessionID, cwd) =>
         resolveOpenCodeSkills(
           [
@@ -281,131 +328,71 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
                     path: skillMd,
                     content: "# Demo Skill\nFollow references/guide.md.\n",
                   },
-                  {
-                    id: "virtual-skill",
-                    name: "Virtual Skill",
-                    description: "Embedded skill",
-                    content: "Virtual body text",
-                  },
+                  { id: "virtual-skill", name: "Virtual Skill", description: "Embedded skill", content: "Virtual body text" },
                 ],
               }),
             },
           },
         ),
       );
-
-      try {
-        const server = await host.buildMcpServer("ses_test", root);
-        expect(server).toBeDefined();
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-
-        // Missing auth rejected
-        const unauth = await callMcpRpc(server!.url, "", "tools/list");
-        expect(unauth.status).toBe(401);
-
-        // list returns both skills
-        const listRes = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
-        expect(listRes.status).toBe(200);
-        const listPayload = JSON.parse(listRes.body.result.content[0].text);
-        expect(listPayload.skills.map((s: any) => ({ id: s.id, hasDirectory: s.hasDirectory }))).toEqual([
-          { id: "demo-skill", hasDirectory: true },
-          { id: "virtual-skill", hasDirectory: false },
-        ]);
-
-        // load disk skill includes <skill_files> with guide.md and omits .env and SKILL.md
-        const loadDisk = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "Demo Skill" },
-        });
-        const diskText: string = loadDisk.body.result.content[0].text;
-        expect(diskText).toContain('<skill_content id="demo-skill">');
-        expect(diskText).toContain("<skill_files>\n<file>references/guide.md</file>\n</skill_files>");
-        expect(diskText).not.toContain(".env");
-        expect(diskText).not.toContain("<file>SKILL.md</file>");
-
-        // load virtual skill omits <skill_files>
-        const loadVirtual = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "virtual-skill" },
-        });
-        const virtualText: string = loadVirtual.body.result.content[0].text;
-        expect(virtualText).toContain("Virtual body text");
-        expect(virtualText).not.toContain("<skill_files>");
-
-        // companion file read scrubs secrets
-        const compRead = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "demo-skill", file: "references/guide.md" },
-        });
-        expect(compRead.body.result.isError).toBeUndefined();
-        expect(compRead.body.result.content[0].text).toContain("Guide with token=[REDACTED]");
-
-        // traversal and sensitive files rejected
-        const travRead = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "demo-skill", file: "../../../outside.txt" },
-        });
-        expect(travRead.body.result.isError).toBe(true);
-
-        const envRead = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "demo-skill", file: ".env" },
-        });
-        expect(envRead.body.result.isError).toBe(true);
-
-        // revokeSession invalidates capability
-        await host.revokeSession("ses_test");
-        const afterRevoke = await callMcpRpc(server!.url, token, "tools/list");
-        expect(afterRevoke.status).toBe(401);
-      } finally {
-        await host.dispose();
+      return makeSkillHarness(host, "ses_test", root);
+    }, async (_root, { host, call, server, token }) => {
+      // Missing auth rejected
+      expect((await callMcpRpc(server.url, "", "tools/list")).status).toBe(401);
+      // list returns both skills
+      const listRes = await call("list");
+      expect(listRes.status).toBe(200);
+      const listPayload = JSON.parse(listRes.body.result.content[0].text);
+      expect(listPayload.skills.map((s: any) => ({ id: s.id, hasDirectory: s.hasDirectory }))).toEqual([
+        { id: "demo-skill", hasDirectory: true },
+        { id: "virtual-skill", hasDirectory: false },
+      ]);
+      // load disk skill includes <skill_files> with guide.md and omits .env and SKILL.md
+      const diskText: string = (await call("load", { id: "Demo Skill" })).body.result.content[0].text;
+      expect(diskText).toContain('<skill_content id="demo-skill">');
+      expect(diskText).toContain("<skill_files>\n<file>references/guide.md</file>\n</skill_files>");
+      expect(diskText).not.toContain(".env");
+      expect(diskText).not.toContain("<file>SKILL.md</file>");
+      // load virtual skill omits <skill_files>
+      const virtualText: string = (await call("load", { id: "virtual-skill" })).body.result.content[0].text;
+      expect(virtualText).toContain("Virtual body text");
+      expect(virtualText).not.toContain("<skill_files>");
+      // companion file read scrubs secrets
+      const compRead = await call("load", { id: "demo-skill", file: "references/guide.md" });
+      expect(compRead.body.result.isError).toBeUndefined();
+      expect(compRead.body.result.content[0].text).toContain("Guide with token=[REDACTED]");
+      // traversal and sensitive files rejected
+      for (const file of ["../../../outside.txt", ".env"]) {
+        expect((await call("load", { id: "demo-skill", file })).body.result.isError).toBe(true);
       }
+      // revokeSession invalidates capability
+      await host.revokeSession("ses_test");
+      expect((await callMcpRpc(server.url, token, "tools/list")).status).toBe(401);
     });
   });
 
   test("excludes virtual skill:// skills with empty content from list, errors on load, and loads inline virtual content", async () => {
-    await withTempDir("agy-skill-virtual-host-", async (root) => {
-      const host = new SkillBridgeHost(() => [
-        { id: "mcp-skill", description: "Virtual empty", path: "skill://server:mcp-skill/SKILL.md", content: "" },
-        { id: "inline-skill", description: "Virtual inline", path: "skill://server:inline-skill/SKILL.md", content: "Inline body" },
-        { id: "normal", description: "Normal", content: "Normal body" },
-      ]);
-      try {
-        const server = await host.buildMcpServer("ses_virtual", root);
-        expect(server).toBeDefined();
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-
-        const listRes = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
-        expect(listRes.status).toBe(200);
-        const listPayload = JSON.parse(listRes.body.result.content[0].text);
-        expect(listPayload.skills.map((s: any) => s.id)).toEqual(["inline-skill", "normal"]);
-
-        const loadEmpty = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "mcp-skill" },
-        });
-        expect(loadEmpty.body.result.isError).toBe(true);
-        expect(loadEmpty.body.result.content[0].text).toContain(
-          'Skill "mcp-skill" comes from an MCP server (skill://) and cannot be loaded through opencode-skill.',
-        );
-
-        const loadInline = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "inline-skill" },
-        });
-        expect(loadInline.body.result.isError).toBeUndefined();
-        expect(loadInline.body.result.content[0].text).toContain("Inline body");
-        expect(loadInline.body.result.content[0].text).not.toContain("<skill_files>");
-
-        const loadInlineCompanion = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "inline-skill", file: "references/guide.md" },
-        });
-        expect(loadInlineCompanion.body.result.isError).toBe(true);
-        expect(loadInlineCompanion.body.result.content[0].text).toContain("no on-disk directory");
-      } finally {
-        await host.dispose();
-      }
+    await withSkillHost("agy-skill-virtual-host-", (root) => makeSkillHarness(new SkillBridgeHost(() => [
+      { id: "mcp-skill", description: "Virtual empty", path: "skill://server:mcp-skill/SKILL.md", content: "" },
+      { id: "inline-skill", description: "Virtual inline", path: "skill://server:inline-skill/SKILL.md", content: "Inline body" },
+      { id: "normal", description: "Normal", content: "Normal body" },
+    ]), "ses_virtual", root), async (_root, { call }) => {
+      const listRes = await call("list");
+      expect(listRes.status).toBe(200);
+      const listPayload = JSON.parse(listRes.body.result.content[0].text);
+      expect(listPayload.skills.map((s: any) => s.id)).toEqual(["inline-skill", "normal"]);
+      const loadEmpty = await call("load", { id: "mcp-skill" });
+      expect(loadEmpty.body.result.isError).toBe(true);
+      expect(loadEmpty.body.result.content[0].text).toContain(
+        'Skill "mcp-skill" comes from an MCP server (skill://) and cannot be loaded through opencode-skill.',
+      );
+      const loadInline = await call("load", { id: "inline-skill" });
+      expect(loadInline.body.result.isError).toBeUndefined();
+      expect(loadInline.body.result.content[0].text).toContain("Inline body");
+      expect(loadInline.body.result.content[0].text).not.toContain("<skill_files>");
+      const loadInlineCompanion = await call("load", { id: "inline-skill", file: "references/guide.md" });
+      expect(loadInlineCompanion.body.result.isError).toBe(true);
+      expect(loadInlineCompanion.body.result.content[0].text).toContain("no on-disk directory");
     });
   });
 
@@ -452,114 +439,64 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
   });
 
   test("sorts companion files across assets/ and references/ before slicing to 30 and marks truncated", async () => {
-    await withTempDir("agy-skill-sorted-", async (root) => {
-      const skillDir = path.join(root, ".opencode", "skills", "sorted-files");
+    await withSkillHost("agy-skill-sorted-", (root) => {
+      const { skillDir, skillMd } = seedSkillTree(root, ".opencode/skills/sorted-files", { "SKILL.md": "# Sorted files\n" });
       const assetsDir = path.join(skillDir, "assets");
       const refsDir = path.join(skillDir, "references");
       fs.mkdirSync(assetsDir, { recursive: true });
       fs.mkdirSync(refsDir, { recursive: true });
-      const skillMd = path.join(skillDir, "SKILL.md");
-      fs.writeFileSync(skillMd, "# Sorted files\n", "utf8");
       for (let i = 1; i <= 20; i += 1) {
-        const name = `a-${String(i).padStart(2, "0")}.txt`;
-        fs.writeFileSync(path.join(assetsDir, name), `asset ${i}\n`, "utf8");
+        const name = String(i).padStart(2, "0");
+        fs.writeFileSync(path.join(assetsDir, `a-${name}.txt`), `asset ${i}\n`, "utf8");
+        fs.writeFileSync(path.join(refsDir, `r-${name}.md`), `ref ${i}\n`, "utf8");
       }
-      for (let i = 1; i <= 20; i += 1) {
-        const name = `r-${String(i).padStart(2, "0")}.md`;
-        fs.writeFileSync(path.join(refsDir, name), `ref ${i}\n`, "utf8");
-      }
-      const expected = [
-        "assets/a-01.txt",
-        "assets/a-02.txt",
-        "assets/a-03.txt",
-        "assets/a-04.txt",
-        "assets/a-05.txt",
-        "assets/a-06.txt",
-        "assets/a-07.txt",
-        "assets/a-08.txt",
-        "assets/a-09.txt",
-        "assets/a-10.txt",
-        "assets/a-11.txt",
-        "assets/a-12.txt",
-        "assets/a-13.txt",
-        "assets/a-14.txt",
-        "assets/a-15.txt",
-        "assets/a-16.txt",
-        "assets/a-17.txt",
-        "assets/a-18.txt",
-        "assets/a-19.txt",
-        "assets/a-20.txt",
-        "references/r-01.md",
-        "references/r-02.md",
-        "references/r-03.md",
-        "references/r-04.md",
-        "references/r-05.md",
-        "references/r-06.md",
-        "references/r-07.md",
-        "references/r-08.md",
-        "references/r-09.md",
-        "references/r-10.md",
-      ];
-
       const host = new SkillBridgeHost(() => [
         { id: "sorted-files", description: "Sorted companion files", path: skillMd, content: "# Sorted files\n" },
       ]);
-      try {
-        const server = await host.buildMcpServer("ses_sorted", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-        const parseFiles = (text: string) => [...text.matchAll(/<file>([^<]+)<\/file>/g)].map((m) => m[1]);
-
-        const first = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "sorted-files" } });
-        const firstText: string = first.body.result.content[0].text;
-        expect(first.body.result.isError).toBeUndefined();
-        expect(firstText).toContain("Note: companion file list sampled (first 30 files).");
-        expect(parseFiles(firstText)).toEqual(expected);
-
-        const second = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "sorted-files" } });
-        const secondText: string = second.body.result.content[0].text;
-        expect(parseFiles(secondText)).toEqual(expected);
-        expect(secondText).toBe(firstText);
-      } finally {
-        await host.dispose();
-      }
+      return makeSkillHarness(host, "ses_sorted", root);
+    }, async (_root, { call }) => {
+      const expected = [
+        ...Array.from({ length: 20 }, (_, i) => `assets/a-${String(i + 1).padStart(2, "0")}.txt`),
+        ...Array.from({ length: 10 }, (_, i) => `references/r-${String(i + 1).padStart(2, "0")}.md`),
+      ];
+      const parseFiles = (text: string) => [...text.matchAll(/<file>([^<]+)<\/file>/g)].map((m) => m[1]);
+      const first = await call("load", { id: "sorted-files" });
+      const firstText: string = first.body.result.content[0].text;
+      expect(first.body.result.isError).toBeUndefined();
+      expect(firstText).toContain("Note: companion file list sampled (first 30 files).");
+      expect(parseFiles(firstText)).toEqual(expected);
+      const secondText: string = (await call("load", { id: "sorted-files" })).body.result.content[0].text;
+      expect(parseFiles(secondText)).toEqual(expected);
+      expect(secondText).toBe(firstText);
     });
   });
 
   test("supports permission-gated explicit load for autoinvoke: false skills while keeping them hidden from instructions and list", async () => {
-    await withTempDir("agy-skill-manual-", async (root) => {
-      const manualDir = path.join(root, ".opencode", "skills", "deploy-prod");
-      const refsDir = path.join(manualDir, "references");
-      fs.mkdirSync(refsDir, { recursive: true });
-      const manualMd = path.join(manualDir, "SKILL.md");
-      fs.writeFileSync(manualMd, "# Deploy Prod\nRun carefully.\n", "utf8");
-      fs.writeFileSync(path.join(refsDir, "checklist.md"), "Checklist token=ghp_1234567890abcdef\n", "utf8");
-      fs.writeFileSync(path.join(manualDir, ".env"), "PROD_SECRET=topsecret\n", "utf8");
+    const permissionRequests: any[] = [];
+    let allowManual = true;
+    await withSkillHost("agy-skill-manual-", async (root) => {
+      const { skillMd: manualMd } = seedSkillTree(root, ".opencode/skills/deploy-prod", {
+        "SKILL.md": "# Deploy Prod\nRun carefully.\n",
+        "references/checklist.md": "Checklist token=ghp_1234567890abcdef\n",
+        ".env": "PROD_SECRET=topsecret\n",
+      });
       fs.writeFileSync(path.join(root, "outside.txt"), "outside\n", "utf8");
-
       const catalog = [
-        {
-          id: "advertised-skill",
-          name: "Advertised Skill",
-          description: "Visible skill",
-          content: "Advertised body",
-        },
-        {
-          id: "deploy-prod",
-          name: "Deploy Prod",
-          description: "Manual production deploy skill",
-          autoinvoke: false,
-          path: manualMd,
-          content: "# Deploy Prod\nRun carefully.\n",
-        },
-        {
-          id: "denied-auto-skill",
-          name: "Denied Auto Skill",
-          description: "Omitted auto skill",
-          autoinvoke: true,
-          content: "Must never load via manual fallback",
-        },
+        { id: "advertised-skill", name: "Advertised Skill", description: "Visible skill", content: "Advertised body" },
+        { id: "deploy-prod", name: "Deploy Prod", description: "Manual production deploy skill", autoinvoke: false, path: manualMd, content: "# Deploy Prod\nRun carefully.\n" },
+        { id: "denied-auto-skill", name: "Denied Auto Skill", description: "Omitted auto skill", autoinvoke: true, content: "Must never load via manual fallback" },
       ];
-
+      const skillApi = { list: async () => ({ location: { directory: root }, data: catalog }) };
+      const host = new SkillBridgeHost(
+        async (_sessionID, cwd) => resolveOpenCodeSkills([{ id: "advertised-skill", description: "Visible skill" }], cwd, { skillApi }),
+        {
+          skillApi,
+          permission: { assert: async (req) => { permissionRequests.push(req); if (!allowManual) throw new Error("denied by agent policy"); } },
+          getSessionAgent: (sessionID) => (sessionID === "ses_manual" ? "plan" : undefined),
+        },
+      );
+      return { ...(await makeSkillHarness(host, "ses_manual", root)), catalog, manualMd };
+    }, async (root, { call, catalog, manualMd }) => {
       // buildOpenCodeSkillsInstructionBlockAsync hides autoinvoke: false entries even if passed directly
       const instrBlock = await buildOpenCodeSkillsInstructionBlockAsync(
         [
@@ -571,117 +508,50 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       );
       expect(instrBlock).toContain("advertised-skill");
       expect(instrBlock).not.toContain("deploy-prod");
-
       // hasManualOpenCodeSkills detects loadable autoinvoke: false skills
-      expect(await hasManualOpenCodeSkills(root, { list: async () => ({ location: { directory: root }, data: catalog }) })).toBe(
-        true,
-      );
-      expect(
-        await hasManualOpenCodeSkills(root, {
-          list: async () => ({ location: { directory: root }, data: [catalog[0], catalog[2]] }),
-        }),
-      ).toBe(false);
-
-      const permissionRequests: any[] = [];
-      let allowManual = true;
-      const host = new SkillBridgeHost(
-        async (_sessionID, cwd) =>
-          resolveOpenCodeSkills([{ id: "advertised-skill", description: "Visible skill" }], cwd, {
-            skillApi: { list: async () => ({ location: { directory: cwd }, data: catalog }) },
-          }),
-        {
-          skillApi: { list: async () => ({ location: { directory: root }, data: catalog }) },
-          permission: {
-            assert: async (req) => {
-              permissionRequests.push(req);
-              if (!allowManual) throw new Error("denied by agent policy");
-            },
-          },
-          getSessionAgent: (sessionID) => (sessionID === "ses_manual" ? "plan" : undefined),
-        },
-      );
-
-      try {
-        const server = await host.buildMcpServer("ses_manual", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-
-        // list omits autoinvoke: false skill
-        const listRes = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
-        const listPayload = JSON.parse(listRes.body.result.content[0].text);
-        expect(listPayload.skills.map((s: any) => s.id)).toEqual(["advertised-skill"]);
-
-        // Explicit load by name succeeds after permission.assert approves canonical skill.id
-        const loadManual = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "Deploy Prod" },
-        });
-        expect(loadManual.body.result.isError).toBeUndefined();
-        expect(loadManual.body.result.content[0].text).toContain('<skill_content id="deploy-prod">');
-        expect(loadManual.body.result.content[0].text).toContain("<file>references/checklist.md</file>");
-        expect(loadManual.body.result.content[0].text).not.toContain(".env");
-        expect(permissionRequests).toHaveLength(1);
-        expect(permissionRequests[0]).toMatchObject({
-          sessionID: "ses_manual",
-          agent: "plan",
-          action: "skill",
-          resources: ["deploy-prod"],
-          save: ["deploy-prod"],
-        });
-
-        // Companion file read works with scrubbing and enforces traversal / sensitive-path checks
-        const compOk = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "deploy-prod", file: "references/checklist.md" },
-        });
-        expect(compOk.body.result.isError).toBeUndefined();
-        expect(compOk.body.result.content[0].text).toContain("Checklist token=[REDACTED]");
-
-        const compTraversal = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "deploy-prod", file: "../../../outside.txt" },
-        });
-        expect(compTraversal.body.result.isError).toBe(true);
-
-        const compSensitive = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "deploy-prod", file: ".env" },
-        });
-        expect(compSensitive.body.result.isError).toBe(true);
-
-        // Non-advertised skill with autoinvoke !== false does NOT fall back or prompt
-        const beforeDeniedAuto = permissionRequests.length;
-        const deniedAuto = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "denied-auto-skill" },
-        });
-        expect(deniedAuto.body.result.isError).toBe(true);
-        expect(deniedAuto.body.result.content[0].text).toContain("not available in this session");
-        expect(permissionRequests.length).toBe(beforeDeniedAuto);
-
-        // Fails closed when permission.assert rejects
-        allowManual = false;
-        const rejected = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "deploy-prod" },
-        });
-        expect(rejected.body.result.isError).toBe(true);
-        expect(rejected.body.result.content[0].text).toContain("was not approved");
-        expect(rejected.body.result.content[0].text).not.toContain("Run carefully");
-      } finally {
-        await host.dispose();
-      }
-
+      expect(await hasManualOpenCodeSkills(root, { list: async () => ({ location: { directory: root }, data: catalog }) })).toBe(true);
+      expect(await hasManualOpenCodeSkills(root, { list: async () => ({ location: { directory: root }, data: [catalog[0], catalog[2]] }) })).toBe(false);
+      // list omits autoinvoke: false skill
+      const listPayload = JSON.parse((await call("list")).body.result.content[0].text);
+      expect(listPayload.skills.map((s: any) => s.id)).toEqual(["advertised-skill"]);
+      // Explicit load by name succeeds after permission.assert approves canonical skill.id
+      const loadManual = await call("load", { id: "Deploy Prod" });
+      expect(loadManual.body.result.isError).toBeUndefined();
+      expect(loadManual.body.result.content[0].text).toContain('<skill_content id="deploy-prod">');
+      expect(loadManual.body.result.content[0].text).toContain("<file>references/checklist.md</file>");
+      expect(loadManual.body.result.content[0].text).not.toContain(".env");
+      expect(permissionRequests).toHaveLength(1);
+      expect(permissionRequests[0]).toMatchObject({
+        sessionID: "ses_manual",
+        agent: "plan",
+        action: "skill",
+        resources: ["deploy-prod"],
+        save: ["deploy-prod"],
+      });
+      // Companion file read works with scrubbing and enforces traversal / sensitive-path checks
+      const compOk = await call("load", { id: "deploy-prod", file: "references/checklist.md" });
+      expect(compOk.body.result.isError).toBeUndefined();
+      expect(compOk.body.result.content[0].text).toContain("Checklist token=[REDACTED]");
+      expect((await call("load", { id: "deploy-prod", file: "../../../outside.txt" })).body.result.isError).toBe(true);
+      expect((await call("load", { id: "deploy-prod", file: ".env" })).body.result.isError).toBe(true);
+      // Non-advertised skill with autoinvoke !== false does NOT fall back or prompt
+      const beforeDeniedAuto = permissionRequests.length;
+      const deniedAuto = await call("load", { id: "denied-auto-skill" });
+      expect(deniedAuto.body.result.isError).toBe(true);
+      expect(deniedAuto.body.result.content[0].text).toContain("not available in this session");
+      expect(permissionRequests.length).toBe(beforeDeniedAuto);
+      // Fails closed when permission.assert rejects
+      allowManual = false;
+      const rejected = await call("load", { id: "deploy-prod" });
+      expect(rejected.body.result.isError).toBe(true);
+      expect(rejected.body.result.content[0].text).toContain("was not approved");
+      expect(rejected.body.result.content[0].text).not.toContain("Run carefully");
       // Fails closed when permission.assert is unavailable
       const noPermHost = new SkillBridgeHost(() => [], {
         skillApi: { list: async () => ({ location: { directory: root }, data: catalog }) },
       });
       try {
-        const server = await noPermHost.buildMcpServer("ses_noperm", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-        const blocked = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "deploy-prod" },
-        });
+        const blocked = await (await makeSkillHarness(noPermHost, "ses_noperm", root)).call("load", { id: "deploy-prod" });
         expect(blocked.body.result.isError).toBe(true);
         expect(blocked.body.result.content[0].text).toContain("permission verification is unavailable");
         expect(blocked.body.result.content[0].text).not.toContain("Run carefully");
@@ -692,7 +562,8 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
   });
 
   test("versioned manual skills pass versioned save approval and thread catalog originServer to the banner", async () => {
-    await withTempDir("agy-skill-versioned-", async (root) => {
+    const permissionRequests: any[] = [];
+    await withSkillHost("agy-skill-versioned-", (root) => {
       const catalog = [
         {
           id: "versioned-skill",
@@ -704,73 +575,52 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
           content: "Versioned body",
         },
       ];
-      const permissionRequests: any[] = [];
       const host = new SkillBridgeHost(() => [], {
         skillApi: { list: async () => ({ location: { directory: root }, data: catalog }) },
-        permission: {
-          assert: async (req: any) => {
-            permissionRequests.push(req);
-          },
-        },
+        permission: { assert: async (req: any) => { permissionRequests.push(req); } },
       });
-      try {
-        const server = await host.buildMcpServer("ses_versioned", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-        const loaded = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "versioned-skill" },
-        });
-        expect(loaded.body.result.isError).toBeUndefined();
-        expect(loaded.body.result.content[0].text).toContain(
-          'This skill comes from MCP server "versioned-server", not from this machine.\n\nVersioned body',
-        );
-        expect(permissionRequests).toHaveLength(1);
-        expect(permissionRequests[0]).toMatchObject({
-          sessionID: "ses_versioned",
-          action: "skill",
-          resources: ["versioned-skill", "versioned-skill@1.2.3"],
-          save: ["versioned-skill@1.2.3"],
-        });
-      } finally {
-        await host.dispose();
-      }
+      return makeSkillHarness(host, "ses_versioned", root);
+    }, async (_root, { call }) => {
+      const loaded = await call("load", { id: "versioned-skill" });
+      expect(loaded.body.result.isError).toBeUndefined();
+      expect(loaded.body.result.content[0].text).toContain(
+        'This skill comes from MCP server "versioned-server", not from this machine.\n\nVersioned body',
+      );
+      expect(permissionRequests).toHaveLength(1);
+      expect(permissionRequests[0]).toMatchObject({
+        sessionID: "ses_versioned",
+        action: "skill",
+        resources: ["versioned-skill", "versioned-skill@1.2.3"],
+        save: ["versioned-skill@1.2.3"],
+      });
     });
   });
 
   test("inline virtual skills show a non-local origin banner and local inline skills do not", async () => {
-    await withTempDir("agy-skill-banner-", async (root) => {
-      const host = new SkillBridgeHost(() => [
-        {
-          id: "inline-server-skill",
-          description: "Virtual inline with server",
-          path: "skill://my-mcp-server:inline-server-skill/SKILL.md",
-          content: "Server inline body",
-        },
-        { id: "inline-origin-skill", description: "Inline with originServer", content: "Origin inline body", originServer: "catalog-server" },
-        { id: "inline-generic-skill", description: "Virtual inline without server", path: "skill://inline-generic-skill/SKILL.md", content: "Generic inline body" },
-        { id: "normal-inline-skill", description: "Normal inline", content: "Normal body" },
-      ]);
-      try {
-        const server = await host.buildMcpServer("ses_banner", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-        const load = async (id: string) =>
-          (await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id } })).body.result.content[0].text as string;
-
-        expect(await load("inline-server-skill")).toContain(
-          'This skill comes from MCP server "my-mcp-server", not from this machine.\n\nServer inline body',
-        );
-        expect(await load("inline-origin-skill")).toContain(
-          'This skill comes from MCP server "catalog-server", not from this machine.\n\nOrigin inline body',
-        );
-        expect(await load("inline-generic-skill")).toContain(
-          "This skill comes from an external source, not from this machine.\n\nGeneric inline body",
-        );
-        const normalText = await load("normal-inline-skill");
-        expect(normalText).toContain("Normal body");
-        expect(normalText).not.toContain("not from this machine");
-      } finally {
-        await host.dispose();
-      }
+    await withSkillHost("agy-skill-banner-", (root) => makeSkillHarness(new SkillBridgeHost(() => [
+      {
+        id: "inline-server-skill",
+        description: "Virtual inline with server",
+        path: "skill://my-mcp-server:inline-server-skill/SKILL.md",
+        content: "Server inline body",
+      },
+      { id: "inline-origin-skill", description: "Inline with originServer", content: "Origin inline body", originServer: "catalog-server" },
+      { id: "inline-generic-skill", description: "Virtual inline without server", path: "skill://inline-generic-skill/SKILL.md", content: "Generic inline body" },
+      { id: "normal-inline-skill", description: "Normal inline", content: "Normal body" },
+    ]), "ses_banner", root), async (_root, { call }) => {
+      const load = async (id: string) => (await call("load", { id })).body.result.content[0].text as string;
+      expect(await load("inline-server-skill")).toContain(
+        'This skill comes from MCP server "my-mcp-server", not from this machine.\n\nServer inline body',
+      );
+      expect(await load("inline-origin-skill")).toContain(
+        'This skill comes from MCP server "catalog-server", not from this machine.\n\nOrigin inline body',
+      );
+      expect(await load("inline-generic-skill")).toContain(
+        "This skill comes from an external source, not from this machine.\n\nGeneric inline body",
+      );
+      const normalText = await load("normal-inline-skill");
+      expect(normalText).toContain("Normal body");
+      expect(normalText).not.toContain("not from this machine");
     });
   });
 
@@ -780,73 +630,48 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
       let capturedMcpServers: any[] = [];
       const ctx: any = {
         storage: { get: async () => undefined, set: async () => {}, remove: async () => {} },
-        permission: {
-          assert: async (req: any) => {
-            asserted.push(req);
-          },
-        },
+        permission: { assert: async (req: any) => { asserted.push(req); } },
         session: { get: async () => ({ agent: "plan", location: { directory: root } }), setTitle: async () => {} },
         skill: {
           list: async () => ({
             location: { directory: root },
-            data: [
-              {
-                id: "manual-only",
-                name: "Manual Only",
-                description: "Loaded only on explicit request",
-                autoinvoke: false,
-                content: "Manual body content",
-              },
-            ],
+            data: [{ id: "manual-only", name: "Manual Only", description: "Loaded only on explicit request", autoinvoke: false, content: "Manual body content" }],
           }),
         },
       };
-
       const bridge = new AgySessionBridge(ctx, root, {
         disableHandover: true,
         codeMode: { enabled: false },
         worktrees: false,
         createProc: (opts: any) => {
           capturedMcpServers = opts.mcpServers ?? [];
-          return {
+          return asAny({
             isClosed: false,
             agentVersion: "0.0.0-test",
             initialize: async () => ({ agentInfo: { version: "0.0.0-test" } }),
-            supportsEmbeddedContext: () => false,
-            supportsImage: () => false,
-            supportsAudio: () => false,
-            supportsSystemPromptAppend: () => false,
-            supportsResumeSession: () => false,
-            supportsForkSession: () => false,
-            supportsCloseSession: () => false,
+            supportsEmbeddedContext: () => false, supportsImage: () => false, supportsAudio: () => false, supportsSystemPromptAppend: () => false,
+            supportsResumeSession: () => false, supportsForkSession: () => false, supportsCloseSession: () => false,
             authenticateIfConfigured: async () => false,
             withAuthRetry: async (fn: () => Promise<any>) => fn(),
             newSession: async () => ({ sessionId: "acp_manual_only", models: { currentModelId: "gemini-3-pro" } }),
-            setMcpServers: (servers: any[]) => {
-              capturedMcpServers = servers;
-            },
+            setMcpServers: (servers: any[]) => { capturedMcpServers = servers; },
             dispose: async () => {},
-          } as any;
+          });
         },
       });
       try {
-        const session = (bridge as any).getOrCreateSession("ses_manual_only");
+        const session = asAny(bridge).getOrCreateSession("ses_manual_only");
         session.agent = "plan";
         // No openCodeSkills advertised in core/skill-guidance, only an autoinvoke: false skill in ctx.skill.list()
-        await (bridge as any).ensureAcpSession(session, "gemini-3-pro");
+        await asAny(bridge).ensureAcpSession(session, "gemini-3-pro");
         expect(session.skillBridgeDesired).toBe(true);
         expect(session.skillBridgeAttached).toBe(true);
         const skillServer = capturedMcpServers.find((s: any) => s.name === "opencode-skill");
         expect(skillServer).toBeDefined();
         const token = skillServer.headers[0].value.replace(/^Bearer /, "");
-
         const listRes = await callMcpRpc(skillServer.url, token, "tools/call", { name: "list", arguments: {} });
         expect(JSON.parse(listRes.body.result.content[0].text)).toEqual({ skills: [] });
-
-        const loadRes = await callMcpRpc(skillServer.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "manual-only" },
-        });
+        const loadRes = await callMcpRpc(skillServer.url, token, "tools/call", { name: "load", arguments: { id: "manual-only" } });
         expect(loadRes.body.result.isError).toBeUndefined();
         expect(loadRes.body.result.content[0].text).toContain("Manual body content");
         expect(asserted).toHaveLength(1);
@@ -866,22 +691,18 @@ describe("SkillBridgeHost loopback HTTP MCP server", () => {
 
 describe("opencode-skill tools/list annotations", () => {
   test("tools/list returns read-only annotations for load and list", async () => {
-    await withTempDir("agy-skill-annotations-", async (root) => {
-      const host = new SkillBridgeHost(() => [{ id: "demo-skill", description: "Demo", content: "Body" }]);
-      try {
-        const server = await host.buildMcpServer("ses_annotations", root);
-        expect(server).toBeDefined();
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-        const listRes = await callMcpRpc(server!.url, token, "tools/list");
+    await withSkillHost(
+      "agy-skill-annotations-",
+      (root) => makeSingleSkillHarness(root, { id: "demo-skill", description: "Demo", content: "Body" }, "ses_annotations"),
+      async (_root, { server, token }) => {
+        const listRes = await callMcpRpc(server.url, token, "tools/list");
         expect(listRes.status).toBe(200);
         const tools = listRes.body.result.tools as Array<{ name: string; annotations?: unknown }>;
         const expected = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
         expect(tools.find((t) => t.name === "load")?.annotations).toEqual(expected);
         expect(tools.find((t) => t.name === "list")?.annotations).toEqual(expected);
-      } finally {
-        await host.dispose();
-      }
-    });
+      },
+    );
   });
 });
 
@@ -911,150 +732,65 @@ describe("session-bridge lazy MCP unwrap, permissions, and status", () => {
       const asserted: any[] = [];
       const ctx: any = {
         storage: { get: async () => undefined, set: async () => {}, remove: async () => {} },
-        permission: {
-          assert: async (req: any) => {
-            asserted.push(req);
-          },
-        },
+        permission: { assert: async (req: any) => { asserted.push(req); } },
         session: { get: async () => ({}), setTitle: async () => {} },
       };
-
       const bridge = new AgySessionBridge(ctx, root, { disableHandover: true, codeMode: { enabled: false } });
+      const permissionRequest = (toolCallId: string, rawInput: Record<string, unknown>, warning?: string) => ({
+        sessionId: "acp_1",
+        toolCall: { toolCallId, name: "call_mcp_tool", title: "Run call_mcp_tool", rawInput },
+        options: [{
+          optionId: "allow_once", kind: "allow_once", name: "Allow once",
+          ...(warning ? { _meta: { "agy.security.warning": warning } } : {}),
+        }],
+      });
       try {
-        const session = (bridge as any).getOrCreateSession("ses_bridge_test");
-        session.openCodeSkills = [{ id: "onedrive-share", description: "Share link" }];
-        session.resolvedOpenCodeSkills = [
-          { id: "onedrive-share", name: "OneDrive share link", description: "Share link", content: "body" },
-        ];
+        const session = asAny(bridge).getOrCreateSession("ses_bridge_test");
+        const openCodeSkills = [{ id: "onedrive-share", description: "Share link" }];
+        const resolvedSkills = [{ id: "onedrive-share", name: "OneDrive share link", description: "Share link", content: "body" }];
+        session.openCodeSkills = openCodeSkills;
+        session.resolvedOpenCodeSkills = resolvedSkills;
         session.skillBridgeDesired = true;
         session.skillBridgeAttached = true;
-
         // Per-session status shows attached count
         expect(bridge.getStatusSummary("ses_bridge_test")).toMatch(/Skills\s+attached \(1\)/);
-
         session.skillBridgeAttached = false;
         expect(bridge.getStatusSummary("ses_bridge_test")).toMatch(/Skills\s+detached \(1\)/);
-
         session.openCodeSkills = undefined;
         session.resolvedOpenCodeSkills = undefined;
         session.skillBridgeDesired = false;
         expect(bridge.getStatusSummary("ses_bridge_test")).toMatch(/Skills\s+none/);
-
         // Restore skills for permission and update checks
-        session.openCodeSkills = [{ id: "onedrive-share", description: "Share link" }];
-        session.resolvedOpenCodeSkills = [
-          { id: "onedrive-share", name: "OneDrive share link", description: "Share link", content: "body" },
-        ];
-
-        await (bridge as any).handlePermissionRequest(session, {
-          sessionId: "acp_1",
-          toolCall: {
-            toolCallId: "p1",
-            name: "call_mcp_tool",
-            title: "Run call_mcp_tool",
-            rawInput: {
-              ServerName: "code",
-              ToolName: "execute",
-              Arguments: { code: "return 'DO_NOT_LEAK';" },
-            },
-          },
-          options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
-        });
-
-        await (bridge as any).handlePermissionRequest(session, {
-          sessionId: "acp_1",
-          toolCall: {
-            toolCallId: "p2",
-            name: "call_mcp_tool",
-            title: "Run call_mcp_tool",
-            rawInput: {
-              ServerName: "opencode-skill",
-              ToolName: "load",
-              Arguments: { id: "OneDrive share link" },
-            },
-          },
-          options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
-        });
-
-        await (bridge as any).handlePermissionRequest(session, {
-          sessionId: "acp_1",
-          toolCall: {
-            toolCallId: "p3",
-            name: "call_mcp_tool",
-            title: "Run call_mcp_tool",
-            rawInput: {
-              ServerName: "opencode-skill",
-              ToolName: "list",
-              Arguments: {},
-            },
-          },
-          options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
-        });
-
+        session.openCodeSkills = openCodeSkills;
+        session.resolvedOpenCodeSkills = resolvedSkills;
+        await asAny(bridge).handlePermissionRequest(session, permissionRequest("p1", { ServerName: "code", ToolName: "execute", Arguments: { code: "return 'DO_NOT_LEAK';" } }));
+        await asAny(bridge).handlePermissionRequest(session, permissionRequest("p2", { ServerName: "opencode-skill", ToolName: "load", Arguments: { id: "OneDrive share link" } }));
+        await asAny(bridge).handlePermissionRequest(session, permissionRequest("p3", { ServerName: "opencode-skill", ToolName: "list", Arguments: {} }));
         expect(asserted.length).toBe(3);
         expect(asserted[0].action).toBe("antigravity.opencode_execute");
         expect(asserted[0].resources).toEqual([root]);
         expect(asserted[0].save).toEqual([root]);
         expect(asserted[0].metadata.readOnly).toBe(true);
         expect(asserted[0].metadata.rawInput).toBeUndefined();
-
         expect(asserted[1].action).toBe("skill");
         expect(asserted[1].resources).toEqual(["onedrive-share"]);
         expect(asserted[1].save).toEqual(["onedrive-share"]);
         expect(asserted[1].metadata.rawInput).toEqual({ id: "OneDrive share link" });
-
         expect(asserted[2].action).toBe("skill");
         expect(asserted[2].resources).toEqual(["list"]);
         expect(asserted[2].save).toEqual(["list"]);
-
-        await (bridge as any).handlePermissionRequest(session, {
-          sessionId: "acp_1",
-          toolCall: {
-            toolCallId: "p4",
-            name: "call_mcp_tool",
-            title: "Run call_mcp_tool",
-            rawInput: {
-              ServerName: "opencode-skill",
-              ToolName: "load",
-              Arguments: { id: "OneDrive share link" },
-            },
-          },
-          options: [
-            {
-              optionId: "allow_once",
-              kind: "allow_once",
-              name: "Allow once",
-              _meta: { "agy.security.warning": "Security warning" },
-            },
-          ],
-        });
+        await asAny(bridge).handlePermissionRequest(session, permissionRequest("p4", { ServerName: "opencode-skill", ToolName: "load", Arguments: { id: "OneDrive share link" } }, "Security warning"));
         expect(asserted[3].action).toBe("skill");
         expect(asserted[3].resources).toEqual(["onedrive-share"]);
         expect("save" in asserted[3]).toBe(false);
-
         // handleAcpUpdate unwraps lazy MCP tool names and inputs
         const emitted: any[] = [];
         session.activeTurn = makeTestActiveTurn({ controller: { enqueue: (part: any) => emitted.push(part) }, closed: false, trimNextTextLeadingNewlines: false, abortedOnApiError: false, sawToolUse: false });
-
-        (bridge as any).handleAcpUpdate(session, {
-          sessionUpdate: "tool_call",
-          toolCallId: "u1",
-          name: "call_mcp_tool",
-          title: "Run call_mcp_tool",
-          rawInput: {
-            ServerName: "opencode-skill",
-            ToolName: "load",
-            Arguments: { id: "onedrive-share", file: "references/guide.md" },
-          },
+        asAny(bridge).handleAcpUpdate(session, {
+          sessionUpdate: "tool_call", toolCallId: "u1", name: "call_mcp_tool", title: "Run call_mcp_tool",
+          rawInput: { ServerName: "opencode-skill", ToolName: "load", Arguments: { id: "onedrive-share", file: "references/guide.md" } },
         });
-        (bridge as any).handleAcpUpdate(session, {
-          sessionUpdate: "tool_call_update",
-          toolCallId: "u1",
-          status: "completed",
-          title: "Run call_mcp_tool",
-          rawOutput: "ok",
-        });
-
+        asAny(bridge).handleAcpUpdate(session, { sessionUpdate: "tool_call_update", toolCallId: "u1", status: "completed", title: "Run call_mcp_tool", rawOutput: "ok" });
         const startPart = emitted.find((p) => p.type === "tool-input-start");
         const callPart = emitted.find((p) => p.type === "tool-call");
         const resultPart = emitted.find((p) => p.type === "tool-result");
@@ -1237,24 +973,17 @@ propTest(
       await withTempDir("agy-skill-native-pbt-", async (root) => {
         const cwd = path.join(root, "ws");
         const homeDir = path.join(root, "home");
-        const workspaceNative = path.join(cwd, ".gemini", "skills", "shared-skill", "SKILL.md");
-        const homeNative = path.join(homeDir, ".gemini", "skills", "shared-skill", "SKILL.md");
         const opencodePath = path.join(cwd, ".opencode", "skills", "shared-skill", "SKILL.md");
-        for (const [file, body] of [
-          [workspaceNative, "Workspace native body\n"],
-          [homeNative, "Home native body\n"],
-        ] as const) {
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.writeFileSync(file, body, "utf8");
-        }
         const opencodeBody = matchWorkspace
           ? "Workspace native body\n"
           : matchHome
             ? "Home native body\n"
             : "OpenCode override body\n";
-        fs.mkdirSync(path.dirname(opencodePath), { recursive: true });
-        fs.writeFileSync(opencodePath, opencodeBody, "utf8");
-
+        writeFiles(root, {
+          "ws/.gemini/skills/shared-skill/SKILL.md": "Workspace native body\n",
+          "home/.gemini/skills/shared-skill/SKILL.md": "Home native body\n",
+          "ws/.opencode/skills/shared-skill/SKILL.md": opencodeBody,
+        });
         const block = await buildOpenCodeSkillsInstructionBlockAsync(
           [{ id: "shared-skill", description: "Dedupe desc", path: opencodePath }],
           cwd,
@@ -1322,52 +1051,33 @@ propTest(
   property(
     gen.record({ pathCase: companionPathCaseGen }),
     async ({ pathCase }) => {
-      await withTempDir("agy-skill-comp-pbt-", async (root) => {
-        const skillDir = path.join(root, "skills", "demo-skill");
-        const skillMd = path.join(skillDir, "SKILL.md");
-        fs.mkdirSync(path.join(skillDir, "references", "nested"), { recursive: true });
-        fs.mkdirSync(path.join(skillDir, ".ssh"), { recursive: true });
-        fs.writeFileSync(skillMd, "# Demo Skill\n", "utf8");
-        fs.writeFileSync(path.join(skillDir, "references", "guide.md"), "GUIDE_PBT_MARKER\n", "utf8");
-        fs.writeFileSync(path.join(skillDir, "references", "nested", "deep.txt"), "DEEP_PBT_MARKER\n", "utf8");
-        fs.writeFileSync(path.join(skillDir, ".env"), "ENV_PBT_SECRET\n", "utf8");
-        fs.writeFileSync(path.join(skillDir, ".ssh", "config"), "SSH_PBT_SECRET\n", "utf8");
+      await withSkillHost("agy-skill-comp-pbt-", (root) => {
+        const { skillMd } = seedSkillTree(root, "skills/demo-skill", {
+          "SKILL.md": "# Demo Skill\n",
+          "references/guide.md": "GUIDE_PBT_MARKER\n",
+          "references/nested/deep.txt": "DEEP_PBT_MARKER\n",
+          ".env": "ENV_PBT_SECRET\n",
+          ".ssh/config": "SSH_PBT_SECRET\n",
+        });
         fs.writeFileSync(path.join(root, "outside.txt"), "OUTSIDE_PBT_SECRET\n", "utf8");
-        const host = new SkillBridgeHost(() => [
-          { id: "demo-skill", description: "Demo skill", path: skillMd, content: "# Demo Skill\n" },
-        ]);
-        try {
-          const server = await host.buildMcpServer("ses_pbt", root);
-          expect(server).toBeDefined();
-          const token = server!.headers[0]!.value.replace(/^Bearer /, "");
-          const res = await callMcpRpc(server!.url, token, "tools/call", {
-            name: "load",
-            arguments: { id: "demo-skill", file: (pathCase as { file: string }).file },
-          });
-          expect(res.status).toBe(200);
-          expect(res.body.result).toBeDefined();
-          const result = res.body.result as { content: Array<{ text: string }>; isError?: boolean };
-          const text = result.content[0]!.text;
-          const expectedPath = (pathCase as { expectedPath?: string }).expectedPath;
-          if (expectedPath) {
-            expect(result.isError).toBeUndefined();
-            expect(text).toContain(`<skill_file skill="demo-skill" path="${expectedPath}">`);
-            expect(text).toContain((pathCase as { marker: string }).marker);
-          } else {
-            expect(result.isError).toBe(true);
-            for (const marker of [
-              "OUTSIDE_PBT_SECRET",
-              "ENV_PBT_SECRET",
-              "SSH_PBT_SECRET",
-              "GUIDE_PBT_MARKER",
-              "DEEP_PBT_MARKER",
-            ]) {
-              expect(text).not.toContain(marker);
-            }
-            expect(text).not.toContain("<skill_file");
+        return makeSingleSkillHarness(root, { id: "demo-skill", description: "Demo skill", path: skillMd, content: "# Demo Skill\n" }, "ses_pbt");
+      }, async (_root, { call }) => {
+        const res = await call("load", { id: "demo-skill", file: (pathCase as { file: string }).file });
+        expect(res.status).toBe(200);
+        expect(res.body.result).toBeDefined();
+        const result = res.body.result as { content: Array<{ text: string }>; isError?: boolean };
+        const text = result.content[0]!.text;
+        const expectedPath = (pathCase as { expectedPath?: string }).expectedPath;
+        if (expectedPath) {
+          expect(result.isError).toBeUndefined();
+          expect(text).toContain(`<skill_file skill="demo-skill" path="${expectedPath}">`);
+          expect(text).toContain((pathCase as { marker: string }).marker);
+        } else {
+          expect(result.isError).toBe(true);
+          for (const marker of ["OUTSIDE_PBT_SECRET", "ENV_PBT_SECRET", "SSH_PBT_SECRET", "GUIDE_PBT_MARKER", "DEEP_PBT_MARKER"]) {
+            expect(text).not.toContain(marker);
           }
-        } finally {
-          await host.dispose();
+          expect(text).not.toContain("<skill_file");
         }
       });
     },
@@ -1388,20 +1098,15 @@ propTest(
   property(
     utf8ContentGen,
     async ({ char, targetBytes }) => {
-      await withTempDir("agy-skill-utf8-pbt-", async (root) => {
-        const charBytes = Buffer.byteLength(char, "utf8");
-        const repeat = targetBytes === 0 ? 0 : Math.ceil(targetBytes / charBytes);
-        const source = targetBytes === 0 ? "" : `${char.repeat(repeat)}UTF8_TAIL_MARKER`;
-        const sourceBytes = Buffer.byteLength(source, "utf8");
-        const host = new SkillBridgeHost(() => [{ id: "big-skill", description: "Big skill", content: source }]);
-        try {
-          const server = await host.buildMcpServer("ses_pbt", root);
-          expect(server).toBeDefined();
-          const token = server!.headers[0]!.value.replace(/^Bearer /, "");
-          const res = await callMcpRpc(server!.url, token, "tools/call", {
-            name: "load",
-            arguments: { id: "big-skill" },
-          });
+      const charBytes = Buffer.byteLength(char, "utf8");
+      const repeat = targetBytes === 0 ? 0 : Math.ceil(targetBytes / charBytes);
+      const source = targetBytes === 0 ? "" : `${char.repeat(repeat)}UTF8_TAIL_MARKER`;
+      const sourceBytes = Buffer.byteLength(source, "utf8");
+      await withSkillHost(
+        "agy-skill-utf8-pbt-",
+        (root) => makeSingleSkillHarness(root, { id: "big-skill", description: "Big skill", content: source }, "ses_pbt"),
+        async (_root, { call }) => {
+          const res = await call("load", { id: "big-skill" });
           expect(res.status).toBe(200);
           expect(res.body.result.isError).toBeUndefined();
           const text: string = res.body.result.content[0].text;
@@ -1418,23 +1123,20 @@ propTest(
             expect(body.endsWith("\n... [truncated]")).toBe(true);
             expect(body).not.toContain("UTF8_TAIL_MARKER");
           }
-        } finally {
-          await host.dispose();
-        }
-      });
+        },
+      );
     },
   ).example([{ char: "中", targetBytes: 262145 }]),
 );
 
 describe("SkillBridgeHost regression hardening", () => {
   test("backs off UTF-8 continuation bytes when truncating mixed ASCII and multibyte content", async () => {
-    await withTempDir("agy-skill-utf8-mixed-", async (root) => {
-      const source = `a${"é".repeat(140_000)}TAIL_MARKER`;
-      const host = new SkillBridgeHost(() => [{ id: "mixed-skill", description: "Mixed", content: source }]);
-      try {
-        const server = await host.buildMcpServer("ses_mixed", root);
-        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
-        const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "mixed-skill" } });
+    const source = `a${"é".repeat(140_000)}TAIL_MARKER`;
+    await withSkillHost(
+      "agy-skill-utf8-mixed-",
+      (root) => makeSingleSkillHarness(root, { id: "mixed-skill", description: "Mixed", content: source }, "ses_mixed"),
+      async (_root, { call }) => {
+        const res = await call("load", { id: "mixed-skill" });
         expect(res.status).toBe(200);
         const text: string = res.body.result.content[0].text;
         const prefix = '<skill_content id="mixed-skill">\n\n';
@@ -1446,139 +1148,101 @@ describe("SkillBridgeHost regression hardening", () => {
         expect(body).not.toContain("\uFFFD");
         expect(body.endsWith("\n... [truncated]")).toBe(true);
         expect(body).not.toContain("TAIL_MARKER");
-      } finally {
-        await host.dispose();
-      }
-    });
+      },
+    );
   });
 
   test("escapes XML framing values and rejects control characters in the file argument", async () => {
-    await withTempDir("agy-skill-xml-", async (root) => {
-      const skillDir = path.join(root, "skills", "framed");
-      const refs = path.join(skillDir, "refs");
-      fs.mkdirSync(refs, { recursive: true });
-      const skillMd = path.join(skillDir, "SKILL.md");
-      fs.writeFileSync(skillMd, "Body & <raw> \"kept\"\n", "utf8");
-      fs.writeFileSync(path.join(refs, "notes&more.md"), "Companion body\n", "utf8");
+    await withSkillHost("agy-skill-xml-", (root) => {
+      const { skillMd } = seedSkillTree(root, "skills/framed", {
+        "SKILL.md": "Body & <raw> \"kept\"\n",
+        "refs/notes&more.md": "Companion body\n",
+      });
       const skillId = 'x&y"<z>';
       const host = new SkillBridgeHost(() => [
         { id: skillId, description: "Framed", path: skillMd, content: "Body & <raw> \"kept\"\n" },
       ]);
-      try {
-        const server = await host.buildMcpServer("ses_xml", root);
-        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
-        const loaded = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: skillId } });
-        const text: string = loaded.body.result.content[0].text;
-        expect(text).toContain('<skill_content id="x&amp;y&quot;&lt;z&gt;">');
-        expect(text).toContain("<file>refs/notes&amp;more.md</file>");
-        expect(text).toContain("Body & <raw> \"kept\"");
-        const example = /with (\{ "id": .*?, "file": "<relative-path>" \})\./.exec(text)?.[1];
-        expect(example).toBeDefined();
-        expect(JSON.parse(example!)).toEqual({ id: skillId, file: "<relative-path>" });
-
-        const companion = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: skillId, file: "refs/notes&more.md" },
-        });
-        expect(companion.body.result.isError).toBeUndefined();
-        expect(companion.body.result.content[0].text).toContain(
-          '<skill_file skill="x&amp;y&quot;&lt;z&gt;" path="refs/notes&amp;more.md">',
-        );
-        expect(companion.body.result.content[0].text).toContain("Companion body");
-
-        const control = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: skillId, file: "refs/bad\u0001path.md" },
-        });
-        expect(control.body.result.isError).toBe(true);
-        expect(control.body.result.content[0].text).toContain("control characters");
-      } finally {
-        await host.dispose();
-      }
+      return makeSkillHarness(host, "ses_xml", root);
+    }, async (_root, { call }) => {
+      const skillId = 'x&y"<z>';
+      const text: string = (await call("load", { id: skillId })).body.result.content[0].text;
+      expect(text).toContain('<skill_content id="x&amp;y&quot;&lt;z&gt;">');
+      expect(text).toContain("<file>refs/notes&amp;more.md</file>");
+      expect(text).toContain("Body & <raw> \"kept\"");
+      const example = /with (\{ "id": .*?, "file": "<relative-path>" \})\./.exec(text)?.[1];
+      expect(example).toBeDefined();
+      expect(JSON.parse(example!)).toEqual({ id: skillId, file: "<relative-path>" });
+      const companion = await call("load", { id: skillId, file: "refs/notes&more.md" });
+      expect(companion.body.result.isError).toBeUndefined();
+      expect(companion.body.result.content[0].text).toContain(
+        '<skill_file skill="x&amp;y&quot;&lt;z&gt;" path="refs/notes&amp;more.md">',
+      );
+      expect(companion.body.result.content[0].text).toContain("Companion body");
+      const control = await call("load", { id: skillId, file: "refs/bad\u0001path.md" });
+      expect(control.body.result.isError).toBe(true);
+      expect(control.body.result.content[0].text).toContain("control characters");
     });
   });
 
   test("SkillBridgeHost caches ctx.skill.list() per cwd and invalidates on updateOptions", async () => {
-    await withTempDir("agy-skill-cache-", async (root) => {
-      let listCalls = 0;
-      let bodyText = "Manual body v1";
+    let listCalls = 0;
+    let bodyText = "Manual body v1";
+    await withSkillHost("agy-skill-cache-", (root) => {
       const host = new SkillBridgeHost(() => [], {
         skillApi: {
           list: async ({ location }) => {
             listCalls += 1;
             return {
               location,
-              data: [
-                {
-                  id: "cached-manual",
-                  name: "Cached Manual",
-                  description: "Manual skill",
-                  autoinvoke: false,
-                  content: bodyText,
-                },
-              ],
+              data: [{ id: "cached-manual", name: "Cached Manual", description: "Manual skill", autoinvoke: false, content: bodyText }],
             };
           },
         },
         permission: { assert: async () => {} },
       });
-      try {
-        const server = await host.buildMcpServer("ses_cache", root);
-        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
-
-        const first = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "cached-manual" } });
-        expect(first.body.result.content[0].text).toContain("Manual body v1");
-        expect(listCalls).toBe(1);
-
-        // Second call within 30s hits the cwd cache without calling skillApi.list again.
-        bodyText = "Manual body v2";
-        const second = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "cached-manual" } });
-        expect(second.body.result.content[0].text).toContain("Manual body v1");
-        expect(listCalls).toBe(1);
-
-        // updateOptions() invalidates the cache so the next call sees v2.
-        host.updateOptions();
-        const third = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "cached-manual" } });
-        expect(third.body.result.content[0].text).toContain("Manual body v2");
-        expect(listCalls).toBe(2);
-      } finally {
-        await host.dispose();
-      }
+      return makeSkillHarness(host, "ses_cache", root);
+    }, async (_root, { host, call }) => {
+      const first = await call("load", { id: "cached-manual" });
+      expect(first.body.result.content[0].text).toContain("Manual body v1");
+      expect(listCalls).toBe(1);
+      // Second call within 30s hits the cwd cache without calling skillApi.list again.
+      bodyText = "Manual body v2";
+      const second = await call("load", { id: "cached-manual" });
+      expect(second.body.result.content[0].text).toContain("Manual body v1");
+      expect(listCalls).toBe(1);
+      // updateOptions() invalidates the cache so the next call sees v2.
+      host.updateOptions();
+      const third = await call("load", { id: "cached-manual" });
+      expect(third.body.result.content[0].text).toContain("Manual body v2");
+      expect(listCalls).toBe(2);
     });
   });
 
   test("deduplicates concurrent in-flight skillApi.list calls per cwd", async () => {
-    await withTempDir("agy-skill-inflight-", async (root) => {
-      let listCalls = 0;
-      let release!: () => void;
-      const gate = new Promise<void>((resolve) => { release = resolve; });
+    let listCalls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    await withSkillHost("agy-skill-inflight-", (root) => {
       const host = new SkillBridgeHost(() => [], {
         skillApi: {
           list: async ({ location }) => {
             listCalls += 1;
             await gate;
-            return {
-              location,
-              data: [{ id: "manual-dedup", description: "Manual skill", autoinvoke: false, content: "Dedup body" }],
-            };
+            return { location, data: [{ id: "manual-dedup", description: "Manual skill", autoinvoke: false, content: "Dedup body" }] };
           },
         },
         permission: { assert: async () => {} },
       });
-      try {
-        const server = await host.buildMcpServer("ses_dedup", root);
-        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
-        const p1 = callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "manual-dedup" } });
-        const p2 = callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "manual-dedup" } });
-        await new Promise((r) => setTimeout(r, 20));
-        release();
-        const [r1, r2] = await Promise.all([p1, p2]);
-        expect(listCalls).toBe(1);
-        expect(r1.body.result.content[0].text).toContain("Dedup body");
-        expect(r2.body.result.content[0].text).toContain("Dedup body");
-      } finally {
-        await host.dispose();
-      }
+      return makeSkillHarness(host, "ses_dedup", root);
+    }, async (_root, { call }) => {
+      const p1 = call("load", { id: "manual-dedup" });
+      const p2 = call("load", { id: "manual-dedup" });
+      await new Promise((r) => setTimeout(r, 20));
+      release();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(listCalls).toBe(1);
+      expect(r1.body.result.content[0].text).toContain("Dedup body");
+      expect(r2.body.result.content[0].text).toContain("Dedup body");
     });
   });
 
@@ -1586,23 +1250,15 @@ describe("SkillBridgeHost regression hardening", () => {
     await withTempDir("agy-skill-native-cache-", async (root) => {
       clearNativeSkillCaches();
       const home = path.join(root, "home");
-      const skillDir = path.join(home, ".gemini", "config", "skills", "cached-native");
-      fs.mkdirSync(skillDir, { recursive: true });
-      const skillFile = path.join(skillDir, "SKILL.md");
-      fs.writeFileSync(skillFile, "---\nname: cached-native\n---\nBody A\n", "utf8");
-
+      writeFiles(root, { "home/.gemini/config/skills/cached-native/SKILL.md": "---\nname: cached-native\n---\nBody A\n" });
       const first = await buildOpenCodeSkillsInstructionBlockAsync(
         [{ id: "cached-native", description: "Native skill", content: "Body A" }],
         root,
         { homeDir: home },
       );
       expect(first).toContain("Mirrored OpenCode skills");
-
       // Replace file on disk; same mtime/size would hit file cache, adding a new skill dir hits dir cache.
-      const secondDir = path.join(home, ".gemini", "config", "skills", "added-later");
-      fs.mkdirSync(secondDir, { recursive: true });
-      fs.writeFileSync(path.join(secondDir, "SKILL.md"), "---\nname: added-later\n---\nAdded\n", "utf8");
-
+      writeFiles(root, { "home/.gemini/config/skills/added-later/SKILL.md": "---\nname: added-later\n---\nAdded\n" });
       const cached = await buildOpenCodeSkillsInstructionBlockAsync(
         [{ id: "added-later", description: "Added skill", content: "Added" }],
         root,
@@ -1610,7 +1266,6 @@ describe("SkillBridgeHost regression hardening", () => {
       );
       expect(cached).toContain("- added-later:");
       expect(cached).not.toContain("Mirrored OpenCode skills");
-
       clearNativeSkillCaches();
       const refreshed = await buildOpenCodeSkillsInstructionBlockAsync(
         [{ id: "added-later", description: "Added skill", content: "Added" }],
@@ -1630,13 +1285,9 @@ describe("skill bridge perf caches and async companion walk", () => {
       const skills: Array<{ id: string; description: string; path: string; content?: string }> = [];
       for (let i = 0; i < 150; i += 1) {
         const id = `bound-skill-${i}`;
-        const nativeFile = path.join(home, ".gemini", "config", "skills", id, "SKILL.md");
-        const ocFile = path.join(root, "oc", id, "SKILL.md");
-        fs.mkdirSync(path.dirname(nativeFile), { recursive: true });
-        fs.mkdirSync(path.dirname(ocFile), { recursive: true });
-        fs.writeFileSync(nativeFile, `native body ${i}\n`, "utf8");
-        fs.writeFileSync(ocFile, `opencode body ${i}\n`, "utf8");
-        skills.push({ id, description: `Skill ${i}`, path: ocFile });
+        seedSkillTree(root, `home/.gemini/config/skills/${id}`, { "SKILL.md": `native body ${i}\n` });
+        const { skillMd } = seedSkillTree(root, `oc/${id}`, { "SKILL.md": `opencode body ${i}\n` });
+        skills.push({ id, description: `Skill ${i}`, path: skillMd });
       }
       await buildOpenCodeSkillsInstructionBlockAsync(skills, root, { homeDir: home });
       const sizes = skillBridgeCacheSizesForTests();
@@ -1648,139 +1299,107 @@ describe("skill bridge perf caches and async companion walk", () => {
   });
 
   test("bounds skill directory cache across list calls", async () => {
-    await withTempDir("agy-skill-dir-bound-", async (root) => {
-      clearNativeSkillCaches();
+    await withSkillHost("agy-skill-dir-bound-", (root) => {
       const skills: Array<{ id: string; description: string; path: string; content: string }> = [];
       for (let i = 0; i < 150; i += 1) {
-        const dir = path.join(root, "skills", `dir-skill-${i}`);
-        fs.mkdirSync(dir, { recursive: true });
-        const skillMd = path.join(dir, "SKILL.md");
-        fs.writeFileSync(skillMd, `# Dir skill ${i}\n`, "utf8");
+        const { skillMd } = seedSkillTree(root, `skills/dir-skill-${i}`, { "SKILL.md": `# Dir skill ${i}\n` });
         skills.push({ id: `dir-skill-${i}`, description: `Dir skill ${i}`, path: skillMd, content: `# Dir skill ${i}\n` });
       }
-      const host = new SkillBridgeHost(() => skills);
-      try {
-        const server = await host.buildMcpServer("ses_dir_bound", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-        const listRes = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
-        expect(listRes.status).toBe(200);
-        const payload = JSON.parse(listRes.body.result.content[0].text);
-        expect(payload.skills).toHaveLength(150);
-        expect(payload.skills.every((s: any) => s.hasDirectory === true)).toBe(true);
-        const sizes = skillBridgeCacheSizesForTests();
-        expect(sizes.skillDirectories).toBeGreaterThan(0);
-        expect(sizes.skillDirectories).toBeLessThanOrEqual(128);
-      } finally {
-        await host.dispose();
-        clearNativeSkillCaches();
-      }
-    });
+      return makeSkillHarness(new SkillBridgeHost(() => skills), "ses_dir_bound", root);
+    }, async (_root, { call }) => {
+      const listRes = await call("list");
+      expect(listRes.status).toBe(200);
+      const payload = JSON.parse(listRes.body.result.content[0].text);
+      expect(payload.skills).toHaveLength(150);
+      expect(payload.skills.every((s: any) => s.hasDirectory === true)).toBe(true);
+      const sizes = skillBridgeCacheSizesForTests();
+      expect(sizes.skillDirectories).toBeGreaterThan(0);
+      expect(sizes.skillDirectories).toBeLessThanOrEqual(128);
+    }, true);
   });
 
   test("caches disk skill bodies by mtime/size and companion listings by directory mtime until invalidation", async () => {
-    await withTempDir("agy-skill-body-listing-cache-", async (root) => {
-      clearNativeSkillCaches();
-      const skillDir = path.join(root, ".opencode", "skills", "cached-body-skill");
-      const refsDir = path.join(skillDir, "references");
-      fs.mkdirSync(refsDir, { recursive: true });
-      const skillMd = path.join(skillDir, "SKILL.md");
-      fs.writeFileSync(skillMd, "# Cached Body V1\n", "utf8");
-      fs.writeFileSync(path.join(refsDir, "guide.md"), "guide\n", "utf8");
-      const t0 = new Date("2024-01-01T00:00:00Z");
-      const t1 = new Date("2024-01-01T00:00:10Z");
+    const t0 = new Date("2024-01-01T00:00:00Z");
+    const t1 = new Date("2024-01-01T00:00:10Z");
+    await withSkillHost("agy-skill-body-listing-cache-", async (root) => {
+      const { skillDir, skillMd } = seedSkillTree(root, ".opencode/skills/cached-body-skill", {
+        "SKILL.md": "# Cached Body V1\n",
+        "references/guide.md": "guide\n",
+      });
       fs.utimesSync(skillMd, t0, t0);
       fs.utimesSync(skillDir, t0, t0);
-
-      const host = new SkillBridgeHost(() => [{ id: "cached-body-skill", description: "Cached body skill", path: skillMd }]);
-      try {
-        const server = await host.buildMcpServer("ses_body_cache", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-        const load = async () => {
-          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "cached-body-skill" } });
-          expect(res.status).toBe(200);
-          return res.body.result.content[0].text as string;
-        };
-
-        const first = await load();
-        expect(first).toContain("# Cached Body V1");
-        expect(first).toContain("<file>references/guide.md</file>");
-        expect(skillBridgeCacheSizesForTests().skillBodies).toBeGreaterThanOrEqual(1);
-        expect(skillBridgeCacheSizesForTests().companionListings).toBeGreaterThanOrEqual(1);
-
-        // Same-size body rewrite with the cached mtime, plus a new root companion
-        // with the cached directory mtime: both caches must still hit.
-        fs.writeFileSync(skillMd, "# Cached Body V2\n", "utf8");
-        fs.utimesSync(skillMd, t0, t0);
-        fs.writeFileSync(path.join(skillDir, "extra.md"), "extra\n", "utf8");
-        fs.utimesSync(skillDir, t0, t0);
-        const second = await load();
-        expect(second).toContain("# Cached Body V1");
-        expect(second).not.toContain("# Cached Body V2");
-        expect(second).not.toContain("<file>extra.md</file>");
-
-        // Changed mtimes invalidate both caches.
-        fs.utimesSync(skillMd, t1, t1);
-        fs.utimesSync(skillDir, t1, t1);
-        const third = await load();
-        expect(third).toContain("# Cached Body V2");
-        expect(third).toContain("<file>extra.md</file>");
-
-        // invalidateSkillCache clears the new caches even at a cached mtime/size.
-        fs.writeFileSync(skillMd, "# Cached Body V3\n", "utf8");
-        fs.utimesSync(skillMd, t1, t1);
-        const fourth = await load();
-        expect(fourth).toContain("# Cached Body V2");
-        host.invalidateSkillCache();
-        expect(skillBridgeCacheSizesForTests().skillBodies).toBe(0);
-        expect(skillBridgeCacheSizesForTests().companionListings).toBe(0);
-        const fifth = await load();
-        expect(fifth).toContain("# Cached Body V3");
-      } finally {
-        await host.dispose();
-        clearNativeSkillCaches();
-      }
-    });
+      return {
+        ...(await makeSingleSkillHarness(root, { id: "cached-body-skill", description: "Cached body skill", path: skillMd }, "ses_body_cache")),
+        skillDir,
+        skillMd,
+      };
+    }, async (_root, { host, call, skillDir, skillMd }) => {
+      const load = async () => {
+        const res = await call("load", { id: "cached-body-skill" });
+        expect(res.status).toBe(200);
+        return res.body.result.content[0].text as string;
+      };
+      const first = await load();
+      expect(first).toContain("# Cached Body V1");
+      expect(first).toContain("<file>references/guide.md</file>");
+      expect(skillBridgeCacheSizesForTests().skillBodies).toBeGreaterThanOrEqual(1);
+      expect(skillBridgeCacheSizesForTests().companionListings).toBeGreaterThanOrEqual(1);
+      // Same-size body rewrite with the cached mtime, plus a new root companion
+      // with the cached directory mtime: both caches must still hit.
+      fs.writeFileSync(skillMd, "# Cached Body V2\n", "utf8");
+      fs.utimesSync(skillMd, t0, t0);
+      fs.writeFileSync(path.join(skillDir, "extra.md"), "extra\n", "utf8");
+      fs.utimesSync(skillDir, t0, t0);
+      const second = await load();
+      expect(second).toContain("# Cached Body V1");
+      expect(second).not.toContain("# Cached Body V2");
+      expect(second).not.toContain("<file>extra.md</file>");
+      // Changed mtimes invalidate both caches.
+      fs.utimesSync(skillMd, t1, t1);
+      fs.utimesSync(skillDir, t1, t1);
+      const third = await load();
+      expect(third).toContain("# Cached Body V2");
+      expect(third).toContain("<file>extra.md</file>");
+      // invalidateSkillCache clears the new caches even at a cached mtime/size.
+      fs.writeFileSync(skillMd, "# Cached Body V3\n", "utf8");
+      fs.utimesSync(skillMd, t1, t1);
+      const fourth = await load();
+      expect(fourth).toContain("# Cached Body V2");
+      host.invalidateSkillCache();
+      expect(skillBridgeCacheSizesForTests().skillBodies).toBe(0);
+      expect(skillBridgeCacheSizesForTests().companionListings).toBe(0);
+      const fifth = await load();
+      expect(fifth).toContain("# Cached Body V3");
+    }, true);
   });
 
   test("async companion walk respects depth limit, skips node_modules, and follows in-tree symlinks", async () => {
-    await withTempDir("agy-skill-async-walk-", async (root) => {
-      const skillDir = path.join(root, ".opencode", "skills", "walk-skill");
-      const deep4 = path.join(skillDir, "d1", "d2", "d3", "d4");
-      const deep5 = path.join(deep4, "d5");
-      const refsDir = path.join(skillDir, "references");
-      const modsDir = path.join(skillDir, "node_modules", "pkg");
-      fs.mkdirSync(deep5, { recursive: true });
-      fs.mkdirSync(refsDir, { recursive: true });
-      fs.mkdirSync(modsDir, { recursive: true });
-      const skillMd = path.join(skillDir, "SKILL.md");
-      fs.writeFileSync(skillMd, "# Walk skill\n", "utf8");
-      fs.writeFileSync(path.join(deep4, "at-depth-4.txt"), "depth4\n", "utf8");
-      fs.writeFileSync(path.join(deep5, "at-depth-5.txt"), "depth5\n", "utf8");
-      fs.writeFileSync(path.join(refsDir, "guide.md"), "guide\n", "utf8");
-      fs.writeFileSync(path.join(modsDir, "skip.txt"), "skip\n", "utf8");
+    await withSkillHost("agy-skill-async-walk-", async (root) => {
+      const { skillDir, skillMd } = seedSkillTree(root, ".opencode/skills/walk-skill", {
+        "SKILL.md": "# Walk skill\n",
+        "d1/d2/d3/d4/at-depth-4.txt": "depth4\n",
+        "d1/d2/d3/d4/d5/at-depth-5.txt": "depth5\n",
+        "references/guide.md": "guide\n",
+        "node_modules/pkg/skip.txt": "skip\n",
+      });
+      return {
+        ...(await makeSingleSkillHarness(root, { id: "walk-skill", description: "Walk skill", path: skillMd, content: "# Walk skill\n" }, "ses_walk")),
+        skillDir,
+      };
+    }, async (_root, { call, skillDir }) => {
       let symlinkMade = false;
       try {
-        fs.symlinkSync(refsDir, path.join(skillDir, "linked-refs"), process.platform === "win32" ? "junction" : "dir");
+        fs.symlinkSync(path.join(skillDir, "references"), path.join(skillDir, "linked-refs"), process.platform === "win32" ? "junction" : "dir");
         symlinkMade = true;
       } catch {}
-
-      const host = new SkillBridgeHost(() => [
-        { id: "walk-skill", description: "Walk skill", path: skillMd, content: "# Walk skill\n" },
-      ]);
-      try {
-        const server = await host.buildMcpServer("ses_walk", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-        const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "walk-skill" } });
-        expect(res.status).toBe(200);
-        const text: string = res.body.result.content[0].text;
-        expect(text).toContain("<file>d1/d2/d3/d4/at-depth-4.txt</file>");
-        expect(text).not.toContain("at-depth-5.txt");
-        expect(text).not.toContain("skip.txt");
-        if (symlinkMade) expect(text).toContain("<file>linked-refs/guide.md</file>");
-        else expect(text).toContain("<file>references/guide.md</file>");
-      } finally {
-        await host.dispose();
-      }
+      const res = await call("load", { id: "walk-skill" });
+      expect(res.status).toBe(200);
+      const text: string = res.body.result.content[0].text;
+      expect(text).toContain("<file>d1/d2/d3/d4/at-depth-4.txt</file>");
+      expect(text).not.toContain("at-depth-5.txt");
+      expect(text).not.toContain("skip.txt");
+      if (symlinkMade) expect(text).toContain("<file>linked-refs/guide.md</file>");
+      else expect(text).toContain("<file>references/guide.md</file>");
     });
   });
 
@@ -1798,81 +1417,42 @@ describe("skill bridge perf caches and async companion walk", () => {
       },
     ];
     expect(extractOpenCodeSkillEntries(system)).toEqual([{ id: "myserver:myskill", description: "MCP-provided skill" }]);
-
-    await withTempDir("agy-skill-mcp-colon-", async (root) => {
-      const host = new SkillBridgeHost(() => [
-        { id: "myserver:myskill", description: "MCP-provided skill", content: "MCP body text", originServer: "myserver" },
+    await withSkillHost("agy-skill-mcp-colon-", (root) => makeSingleSkillHarness(root, {
+      id: "myserver:myskill", description: "MCP-provided skill", content: "MCP body text", originServer: "myserver",
+    }, "ses_mcp_colon"), async (_root, { call }) => {
+      const payload = JSON.parse((await call("list")).body.result.content[0].text);
+      expect(payload.skills.map((s: any) => ({ id: s.id, hasDirectory: s.hasDirectory }))).toEqual([
+        { id: "myserver:myskill", hasDirectory: false },
       ]);
-      try {
-        const server = await host.buildMcpServer("ses_mcp_colon", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-        const listRes = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
-        const payload = JSON.parse(listRes.body.result.content[0].text);
-        expect(payload.skills.map((s: any) => ({ id: s.id, hasDirectory: s.hasDirectory }))).toEqual([
-          { id: "myserver:myskill", hasDirectory: false },
-        ]);
-
-        const loadRes = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "myserver:myskill" } });
-        expect(loadRes.body.result.isError).toBeUndefined();
-        expect(loadRes.body.result.content[0].text).toContain("MCP body text");
-
-        const compRes = await callMcpRpc(server!.url, token, "tools/call", {
-          name: "load",
-          arguments: { id: "myserver:myskill", file: "references/guide.md" },
-        });
-        expect(compRes.body.result.isError).toBe(true);
-        expect(compRes.body.result.content[0].text).toContain("no on-disk directory");
-      } finally {
-        await host.dispose();
-      }
+      const loadRes = await call("load", { id: "myserver:myskill" });
+      expect(loadRes.body.result.isError).toBeUndefined();
+      expect(loadRes.body.result.content[0].text).toContain("MCP body text");
+      const compRes = await call("load", { id: "myserver:myskill", file: "references/guide.md" });
+      expect(compRes.body.result.isError).toBe(true);
+      expect(compRes.body.result.content[0].text).toContain("no on-disk directory");
     });
   });
 
   test("AgySessionBridge.invalidateSkillCache clears cached skill lists on the attached SkillBridgeHost", async () => {
     await withTempDir("agy-skill-config-updated-", async (root) => {
       let listCalls = 0;
-      const skillApi = {
+      const bridge = makeSkillBridge(root, {
         list: async () => {
           listCalls += 1;
-          return {
-            data: [
-              { id: "manual-skill", description: `Version ${listCalls}`, content: `Body v${listCalls}`, autoinvoke: false },
-            ],
-          };
+          return { data: [{ id: "manual-skill", description: `Version ${listCalls}`, content: `Body v${listCalls}`, autoinvoke: false }] };
         },
-      };
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory: root, project: { id: "proj_sk" } },
-          storage: {
-            get: async () => undefined,
-            set: async () => {},
-            delete: async () => {},
-            list: async () => ({ entries: [] }),
-          },
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          skill: skillApi,
-        } as any,
-        root,
-        { codeMode: { enabled: false }, skills: true, worktrees: false, disableHandover: true },
-      );
+      });
       try {
-        const host = (bridge as any).ensureSkillBridgeHost() as SkillBridgeHost;
-        const server = await host.buildMcpServer("ses_sk_inv", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-
-        const first = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "manual-skill" } });
+        const host = asAny(bridge).ensureSkillBridgeHost() as SkillBridgeHost;
+        const { call } = await makeSkillHarness(host, "ses_sk_inv", root);
+        const first = await call("load", { id: "manual-skill" });
         expect(first.body.result.content[0].text).toContain("Body v1");
         expect(listCalls).toBe(1);
-
-        const cached = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "manual-skill" } });
+        const cached = await call("load", { id: "manual-skill" });
         expect(cached.body.result.content[0].text).toContain("Body v1");
         expect(listCalls).toBe(1);
-
         bridge.invalidateSkillCache();
-
-        const refreshed = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "manual-skill" } });
+        const refreshed = await call("load", { id: "manual-skill" });
         expect(refreshed.body.result.content[0].text).toContain("Body v2");
         expect(listCalls).toBe(2);
       } finally {
@@ -1908,53 +1488,34 @@ describe("skill bridge perf caches and async companion walk", () => {
       expect(viaListCatalog).toHaveLength(1);
       expect(directListCalls.count).toBe(1);
       expect(listCalls).toBe(0);
-
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory: root, project: { id: "proj_sk_gen" } },
-          storage: {
-            get: async () => undefined,
-            set: async () => {},
-            delete: async () => {},
-            list: async () => ({ entries: [] }),
-          },
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          skill: skillApi,
-        } as any,
-        root,
-        { codeMode: { enabled: false }, skills: true, worktrees: false, disableHandover: true },
-      );
+      const bridge = makeSkillBridge(root, skillApi, "proj_sk_gen");
       try {
-        const host = (bridge as any).ensureSkillBridgeHost() as SkillBridgeHost;
+        const host = asAny(bridge).ensureSkillBridgeHost() as SkillBridgeHost;
         const startGen = host.getCatalogGeneration();
         const entries = [{ id: "alpha-skill", description: "Alpha desc" }];
         bridge.setSessionSkills("ses_gen_1", entries);
-        const first = await (bridge as any).resolveSessionSkillsCached((bridge as any).getOrCreateSession("ses_gen_1"), entries, root);
+        const first = await asAny(bridge).resolveSessionSkillsCached(asAny(bridge).getOrCreateSession("ses_gen_1"), entries, root);
         expect(first).toHaveLength(1);
         expect(listCalls).toBe(1);
-
         // Same signature and same generation preserves cached resolved skills.
         bridge.setSessionSkills("ses_gen_1", [{ id: "alpha-skill", description: "Alpha desc" }]);
-        expect((bridge as any).getOrCreateSession("ses_gen_1").resolvedOpenCodeSkills).toHaveLength(1);
-        const second = await (bridge as any).resolveSessionSkillsCached((bridge as any).getOrCreateSession("ses_gen_1"), entries, root);
+        expect(asAny(bridge).getOrCreateSession("ses_gen_1").resolvedOpenCodeSkills).toHaveLength(1);
+        const second = await asAny(bridge).resolveSessionSkillsCached(asAny(bridge).getOrCreateSession("ses_gen_1"), entries, root);
         expect(second).toHaveLength(1);
         expect(listCalls).toBe(1);
-
         // Description change invalidates resolvedOpenCodeSkills, while catalog list still hits 30s TTL cache.
         const updatedEntries = [{ id: "alpha-skill", description: "Alpha desc v2" }];
         bridge.setSessionSkills("ses_gen_1", updatedEntries);
-        expect((bridge as any).getOrCreateSession("ses_gen_1").resolvedOpenCodeSkills).toBeUndefined();
-        const third = await (bridge as any).resolveSessionSkillsCached((bridge as any).getOrCreateSession("ses_gen_1"), updatedEntries, root);
+        expect(asAny(bridge).getOrCreateSession("ses_gen_1").resolvedOpenCodeSkills).toBeUndefined();
+        const third = await asAny(bridge).resolveSessionSkillsCached(asAny(bridge).getOrCreateSession("ses_gen_1"), updatedEntries, root);
         expect(third).toHaveLength(1);
         expect(listCalls).toBe(1);
-
         // Catalog invalidation (config.updated) bumps generation and clears both caches.
         bridge.invalidateSkillCache();
         expect(host.getCatalogGeneration()).toBeGreaterThan(startGen);
         bridge.setSessionSkills("ses_gen_1", updatedEntries);
-        expect((bridge as any).getOrCreateSession("ses_gen_1").resolvedOpenCodeSkills).toBeUndefined();
-        const fourth = await (bridge as any).resolveSessionSkillsCached((bridge as any).getOrCreateSession("ses_gen_1"), updatedEntries, root);
+        expect(asAny(bridge).getOrCreateSession("ses_gen_1").resolvedOpenCodeSkills).toBeUndefined();
+        const fourth = await asAny(bridge).resolveSessionSkillsCached(asAny(bridge).getOrCreateSession("ses_gen_1"), updatedEntries, root);
         expect(fourth).toHaveLength(1);
         expect(listCalls).toBe(2);
       } finally {
@@ -1967,12 +1528,8 @@ describe("skill bridge perf caches and async companion walk", () => {
     await withTempDir("agy-skill-async-swr-", async (root) => {
       clearNativeSkillCaches();
       const home = path.join(root, "home");
-      const nativeDir = path.join(home, ".gemini", "config", "skills", "swr-skill");
-      fs.mkdirSync(nativeDir, { recursive: true });
-      const nativeFile = path.join(nativeDir, "SKILL.md");
-      fs.writeFileSync(nativeFile, "---\nname: swr-skill\n---\nBody\n", "utf8");
+      writeFiles(root, { "home/.gemini/config/skills/swr-skill/SKILL.md": "---\nname: swr-skill\n---\nBody\n" });
       const skills = [{ id: "swr-skill", description: "SWR skill", content: "Body" }];
-
       const realNow = Date.now;
       let fakeNow = realNow();
       const nowSpy = spyOn(Date, "now").mockImplementation(() => fakeNow);
@@ -1988,28 +1545,22 @@ describe("skill bridge perf caches and async companion walk", () => {
         expect(readSpy).not.toHaveBeenCalled();
         expect(realpathSpy).not.toHaveBeenCalled();
         expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
-
         // Cache hit on same (cwd, homeDir, catalogGen, useMcp, signature) returns immediately.
         const second = await buildOpenCodeSkillsInstructionBlockAsync(skills, root, { homeDir: home, catalogGen: 1, signature: "sig-1" });
         expect(second).toBe(first);
         expect(readdirSpy).not.toHaveBeenCalled();
-
         // Advance past TTL and add a new native skill; stale dir cache is served while SWR refreshes in background.
-        const addedDir = path.join(home, ".gemini", "config", "skills", "swr-added");
-        fs.mkdirSync(addedDir, { recursive: true });
-        fs.writeFileSync(path.join(addedDir, "SKILL.md"), "---\nname: swr-added\n---\nAdded\n", "utf8");
+        writeFiles(root, { "home/.gemini/config/skills/swr-added/SKILL.md": "---\nname: swr-added\n---\nAdded\n" });
         fakeNow += 31_000;
         const addedSkills = [{ id: "swr-added", description: "Added", content: "Added" }];
         const stale = await buildOpenCodeSkillsInstructionBlockAsync(addedSkills, root, { homeDir: home, catalogGen: 1, signature: "sig-added" });
         expect(stale).toContain("- swr-added:");
         expect(stale).not.toContain("Mirrored OpenCode skills");
         expect(readdirSpy).not.toHaveBeenCalled();
-
         await new Promise((r) => setTimeout(r, 50));
         const refreshed = await buildOpenCodeSkillsInstructionBlockAsync(addedSkills, root, { homeDir: home, catalogGen: 2, signature: "sig-added" });
         expect(refreshed).toContain("Mirrored OpenCode skills");
         expect(readdirSpy).not.toHaveBeenCalled();
-
         clearNativeSkillCaches();
         expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(0);
         expect(skillBridgeCacheSizesForTests().nativeSkillDirs).toBe(0);
@@ -2028,15 +1579,11 @@ describe("skill bridge perf caches and async companion walk", () => {
     await withTempDir("agy-skill-block-bound-", async (root) => {
       clearNativeSkillCaches();
       const home = path.join(root, "home");
-      const nativeDir = path.join(home, ".gemini", "config", "skills", "rp-skill");
-      const ocDir = path.join(root, "oc", "rp-skill");
-      fs.mkdirSync(nativeDir, { recursive: true });
-      fs.mkdirSync(ocDir, { recursive: true });
-      const nativeFile = path.join(nativeDir, "SKILL.md");
-      const ocFile = path.join(ocDir, "SKILL.md");
-      fs.writeFileSync(nativeFile, "shared body\n", "utf8");
-      fs.writeFileSync(ocFile, "shared body\n", "utf8");
-
+      writeFiles(root, {
+        "home/.gemini/config/skills/rp-skill/SKILL.md": "shared body\n",
+        "oc/rp-skill/SKILL.md": "shared body\n",
+      });
+      const ocFile = path.join(root, "oc", "rp-skill", "SKILL.md");
       const realpathSpy = spyOn(fs.promises, "realpath");
       try {
         // Different signatures bypass the block cache so realpathKey caching is exercised directly.
@@ -2045,7 +1592,6 @@ describe("skill bridge perf caches and async companion walk", () => {
         expect(afterFirst).toBe(2);
         await buildOpenCodeSkillsInstructionBlockAsync([{ id: "rp-skill", description: "Second", path: ocFile }], root, { homeDir: home, signature: "rp-2" });
         expect(realpathSpy.mock.calls.length).toBe(afterFirst);
-
         for (let i = 0; i < 80; i += 1) {
           await buildOpenCodeSkillsInstructionBlockAsync([{ id: `blk-${i}`, description: `Desc ${i}`, content: `Body ${i}` }], root, { homeDir: home, signature: `blk-${i}` });
         }
@@ -2070,27 +1616,15 @@ describe("skill bridge perf caches and async companion walk", () => {
         const first = await buildOpenCodeSkillsInstructionBlockAsync([skill], root, { useMcp: true, homeDir });
         expect(first).toContain("- inline-large: Large inline");
         expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
-
         // Identical content (same object or a new object with equal content) reuses the cached block.
-        const sameObject = await buildOpenCodeSkillsInstructionBlockAsync([skill], root, { useMcp: true, homeDir });
-        expect(sameObject).toBe(first);
-        const sameContent = await buildOpenCodeSkillsInstructionBlockAsync(
-          [{ id: "inline-large", description: "Large inline", content: largeA }],
-          root,
-          { useMcp: true, homeDir },
-        );
+        expect(await buildOpenCodeSkillsInstructionBlockAsync([skill], root, { useMcp: true, homeDir })).toBe(first);
+        const sameContent = await buildOpenCodeSkillsInstructionBlockAsync([{ id: "inline-large", description: "Large inline", content: largeA }], root, { useMcp: true, homeDir });
         expect(sameContent).toBe(first);
         expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
-
         // Same-length content change on a new object produces a distinct cache key.
-        const changed = await buildOpenCodeSkillsInstructionBlockAsync(
-          [{ id: "inline-large", description: "Large inline", content: largeB }],
-          root,
-          { useMcp: true, homeDir },
-        );
+        const changed = await buildOpenCodeSkillsInstructionBlockAsync([{ id: "inline-large", description: "Large inline", content: largeB }], root, { useMcp: true, homeDir });
         expect(changed).toBe(first);
         expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(2);
-
         // Same-length in-place content mutation on the same object also misses the digest cache.
         (skill as { content: string }).content = largeC;
         await buildOpenCodeSkillsInstructionBlockAsync([skill], root, { useMcp: true, homeDir });
@@ -2114,31 +1648,15 @@ describe("skill bridge perf caches and async companion walk", () => {
           };
         },
       };
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory: root, project: { id: "proj_skill_turn_sig" } },
-          storage: {
-            get: async () => undefined,
-            set: async () => {},
-            delete: async () => {},
-            list: async () => ({ entries: [] }),
-          },
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          skill: skillApi,
-        } as any,
-        root,
-        { codeMode: { enabled: false }, skills: true, worktrees: false, disableHandover: true },
-      );
+      const bridge = makeSkillBridge(root, skillApi, "proj_skill_turn_sig");
       try {
-        const host = (bridge as any).ensureSkillBridgeHost() as SkillBridgeHost;
+        const host = asAny(bridge).ensureSkillBridgeHost() as SkillBridgeHost;
         expect(host).toBeDefined();
         const sid = "ses_skill_turn_sig";
         const entries = [{ id: "sig-turn-skill", description: "Turn desc" }];
         bridge.setSessionSkills(sid, entries);
-        const session = (bridge as any).getOrCreateSession(sid);
+        const session = asAny(bridge).getOrCreateSession(sid);
         session.skillBridgeAttached = true;
-
         const makeTurnCtx = (skills: readonly { readonly id: string; readonly description: string }[]) => {
           const providerOptions: Record<string, unknown> = {};
           const bag: Record<string, unknown> = {};
@@ -2150,15 +1668,13 @@ describe("skill bridge perf caches and async companion walk", () => {
           expect(turnCtx.skills).not.toBe(session.openCodeSkills);
           return turnCtx;
         };
-
-        const first = await (bridge as any).computeSessionInstructions(session, makeTurnCtx(entries));
+        const first = await asAny(bridge).computeSessionInstructions(session, makeTurnCtx(entries));
         expect(first.bridgeText).toContain("- sig-turn-skill: Turn desc");
         expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
         expect(listCalls).toBe(1);
-
         const stringifySpy = spyOn(JSON, "stringify");
         try {
-          const second = await (bridge as any).computeSessionInstructions(session, makeTurnCtx(entries));
+          const second = await asAny(bridge).computeSessionInstructions(session, makeTurnCtx(entries));
           expect(second.bridgeText).toBe(first.bridgeText);
           expect(second.hash).toBe(first.hash);
           expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
@@ -2168,18 +1684,16 @@ describe("skill bridge perf caches and async companion walk", () => {
         } finally {
           stringifySpy.mockRestore();
         }
-
         // Changing setSessionSkills changes the signature and creates a fresh block cache entry.
         const updatedEntries = [{ id: "sig-turn-skill", description: "Turn desc v2" }];
         bridge.setSessionSkills(sid, updatedEntries);
-        const updated = await (bridge as any).computeSessionInstructions(session, makeTurnCtx(updatedEntries));
+        const updated = await asAny(bridge).computeSessionInstructions(session, makeTurnCtx(updatedEntries));
         expect(updated.bridgeText).toContain("- sig-turn-skill: Turn desc v2");
         expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(2);
-
         // Advancing the catalog generation clears cached blocks and rebuilds from the catalog.
         bridge.invalidateSkillCache();
         expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(0);
-        const regenerated = await (bridge as any).computeSessionInstructions(session, makeTurnCtx(updatedEntries));
+        const regenerated = await asAny(bridge).computeSessionInstructions(session, makeTurnCtx(updatedEntries));
         expect(regenerated.bridgeText).toContain("- sig-turn-skill: Turn desc v2");
         expect(skillBridgeCacheSizesForTests().instructionBlocks).toBe(1);
         expect(listCalls).toBe(2);
@@ -2191,55 +1705,43 @@ describe("skill bridge perf caches and async companion walk", () => {
   });
 
   test("opencode-skill list skips redundant stats within TTL while load sees edits and invalidation clears cached timestamps", async () => {
-    await withTempDir("agy-skill-stat-ttl-", async (root) => {
-      clearNativeSkillCaches();
-      const skillDir = path.join(root, ".opencode", "skills", "stat-ttl-skill");
-      fs.mkdirSync(skillDir, { recursive: true });
-      const skillMd = path.join(skillDir, "SKILL.md");
-      const t0 = new Date("2024-01-01T00:00:00Z");
-      const t1 = new Date("2024-01-01T00:00:10Z");
-      fs.writeFileSync(skillMd, "# Stat TTL V1\n", "utf8");
+    const t0 = new Date("2024-01-01T00:00:00Z");
+    const t1 = new Date("2024-01-01T00:00:10Z");
+    await withSkillHost("agy-skill-stat-ttl-", async (root) => {
+      const { skillMd } = seedSkillTree(root, ".opencode/skills/stat-ttl-skill", { "SKILL.md": "# Stat TTL V1\n" });
       fs.utimesSync(skillMd, t0, t0);
-      const host = new SkillBridgeHost(() => [{ id: "stat-ttl-skill", description: "Stat TTL skill", path: skillMd }]);
+      return { ...(await makeSingleSkillHarness(root, { id: "stat-ttl-skill", description: "Stat TTL skill", path: skillMd }, "ses_stat_ttl")), skillMd };
+    }, async (_root, { host, call, skillMd }) => {
       const statSpy = spyOn(fs.promises, "stat");
       const skillMdStats = () => statSpy.mock.calls.filter(([p]) => path.resolve(String(p)) === path.resolve(skillMd)).length;
       try {
-        const server = await host.buildMcpServer("ses_stat_ttl", root);
-        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
         const list = async () => {
-          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
+          const res = await call("list");
           expect(res.status).toBe(200);
           return JSON.parse(res.body.result.content[0].text) as { skills: Array<{ id?: string; hasDirectory?: boolean }> };
         };
         const load = async () => {
-          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "stat-ttl-skill" } });
+          const res = await call("load", { id: "stat-ttl-skill" });
           expect(res.status).toBe(200);
           return res.body.result.content[0].text as string;
         };
-
         const firstList = await list();
-        expect(firstList.skills.map((s) => ({ id: s.id, hasDirectory: s.hasDirectory }))).toEqual([
-          { id: "stat-ttl-skill", hasDirectory: true },
-        ]);
+        expect(firstList.skills.map((s) => ({ id: s.id, hasDirectory: s.hasDirectory }))).toEqual([{ id: "stat-ttl-skill", hasDirectory: true }]);
         const afterFirstList = skillMdStats();
         expect(afterFirstList).toBe(1);
-
         const secondList = await list();
         expect(secondList.skills[0]?.hasDirectory).toBe(true);
         expect(skillMdStats()).toBe(afterFirstList);
-
         const firstLoad = await load();
         expect(firstLoad).toContain("# Stat TTL V1");
         const afterFirstLoad = skillMdStats();
         expect(afterFirstLoad).toBeGreaterThan(afterFirstList);
-
         fs.writeFileSync(skillMd, "# Stat TTL V2 edited\n", "utf8");
         fs.utimesSync(skillMd, t1, t1);
         const secondLoad = await load();
         expect(secondLoad).toContain("# Stat TTL V2 edited");
         const afterSecondLoad = skillMdStats();
         expect(afterSecondLoad).toBeGreaterThan(afterFirstLoad);
-
         host.invalidateSkillCache();
         expect(skillBridgeCacheSizesForTests().skillDirectories).toBe(0);
         const afterInvalidation = await list();
@@ -2247,90 +1749,66 @@ describe("skill bridge perf caches and async companion walk", () => {
         expect(skillMdStats()).toBe(afterSecondLoad + 1);
       } finally {
         statSpy.mockRestore();
-        clearNativeSkillCaches();
-        await host.dispose();
       }
-    });
+    }, true);
   });
 
   test("readSkillBody performs one fs.promises.stat call on cache miss and after edit", async () => {
-    await withTempDir("agy-skill-single-stat-", async (root) => {
-      clearNativeSkillCaches();
-      const skillDir = path.join(root, ".opencode", "skills", "single-stat");
-      fs.mkdirSync(skillDir, { recursive: true });
-      const skillMd = path.join(skillDir, "SKILL.md");
-      fs.writeFileSync(skillMd, "# Single Stat V1\n", "utf8");
-      const host = new SkillBridgeHost(() => [{ id: "single-stat", description: "Single stat skill", path: skillMd }]);
+    await withSkillHost("agy-skill-single-stat-", async (root) => {
+      const { skillMd } = seedSkillTree(root, ".opencode/skills/single-stat", { "SKILL.md": "# Single Stat V1\n" });
+      return { ...(await makeSingleSkillHarness(root, { id: "single-stat", description: "Single stat skill", path: skillMd }, "ses_single_stat")), skillMd };
+    }, async (_root, { call, skillMd }) => {
       const statSpy = spyOn(fs.promises, "stat");
       const skillMdStats = () => statSpy.mock.calls.filter(([p]) => path.resolve(String(p)) === path.resolve(skillMd)).length;
       try {
-        const server = await host.buildMcpServer("ses_single_stat", root);
-        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
         const load = async () => {
-          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "single-stat" } });
+          const res = await call("load", { id: "single-stat" });
           expect(res.status).toBe(200);
           return res.body.result.content[0].text as string;
         };
         expect(await load()).toContain("# Single Stat V1");
         expect(skillMdStats()).toBe(1);
-
         fs.writeFileSync(skillMd, "# Single Stat V2 edited\n", "utf8");
         expect(await load()).toContain("# Single Stat V2 edited");
         expect(skillMdStats()).toBe(2);
       } finally {
         statSpy.mockRestore();
-        clearNativeSkillCaches();
-        await host.dispose();
       }
-    });
+    }, true);
   });
 
   test("companion listing cache refreshes nested subdirectory edits after 10s TTL even when root dir mtime is unchanged", async () => {
-    await withTempDir("agy-skill-listing-ttl-", async (root) => {
-      clearNativeSkillCaches();
-      const skillDir = path.join(root, "ttl-skill");
-      const nestedDir = path.join(skillDir, "references", "nested");
-      fs.mkdirSync(nestedDir, { recursive: true });
-      const skillMd = path.join(skillDir, "SKILL.md");
-      fs.writeFileSync(skillMd, "# TTL Skill\n", "utf8");
-      fs.writeFileSync(path.join(nestedDir, "initial.txt"), "initial\n", "utf8");
-      const t0 = new Date("2024-01-01T00:00:00Z");
+    const t0 = new Date("2024-01-01T00:00:00Z");
+    await withSkillHost("agy-skill-listing-ttl-", async (root) => {
+      const { skillDir, skillMd } = seedSkillTree(root, "ttl-skill", {
+        "SKILL.md": "# TTL Skill\n",
+        "references/nested/initial.txt": "initial\n",
+      });
       fs.utimesSync(skillDir, t0, t0);
-
-      const host = new SkillBridgeHost(() => [{ id: "ttl-skill", description: "TTL skill", path: skillMd }]);
+      return { ...(await makeSingleSkillHarness(root, { id: "ttl-skill", description: "TTL skill", path: skillMd }, "ses_listing_ttl")), skillDir };
+    }, async (_root, { call, skillDir }) => {
+      const load = async () => {
+        const res = await call("load", { id: "ttl-skill" });
+        expect(res.status).toBe(200);
+        return res.body.result.content[0].text as string;
+      };
+      const first = await load();
+      expect(first).toContain("<file>references/nested/initial.txt</file>");
+      // Edit inside a nested subdirectory without changing the root skill directory mtime.
+      fs.writeFileSync(path.join(skillDir, "references", "nested", "added-later.txt"), "later\n", "utf8");
+      fs.utimesSync(skillDir, t0, t0);
+      const withinTtl = await load();
+      expect(withinTtl).not.toContain("added-later.txt");
+      const realNow = Date.now;
+      const baseNow = realNow();
+      Date.now = () => baseNow + 10_001;
       try {
-        const server = await host.buildMcpServer("ses_listing_ttl", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
-        const load = async () => {
-          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "ttl-skill" } });
-          expect(res.status).toBe(200);
-          return res.body.result.content[0].text as string;
-        };
-
-        const first = await load();
-        expect(first).toContain("<file>references/nested/initial.txt</file>");
-
-        // Edit inside a nested subdirectory without changing the root skill directory mtime.
-        fs.writeFileSync(path.join(nestedDir, "added-later.txt"), "later\n", "utf8");
-        fs.utimesSync(skillDir, t0, t0);
-
-        const withinTtl = await load();
-        expect(withinTtl).not.toContain("added-later.txt");
-
-        const realNow = Date.now;
-        const baseNow = realNow();
-        Date.now = () => baseNow + 10_001;
-        try {
-          const afterTtl = await load();
-          expect(afterTtl).toContain("<file>references/nested/added-later.txt</file>");
-        } finally {
-          Date.now = realNow;
-        }
+        const afterTtl = await load();
+        expect(afterTtl).toContain("<file>references/nested/added-later.txt</file>");
       } finally {
-        await host.dispose();
-        clearNativeSkillCaches();
+        Date.now = realNow;
       }
-    });
+    }, true);
   });
 
   test("rejects unknown tool names before invoking session skill lookup", async () => {
@@ -2340,15 +1818,13 @@ describe("skill bridge perf caches and async companion walk", () => {
       return [{ id: "demo", description: "Demo" }];
     });
     try {
-      const server = await host.buildMcpServer("ses_unknown_tool", process.cwd());
-      const token = server!.headers[0].value.replace(/^Bearer /, "");
-      const res = await callMcpRpc(server!.url, token, "tools/call", { name: "bogus-tool", arguments: {} });
+      const { call } = await makeSkillHarness(host, "ses_unknown_tool", process.cwd());
+      const res = await call("bogus-tool");
       expect(res.status).toBe(200);
       expect(res.body.error?.code).toBe(-32601);
       expect(String(res.body.error?.message ?? "")).toContain("Unknown tool");
       expect(lookups).toBe(0);
-
-      const listRes = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
+      const listRes = await call("list");
       expect(listRes.body.error).toBeUndefined();
       expect(lookups).toBe(1);
     } finally {
@@ -2357,102 +1833,73 @@ describe("skill bridge perf caches and async companion walk", () => {
   });
 
   test("cached skill body hit skips redundant realpath and readFile until mtime or size changes", async () => {
-    await withTempDir("agy-skill-body-cache-", async (root) => {
-      clearNativeSkillCaches();
-      const skillDir = path.join(root, "cached-skill");
-      fs.mkdirSync(skillDir, { recursive: true });
-      const skillMd = path.join(skillDir, "SKILL.md");
-      fs.writeFileSync(skillMd, "# Cached v1\n", "utf8");
-      const t1 = new Date("2025-01-01T00:00:00Z");
+    const t1 = new Date("2025-01-01T00:00:00Z");
+    const t2 = new Date("2025-01-01T00:00:05Z");
+    await withSkillHost("agy-skill-body-cache-", async (root) => {
+      const { skillMd } = seedSkillTree(root, "cached-skill", { "SKILL.md": "# Cached v1\n" });
       fs.utimesSync(skillMd, t1, t1);
-
-      const host = new SkillBridgeHost(() => [{ id: "cached-skill", description: "Cached", path: skillMd }]);
+      return { ...(await makeSingleSkillHarness(root, { id: "cached-skill", description: "Cached", path: skillMd }, "ses_body_cache")), skillMd };
+    }, async (_root, { call, skillMd }) => {
       const readSpy = spyOn(fs.promises, "readFile");
       const realpathPromiseSpy = spyOn(fs.promises, "realpath");
       const realpathNativeSpy = spyOn(fs.realpath, "native");
       try {
-        const server = await host.buildMcpServer("ses_body_cache", root);
-        const token = server!.headers[0].value.replace(/^Bearer /, "");
         const load = async () => {
-          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id: "cached-skill" } });
+          const res = await call("load", { id: "cached-skill" });
           expect(res.status).toBe(200);
           return res.body.result.content[0].text as string;
         };
-
-        const first = await load();
-        expect(first).toContain("# Cached v1");
+        expect(await load()).toContain("# Cached v1");
         readSpy.mockClear();
         realpathPromiseSpy.mockClear();
         realpathNativeSpy.mockClear();
-
-        const second = await load();
-        expect(second).toContain("# Cached v1");
+        expect(await load()).toContain("# Cached v1");
         expect(readSpy).not.toHaveBeenCalled();
         expect(realpathPromiseSpy).not.toHaveBeenCalled();
         expect(realpathNativeSpy).not.toHaveBeenCalled();
-
         fs.writeFileSync(skillMd, "# Cached v2!\n", "utf8");
-        const t2 = new Date("2025-01-01T00:00:05Z");
         fs.utimesSync(skillMd, t2, t2);
-        const afterMtimeAndSize = await load();
-        expect(afterMtimeAndSize).toContain("# Cached v2!");
+        expect(await load()).toContain("# Cached v2!");
         expect(readSpy).toHaveBeenCalledTimes(1);
-
         readSpy.mockClear();
         fs.writeFileSync(skillMd, "# Cached v3!\n", "utf8");
         fs.utimesSync(skillMd, t2, t2);
-        const afterSameSizeSameMtime = await load();
-        expect(afterSameSizeSameMtime).toContain("# Cached v2!");
+        expect(await load()).toContain("# Cached v2!");
         expect(readSpy).not.toHaveBeenCalled();
-
         fs.writeFileSync(skillMd, "# Cached v3 longer\n", "utf8");
         fs.utimesSync(skillMd, t2, t2);
-        const afterSizeOnly = await load();
-        expect(afterSizeOnly).toContain("# Cached v3 longer");
+        expect(await load()).toContain("# Cached v3 longer");
         expect(readSpy).toHaveBeenCalledTimes(1);
       } finally {
         readSpy.mockRestore();
         realpathPromiseSpy.mockRestore();
         realpathNativeSpy.mockRestore();
-        await host.dispose();
-        clearNativeSkillCaches();
       }
-    });
+    }, true);
   });
 
-  const openSkillServer = async (host: SkillBridgeHost, sessionKey: string, root: string) => {
-    const server = await host.buildMcpServer(sessionKey, root);
-    const token = server!.headers[0]!.value.replace(/^Bearer /, "");
-    return (name: string, args: Record<string, unknown> = {}) => callMcpRpc(server!.url, token, "tools/call", { name, arguments: args });
-  };
-
   test("sensitive skill directories and skill paths are refused for list, body, and companion reads", async () => {
-    await withTempDir("agy-skill-sensitive-", async (root) => {
-      clearNativeSkillCaches();
-      const sensitiveDir = path.join(root, ".ssh");
-      fs.mkdirSync(sensitiveDir, { recursive: true });
-      const sensitiveSkillMd = path.join(sensitiveDir, "SKILL.md");
-      fs.writeFileSync(sensitiveSkillMd, "SENSITIVE_SKILL_BODY\n", "utf8");
-      fs.writeFileSync(path.join(sensitiveDir, "config"), "SENSITIVE_SSH_CONFIG\n", "utf8");
+    await withSkillHost("agy-skill-sensitive-", async (root) => {
+      const { skillMd: sensitiveSkillMd } = seedSkillTree(root, ".ssh", {
+        "SKILL.md": "SENSITIVE_SKILL_BODY\n",
+        "config": "SENSITIVE_SSH_CONFIG\n",
+      });
       const linkedSkillDir = path.join(root, "linked-skill");
       let linked = false;
       try {
-        fs.symlinkSync(sensitiveDir, linkedSkillDir, process.platform === "win32" ? "junction" : "dir");
+        fs.symlinkSync(path.join(root, ".ssh"), linkedSkillDir, process.platform === "win32" ? "junction" : "dir");
         linked = true;
       } catch {}
-      const normalDir = path.join(root, "normal-skill");
-      fs.mkdirSync(normalDir, { recursive: true });
-      const normalMd = path.join(normalDir, "SKILL.md");
-      fs.writeFileSync(normalMd, "NORMAL_BODY\n", "utf8");
+      const { skillMd: normalMd } = seedSkillTree(root, "normal-skill", { "SKILL.md": "NORMAL_BODY\n" });
       const host = new SkillBridgeHost(() => [
         { id: "sensitive-skill", description: "Sensitive", path: sensitiveSkillMd },
         ...(linked ? [{ id: "linked-sensitive", description: "Linked", path: path.join(linkedSkillDir, "SKILL.md") }] : []),
         { id: "normal-skill", description: "Normal", path: normalMd },
       ]);
+      return { ...(await makeSkillHarness(host, "ses_sensitive", root)), linked, linkedSkillDir };
+    }, async (_root, { call, linked, linkedSkillDir }) => {
       try {
-        const call = await openSkillServer(host, "ses_sensitive", root);
-        const list = await call("list");
-        const payload = JSON.parse(list.body.result.content[0].text);
+        const payload = JSON.parse((await call("list")).body.result.content[0].text);
         expect(payload.skills.map((s: { id?: string; hasDirectory?: boolean }) => [s.id, s.hasDirectory])).toEqual([
           ["sensitive-skill", false],
           ...(linked ? [["linked-sensitive", false]] : []),
@@ -2471,15 +1918,13 @@ describe("skill bridge perf caches and async companion walk", () => {
         expect(normal.body.result.isError).toBeUndefined();
         expect(normal.body.result.content[0].text).toContain("NORMAL_BODY");
       } finally {
-        await host.dispose();
         if (linked) { try { if (process.platform === "win32") fs.rmdirSync(linkedSkillDir); else fs.unlinkSync(linkedSkillDir); } catch {} }
-        clearNativeSkillCaches();
       }
-    });
+    }, true);
   });
 
-  test("manual skill wildcard ids and versions omit save patterns from permission requests", async () => {
-    await withTempDir("agy-skill-wildcard-save-", async (root) => {
+  test.each(permissionCases)("manual skill $skillId omits save patterns from permission requests", async ({ skillId, resources }) => {
+    await withSkillHost("agy-skill-wildcard-save-", async (root) => {
       const catalog = [
         { id: "wild*id", description: "Wildcard id", autoinvoke: false, content: "Wild id body" },
         { id: "wild-ver", description: "Wildcard version", autoinvoke: false, version: "1.*", content: "Wild version body" },
@@ -2487,71 +1932,56 @@ describe("skill bridge perf caches and async companion walk", () => {
       const requests: Array<Record<string, unknown>> = [];
       const host = new SkillBridgeHost(() => [], {
         skillApi: { list: async () => ({ location: { directory: root }, data: catalog }) },
-        permission: {
-          assert: async (req: unknown) => {
-            requests.push(req as Record<string, unknown>);
-          },
-        },
+        permission: { assert: async (req: unknown) => { requests.push(req as Record<string, unknown>); } },
       });
-      try {
-        const call = await openSkillServer(host, "ses_wild_save", root);
-        for (const [id, expectedResources] of [
-          ["wild*id", ["wild*id"]],
-          ["wild-ver", ["wild-ver", "wild-ver@1.*"]],
-        ] as const) {
-          const res = await call("load", { id });
-          expect(res.body.result.isError).toBeUndefined();
-          const request = requests.at(-1)!;
-          expect(request.resources).toEqual([...expectedResources]);
-          expect("save" in request).toBe(false);
-        }
-      } finally {
-        await host.dispose();
-      }
+      return { ...(await makeSkillHarness(host, "ses_wild_save", root)), requests };
+    }, async (_root, { call, requests }) => {
+      const res = await call("load", { id: skillId });
+      expect(res.body.result.isError).toBeUndefined();
+      const request = requests.at(-1)!;
+      expect(request.resources).toEqual([...resources]);
+      expect("save" in request).toBe(false);
     });
   });
 
-  test("post-await capability revocation rejects skill list, companion, body, and listing reads without leaking content", async () => {
-    await withTempDir("agy-skill-revoke-io-", async (root) => {
-      for (const scenario of ["list", "companion", "body", "listing"] as const) {
-        clearNativeSkillCaches();
-        const skillDir = path.join(root, `skill-${scenario}`);
-        const refsDir = path.join(skillDir, "references");
-        fs.mkdirSync(refsDir, { recursive: true });
-        const skillMd = path.join(skillDir, "SKILL.md");
-        fs.writeFileSync(skillMd, `SECRET_BODY_${scenario}\n`, "utf8");
-        const guideMd = path.join(refsDir, "guide.md");
-        fs.writeFileSync(guideMd, `SECRET_COMPANION_${scenario}\n`, "utf8");
-        const method = scenario === "list" ? "stat" : scenario === "companion" ? "realpath" : scenario === "body" ? "readFile" : "stat";
-        const watchPath = scenario === "list" ? skillMd : scenario === "companion" ? guideMd : scenario === "body" ? skillMd : skillDir;
-        const gate = makeGate("fs");
-        const promiseFs = fs.promises as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
-        const original = promiseFs[method];
-        const spy = spyOn(fs.promises, method as keyof typeof fs.promises).mockImplementation((async (...args: unknown[]) => {
-          if (path.resolve(String(args[0])) === path.resolve(watchPath)) {
-            gate.markEntered();
-            await gate.releasePromise;
-          }
-          return original.apply(fs.promises, args);
-        }) as never);
-        const host = new SkillBridgeHost(() => [{ id: `skill-${scenario}`, description: "Skill", path: skillMd }]);
-        try {
-          const call = await openSkillServer(host, `ses_revoke_${scenario}`, root);
-          const pending = call(scenario === "list" ? "list" : "load", scenario === "list" ? {} : scenario === "companion" ? { id: `skill-${scenario}`, file: "references/guide.md" } : { id: `skill-${scenario}` });
-          await gate.enteredPromise;
-          await host.revokeSession(`ses_revoke_${scenario}`);
-          gate.release();
-          const res = await pending;
-          expect(res.body.result).toBeUndefined();
-          expect(String(res.body.error?.message ?? "")).toContain("revoked");
-          expect(JSON.stringify(res.body)).not.toContain("SECRET_");
-        } finally {
-          gate.release();
-          spy.mockRestore();
-          await host.dispose();
+  test.each(["list", "companion", "body", "listing"] as const)("post-await capability revocation rejects %s reads without leaking content", async (scenario) => {
+    await withSkillHost("agy-skill-revoke-io-", async (root) => {
+      const { skillDir, skillMd } = seedSkillTree(root, `skill-${scenario}`, {
+        "SKILL.md": `SECRET_BODY_${scenario}\n`,
+        "references/guide.md": `SECRET_COMPANION_${scenario}\n`,
+      });
+      return {
+        ...(await makeSingleSkillHarness(root, { id: `skill-${scenario}`, description: "Skill", path: skillMd }, `ses_revoke_${scenario}`)),
+        skillDir,
+        skillMd,
+      };
+    }, async (_root, { host, call, skillDir, skillMd }) => {
+      const guideMd = path.join(skillDir, "references", "guide.md");
+      const method = scenario === "list" ? "stat" : scenario === "companion" ? "realpath" : scenario === "body" ? "readFile" : "stat";
+      const watchPath = scenario === "list" ? skillMd : scenario === "companion" ? guideMd : scenario === "body" ? skillMd : skillDir;
+      const gate = makeGate("fs");
+      const promiseFs = fs.promises as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+      const original = promiseFs[method];
+      const spy = spyOn(fs.promises, method as keyof typeof fs.promises).mockImplementation((async (...args: unknown[]) => {
+        if (path.resolve(String(args[0])) === path.resolve(watchPath)) {
+          gate.markEntered();
+          await gate.releasePromise;
         }
+        return original.apply(fs.promises, args);
+      }) as never);
+      try {
+        const pending = call(scenario === "list" ? "list" : "load", scenario === "list" ? {} : scenario === "companion" ? { id: `skill-${scenario}`, file: "references/guide.md" } : { id: `skill-${scenario}` });
+        await gate.enteredPromise;
+        await host.revokeSession(`ses_revoke_${scenario}`);
+        gate.release();
+        const res = await pending;
+        expect(res.body.result).toBeUndefined();
+        expect(String(res.body.error?.message ?? "")).toContain("revoked");
+        expect(JSON.stringify(res.body)).not.toContain("SECRET_");
+      } finally {
+        gate.release();
+        spy.mockRestore();
       }
-      clearNativeSkillCaches();
-    });
+    }, true);
   });
 });
