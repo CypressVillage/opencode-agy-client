@@ -41,43 +41,17 @@ export function resolvePermissionDirectory(raw: string, cwd: string): string {
 }
 
 const SHELL_COMMAND_ARITY: Readonly<Record<string, number>> = Object.fromEntries([
-  ...[
-    "git", "npm", "pnpm", "yarn", "bun", "cargo", "rustup", "go", "deno", "uv", "pip", "pip3", "poetry", "pdm", "rye",
-    "conda", "docker", "podman", "kubectl", "helm", "gh", "glab", "dotnet", "terraform", "tofu", "aws", "gcloud", "az",
-    "fly", "flyctl", "wrangler", "supabase", "vercel", "prisma", "nx", "turbo", "brew", "winget", "scoop", "choco",
-    "composer", "bundle", "mix", "swift", "gradle", "mvn", "opencode", "tear",
-  ].map((k) => [k, 2] as const),
-  ...[
-    "npm run", "pnpm run", "yarn run", "bun run", "docker compose", "podman compose", "git worktree", "git stash",
-    "git submodule", "git remote", "cargo nextest", "go tool", "uv pip", "uv tool", "gh pr", "gh issue", "gh run",
-    "gh workflow", "gh repo", "gh release", "kubectl config", "terraform state", "terraform workspace", "aws s3", "gcloud config",
-  ].map((k) => [k, 3] as const),
+  ..."git npm pnpm yarn bun cargo rustup go deno uv pip pip3 poetry pdm rye conda docker podman kubectl helm gh glab dotnet terraform tofu aws gcloud az fly flyctl wrangler supabase vercel prisma nx turbo brew winget scoop choco composer bundle mix swift gradle mvn opencode tear".split(" ").map((k) => [k, 2] as const),
+  ..."npm run|pnpm run|yarn run|bun run|docker compose|podman compose|git worktree|git stash|git submodule|git remote|cargo nextest|go tool|uv pip|uv tool|gh pr|gh issue|gh run|gh workflow|gh repo|gh release|kubectl config|terraform state|terraform workspace|aws s3|gcloud config".split("|").map((k) => [k, 3] as const),
 ]);
 
-const UNSAFE_SHELL_SAVE_COMMANDS = new Set([
-  "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash", "cmd", "powershell", "pwsh", "wsl", "cscript", "wscript", "mshta",
-  "env", "sudo", "su", "doas", "runas", "exec", "eval", "source", "xargs", "nohup", "timeout", "watch", "time", "nice", "ionice", "chroot", "strace", "ltrace",
-  "node", "nodejs", "python", "python3", "pythonw", "py", "ruby", "perl", "php", "lua", "awk", "gawk", "sed", "npx", "pnpx", "bunx", "uvx", "pipx", "agy", "antigravity",
-  "rm", "rmdir", "rd", "del", "erase", "mv", "move", "dd", "mkfs", "fdisk", "parted", "mount", "umount", "chmod", "chown", "chgrp", "icacls", "takeown", "attrib",
-  "kill", "pkill", "killall", "taskkill", "shutdown", "reboot", "halt", "poweroff", "reg", "regedit", "setx", "net", "netsh", "sc", "schtasks", "crontab", "at",
-  "systemctl", "service", "launchctl", "diskpart", "format", "cipher", "find", "tar", "zip", "unzip", "7z",
-  "remove-item", "ri", "move-item", "mi", "invoke-expression", "iex", "invoke-command", "icm", "invoke-webrequest", "iwr", "invoke-restmethod", "irm",
-  "start-process", "saps", "stop-process", "spps", "set-content", "clear-content", "clc", "set-executionpolicy", "new-service", "remove-service",
-  "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "telnet", "ftp", "socat", "openssl", "gpg", "ssh-keygen", "ssh-add",
-]);
+const UNSAFE_SHELL_SAVE_COMMANDS = new Set(
+  "sh bash zsh fish dash ksh csh tcsh ash cmd powershell pwsh wsl cscript wscript mshta env sudo su doas runas exec eval source xargs nohup timeout watch time nice ionice chroot strace ltrace node nodejs python python3 pythonw py ruby perl php lua awk gawk sed npx pnpx bunx uvx pipx agy antigravity rm rmdir rd del erase mv move dd mkfs fdisk parted mount umount chmod chown chgrp icacls takeown attrib kill pkill killall taskkill shutdown reboot halt poweroff reg regedit setx net netsh sc schtasks crontab at systemctl service launchctl diskpart format cipher find tar zip unzip 7z remove-item ri move-item mi invoke-expression iex invoke-command icm invoke-webrequest iwr invoke-restmethod irm start-process saps stop-process spps set-content clear-content clc set-executionpolicy new-service remove-service curl wget ssh scp sftp rsync nc ncat netcat telnet ftp socat openssl gpg ssh-keygen ssh-add".split(" "),
+);
 
-const UNSAFE_SHELL_SAVE_SUBCOMMANDS = new Set([
-  "git push", "git reset", "git clean", "git config", "git rm", "git filter-branch", "git filter-repo",
-  "git worktree remove", "git worktree prune", "git remote add", "git remote set-url", "git remote remove",
-  "npm exec", "npm publish", "npm unpublish", "npm login", "npm adduser", "npm token", "npm config",
-  "pnpm dlx", "pnpm exec", "pnpm publish", "pnpm config", "yarn dlx", "yarn exec", "yarn publish", "yarn config",
-  "bun x", "bun exec", "bun eval", "bun publish", "deno eval", "deno run", "uv run", "uv tool run",
-  "docker run", "docker exec", "docker rm", "docker rmi", "docker system", "docker login", "docker push",
-  "podman run", "podman exec", "podman rm", "podman rmi", "podman system", "podman login", "podman push",
-  "kubectl exec", "kubectl delete", "kubectl apply", "kubectl edit", "kubectl patch", "kubectl cp", "kubectl auth",
-  "terraform apply", "terraform destroy", "tofu apply", "tofu destroy",
-  "gh auth", "gh secret", "gh api", "gh repo delete", "cargo publish", "cargo login",
-]);
+const UNSAFE_SHELL_SAVE_SUBCOMMANDS = new Set(
+  "git push|git reset|git clean|git config|git rm|git filter-branch|git filter-repo|git worktree remove|git worktree prune|git remote add|git remote set-url|git remote remove|npm exec|npm publish|npm unpublish|npm login|npm adduser|npm token|npm config|pnpm dlx|pnpm exec|pnpm publish|pnpm config|yarn dlx|yarn exec|yarn publish|yarn config|bun x|bun exec|bun eval|bun publish|deno eval|deno run|uv run|uv tool run|docker run|docker exec|docker rm|docker rmi|docker system|docker login|docker push|podman run|podman exec|podman rm|podman rmi|podman system|podman login|podman push|kubectl exec|kubectl delete|kubectl apply|kubectl edit|kubectl patch|kubectl cp|kubectl auth|terraform apply|terraform destroy|tofu apply|tofu destroy|gh auth|gh secret|gh api|gh repo delete|cargo publish|cargo login".split("|"),
+);
 
 const SHELL_COMMAND_NAME_RE = /^[A-Za-z][A-Za-z0-9._-]*$/;
 const SHELL_SUBCOMMAND_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
@@ -142,107 +116,66 @@ const SEARCH_SAVE_LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--
 
 function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: string, cwd?: string): Set<number> | undefined {
   const exempt = new Set<number>();
-  let scanStart: number;
-  if (SEARCH_SAVE_EXECUTABLES.has(cmd0Key)) {
-    scanStart = 1;
-  } else if (cmd0Key === "git" && tokens[1]?.toLowerCase() === "grep") {
-    scanStart = 2;
-  } else {
-    return exempt;
-  }
-
-  let explicitPatternOptionSeen = false;
-  let firstPositionalConsumed = false;
-  let optionsEnded = false;
-  let i = scanStart;
-  while (i < tokens.length) {
-    const value = tokens[i];
-    if (!optionsEnded && value === "--") {
-      optionsEnded = true;
-      i += 1;
-      continue;
-    }
+  const scanStart = SEARCH_SAVE_EXECUTABLES.has(cmd0Key) ? 1 : cmd0Key === "git" && tokens[1]?.toLowerCase() === "grep" ? 2 : 0;
+  if (!scanStart) return exempt;
+  const isPattern = (lower: string) => lower === "-e" || SEARCH_SAVE_PATTERN_OPTIONS.has(lower);
+  const isValue = (name: string, lower: string) => SEARCH_SAVE_SHORT_VALUE_FLAGS.has(name) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(lower);
+  const isPatternFile = (name: string, lower: string) => name === "-f" || lower === "--file";
+  const isSafePath = (raw: string) => !isExternalOrUnsafeShellPathToken(raw, cwd);
+  let explicitPatternOptionSeen = false, firstPositionalConsumed = false, optionsEnded = false, i = scanStart;
+  scan: while (i < tokens.length) {
+    const value = tokens[i], lower = value.toLowerCase();
+    if (!optionsEnded && value === "--") { optionsEnded = true; i += 1; continue; }
     if (!optionsEnded && value.startsWith("-") && value.length > 1) {
-      const lower = value.toLowerCase();
       const eq = value.indexOf("=");
       let sep = eq > 1 ? eq : -1;
       if (!value.startsWith("--")) {
         const colon = value.indexOf(":");
         if (colon > 2) {
           const colonName = value.slice(0, colon).toLowerCase();
-          if (SEARCH_SAVE_PATTERN_OPTIONS.has(colonName) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(colonName)) {
-            sep = sep > 1 && sep < colon ? sep : colon;
-          }
+          if (SEARCH_SAVE_PATTERN_OPTIONS.has(colonName) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(colonName)) sep = sep > 1 && sep < colon ? sep : colon;
         }
       }
       if (sep > 1) {
-        const name = value.slice(0, sep);
-        const lowerName = name.toLowerCase();
-        const isPatternOption = lowerName === "-e" || SEARCH_SAVE_PATTERN_OPTIONS.has(lowerName);
-        const isValueOption = SEARCH_SAVE_SHORT_VALUE_FLAGS.has(name) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(lowerName);
-        if (isPatternOption || isValueOption) {
-          if (isPatternOption) {
-            exempt.add(i);
-            explicitPatternOptionSeen = true;
-          } else {
-            if (name === "-f" || lowerName === "--file") explicitPatternOptionSeen = true;
-            const attached = value.slice(sep + 1).replace(/^=/, "");
-            if (isExternalOrUnsafeShellPathToken(attached, cwd)) return undefined;
+        const name = value.slice(0, sep), lowerName = name.toLowerCase();
+        const patternOption = isPattern(lowerName), valueOption = isValue(name, lowerName);
+        if (patternOption || valueOption) {
+          if (patternOption) { exempt.add(i); explicitPatternOptionSeen = true; }
+          else {
+            if (isPatternFile(name, lowerName)) explicitPatternOptionSeen = true;
+            if (!isSafePath(value.slice(sep + 1).replace(/^=/, ""))) return undefined;
           }
-          i += 1;
-          continue;
+          i += 1; continue;
         }
       }
-      if (lower === "-e" || SEARCH_SAVE_PATTERN_OPTIONS.has(lower)) {
+      if (isPattern(lower)) {
         if (i + 1 < tokens.length) exempt.add(i + 1);
-        explicitPatternOptionSeen = true;
-        i += 2;
-        continue;
+        explicitPatternOptionSeen = true; i += 2; continue;
       }
-      if (SEARCH_SAVE_SHORT_VALUE_FLAGS.has(value) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(lower)) {
-        if (value === "-f" || lower === "--file") explicitPatternOptionSeen = true;
-        i += 2;
-        continue;
+      if (isValue(value, lower)) {
+        if (isPatternFile(value, lower)) explicitPatternOptionSeen = true;
+        i += 2; continue;
       }
       if (!value.startsWith("--") && value.length > 2) {
-        let handled = false;
         for (let j = 1; j < value.length; j += 1) {
-          const ch = value[j];
+          const ch = value[j], attached = value.slice(j + 1).replace(/^=/, "");
           if (ch === "e") {
             explicitPatternOptionSeen = true;
-            if (value.slice(j + 1)) {
-              exempt.add(i);
-              i += 1;
-            } else {
-              if (i + 1 < tokens.length) exempt.add(i + 1);
-              i += 2;
-            }
-            handled = true;
-            break;
+            if (value.slice(j + 1)) { exempt.add(i); i += 1; }
+            else { if (i + 1 < tokens.length) exempt.add(i + 1); i += 2; }
+            continue scan;
           }
-          const shortFlag = `-${ch}`;
-          if (ch === "f" || SEARCH_SAVE_SHORT_VALUE_FLAGS.has(shortFlag)) {
+          if (ch === "f" || SEARCH_SAVE_SHORT_VALUE_FLAGS.has(`-${ch}`)) {
             if (ch === "f") explicitPatternOptionSeen = true;
-            const attached = value.slice(j + 1).replace(/^=/, "");
-            if (attached) {
-              if (isExternalOrUnsafeShellPathToken(attached, cwd)) return undefined;
-              i += 1;
-            } else {
-              i += 2;
-            }
-            handled = true;
-            break;
+            if (attached) { if (!isSafePath(attached)) return undefined; i += 1; }
+            else i += 2;
+            continue scan;
           }
         }
-        if (handled) continue;
       }
-      i += 1;
-      continue;
+      i += 1; continue;
     }
-    if (!explicitPatternOptionSeen && !firstPositionalConsumed) {
-      exempt.add(i);
-      firstPositionalConsumed = true;
-    }
+    if (!explicitPatternOptionSeen && !firstPositionalConsumed) { exempt.add(i); firstPositionalConsumed = true; }
     i += 1;
   }
   return exempt;

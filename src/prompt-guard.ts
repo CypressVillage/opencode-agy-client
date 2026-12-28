@@ -142,15 +142,10 @@ export function formatCooldownDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
   const t = Math.ceil(seconds);
   if (t <= 60) return `${t}s`;
-  const parts: Array<[number, number, string, string]> = [[3_600, 60, "m", "s"], [86_400, 3_600, "h", "m"]];
-  for (const [limit, div, u1, u2] of parts) {
-    if (t < limit) {
-      const a = Math.floor(t / div), b = div === 60 ? t % 60 : Math.floor((t % 3_600) / 60);
-      return b > 0 ? `${a}${u1} ${b}${u2}` : `${a}${u1}`;
-    }
-  }
-  const d = Math.floor(t / 86_400), h = Math.floor((t % 86_400) / 3_600);
-  return h > 0 ? `${d}d ${h}h` : `${d}d`;
+  if (t < 3_600) { const s = t % 60; return s > 0 ? `${Math.floor(t / 60)}m ${s}s` : `${Math.floor(t / 60)}m`; }
+  if (t < 86_400) { const m = Math.floor((t % 3_600) / 60); return m > 0 ? `${Math.floor(t / 3_600)}h ${m}m` : `${Math.floor(t / 3_600)}h`; }
+  const h = Math.floor((t % 86_400) / 3_600);
+  return h > 0 ? `${Math.floor(t / 86_400)}d ${h}h` : `${Math.floor(t / 86_400)}d`;
 }
 
 const MAX_EMBEDDED_TEXT_BYTES = 64 * 1024, BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -575,70 +570,6 @@ export function fingerprintPromptGroups(prompt: readonly any[], prefix: readonly
   return groups.map(({ hash, role, start, end }) => ({ hash, role, start, end }));
 }
 
-const isUndefinedCanonicalValue = (value: unknown) => value === undefined || typeof value === "function" || typeof value === "symbol";
-const isPlainCanonicalObject = (value: object) => { const proto = Object.getPrototypeOf(value); return proto === Object.prototype || proto === null; };
-const arrayCanonicalValue = (value: unknown) => isUndefinedCanonicalValue(value) || (typeof value === "number" && !Number.isFinite(value)) ? null : value;
-
-function areCanonicalValuesEquivalent(a: unknown, b: unknown, omitProviderOptions: boolean, seenA: Set<unknown>, seenB: Set<unknown>): boolean {
-  if (Object.is(a, b)) return true;
-  if (isUndefinedCanonicalValue(a) || isUndefinedCanonicalValue(b)) return isUndefinedCanonicalValue(a) && isUndefinedCanonicalValue(b);
-  if (typeof a === "number" || typeof b === "number") {
-    return typeof a === "number" && typeof b === "number" && ((!Number.isFinite(a) && !Number.isFinite(b)) || a === b);
-  }
-  if (typeof a !== typeof b || a === null || b === null) return false;
-  if (typeof a !== "object") return a === b;
-  if (a instanceof Date || b instanceof Date) {
-    if (!(a instanceof Date) || !(b instanceof Date)) return false;
-    const aTime = a.getTime(), bTime = b.getTime();
-    return Number.isFinite(aTime) && aTime === bTime;
-  }
-  if (a instanceof URL || b instanceof URL) return a instanceof URL && b instanceof URL && a.href === b.href;
-  const aBytes = a instanceof Uint8Array || a instanceof ArrayBuffer;
-  const bBytes = b instanceof Uint8Array || b instanceof ArrayBuffer;
-  if (aBytes || bBytes) {
-    if (!aBytes || !bBytes) return false;
-    const aView = a instanceof Uint8Array ? a : new Uint8Array(a as ArrayBuffer), bView = b instanceof Uint8Array ? b : new Uint8Array(b as ArrayBuffer);
-    if (aView.length !== bView.length) return false;
-    for (let i = 0; i < aView.length; i++) if (aView[i] !== bView[i]) return false;
-    return true;
-  }
-  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
-    if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b) || a.constructor !== b.constructor || a instanceof DataView || b instanceof DataView) return false;
-    const aList = a as unknown as readonly unknown[], bList = b as unknown as readonly unknown[];
-    if (aList.length !== bList.length) return false;
-    for (let i = 0; i < aList.length; i++) {
-      const aValue = aList[i], bValue = bList[i];
-      if (!(typeof aValue === "number" && typeof bValue === "number" && !Number.isFinite(aValue) && !Number.isFinite(bValue)) && aValue !== bValue) return false;
-    }
-    return true;
-  }
-  const aIsArray = Array.isArray(a), bIsArray = Array.isArray(b);
-  if (aIsArray || bIsArray) {
-    if (!aIsArray || !bIsArray || a.length !== b.length || seenA.has(a) || seenB.has(b)) return false;
-    seenA.add(a); seenB.add(b);
-    try {
-      for (let i = 0; i < a.length; i++) {
-        if (!areCanonicalValuesEquivalent(arrayCanonicalValue(a[i]), arrayCanonicalValue(b[i]), omitProviderOptions, seenA, seenB)) return false;
-      }
-      return true;
-    } finally { seenA.delete(a); seenB.delete(b); }
-  }
-  if (!isPlainCanonicalObject(a as object) || !isPlainCanonicalObject(b as object) || seenA.has(a) || seenB.has(b)) return false;
-  const skipProviderOptions = omitProviderOptions;
-  seenA.add(a); seenB.add(b);
-  try {
-    const aRecord = a as Record<string, unknown>, bRecord = b as Record<string, unknown>;
-    const aKeys = Object.keys(aRecord).filter((k) => !(skipProviderOptions && k === "providerOptions") && !isUndefinedCanonicalValue(aRecord[k]));
-    const bKeys = Object.keys(bRecord).filter((k) => !(skipProviderOptions && k === "providerOptions") && !isUndefinedCanonicalValue(bRecord[k]));
-    if (aKeys.length !== bKeys.length) return false;
-    for (const k of aKeys) {
-      if (!Object.prototype.hasOwnProperty.call(bRecord, k)) return false;
-      if (!areCanonicalValuesEquivalent(aRecord[k], bRecord[k], skipProviderOptions, seenA, seenB)) return false;
-    }
-    return true;
-  } finally { seenA.delete(a); seenB.delete(b); }
-}
-
 function arePromptMessagesEquivalent(a: any, b: any): boolean {
   if (a === b) return true;
   try {
@@ -648,7 +579,8 @@ function arePromptMessagesEquivalent(a: any, b: any): boolean {
     if (isToolMediaMessage(a) !== isToolMediaMessage(b)) return false;
     const aParts = visibleMessageParts(a), bParts = visibleMessageParts(b);
     if (aParts.length !== bParts.length) return false;
-    return areCanonicalValuesEquivalent(aParts, bParts, true, new Set(), new Set());
+    const aCanon = canonicalParts(aParts);
+    return aCanon === canonicalParts(bParts) && !aCanon.includes("[Circular]");
   } catch { return false; }
 }
 
