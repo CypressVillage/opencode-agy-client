@@ -11157,3 +11157,282 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
     });
   });
 });
+
+describe("session bridge regression fixes B24 B25 B26", () => {
+  const settleMs = (ms = 15) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  test("B24(a) abort during buildMcpServers revokes late host MCP session capabilities", async () => {
+    await withTempDir("agy-b24a-abort-mcp-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      // SAFETY: test inspects private bridge fields and installs a fake worktree host.
+      const anyBridge = bridge as any;
+      const sid = "ses_b24a_abort_mcp";
+      let markBuildEntered: () => void = () => {};
+      const buildEntered = new Promise<void>((resolve) => {
+        markBuildEntered = resolve;
+      });
+      let releaseBuild: () => void = () => {};
+      const buildGate = new Promise<void>((resolve) => {
+        releaseBuild = resolve;
+      });
+      const activeSessions = new Set<string>();
+      try {
+        anyBridge.worktreesEnabled = true;
+        anyBridge.worktreeBridgeHost = {
+          isEnabled: true,
+          buildMcpServer: async (sessionID: string) => {
+            markBuildEntered();
+            await buildGate;
+            activeSessions.add(sessionID);
+            return { type: "http", name: "opencode-worktree", url: "http://127.0.0.1:1/wt", headers: [] };
+          },
+          revokeSession: async (sessionID: string) => {
+            activeSessions.delete(sessionID);
+          },
+          getAvailableToolNames: () => ["worktree_list"],
+          getStatusInfo: () => ({ enabled: true, tools: ["worktree_list"], activeSessions: activeSessions.size }),
+          dispose: async () => {},
+        };
+        const controller = new AbortController();
+        const streamPromise = bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sid, "build"),
+          abortSignal: controller.signal,
+        } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+        await buildEntered;
+        controller.abort();
+        const result = await streamPromise;
+        await drainStream(result.stream);
+        expect(activeSessions.has(sid)).toBe(false);
+        releaseBuild();
+        await settleMs(25);
+        expect(activeSessions.has(sid)).toBe(false);
+      } finally {
+        releaseBuild();
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("B24(b) abort during assembleTurnContextBlocks leaves batch buffer, replay flag, and instruction hashes untouched", async () => {
+    await withTempDir("agy-b24b-assemble-abort-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge, storage } = harness;
+      // SAFETY: test inspects private bridge fields and installs a fake subagent broker.
+      const anyBridge = bridge as any;
+      const sid = "ses_b24b_assemble_abort";
+      let markReconcileEntered: () => void = () => {};
+      const reconcileEntered = new Promise<void>((resolve) => {
+        markReconcileEntered = resolve;
+      });
+      let releaseReconcile: () => void = () => {};
+      const reconcileGate = new Promise<void>((resolve) => {
+        releaseReconcile = resolve;
+      });
+      const fakeBroker: Record<string, any> = {
+        isEnabled: true,
+        isChildSession: () => false,
+        ownsChildSession: () => false,
+        hasActiveRuns: () => false,
+        hasOtherActiveRuns: () => false,
+        listActiveRuns: () => [],
+        findPendingParentSubagentWork: async () => [],
+        reconcileActiveRuns: async () => {
+          markReconcileEntered();
+          await reconcileGate;
+        },
+        consumeSettledChildIds: () => new Set<string>(),
+        buildMcpServer: async () => ({ type: "http", name: "opencode-subagent", url: "http://127.0.0.1:1/sub", headers: [] }),
+        revokeSession: async () => {},
+      };
+      try {
+        anyBridge.bridgeOptions.subagentBroker = fakeBroker;
+        bridge.setSessionInstructions(sid, "B24B FRESH INSTRUCTIONS");
+        const s = anyBridge.getOrCreateSession(sid);
+        const buffered = '<background-result kind="subagent" sessionID="ses_child_b24b" state="completed">pending-bg</background-result>';
+        s.bufferedBackgroundResults = [buffered];
+        s.pendingSilentCompactionInstructionReplay = true;
+        s.injectedOpenCodeInstructionsHash = "stored-old-instructions-hash";
+        const instructionsKey = `opencode-agy-client:instructions:${sid}`;
+        storage.data.set(instructionsKey, "stored-old-instructions-hash");
+        const controller = new AbortController();
+        const streamPromise = bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: userPrompt,
+          headers: primaryHeaders(sid, "build"),
+          abortSignal: controller.signal,
+        } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+        await reconcileEntered;
+        controller.abort();
+        const result = await streamPromise;
+        await drainStream(result.stream);
+        releaseReconcile();
+        await settleMs(30);
+        expect(s.bufferedBackgroundResults).toEqual([buffered]);
+        expect(s.pendingSilentCompactionInstructionReplay).toBe(true);
+        expect(s.injectedOpenCodeInstructionsHash).toBe("stored-old-instructions-hash");
+        expect(storage.data.get(instructionsKey)).toBe("stored-old-instructions-hash");
+      } finally {
+        releaseReconcile();
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("B25 idle reaper and retireIdleChildSession skip sessions holding sessionOpLock", async () => {
+    await withTempDir("agy-b25-idle-lock-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge } = harness;
+      // SAFETY: test installs a session holding sessionOpLock and inspects private bridge state.
+      const anyBridge = bridge as any;
+      const makeLocked = (sid: string, child: boolean) => {
+        const s = anyBridge.getOrCreateSession(sid);
+        s.cwd = directory;
+        s.isChildSession = child;
+        s.lastActivityAt = Date.now() - 20 * 60_000;
+        let release: () => void = () => {};
+        s.sessionOpLock = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const proc: any = {
+          isClosed: false,
+          disposed: false,
+          supportsCloseSession: () => false,
+          dispose: async () => {
+            proc.disposed = true;
+            proc.isClosed = true;
+          },
+        };
+        s.proc = proc;
+        return { s, proc, release };
+      };
+      const retireSession = makeLocked("ses_b25_retire_locked", true);
+      const reapSession = makeLocked("ses_b25_reap_locked", false);
+      try {
+        anyBridge.ctx.session.get = async ({ sessionID }: any) => ({ id: sessionID, parentID: "ses_parent_b25", location: { directory } });
+        expect(await bridge.retireIdleChildSession("ses_b25_retire_locked", 0)).toBe(false);
+        expect(retireSession.proc.disposed).toBe(false);
+        expect(retireSession.s.proc).toBe(retireSession.proc);
+        await anyBridge.reapIdleSessions();
+        expect(reapSession.proc.disposed).toBe(false);
+        expect(reapSession.s.proc).toBe(reapSession.proc);
+        retireSession.s.sessionOpLock = undefined;
+        reapSession.s.sessionOpLock = undefined;
+        retireSession.release();
+        reapSession.release();
+        await anyBridge.reapIdleSessions();
+        expect(retireSession.proc.disposed).toBe(true);
+        expect(reapSession.proc.disposed).toBe(true);
+      } finally {
+        retireSession.release();
+        reapSession.release();
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("B26(a) concurrent forks from the same parent strictly serialize via parent sessionOpLock", async () => {
+    await withTempDir("agy-b26a-fork-race-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge, storage } = harness;
+      // SAFETY: test overrides the fake ACP process forkSession and inspects private bridge state.
+      const anyBridge = bridge as any;
+      const parentID = "ses_b26a_parent";
+      let releaseFirst: () => void = () => {};
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const warm = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(parentID, "build") } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+        await drainStream(warm.stream);
+        const parent = anyBridge.sessions.get(parentID);
+        let inFlight = 0;
+        let maxInFlight = 0;
+        let forkCalls = 0;
+        let markFirstEntered: () => void = () => {};
+        const firstEntered = new Promise<void>((resolve) => {
+          markFirstEntered = resolve;
+        });
+        const firstGate = new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        parent.proc.forkSession = async () => {
+          forkCalls += 1;
+          const call = forkCalls;
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          try {
+            if (call === 1) {
+              markFirstEntered();
+              await firstGate;
+            } else {
+              await settleMs(10);
+            }
+            return { sessionId: `acp-b26a-fork-${call}`, models: { currentModelId: "gemini-4-neon" } };
+          } finally {
+            inFlight -= 1;
+          }
+        };
+        const children = ["ses_b26a_child_1", "ses_b26a_child_2", "ses_b26a_child_3"];
+        const forks = children.map((childID) =>
+          bridge.handleSessionForked(childID, { parentID, boundary: { type: "through" } }),
+        );
+        await firstEntered;
+        await settleMs(5);
+        releaseFirst();
+        await Promise.all(forks);
+        expect(maxInFlight).toBe(1);
+        for (const childID of children) {
+          expect(storage.data.get(`opencode-agy-client:session:${childID}`)).toBeTruthy();
+        }
+      } finally {
+        releaseFirst();
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("B26(b) handleSessionForked closes the forked ACP session when deleted mid-RPC without persisting it", async () => {
+    await withTempDir("agy-b26b-fork-delete-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge, storage } = harness;
+      // SAFETY: test overrides the fake ACP process forkSession/closeSession and inspects private state.
+      const anyBridge = bridge as any;
+      const parentID = "ses_b26b_parent";
+      const childID = "ses_b26b_child";
+      let releaseFork: () => void = () => {};
+      try {
+        const model = bridge.createLanguageModel("gemini-4-neon");
+        const warm = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(parentID, "build") } as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+        await drainStream(warm.stream);
+        const parent = anyBridge.sessions.get(parentID);
+        let markForkEntered: () => void = () => {};
+        const forkEntered = new Promise<void>((resolve) => {
+          markForkEntered = resolve;
+        });
+        const forkGate = new Promise<void>((resolve) => {
+          releaseFork = resolve;
+        });
+        const closeCalls: string[] = [];
+        const orphanAcpId = "acp-b26b-orphan";
+        parent.proc.forkSession = async () => {
+          markForkEntered();
+          await forkGate;
+          return { sessionId: orphanAcpId, models: { currentModelId: "gemini-4-neon" } };
+        };
+        parent.proc.closeSession = async (acpId: string) => {
+          closeCalls.push(acpId);
+        };
+        const forkPromise = bridge.handleSessionForked(childID, { parentID, boundary: { type: "through" } });
+        await forkEntered;
+        const deletePromise = bridge.deleteSession(childID);
+        await settleMs(5);
+        releaseFork();
+        await Promise.all([forkPromise, deletePromise]);
+        expect(closeCalls).toContain(orphanAcpId);
+        expect(storage.data.has(`opencode-agy-client:session:${childID}`)).toBe(false);
+      } finally {
+        releaseFork();
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+});
