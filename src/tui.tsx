@@ -546,7 +546,7 @@ export default Plugin.define({
       try {
         const res = parseStatusResponse(await rpc.status({ ...(sessionID ? { sessionID } : {}), ...(verbose ? { verbose: true } : {}) }, currentRpcOptions(sessionID)));
         if (disposed) return;
-        if (res.block) { quotaSeq.invalidate(); applyBlockTransition({ kind: "state_changed", block: res.block }); }
+        if (res.block) { quotaSeq.invalidate(); applyBlockTransition({ kind: "state_changed", block: res.block }); scheduleQuotaPoll(); }
         await ensureMarkdownSyntaxStyle();
         if (disposed) return;
         showTextDialog(title, res.markdown ?? res.summary, verbose ? "xlarge" : "large", { markdown: true });
@@ -807,9 +807,10 @@ export default Plugin.define({
             ? undefined
             : formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert, block: quotaState.block, nowMs: nowTick() }),
         );
-        currentHomeAlert = createMemo<QuotaSidebarAlert | undefined>(() =>
-          isBlockActive(quotaState.block) ? formatSidebarAlert(quotaState.alert, quotaState.block) : undefined,
-        );
+        currentHomeAlert = createMemo<QuotaSidebarAlert | undefined>(() => {
+          const now = nowTick();
+          return isBlockActive(quotaState.block, now) ? formatSidebarAlert(quotaState.alert, quotaState.block, now) : undefined;
+        });
         currentComposerBanner = createMemo<ComposerTopBannerView | null>(() => {
           const homeAlert = currentHomeAlert();
           return buildComposerTopBanner({

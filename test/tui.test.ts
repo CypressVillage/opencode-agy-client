@@ -2164,4 +2164,54 @@ describe("src/tui.tsx", () => {
       expect(quotaMemory.alert).toBe("Pushed cooldown.");
     } finally { cleanup(); await flushMicrotasks(10); }
   });
+
+  test("runStatus schedules a cooldown wake timer when the quota surface is inactive", async () => {
+    const h = createHarness();
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    const inactiveTui = { ...baseStatus.tui, quotaIndicator: false, sidebar: false };
+    h.rpc.status = async () => ({ ...baseStatus, tui: inactiveTui });
+    h.rpc.getSettings = async () => ({
+      ...baseSettings,
+      effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: false, sidebar: false } },
+    });
+    const clock = installFakeClock();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      const cooldownBlock = { kind: "cooldown" as const, untilMs: clock.now() + 60_000, message: "Rate limited; retry later." };
+      h.rpc.status = async () => ({ ...baseStatus, block: cooldownBlock });
+      await globalCommand(h, "agy-client.status").run();
+      await flushMicrotasks(10);
+      const wake = clock.timers.filter((timer) => !timer.cleared && timer.delay > 0 && timer.delay <= 60_000).at(-1);
+      expect(wake).toBeDefined();
+      expect(wake!.delay).toBe(60_000);
+    } finally {
+      cleanup();
+      clock.restore();
+      await flushMicrotasks(10);
+    }
+  });
+
+  test("home.footer.status tracks nowTick and clears after the clock advances past a cooldown untilMs", async () => {
+    const h = createHarness();
+    const clock = installFakeClock();
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      const cooldownBlock = { kind: "cooldown" as const, untilMs: clock.now() + 60_000, message: "Rate limited; retry later." };
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: cooldownBlock });
+      const homeSlot = h.slots.find((entry) => entry.append === "home.footer.status")!;
+      expect(homeSlot.render({}).props.when).toMatchObject({ level: "warn", text: "Rate limited; retry later." });
+      const ticker = clock.intervals.filter((item) => !item.cleared && item.delay === 60_000).at(-1);
+      expect(ticker).toBeDefined();
+      clock.setNow(cooldownBlock.untilMs + 1);
+      expect(homeSlot.render({}).props.when).toBeDefined();
+      ticker!.fn();
+      expect(homeSlot.render({}).props.when).toBeUndefined();
+    } finally {
+      cleanup();
+      clock.restore();
+      await flushMicrotasks(10);
+    }
+  });
 });
