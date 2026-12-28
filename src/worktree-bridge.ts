@@ -5,7 +5,7 @@ import type { Plugin } from "@opencode/plugin";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
   LoopbackMcpBridgeHost, canonicalizePathAsync, dispatchMcpRpc, isPlainRecord, mcpErrorResult, mcpJsonResult,
-  mcpObjectSchema, nonEmpty, normalizePathKey, readToolArguments, validateMcpArgumentKeys, validateMcpStringArg,
+  mcpObjectSchema, nonEmpty, normalizePathKey, readToolArguments, singleFlight, validateMcpArgumentKeys, validateMcpStringArg,
   validateOptionalBooleanArg, type McpSessionCapability, type McpTextToolResult,
 } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, scrubSecrets } from "./security.mjs";
@@ -26,12 +26,7 @@ export type OpenCodeWorktreeHostContext = Partial<Pick<Plugin.Context, "worktree
   readonly projectID?: string;
 };
 
-interface RecordedWorktree {
-  readonly name?: string;
-  readonly directory: string;
-  readonly branch?: string;
-  readonly strategy?: string;
-}
+interface RecordedWorktree { readonly name?: string; readonly directory: string; readonly branch?: string; readonly strategy?: string; }
 
 interface WorktreeSessionCapability extends McpSessionCapability { cwd: string; }
 
@@ -41,17 +36,13 @@ export function buildOpenCodeWorktreeInstructionBlock(toolNames: readonly string
   const lines = [
     "[OpenCode worktrees]",
     `Use the ${WORKTREE_MCP_SERVER_NAME} MCP server tools for OpenCode worktree management and for moving this session to another directory. Available tools: ${available.join(", ")}.`,
+    ...(available.includes(WORKTREE_TOOL_SESSION_MOVE)
+      ? [`\`${WORKTREE_TOOL_SESSION_MOVE}\` is queued and takes effect after the current turn completes. End the turn after calling it without running destination-dependent edits or commands so the next turn starts in the destination directory.`]
+      : []),
+    ...(available.includes(WORKTREE_TOOL_CREATE)
+      ? [`Omit \`directory\` in \`${WORKTREE_TOOL_CREATE}\` so OpenCode's configured \`worktree.directory\` applies as the parent directory. Pass \`name\` for the leaf folder and \`branch\` only for an existing starting ref.`]
+      : []),
   ];
-  if (available.includes(WORKTREE_TOOL_SESSION_MOVE)) {
-    lines.push(
-      `\`${WORKTREE_TOOL_SESSION_MOVE}\` is queued and takes effect after the current turn completes. End the turn after calling it without running destination-dependent edits or commands so the next turn starts in the destination directory.`,
-    );
-  }
-  if (available.includes(WORKTREE_TOOL_CREATE)) {
-    lines.push(
-      `Omit \`directory\` in \`${WORKTREE_TOOL_CREATE}\` so OpenCode's configured \`worktree.directory\` applies as the parent directory. Pass \`name\` for the leaf folder and \`branch\` only for an existing starting ref.`,
-    );
-  }
   return lines.join("\n");
 }
 
@@ -88,34 +79,26 @@ function extractWorktreeError(error: unknown, seen = new Set<unknown>()): { read
   return ownMsg && FORCE_REQUIRED_MESSAGE_RE.test(ownMsg) ? { message: ownMsg, forceRequired: true } : undefined;
 }
 
+const WORKTREE_REMOVE_FAILURE_HINTS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/does not exist|no such|not found|enoent|missing/, "the worktree directory no longer exists. Call worktree_list to list recorded worktrees"],
+  [/not a recorded|not registered|not.*recorded|unknown worktree/, "it is not a recorded OpenCode worktree for this project. Call worktree_list to list recorded worktrees"],
+  [/strategy/, "the worktree removal strategy is unavailable. Call worktree_list to list recorded worktrees"],
+  [/modified|untracked|uncommitted|dirty|working tree/, "the worktree has modified or untracked files"],
+];
 function describeWorktreeRemoveFailure(message: string): string {
   const lower = message.toLowerCase();
-  if (/does not exist|no such|not found|enoent|missing/.test(lower)) {
-    return "the worktree directory no longer exists. Call worktree_list to list recorded worktrees";
-  }
-  if (/not a recorded|not registered|not.*recorded|unknown worktree/.test(lower)) {
-    return "it is not a recorded OpenCode worktree for this project. Call worktree_list to list recorded worktrees";
-  }
-  if (/strategy/.test(lower)) {
-    return "the worktree removal strategy is unavailable. Call worktree_list to list recorded worktrees";
-  }
-  if (/modified|untracked|uncommitted|dirty|working tree/.test(lower)) {
-    return "the worktree has modified or untracked files";
-  }
-  return "removal failed. Call worktree_list to list recorded worktrees and verify the directory before retrying";
+  return WORKTREE_REMOVE_FAILURE_HINTS.find(([pattern]) => pattern.test(lower))?.[1]
+    ?? "removal failed. Call worktree_list to list recorded worktrees and verify the directory before retrying";
 }
 
 const fail = (error: string): McpTextToolResult => mcpErrorResult(error);
 const ok = (value: unknown): McpTextToolResult => mcpJsonResult(value);
-const createCanonicalizeCache = () => {
+const createCanonicalizeCache = (): ((value: string) => Promise<string>) => {
   const cache = new Map<string, Promise<string>>();
-  return (value: string): Promise<string> => {
+  return (value) => {
     const key = normalizePathKey(value);
     let pending = cache.get(key);
-    if (!pending) {
-      pending = canonicalizePathAsync(value);
-      cache.set(key, pending);
-    }
+    if (!pending) { pending = canonicalizePathAsync(value); cache.set(key, pending); }
     return pending;
   };
 };
@@ -137,10 +120,7 @@ const WORKTREE_TOOL_DEFINITIONS: ReadonlyArray<{ readonly name: string } & Recor
     description: "List recorded OpenCode Git worktrees for this project. Set refresh: true after manual git worktree changes.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: mcpObjectSchema({
-      refresh: {
-        type: "boolean",
-        description: "When true, reconcile OpenCode's recorded worktree inventory from Git before listing.",
-      },
+      refresh: { type: "boolean", description: "When true, reconcile OpenCode's recorded worktree inventory from Git before listing." },
     }),
   },
   {
@@ -201,9 +181,7 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
     );
   }
 
-  private projectID(): string {
-    return typeof this.openCodeCtx.projectID === "string" ? this.openCodeCtx.projectID.trim() : "";
-  }
+  private projectID(): string { return typeof this.openCodeCtx.projectID === "string" ? this.openCodeCtx.projectID.trim() : ""; }
 
   getAvailableToolNames(): string[] {
     const out: string[] = [];
@@ -296,6 +274,11 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
     return fail(`Unknown tool: ${toolName}. Available tools: ${this.getAvailableToolNames().join(", ") || "none"}.`);
   }
 
+  private async statPath(cap: WorktreeSessionCapability, signal: AbortSignal | undefined, cancelled: string, target: string): Promise<fs.Stats | undefined> {
+    try { return await this.awaitActive(cap, signal, cancelled, () => fs.promises.stat(target)); }
+    catch { this.checkActive(cap, signal, cancelled); return undefined; }
+  }
+
   private async validatePathArg(
     raw: unknown,
     field: string,
@@ -305,23 +288,15 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
     const v = validateMcpStringArg(raw, field);
     if ("error" in v) return fail(v.error);
     const resolved = expandDir(v.value, cwd);
-    const canonical = active
-      ? await this.awaitActive(active.cap, active.signal, active.cancelled, () => canonicalizePathAsync(resolved))
-      : await canonicalizePathAsync(resolved);
+    const canonical = active ? await this.awaitActive(active.cap, active.signal, active.cancelled, () => canonicalizePathAsync(resolved)) : await canonicalizePathAsync(resolved);
     if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) return fail(`Refused sensitive path "${field}": "${scrubSecrets(resolved)}".`);
     return { resolved, canonical };
   }
 
   private refreshWorktrees(projectID: string): Promise<void> {
-    let pending = this.refreshInFlight.get(projectID);
-    if (!pending) {
-      const p: Promise<void> = Promise.resolve(this.openCodeCtx.worktree!.refresh!.call(this.openCodeCtx.worktree, { projectID }))
-        .then(() => undefined)
-        .finally(() => { if (this.refreshInFlight.get(projectID) === p) this.refreshInFlight.delete(projectID); });
-      pending = p;
-      this.refreshInFlight.set(projectID, p);
-    }
-    return pending;
+    return singleFlight(this.refreshInFlight, projectID, () =>
+      Promise.resolve(this.openCodeCtx.worktree!.refresh!.call(this.openCodeCtx.worktree, { projectID })).then(() => undefined),
+    );
   }
 
   private async callList(cap: WorktreeSessionCapability, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpTextToolResult> {
@@ -355,36 +330,24 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
     for (const field of ["name", "branch", "from", "directory"] as const) {
       const raw = parsed.value[field];
       if (raw === undefined) continue;
-      if (field === "name") {
-        const v = validateMcpStringArg(raw, field);
-        if ("error" in v) return fail(v.error);
-        const name = v.value;
-        if (name === "." || name === ".." || /[/\\:]/.test(name) || isSensitiveRelativePath(name, { blockGitDir: true, blockColonSegments: true })) {
-          return fail('Parameter "name" must be a single non-sensitive leaf folder name.');
+      if (field === "from" || field === "directory") {
+        const checked = await this.validatePathArg(raw, field, cap.cwd, { cap, signal, cancelled });
+        if ("content" in checked) return checked;
+        if (field === "from") {
+          const stat = await this.statPath(cap, signal, cancelled, checked.resolved);
+          if (!stat?.isDirectory()) {
+            return fail(`Parameter "from" must be an existing source directory ("${checked.resolved}" ${stat ? "is not a directory" : "does not exist"}). Pass "branch" to select a starting ref (branch, tag, or commit).`);
+          }
         }
-        input.name = name;
+        input[field] = checked.resolved;
         continue;
       }
-      if (field === "branch") {
-        const v = validateMcpStringArg(raw, field);
-        if ("error" in v) return fail(v.error);
-        input.branch = v.value;
-        continue;
+      const v = validateMcpStringArg(raw, field);
+      if ("error" in v) return fail(v.error);
+      if (field === "name" && (v.value === "." || v.value === ".." || /[/\\:]/.test(v.value) || isSensitiveRelativePath(v.value, { blockGitDir: true, blockColonSegments: true }))) {
+        return fail('Parameter "name" must be a single non-sensitive leaf folder name.');
       }
-      const checked = await this.validatePathArg(raw, field, cap.cwd, { cap, signal, cancelled });
-      if ("content" in checked) return checked;
-      if (field === "from") {
-        let stat: fs.Stats | undefined;
-        try {
-          stat = await this.awaitActive(cap, signal, cancelled, () => fs.promises.stat(checked.resolved));
-        } catch {
-          this.checkActive(cap, signal, cancelled);
-        }
-        if (!stat?.isDirectory()) {
-          return fail(`Parameter "from" must be an existing source directory ("${checked.resolved}" ${stat ? "is not a directory" : "does not exist"}). Pass "branch" to select a starting ref (branch, tag, or commit).`);
-        }
-      }
-      input[field] = checked.resolved;
+      input[field] = v.value;
     }
     this.checkActive(cap, signal, cancelled);
     const result = await this.awaitActive(cap, signal, cancelled, () => create.call(this.openCodeCtx.worktree, input));
@@ -411,11 +374,8 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
     if (isSensitiveResource(target)) return fail(`Refused sensitive path "directory": "${scrubSecrets(target)}".`);
     const targetKey = normalizePathKey(target);
     const findMatch = (raw: unknown): Promise<RecordedWorktree | undefined> =>
-      findLexicalFirst(
-        normalizeRecordedWorktrees(raw),
-        (e) => normalizePathKey(e.directory) === targetKey,
-        async (e) => normalizePathKey(await canonicalizeCached(e.directory)) === targetKey,
-      );
+      findLexicalFirst(normalizeRecordedWorktrees(raw), (e) => normalizePathKey(e.directory) === targetKey,
+        async (e) => normalizePathKey(await canonicalizeCached(e.directory)) === targetKey);
     let match = await this.awaitActive(cap, signal, cancelled, async () => findMatch(await wt.list.call(wt, { projectID })));
     if (!match && typeof wt.refresh === "function") {
       try {
@@ -435,9 +395,7 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
       return fail(`Refused to remove "${scrubSecrets(matchedDir)}" because this session works inside it. Move the session out first with ${WORKTREE_TOOL_SESSION_MOVE}, then remove the worktree in a later turn.`);
     }
     const removalKey = normalizePathKey(matchedDir);
-    if (this.activeRemovals.has(removalKey)) {
-      return fail(`Worktree "${scrubSecrets(matchedDir)}" is already being removed.`);
-    }
+    if (this.activeRemovals.has(removalKey)) return fail(`Worktree "${scrubSecrets(matchedDir)}" is already being removed.`);
     this.checkActive(cap, signal, cancelled);
     this.activeRemovals.add(removalKey);
     try {
@@ -484,20 +442,13 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
     const move = this.openCodeCtx.session?.move;
     if (typeof move !== "function") return fail("session_move is unavailable in this OpenCode host.");
     const resolved = expandDir(dirArg.value, cap.cwd);
-    let stat: fs.Stats;
-    try {
-      stat = await this.awaitActive(cap, signal, cancelled, () => fs.promises.stat(resolved));
-    } catch {
-      this.checkActive(cap, signal, cancelled);
-      return fail(`Directory "${scrubSecrets(resolved)}" does not exist.`);
-    }
+    const stat = await this.statPath(cap, signal, cancelled, resolved);
+    if (!stat) return fail(`Directory "${scrubSecrets(resolved)}" does not exist.`);
     if (!stat.isDirectory()) return fail(`Path "${scrubSecrets(resolved)}" is not a directory.`);
     const canonicalizeCached = createCanonicalizeCache();
     const canonical = await this.awaitActive(cap, signal, cancelled, () => canonicalizeCached(resolved));
     if (isSensitiveResource(resolved) || isSensitiveResource(canonical)) return fail(`Refused sensitive destination "${scrubSecrets(resolved)}".`);
-    const session = await this.awaitActive(cap, signal, cancelled, () =>
-      this.openCodeCtx.session?.get?.({ sessionID: cap.sessionID }).catch(() => undefined),
-    );
+    const session = await this.awaitActive(cap, signal, cancelled, () => this.openCodeCtx.session?.get?.({ sessionID: cap.sessionID }).catch(() => undefined));
     this.checkActive(cap, signal, cancelled);
     if (session?.location?.workspaceID !== undefined) return fail("Cannot move a workspace-managed session to another directory.");
     const resolvedDir = canonical;
@@ -510,22 +461,14 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
         this.checkActive(cap, signal, cancelled);
         const resolvedKey = normalizePathKey(resolvedDir);
         insideRecordedWorktree = Boolean(await this.awaitActive(cap, signal, cancelled, () =>
-          findLexicalFirst(
-            normalizeRecordedWorktrees(recorded),
-            (e) => isPathInsideRoot(normalizePathKey(e.directory), resolvedKey),
-            async (e) => isPathInsideRoot(await canonicalizeCached(e.directory), resolvedDir),
-          ),
-        ));
+          findLexicalFirst(normalizeRecordedWorktrees(recorded), (e) => isPathInsideRoot(normalizePathKey(e.directory), resolvedKey),
+            async (e) => isPathInsideRoot(await canonicalizeCached(e.directory), resolvedDir))));
       }
       if (!insideRecordedWorktree) {
         const perm = this.openCodeCtx.permission?.assert;
-        if (typeof perm !== "function") {
-          return fail("session_move outside the workspace is unavailable in this OpenCode host because permission verification is unavailable.");
-        }
+        if (typeof perm !== "function") return fail("session_move outside the workspace is unavailable in this OpenCode host because permission verification is unavailable.");
         try {
-          await this.awaitActive(cap, signal, cancelled, () =>
-            perm.call(this.openCodeCtx.permission, { sessionID: cap.sessionID, action: "external_directory", resources: [resolvedDir] }),
-          );
+          await this.awaitActive(cap, signal, cancelled, () => perm.call(this.openCodeCtx.permission, { sessionID: cap.sessionID, action: "external_directory", resources: [resolvedDir] }));
         } catch (error) {
           this.checkActive(cap, signal, cancelled);
           return fail(`session_move to "${scrubSecrets(resolvedDir)}" was not approved (${error instanceof Error ? error.message : String(error)}).`);
@@ -534,9 +477,7 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
       }
     }
     this.checkActive(cap, signal, cancelled);
-    await this.awaitActive(cap, signal, cancelled, () =>
-      move.call(this.openCodeCtx.session, { sessionID: cap.sessionID, directory: canonical, delivery: "queue" }),
-    );
+    await this.awaitActive(cap, signal, cancelled, () => move.call(this.openCodeCtx.session, { sessionID: cap.sessionID, directory: canonical, delivery: "queue" }));
     this.checkActive(cap, signal, cancelled);
     return ok({ sessionID: cap.sessionID, directory: scrubSecrets(canonical), applied: "after_turn", note: SESSION_MOVE_NOTE });
   }

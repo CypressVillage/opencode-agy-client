@@ -5,8 +5,8 @@ import path from "node:path";
 import type { Plugin } from "@opencode/plugin";
 import type { AcpHttpMcpServer } from "./code-mode-config.js";
 import {
-  LoopbackMcpBridgeHost, RpcError, dispatchMcpRpc, mcpErrorResult, mcpObjectSchema, mcpTextResult,
-  normalizePathKey, readToolArguments, setBoundedMapEntry, validateMcpStringArg, type McpSessionCapability,
+  LoopbackMcpBridgeHost, RpcError, dispatchMcpRpc, mcpErrorResult, mcpObjectSchema, mcpTextResult, nonEmpty,
+  normalizePathKey, readToolArguments, setBoundedMapEntry, singleFlight, validateMcpStringArg, type McpSessionCapability,
 } from "./mcp-http.js";
 import { isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, scrubSecrets, trimUtf8 } from "./security.mjs";
 
@@ -108,9 +108,7 @@ export function extractOpenCodeSkillEntries(system: unknown, messages?: unknown)
     if (msg?.role !== "system") continue;
     const texts = typeof msg.content === "string"
       ? [msg.content]
-      : Array.isArray(msg.content)
-        ? msg.content.filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text)
-        : [];
+      : Array.isArray(msg.content) ? msg.content.filter((p: any) => p?.type === "text" && typeof p.text === "string").map((p: any) => p.text) : [];
     for (const text of texts) {
       const delta = extractNewSkillsDeltaSection(text);
       if (delta) parseSkillXmlBlocks(delta, seen, out);
@@ -119,17 +117,18 @@ export function extractOpenCodeSkillEntries(system: unknown, messages?: unknown)
   return out;
 }
 
+const statOrUndefined = (p: string): Promise<fs.Stats | undefined> => fs.promises.stat(p).catch(() => undefined);
+const realpathOrUndefined = (p: string): Promise<string | undefined> => fs.promises.realpath(p).catch(() => undefined);
 async function tryRealpathKeyAsync(p: string): Promise<string | undefined> {
-  try { return normalizePathKey(await fs.promises.realpath(p)); } catch { return undefined; }
+  const real = await realpathOrUndefined(p);
+  return real === undefined ? undefined : normalizePathKey(real);
 }
 
 type FileReadErrorCode = "stat" | "not_file" | "too_large" | "read" | "binary";
 
 async function readValidatedUtf8File(filePath: string, maxBytes = MAX_SKILL_CONTENT_BYTES, knownStat?: fs.Stats): Promise<{ readonly content: string } | { readonly errorCode: FileReadErrorCode }> {
-  let stat = knownStat;
-  if (!stat) {
-    try { stat = await fs.promises.stat(filePath); } catch { return { errorCode: "stat" }; }
-  }
+  const stat = knownStat ?? await statOrUndefined(filePath);
+  if (!stat) return { errorCode: "stat" };
   if (!stat.isFile()) return { errorCode: "not_file" };
   if (stat.size > maxBytes) return { errorCode: "too_large" };
   let buf: Buffer;
@@ -138,21 +137,14 @@ async function readValidatedUtf8File(filePath: string, maxBytes = MAX_SKILL_CONT
 }
 
 function formatFileReadError(code: FileReadErrorCode, kind: "companion" | "skill", label: string): { readonly error: string } {
-  const msgs: Record<FileReadErrorCode, string> = kind === "companion"
-    ? {
-        stat: `Companion file "${label}" could not be read.`,
-        not_file: `Companion path "${label}" is not a file.`,
-        too_large: `Companion file "${label}" exceeds the ${MAX_SKILL_CONTENT_BYTES}-byte limit.`,
-        read: `Failed to read companion file "${label}".`,
-        binary: `Companion file "${label}" appears to be binary.`,
-      }
-    : {
-        stat: `Failed to read skill "${label}" from disk.`,
-        not_file: `Skill "${label}" path is not a readable file.`,
-        too_large: `Skill "${label}" exceeds the ${MAX_SKILL_CONTENT_BYTES}-byte limit.`,
-        read: `Failed to read skill "${label}" from disk.`,
-        binary: `Skill "${label}" appears to be binary.`,
-      };
+  const subject = kind === "companion" ? "Companion file" : "Skill";
+  const msgs: Record<FileReadErrorCode, string> = {
+    stat: kind === "companion" ? `Companion file "${label}" could not be read.` : `Failed to read skill "${label}" from disk.`,
+    not_file: kind === "companion" ? `Companion path "${label}" is not a file.` : `${subject} "${label}" path is not a readable file.`,
+    too_large: `${subject} "${label}" exceeds the ${MAX_SKILL_CONTENT_BYTES}-byte limit.`,
+    read: kind === "companion" ? `Failed to read companion file "${label}".` : `Failed to read skill "${label}" from disk.`,
+    binary: `${subject} "${label}" appears to be binary.`,
+  };
   return { error: msgs[code] };
 }
 
@@ -163,23 +155,9 @@ const MAX_NATIVE_SKILL_DIR_CACHE = 64;
 const MAX_SKILL_INSTRUCTION_BLOCK_CACHE = 64;
 const MAX_SKILL_BODY_CACHE = 128;
 const MAX_COMPANION_LISTING_CACHE = 128;
-interface SkillBodyCacheEntry {
-  readonly mtimeMs: number;
-  readonly size: number;
-  readonly content: string;
-}
-interface CompanionListingCacheEntry {
-  readonly mtimeMs: number;
-  readonly expiresAt: number;
-  readonly files: readonly string[];
-  readonly truncated: boolean;
-}
-interface StrippedSkillFileCacheEntry {
-  readonly mtimeMs: number;
-  readonly size: number;
-  readonly stripped: string | undefined;
-  realpathKey?: string;
-}
+interface SkillBodyCacheEntry { readonly mtimeMs: number; readonly size: number; readonly content: string; }
+interface CompanionListingCacheEntry { readonly mtimeMs: number; readonly expiresAt: number; readonly files: readonly string[]; readonly truncated: boolean; }
+interface StrippedSkillFileCacheEntry { readonly mtimeMs: number; readonly size: number; readonly stripped: string | undefined; realpathKey?: string; }
 let nativeSkillCacheGeneration = 0;
 const nativeSkillDirCache = new Map<string, { readonly expiresAt: number; readonly paths: ReadonlyMap<string, string> }>();
 const nativeSkillDirRefreshInFlight = new Map<string, number>();
@@ -202,14 +180,7 @@ export function clearNativeSkillCaches(): void {
   companionListingCache.clear();
 }
 
-export function skillBridgeCacheSizesForTests(): {
-  readonly strippedSkillFiles: number;
-  readonly skillDirectories: number;
-  readonly instructionBlocks: number;
-  readonly nativeSkillDirs: number;
-  readonly skillBodies: number;
-  readonly companionListings: number;
-} {
+export function skillBridgeCacheSizesForTests(): { readonly strippedSkillFiles: number; readonly skillDirectories: number; readonly instructionBlocks: number; readonly nativeSkillDirs: number; readonly skillBodies: number; readonly companionListings: number } {
   return {
     strippedSkillFiles: strippedSkillFileCache.size,
     skillDirectories: skillDirCache.size,
@@ -249,36 +220,33 @@ async function readStrippedSkillFileWithStatAsync(filePath: string, stat: fs.Sta
     if (realpathKey !== undefined && cached.realpathKey === undefined) cached.realpathKey = realpathKey;
     return cached.stripped;
   }
+  const base = { mtimeMs: stat.mtimeMs, size: stat.size, ...(realpathKey !== undefined ? { realpathKey } : {}) };
   if (stat.size > MAX_SKILL_CONTENT_BYTES) {
-    setStrippedSkillFile(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, stripped: undefined, ...(realpathKey !== undefined ? { realpathKey } : {}) });
+    setStrippedSkillFile(filePath, { ...base, stripped: undefined });
     return undefined;
   }
   let buf: Buffer;
   try { buf = await fs.promises.readFile(filePath); } catch { return undefined; }
   const stripped = buf.includes(0) ? undefined : stripFrontmatter(buf.toString("utf8"));
-  setStrippedSkillFile(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, stripped, ...(realpathKey !== undefined ? { realpathKey } : {}) });
+  setStrippedSkillFile(filePath, { ...base, stripped });
   return stripped;
 }
 
 async function isIdenticalToNativeSkillAsync(skill: ResolvedOpenCodeSkill, nativePath: string): Promise<boolean> {
-  let nativeStat: fs.Stats;
-  try { nativeStat = await fs.promises.stat(nativePath); } catch { return false; }
-  if (!nativeStat.isFile()) return false;
-  let ocStat: fs.Stats | undefined;
+  const nativeStat = await statOrUndefined(nativePath);
+  if (!nativeStat?.isFile()) return false;
+  const ocStat = skill.content === undefined && skill.path ? await statOrUndefined(skill.path) : undefined;
   let ocRealpath: string | undefined;
   let nativeRealpath: string | undefined;
-  if (skill.content === undefined && skill.path) {
-    try { ocStat = await fs.promises.stat(skill.path); } catch { ocStat = undefined; }
-    if (ocStat?.isFile()) {
-      [ocRealpath, nativeRealpath] = await Promise.all([
-        readCachedRealpathKeyAsync(skill.path, ocStat),
-        readCachedRealpathKeyAsync(nativePath, nativeStat),
-      ]);
-      if (ocRealpath && nativeRealpath && ocRealpath === nativeRealpath) {
-        if (!strippedSkillFileCache.has(nativePath)) setStrippedSkillFile(nativePath, { mtimeMs: nativeStat.mtimeMs, size: nativeStat.size, stripped: undefined, realpathKey: nativeRealpath });
-        if (!strippedSkillFileCache.has(skill.path)) setStrippedSkillFile(skill.path, { mtimeMs: ocStat.mtimeMs, size: ocStat.size, stripped: undefined, realpathKey: ocRealpath });
-        return true;
-      }
+  if (skill.path && ocStat?.isFile()) {
+    [ocRealpath, nativeRealpath] = await Promise.all([
+      readCachedRealpathKeyAsync(skill.path, ocStat),
+      readCachedRealpathKeyAsync(nativePath, nativeStat),
+    ]);
+    if (ocRealpath && nativeRealpath && ocRealpath === nativeRealpath) {
+      if (!strippedSkillFileCache.has(nativePath)) setStrippedSkillFile(nativePath, { mtimeMs: nativeStat.mtimeMs, size: nativeStat.size, stripped: undefined, realpathKey: nativeRealpath });
+      if (!strippedSkillFileCache.has(skill.path)) setStrippedSkillFile(skill.path, { mtimeMs: ocStat.mtimeMs, size: ocStat.size, stripped: undefined, realpathKey: ocRealpath });
+      return true;
     }
   }
   const nativeStripped = await readStrippedSkillFileWithStatAsync(nativePath, nativeStat, nativeRealpath);
@@ -310,23 +278,21 @@ function readCatalogVersion(info: Record<string, unknown>): string | undefined {
   return trimmed && !/\s/.test(trimmed) && !/[\u0000-\u001f\u007f]/.test(trimmed) ? trimmed : undefined;
 }
 
+const ORIGIN_SERVER_KEYS = ["originServer", "serverName", "mcpServer", "originServerName", "server"] as const;
+const ORIGIN_OBJECT_KEYS = ["server", "serverName", "name", "mcpServer", "originServer"] as const;
+function firstCatalogToken(record: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const token = cleanCatalogToken(record[key]);
+    if (token) return token;
+  }
+  return undefined;
+}
 function readCatalogOriginServer(info: Record<string, unknown>, skillPath: string | undefined): string | undefined {
-  for (const key of ["originServer", "serverName", "mcpServer", "originServerName", "server"] as const) {
-    const cleaned = cleanCatalogToken(info[key]);
-    if (cleaned) return cleaned;
-  }
   const origin = info.origin;
-  if (typeof origin === "string") {
-    const cleaned = cleanCatalogToken(origin);
-    if (cleaned) return cleaned;
-  } else if (origin && typeof origin === "object" && !Array.isArray(origin)) {
-    const record = origin as Record<string, unknown>;
-    for (const key of ["server", "serverName", "name", "mcpServer", "originServer"] as const) {
-      const cleaned = cleanCatalogToken(record[key]);
-      if (cleaned) return cleaned;
-    }
-  }
-  return originServerFromVirtualPath(skillPath);
+  const nested = origin && typeof origin === "object" && !Array.isArray(origin) ? (origin as Record<string, unknown>) : undefined;
+  return firstCatalogToken(info, ORIGIN_SERVER_KEYS)
+    ?? (typeof origin === "string" ? cleanCatalogToken(origin) : nested && firstCatalogToken(nested, ORIGIN_OBJECT_KEYS))
+    ?? originServerFromVirtualPath(skillPath);
 }
 
 function resolveSkillOriginServer(skill: ResolvedOpenCodeSkill): string | undefined {
@@ -338,10 +304,10 @@ async function listCatalogSkills(cwd: string, skillApi: OpenCodeSkillApi): Promi
   const entries = Array.isArray(listed?.data) ? (listed.data as ReadonlyArray<Record<string, unknown>>) : [];
   const out: ResolvedOpenCodeSkill[] = [];
   for (const info of entries) {
-    const id = typeof info.id === "string" ? info.id.trim() : "";
+    const id = nonEmpty(info.id);
     if (!isValidSkillId(id)) continue;
-    const skillPath = typeof info.path === "string" && info.path.trim() ? info.path.trim() : undefined;
-    const name = typeof info.name === "string" && info.name.trim() ? info.name.trim() : undefined;
+    const skillPath = nonEmpty(info.path) || undefined;
+    const name = nonEmpty(info.name) || undefined;
     const version = readCatalogVersion(info);
     const originServer = readCatalogOriginServer(info, skillPath);
     out.push({
@@ -404,15 +370,10 @@ interface BuildOpenCodeSkillsInstructionOptions {
   readonly signature?: string;
 }
 
-function nativeSkillRoots(cwd: string, homeDir: string): readonly string[] {
-  return [
-    path.join(cwd, ".gemini", "skills"),
-    path.join(cwd, ".agents", "skills"),
-    path.join(homeDir, ".gemini", "config", "skills"),
-    path.join(homeDir, ".gemini", "skills"),
-    path.join(homeDir, ".agents", "skills"),
-  ];
-}
+const nativeSkillRoots = (cwd: string, homeDir: string): readonly string[] => [
+  path.join(cwd, ".gemini", "skills"), path.join(cwd, ".agents", "skills"),
+  path.join(homeDir, ".gemini", "config", "skills"), path.join(homeDir, ".gemini", "skills"), path.join(homeDir, ".agents", "skills"),
+];
 
 async function scanNativeSkillDirsAsync(cwd: string, homeDir: string): Promise<ReadonlyMap<string, string>> {
   const perRoot = await Promise.all(
@@ -422,10 +383,7 @@ async function scanNativeSkillDirsAsync(cwd: string, homeDir: string): Promise<R
       const checked = await Promise.all(
         names.map(async (name) => {
           const cand = path.join(root, name, "SKILL.md");
-          try {
-            if ((await fs.promises.stat(cand)).isFile()) return [normalizeSkillId(name), cand] as const;
-          } catch {}
-          return undefined;
+          return (await statOrUndefined(cand))?.isFile() ? ([normalizeSkillId(name), cand] as const) : undefined;
         }),
       );
       return checked.filter((entry): entry is readonly [string, string] => entry !== undefined);
@@ -463,20 +421,14 @@ async function getNativeSkillDirsAsync(scanCacheKey: string, cwd: string, homeDi
     return cachedDir.paths;
   }
   const inflightKey = `${gen}\0${scanCacheKey}`;
-  const inflight = nativeSkillDirScanInFlight.get(inflightKey);
-  if (inflight) return inflight;
-  const promise = scanNativeSkillDirsAsync(cwd, homeDir)
-    .then((paths) => {
+  return singleFlight(nativeSkillDirScanInFlight, inflightKey, () =>
+    scanNativeSkillDirsAsync(cwd, homeDir).then((paths) => {
       if (nativeSkillCacheGeneration === gen) {
         setBoundedMapEntry(nativeSkillDirCache, scanCacheKey, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, paths }, MAX_NATIVE_SKILL_DIR_CACHE);
       }
       return paths;
-    })
-    .finally(() => {
-      if (nativeSkillDirScanInFlight.get(inflightKey) === promise) nativeSkillDirScanInFlight.delete(inflightKey);
-    });
-  nativeSkillDirScanInFlight.set(inflightKey, promise);
-  return promise;
+    }),
+  );
 }
 
 const skillContentDigestCache = new WeakMap<object, { readonly content: string; readonly digest: string }>();
@@ -499,12 +451,10 @@ function buildSkillInstructionCacheKey(
   catalogGen: number,
   explicitSignature?: string,
 ): string {
-  const sig = explicitSignature !== undefined
-    ? `sig:${explicitSignature}`
-    : JSON.stringify(skills.map((raw) => {
-        const s = "path" in raw || "content" in raw || "autoinvoke" in raw ? (raw as ResolvedOpenCodeSkill) : undefined;
-        return [raw.id, raw.description, s?.autoinvoke ?? "", s?.path ?? "", s?.content !== undefined ? skillContentDigest(s) : ""];
-      }));
+  const sig = explicitSignature !== undefined ? `sig:${explicitSignature}` : JSON.stringify(skills.map((raw) => {
+    const s = "path" in raw || "content" in raw || "autoinvoke" in raw ? (raw as ResolvedOpenCodeSkill) : undefined;
+    return [raw.id, raw.description, s?.autoinvoke ?? "", s?.path ?? "", s?.content !== undefined ? skillContentDigest(s) : ""];
+  }));
   return `${normalizePathKey(cwd)}\0${normalizePathKey(homeDir)}\0${catalogGen}\0${useMcp ? 1 : 0}\0${sig}`;
 }
 
@@ -517,11 +467,10 @@ function normalizeCandidateSkill(raw: OpenCodeSkillEntry | ResolvedOpenCodeSkill
 
 function formatSkillLine(skill: ResolvedOpenCodeSkill, hasNative: boolean, useMcp: boolean): string | undefined {
   const desc = skill.description.replace(/\s+/g, " ").trim();
-  const trimmed = desc.length > SKILL_DESCRIPTION_MAX_CHARS ? `${desc.slice(0, SKILL_DESCRIPTION_MAX_CHARS)}...` : desc;
-  const tag = hasNative ? " (overrides native)" : "";
-  if (useMcp) return trimmed ? `- ${skill.id}${tag}: ${trimmed}` : `- ${skill.id}${tag}`;
-  if (skill.path) return trimmed ? `- ${skill.id}${tag}: ${trimmed} (path: ${skill.path})` : `- ${skill.id}${tag} (path: ${skill.path})`;
-  return undefined;
+  const summary = desc.length > SKILL_DESCRIPTION_MAX_CHARS ? `${desc.slice(0, SKILL_DESCRIPTION_MAX_CHARS)}...` : desc;
+  const suffix = useMcp ? "" : skill.path ? ` (path: ${skill.path})` : undefined;
+  if (suffix === undefined) return undefined;
+  return `- ${skill.id}${hasNative ? " (overrides native)" : ""}${summary ? `: ${summary}` : ""}${suffix}`;
 }
 
 function formatOpenCodeSkillsInstructionBlock(detailed: readonly string[], mirrored: readonly string[], useMcp: boolean): string | undefined {
@@ -574,13 +523,9 @@ export async function buildOpenCodeSkillsInstructionBlockAsync(
     const skill = normalizeCandidateSkill(raw, useMcp);
     return skill ? [{ skill, nativePath: nativePaths.get(normalizeSkillId(skill.id)) }] : [];
   });
-  const comparisons = await Promise.all(
-    candidates.map(async ({ skill, nativePath }) => ({
-      skill,
-      nativePath,
-      identical: nativePath ? await isIdenticalToNativeSkillAsync(skill, nativePath) : false,
-    })),
-  );
+  const comparisons = await Promise.all(candidates.map(async ({ skill, nativePath }) => ({
+    skill, nativePath, identical: nativePath ? await isIdenticalToNativeSkillAsync(skill, nativePath) : false,
+  })));
   const detailed: string[] = [];
   const mirrored: string[] = [];
   for (const { skill, nativePath, identical } of comparisons) {
@@ -611,32 +556,24 @@ async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill, options?: { r
   if (!skill.path) return undefined;
   const cached = skillDirCache.get(skill.path);
   if (options?.allowCachedStat && cached && Date.now() - cached.checkedAt < SKILL_DIR_STAT_TTL_MS) return cached.dir;
-  let stat = options?.knownStat;
-  if (!stat) {
-    try { stat = await fs.promises.stat(skill.path); } catch { return undefined; }
-  }
+  const stat = options?.knownStat ?? await statOrUndefined(skill.path);
+  if (!stat) return undefined;
   const checkedAt = Date.now();
   if (cached && cached.mtimeMs === stat.mtimeMs) {
     const extra = cached.size === stat.size && cached.realpathKey !== undefined ? { size: cached.size, realpathKey: cached.realpathKey } : {};
     setBoundedMapEntry(skillDirCache, skill.path, { mtimeMs: cached.mtimeMs, dir: cached.dir, checkedAt, ...extra }, MAX_SKILL_DIR_CACHE);
     return cached.dir;
   }
-  let dir: string | undefined;
-  try {
-    dir = await fs.promises.realpath(stat.isDirectory() ? skill.path : path.dirname(skill.path));
-    if (isSensitiveExternalPath(dir) || isSensitiveResource(skill.path)) dir = undefined;
-  } catch { dir = undefined; }
+  let dir = await realpathOrUndefined(stat.isDirectory() ? skill.path : path.dirname(skill.path));
+  if (dir && (isSensitiveExternalPath(dir) || isSensitiveResource(skill.path))) dir = undefined;
   setBoundedMapEntry(skillDirCache, skill.path, { mtimeMs: stat.mtimeMs, dir, checkedAt }, MAX_SKILL_DIR_CACHE);
   return dir;
 }
 
 async function listCompanionFiles(realDir: string): Promise<{ readonly files: string[]; readonly truncated: boolean }> {
   const cacheKey = normalizePathKey(realDir);
-  let dirMtimeMs: number | undefined;
-  try {
-    const dirStat = await fs.promises.stat(realDir);
-    if (dirStat.isDirectory()) dirMtimeMs = dirStat.mtimeMs;
-  } catch {}
+  const dirStat = await statOrUndefined(realDir);
+  const dirMtimeMs = dirStat?.isDirectory() ? dirStat.mtimeMs : undefined;
   if (dirMtimeMs !== undefined) {
     const cached = companionListingCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now() && cached.mtimeMs === dirMtimeMs) {
@@ -659,10 +596,9 @@ async function listCompanionFiles(realDir: string): Promise<{ readonly files: st
       let targetPath = path.join(dir, entry.name);
       let isDir = entry.isDirectory(), isFile = entry.isFile();
       if (entry.isSymbolicLink()) {
-        try { targetPath = await fs.promises.realpath(targetPath); } catch { continue; }
-        let st: fs.Stats;
-        try { st = await fs.promises.stat(targetPath); } catch { continue; }
-        if (!isPathInsideRoot(realDir, targetPath)) continue;
+        targetPath = await realpathOrUndefined(targetPath) ?? "";
+        const st = targetPath ? await statOrUndefined(targetPath) : undefined;
+        if (!st || !isPathInsideRoot(realDir, targetPath)) continue;
         if (isSensitiveCompanion(path.relative(realDir, targetPath).replaceAll("\\", "/"))) continue;
         isDir = st.isDirectory(); isFile = st.isFile();
       }
@@ -703,8 +639,8 @@ async function readCompanionFile(
   if (!realDir) return { error: `Skill "${skill.id}" has no on-disk directory for companion files.` };
   const candidate = path.resolve(realDir, ...segments);
   if (!isPathInsideRoot(realDir, candidate)) return { error: "Companion file path escapes the skill directory." };
-  let realCandidate: string;
-  try { realCandidate = await fs.promises.realpath(candidate); } catch { return { error: `Companion file "${relativeFile}" was not found in skill "${skill.id}".` }; }
+  const realCandidate = await realpathOrUndefined(candidate);
+  if (realCandidate === undefined) return { error: `Companion file "${relativeFile}" was not found in skill "${skill.id}".` };
   if (!isPathInsideRoot(realDir, realCandidate)) return { error: "Companion file symlink target escapes the skill directory." };
   const realRel = path.relative(realDir, realCandidate).replaceAll("\\", "/");
   if (isSensitiveCompanion(realRel) || isSensitiveExternalPath(realCandidate)) return { error: `Refused to read sensitive path "${relativeFile}".` };
@@ -714,15 +650,11 @@ async function readCompanionFile(
 
 async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly content: string; readonly baseDir?: string } | { readonly error: string }> {
   if (isVirtualSkillPath(skill.path) && !skill.content?.trim()) return { error: `Skill "${skill.id}" comes from an MCP server (skill://) and cannot be loaded through opencode-skill.` };
-  let fileStat: fs.Stats | undefined;
-  if (skill.path) {
-    try { fileStat = await fs.promises.stat(skill.path); } catch {}
-  }
+  const fileStat = skill.path ? await statOrUndefined(skill.path) : undefined;
   const baseDir = fileStat ? await resolveSkillDirectory(skill, { knownStat: fileStat }) : undefined;
   const fromInlineContent = skill.content !== undefined;
   let rawContent = skill.content;
-  let bodyCacheKey: string | undefined;
-  let bodyCacheStat: fs.Stats | undefined;
+  let bodyCache: { readonly key: string; readonly stat: fs.Stats } | undefined;
   if (rawContent === undefined && skill.path) {
     const sensitiveError = { error: `Refused to read sensitive skill path "${scrubSecrets(skill.path)}".` };
     if (isSensitiveResource(skill.path)) return sensitiveError;
@@ -746,8 +678,7 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
         setBoundedMapEntry(skillBodyCache, realpathKey, cached, MAX_SKILL_BODY_CACHE);
         return { content: cached.content, ...(baseDir ? { baseDir } : {}) };
       }
-      bodyCacheKey = realpathKey;
-      bodyCacheStat = fileStat;
+      bodyCache = { key: realpathKey, stat: fileStat };
     }
     const read = await readValidatedUtf8File(skill.path, MAX_SKILL_CONTENT_BYTES, fileStat);
     if ("errorCode" in read) return formatFileReadError(read.errorCode, "skill", skill.id);
@@ -756,16 +687,10 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
   if (rawContent === undefined) return { error: `Skill "${skill.id}" has no readable content.` };
   const originServer = resolveSkillOriginServer(skill);
   const isVirtualPath = skill.path !== undefined && isAnyVirtualSkillPath(skill.path);
-  const banner = fromInlineContent && !baseDir && (originServer || isVirtualPath)
-    ? originServer
-      ? `This skill comes from MCP server "${originServer}", not from this machine.\n\n`
-      : `This skill comes from an external source, not from this machine.\n\n`
-    : undefined;
-  const scrubbed = scrubSecrets(rawContent);
-  const content = capUtf8Output(banner ? `${banner}${scrubbed}` : scrubbed);
-  if (bodyCacheKey !== undefined && bodyCacheStat !== undefined) {
-    setBoundedMapEntry(skillBodyCache, bodyCacheKey, { mtimeMs: bodyCacheStat.mtimeMs, size: bodyCacheStat.size, content }, MAX_SKILL_BODY_CACHE);
-  }
+  const originLabel = originServer ? `MCP server "${originServer}"` : isVirtualPath ? "an external source" : undefined;
+  const banner = fromInlineContent && !baseDir && originLabel ? `This skill comes from ${originLabel}, not from this machine.\n\n` : undefined;
+  const content = capUtf8Output(`${banner ?? ""}${scrubSecrets(rawContent)}`);
+  if (bodyCache) setBoundedMapEntry(skillBodyCache, bodyCache.key, { mtimeMs: bodyCache.stat.mtimeMs, size: bodyCache.stat.size, content }, MAX_SKILL_BODY_CACHE);
   return { content, ...(baseDir ? { baseDir } : {}) };
 }
 
@@ -813,26 +738,21 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
   getCatalogGeneration(): number { return this.skillListGeneration; }
 
   listCatalogSkillsCached(cwd: string): Promise<readonly ResolvedOpenCodeSkill[]> {
-    if (!this.skillApi) return Promise.resolve([]);
+    const skillApi = this.skillApi;
+    if (!skillApi) return Promise.resolve([]);
     const key = normalizePathKey(path.resolve(cwd));
     const now = Date.now();
     const cached = this.skillListCache.get(key);
     if (cached && cached.expiresAt > now) return Promise.resolve(cached.skills);
-    const inflight = this.skillListInFlight.get(key);
-    if (inflight) return inflight;
-    const gen = this.skillListGeneration;
-    const promise = listCatalogSkills(cwd, this.skillApi)
-      .then((skills) => {
+    return singleFlight(this.skillListInFlight, key, () => {
+      const gen = this.skillListGeneration;
+      return listCatalogSkills(cwd, skillApi).then((skills) => {
         if (this.skillListGeneration === gen) {
           setBoundedMapEntry(this.skillListCache, key, { expiresAt: Date.now() + SKILL_LIST_CACHE_TTL_MS, skills }, MAX_SKILL_LIST_CACHE);
         }
         return skills;
-      })
-      .finally(() => {
-        if (this.skillListInFlight.get(key) === promise) this.skillListInFlight.delete(key);
       });
-    this.skillListInFlight.set(key, promise);
-    return promise;
+    });
   }
 
   async dispose(): Promise<void> {
@@ -849,22 +769,21 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
     let items: readonly ResolvedOpenCodeSkill[];
     try { items = await this.listCatalogSkillsCached(cap.cwd); } catch { return { error: notAvailable }; }
     this.assertCapabilityActive(cap);
-      const targetNorm = normalizeSkillId(rawId);
-      let candidate = items.find((p) => p.autoinvoke === false && normalizeSkillId(p.id) === targetNorm);
-      candidate ??= items.find((p) => p.autoinvoke === false && p.name !== undefined && normalizeSkillId(p.name) === targetNorm);
-      if (!candidate) return { error: notAvailable };
-      if (typeof this.permission?.assert !== "function") return { error: `OpenCode skill "${candidate.id}" cannot be loaded because OpenCode skill permission verification is unavailable in this host.` };
-      const agent = this.getSessionAgent?.(cap.sessionID);
-      const versioned = candidate.version ? `${candidate.id}@${candidate.version}` : undefined;
-      const save = /[*?[\]]/.test(versioned ?? candidate.id) ? undefined : [versioned ?? candidate.id];
-      const approval = { resources: versioned ? [candidate.id, versioned] : [candidate.id] };
-      try {
-        await this.permission.assert({ sessionID: cap.sessionID, ...(agent !== undefined ? { agent } : {}), action: "skill", resources: approval.resources, ...(save ? { save } : {}), metadata: { tool: SKILL_TOOL_LOAD, autoinvoke: false } });
-      } catch (error) {
-        return { error: `OpenCode skill "${candidate.id}" was not approved (${error instanceof Error ? error.message : String(error)}).` };
-      }
-      this.assertCapabilityActive(cap);
-      return { skill: candidate };
+    const targetNorm = normalizeSkillId(rawId);
+    const candidate = items.find((p) => p.autoinvoke === false && normalizeSkillId(p.id) === targetNorm)
+      ?? items.find((p) => p.autoinvoke === false && p.name !== undefined && normalizeSkillId(p.name) === targetNorm);
+    if (!candidate) return { error: notAvailable };
+    if (typeof this.permission?.assert !== "function") return { error: `OpenCode skill "${candidate.id}" cannot be loaded because OpenCode skill permission verification is unavailable in this host.` };
+    const agent = this.getSessionAgent?.(cap.sessionID);
+    const versioned = candidate.version ? `${candidate.id}@${candidate.version}` : undefined;
+    const save = /[*?[\]]/.test(versioned ?? candidate.id) ? undefined : [versioned ?? candidate.id];
+    try {
+      await this.permission.assert({ sessionID: cap.sessionID, ...(agent !== undefined ? { agent } : {}), action: "skill", resources: versioned ? [candidate.id, versioned] : [candidate.id], ...(save ? { save } : {}), metadata: { tool: SKILL_TOOL_LOAD, autoinvoke: false } });
+    } catch (error) {
+      return { error: `OpenCode skill "${candidate.id}" was not approved (${error instanceof Error ? error.message : String(error)}).` };
+    }
+    this.assertCapabilityActive(cap);
+    return { skill: candidate };
   }
 
   private async handleRpc(cap: SkillSessionCapability, message: any, _signal: AbortSignal): Promise<unknown> {
@@ -898,18 +817,16 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
         const skills = allSkills.filter((s) => s.autoinvoke !== false);
 
         if (toolName === SKILL_TOOL_LIST) {
-          const listed = await Promise.all(
-            skills.filter((s) => !(isVirtualSkillPath(s.path) && !s.content?.trim())).map(async (s) => ({
-              id: s.id,
-              ...(s.name && s.name !== s.id ? { name: s.name } : {}),
-              description: scrubSecrets(s.description),
-              hasDirectory: Boolean(await resolveSkillDirectory(s, { allowCachedStat: true })),
-            })),
-          );
+          const listed = await Promise.all(skills.filter((s) => !(isVirtualSkillPath(s.path) && !s.content?.trim())).map(async (s) => ({
+            id: s.id,
+            ...(s.name && s.name !== s.id ? { name: s.name } : {}),
+            description: scrubSecrets(s.description),
+            hasDirectory: Boolean(await resolveSkillDirectory(s, { allowCachedStat: true })),
+          })));
           this.assertCapabilityActive(cap);
           return mcpTextResult(JSON.stringify({ skills: listed }, null, 2));
         }
-        const rawId = typeof args.id === "string" ? args.id.trim() : "";
+        const rawId = nonEmpty(args.id);
         if (!rawId) return mcpErrorResult('Missing required string parameter "id".');
         let fileArg: string | undefined;
         if (args.file !== undefined) {
