@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -38,6 +38,17 @@ import {
 import { makeGate, withTempDir } from "./helpers/mcp-harness.js";
 
 const createStorage = createReloadTestStorage;
+
+const trackedBridges: AgySessionBridge[] = [];
+const trackBridge = <T extends AgySessionBridge>(bridge: T): T => {
+  trackedBridges.push(bridge);
+  return bridge;
+};
+afterEach(async () => {
+  for (const bridge of trackedBridges.splice(0)) {
+    await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+  }
+});
 
 function writeSkill(directory: string, id: string): void {
   const skillDirectory = path.join(directory, ".opencode", "skills", id);
@@ -228,6 +239,7 @@ const createBridgeHarness = (directory: string, options: HarnessOptions = {}) =>
       createProc,
     } as any,
   );
+  trackBridge(bridge);
 
   // Enable only the instruction-block half of the skill bridge so the test never starts its HTTP server.
   (bridge as any).skillsEnabled = true;
@@ -271,6 +283,32 @@ const primaryHeaders = (sessionID: string, agent: string) => ({
 
 const userPrompt = [{ role: "user", content: [{ type: "text", text: "Run the turn context test" }] }];
 
+async function withHarness<T>(
+  prefix: string,
+  create: (directory: string) => T,
+  run: (directory: string, harness: T) => Promise<void>,
+): Promise<void> {
+  await withTempDir(prefix, async (directory) => {
+    await run(directory, create(directory));
+  });
+}
+
+async function streamTurn(
+  model: { doStream: (input: never) => Promise<{ stream: ReadableStream<any> }> },
+  sessionID: string,
+  options: { prompt?: unknown; agent?: string; variant?: string; kind?: string; providerOptions?: Record<string, unknown> } = {},
+) {
+  const headers: Record<string, string> = {
+    ...primaryHeaders(sessionID, options.agent ?? "build"),
+    ...(options.kind ? { "x-opencode-request-kind": options.kind } : {}),
+    ...(options.variant ? { "x-opencode-variant": options.variant } : {}),
+  };
+  const input: Record<string, unknown> = { prompt: options.prompt ?? userPrompt, headers };
+  if (options.providerOptions) input.providerOptions = options.providerOptions;
+  const { stream } = await model.doStream(input as never);
+  return drainStream(stream);
+}
+
 describe("providerOptions turn context", () => {
   test("doStream prefers per-turn providerOptions over concurrent stored session changes", async () => {
     await withTempDir("agy-turn-context-per-turn-", async (directory) => {
@@ -309,7 +347,6 @@ describe("providerOptions turn context", () => {
         },
       };
 
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const pending = model.doStream({
           prompt: userPrompt,
@@ -346,18 +383,10 @@ describe("providerOptions turn context", () => {
           { role: "assistant", content: [{ type: "text", text: "Completed" }] },
           ...userPrompt,
         ];
-        const second = await model.doStream({
-          prompt: secondPrompt,
-          headers: primaryHeaders(sessionID, "per-turn-agent"),
-          providerOptions: { [ACP_PROVIDER_ID]: { date: "per-turn-date-2" } },
-        } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, agent: "per-turn-agent", providerOptions: { [ACP_PROVIDER_ID]: { date: "per-turn-date-2" } } });
         const secondText = promptText(promptCalls.slice(1));
         expect(secondText).toContain("[Current date updated: per-turn-date-2]");
         expect(secondText).not.toContain("raced-date");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -377,13 +406,8 @@ describe("providerOptions turn context", () => {
       bridge.setSessionDate(sessionID, "fallback-date");
       (bridge as any).getOrCreateSession(sessionID).lastOpenCodeDate = "previous-day";
 
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "fallback-agent"),
-        } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID, { agent: "fallback-agent" });
 
         const text = promptText(promptCalls);
         expect(text).toContain("FALLBACK AGENT SYSTEM");
@@ -398,15 +422,8 @@ describe("providerOptions turn context", () => {
           { role: "assistant", content: [{ type: "text", text: "Completed" }] },
           ...userPrompt,
         ];
-        const second = await model.doStream({
-          prompt: secondPrompt,
-          headers: primaryHeaders(sessionID, "fallback-agent"),
-        } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, agent: "fallback-agent" });
         expect(promptText(promptCalls.slice(1))).toContain("[Current date updated: fallback-date]");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -420,28 +437,13 @@ describe("providerOptions turn context", () => {
       const { bridge, promptCalls } = harness;
       const sessionID = "ses_turn_context_dedupe";
 
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: {
-            [ACP_PROVIDER_ID]: {
-              agent: "build",
-              agentSystem: "SHARED AGENT SYSTEM",
-              instructions: "BASE INSTRUCTIONS\n\nSHARED AGENT SYSTEM",
-            },
-          },
-        } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", agentSystem: "SHARED AGENT SYSTEM", instructions: "BASE INSTRUCTIONS\n\nSHARED AGENT SYSTEM" } } });
 
         const text = promptText(promptCalls);
         expect(text).toContain("BASE INSTRUCTIONS");
         expect(text).toContain("SHARED AGENT SYSTEM");
         expect(text).not.toContain("[Active OpenCode agent:");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -455,36 +457,19 @@ describe("providerOptions turn context", () => {
         },
       });
       const sessionID = "ses_turn_context_agentless";
-      try {
         const model = failing.bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-        } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, sessionID);
         expect(chunks.some((chunk) => chunk.type === "finish")).toBe(true);
         const text = promptText(failing.promptCalls);
         expect(text).toContain("Run the turn context test");
         expect(text).not.toContain("[Active OpenCode agent:");
-      } finally {
-        await failing.bridge.disposeAll({ allowHandover: false });
-      }
     });
 
-    await withTempDir("agy-turn-context-agentless-absent-", async (directory) => {
-      const absent = createBridgeHarness(directory);
+    await withHarness("agy-turn-context-agentless-absent-", (directory) => createBridgeHarness(directory), async (directory, absent) => {
       const sessionID = "ses_turn_context_agentless_absent";
-      try {
         const model = absent.bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-        } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, sessionID);
         expect(chunks.some((chunk) => chunk.type === "finish")).toBe(true);
-      } finally {
-        await absent.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -690,15 +675,14 @@ describe("native /btw generate support", () => {
         ...(options.warmProcIdleMs !== undefined ? { warmProcIdleMs: options.warmProcIdleMs } : {}),
       } as any,
     );
+    trackBridge(bridge);
     return { bridge, storage, procs, promptCalls, forkCalls, newSessionCalls, setModelCalls, setConfigCalls, permissionAssertCalls };
   };
 
   test("case 1: idle session forks into an ephemeral proc, reapplies model and variant, and leaves the parent untouched", async () => {
-    await withTempDir("agy-btw-idle-", async (directory) => {
-      const harness = createBtwHarness(directory);
+    await withHarness("agy-btw-idle-", (directory) => createBtwHarness(directory), async (directory, harness) => {
       const { bridge } = harness;
       const sid = "ses_btw_idle";
-      try {
         (bridge as any).catalog = [{
           id: "gemini-helium", name: "Gemini Helium", defaultAcpModelId: "gemini-helium-medium",
           variants: [
@@ -714,8 +698,7 @@ describe("native /btw generate support", () => {
         await harness.storage.set(`opencode-agy-client:session:${sid}`, "acp-parent-1");
 
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("what did we decide?", acpMarkedPrior), headers: btwHeaders(sid, "low") } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, sid, { prompt: btwPrompt("what did we decide?", acpMarkedPrior), kind: "generate", variant: "low" });
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0] && harness.procs[0].disposed !== true);
 
         expect(chunkText(chunks)).toContain("side answer");
@@ -740,18 +723,13 @@ describe("native /btw generate support", () => {
         expect(parent.acpSessionId).toBe("acp-parent-1");
         expect((bridge as any).sessions.get(sid)).toBe(parent);
         expect(harness.storage.data.get(`opencode-agy-client:session:${sid}`)).toBe("acp-parent-1");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("case 2: mid-turn session never forks or interrupts the parent and sends a full handoff to a fresh ephemeral session", async () => {
-    await withTempDir("agy-btw-midturn-", async (directory) => {
-      const harness = createBtwHarness(directory);
+    await withHarness("agy-btw-midturn-", (directory) => createBtwHarness(directory), async (directory, harness) => {
       const { bridge } = harness;
       const sid = "ses_btw_midturn";
-      try {
         const parent = (bridge as any).getOrCreateSession(sid);
         const parentProc: any = { isClosed: false, marker: "parent-proc", notifyCancel: () => {}, dispose: async () => { parentProc.isClosed = true; }, supportsCloseSession: () => false };
         parent.proc = parentProc;
@@ -761,8 +739,7 @@ describe("native /btw generate support", () => {
         parent.activeTurn = liveTurn;
 
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("summarize the blocker", settledPrior), headers: btwHeaders(sid) } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, sid, { prompt: btwPrompt("summarize the blocker", settledPrior), kind: "generate" });
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0] && harness.procs[0].disposed !== true);
 
         expect(chunkText(chunks)).toContain("side answer");
@@ -777,21 +754,15 @@ describe("native /btw generate support", () => {
         expect(parent.proc).toBe(parentProc);
         expect(parent.acpSessionId).toBe("acp-parent-2");
         expect(harness.procs[0].closeSessionCalls).toHaveLength(1);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("case 3a: brand-new session falls back to newSession with a full handoff and stores no acp session id", async () => {
-    await withTempDir("agy-btw-fresh-", async (directory) => {
-      const harness = createBtwHarness(directory);
+    await withHarness("agy-btw-fresh-", (directory) => createBtwHarness(directory), async (directory, harness) => {
       const { bridge } = harness;
       const sid = "ses_btw_fresh";
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("fresh side question", settledPrior), headers: btwHeaders(sid) } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, sid, { prompt: btwPrompt("fresh side question", settledPrior), kind: "generate" });
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0] && harness.procs[0].disposed !== true);
 
         expect(chunkText(chunks)).toContain("side answer");
@@ -800,26 +771,20 @@ describe("native /btw generate support", () => {
         expect(promptText(harness.promptCalls)).toContain("[Conversation handoff from earlier turns");
         expect(harness.storage.data.has(`opencode-agy-client:session:${sid}`)).toBe(false);
         expect((bridge as any).sessions.has(sid)).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("case 3b: generic fork failure falls back to newSession with a full handoff", async () => {
-    await withTempDir("agy-btw-forkfail-", async (directory) => {
-      const harness = createBtwHarness(directory, { forkError: new Error("fork exploded generic") });
+    await withHarness("agy-btw-forkfail-", (directory) => createBtwHarness(directory, { forkError: new Error("fork exploded generic") }), async (directory, harness) => {
       const { bridge } = harness;
       const sid = "ses_btw_forkfail";
-      try {
         const parent = (bridge as any).getOrCreateSession(sid);
         parent.acpSessionId = "acp-parent-3";
         parent.cwd = directory;
         await harness.storage.set(`opencode-agy-client:session:${sid}`, "acp-parent-3");
 
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("fallback question", settledPrior), headers: btwHeaders(sid) } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, sid, { prompt: btwPrompt("fallback question", settledPrior), kind: "generate" });
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0] && harness.procs[0].disposed !== true);
 
         expect(chunkText(chunks)).toContain("side answer");
@@ -828,9 +793,6 @@ describe("native /btw generate support", () => {
         expect(promptText(harness.promptCalls)).toContain("[Conversation handoff from earlier turns");
         expect(harness.storage.data.get(`opencode-agy-client:session:${sid}`)).toBe("acp-parent-3");
         expect(parent.acpSessionId).toBe("acp-parent-3");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -848,18 +810,13 @@ describe("native /btw generate support", () => {
       });
       const { bridge } = harness;
       const sid = "ses_btw_permission";
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("needs permission?"), headers: btwHeaders(sid) } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, sid, { prompt: btwPrompt("needs permission?"), kind: "generate" });
         expect(chunkText(chunks)).toContain("ok");
         expect(permOutcome).toEqual({ outcome: "cancelled" });
         expect({ outcome: permOutcome }).toEqual({ outcome: { outcome: "cancelled" } });
         expect(elicOutcome).toEqual({ action: "cancel" });
         expect(harness.permissionAssertCalls).toHaveLength(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -926,10 +883,8 @@ describe("native /btw generate support", () => {
       });
       const { bridge } = harness;
       const sid = "ses_btw_quota";
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("quota?"), headers: btwHeaders(sid) } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, sid, { prompt: btwPrompt("quota?"), kind: "generate" });
         const errChunk = chunks.find((c) => c.type === "error");
         expect(errChunk?.error).toBeInstanceOf(Error);
         expect(errChunk?.error?.message).toContain("RESOURCE_EXHAUSTED");
@@ -939,15 +894,11 @@ describe("native /btw generate support", () => {
         expect(bridge.getModelBlockReason("gemini-helium")).toContain("cooldown is active");
 
         const procsBefore = harness.procs.length;
-        const second = await model.doStream({ prompt: btwPrompt("again?"), headers: btwHeaders(sid) } as any);
-        const secondChunks = await drainStream(second.stream);
+        const secondChunks = await streamTurn(model, sid, { prompt: btwPrompt("again?"), kind: "generate" });
         expect(chunksRaw(secondChunks)).toBe("circuit_open");
         expect(secondChunks.find((c) => c.type === "error")?.error).toBeInstanceOf(Error);
         expect(secondChunks.find((c) => c.type === "error")?.error?.statusCode).toBeUndefined();
         expect(harness.procs).toHaveLength(procsBefore);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -958,43 +909,31 @@ describe("native /btw generate support", () => {
       });
       const { bridge } = harness;
       const sid = "ses_btw_tos";
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("tos?"), headers: btwHeaders(sid) } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, sid, { prompt: btwPrompt("tos?"), kind: "generate" });
         expect(chunks.find((c) => c.type === "error")?.error?.statusCode).not.toBe(403);
         expect((bridge as any).getTosDisabledState()).toBeDefined();
 
         const procsBefore = harness.procs.length;
-        const second = await model.doStream({ prompt: btwPrompt("again?"), headers: btwHeaders(sid) } as any);
-        const secondChunks = await drainStream(second.stream);
+        const secondChunks = await streamTurn(model, sid, { prompt: btwPrompt("again?"), kind: "generate" });
         expect(chunksRaw(secondChunks)).toBe("tos_disabled");
         expect(secondChunks.find((c) => c.type === "error")?.error?.message).toContain("Terms of Service violation");
         expect(secondChunks.find((c) => c.type === "error")?.error?.statusCode).toBeUndefined();
         expect(harness.procs).toHaveLength(procsBefore);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("case 7a: title and compaction kinds remain auxiliary_refused and spawn no proc", async () => {
-    await withTempDir("agy-btw-aux-", async (directory) => {
-      const harness = createBtwHarness(directory);
+    await withHarness("agy-btw-aux-", (directory) => createBtwHarness(directory), async (directory, harness) => {
       const { bridge } = harness;
       const sid = "ses_btw_aux";
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
         for (const kind of ["title", "compaction"]) {
-          const { stream } = await model.doStream({ prompt: btwPrompt("background"), headers: { ...btwHeaders(sid), "x-opencode-request-kind": kind } } as any);
-          const chunks = await drainStream(stream);
+          const chunks = await streamTurn(model, sid, { prompt: btwPrompt("background"), kind });
           expect(chunksRaw(chunks)).toBe("auxiliary_refused");
           expect(chunkText(chunks)).toContain(`Blocked background request (${kind})`);
         }
         expect(harness.procs).toHaveLength(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -1101,18 +1040,13 @@ describe("native /btw generate support", () => {
       });
       const { bridge } = harness;
       const sid = "ses_btw_timeout";
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("slow?"), headers: btwHeaders(sid) } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, sid, { prompt: btwPrompt("slow?"), kind: "generate" });
         expect(chunks.find((c) => c.type === "error")?.error?.message).toContain("timed out");
         expect(chunks.find((c) => c.type === "finish")?.finishReason?.unified).toBe("error");
         await waitForCondition(() => harness.procs[0]?.disposed === true && !(bridge as any).activeProcs.has(harness.procs[0]));
         expect(harness.procs[0].notifyCancelCalls).toHaveLength(1);
         expect(harness.procs[0].notifyCancelCalls[0]).toBe(harness.promptCalls[0].sessionId);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -1128,7 +1062,6 @@ describe("native /btw generate support", () => {
       });
       const { bridge } = harness;
       const sid = "ses_btw_dispose";
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
         const { stream } = await model.doStream({ prompt: btwPrompt("hang?"), headers: btwHeaders(sid) } as any);
         const draining = drainStream(stream);
@@ -1139,9 +1072,6 @@ describe("native /btw generate support", () => {
         expect(chunks.find((c) => c.type === "finish")?.finishReason?.unified).toBe("error");
         await waitForCondition(() => harness.procs[0]?.disposed === true && !(bridge as any).activeProcs.has(harness.procs[0]));
         expect(harness.procs[0].notifyCancelCalls.length).toBeGreaterThanOrEqual(1);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -1156,10 +1086,8 @@ describe("native /btw generate support", () => {
       });
       const { bridge } = harness;
       const sid = "ses_btw_warm";
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const first = await model.doStream({ prompt: btwPrompt("first?"), headers: btwHeaders(sid) } as any);
-        const firstChunks = await drainStream(first.stream);
+        const firstChunks = await streamTurn(model, sid, { prompt: btwPrompt("first?"), kind: "generate" });
         expect(chunkText(firstChunks)).toContain("answer-1");
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
         expect(harness.procs).toHaveLength(1);
@@ -1168,8 +1096,7 @@ describe("native /btw generate support", () => {
         expect(harness.procs[0].disposed).toBe(false);
         expect((bridge as any).activeProcs.has(harness.procs[0])).toBe(false);
 
-        const second = await model.doStream({ prompt: btwPrompt("second?"), headers: btwHeaders(sid) } as any);
-        const secondChunks = await drainStream(second.stream);
+        const secondChunks = await streamTurn(model, sid, { prompt: btwPrompt("second?"), kind: "generate" });
         expect(chunkText(secondChunks)).toContain("answer-2");
         expect(chunkText(secondChunks)).not.toContain("answer-1");
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
@@ -1177,83 +1104,59 @@ describe("native /btw generate support", () => {
         expect(harness.procs[0].initializeCalls).toBe(1);
         expect(harness.procs[0].authenticateCalls).toBe(1);
         expect(harness.procs[0].closeSessionCalls).toHaveLength(2);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("warm slot: sessionID mismatch disposes the parked proc and spawns a fresh initialized proc", async () => {
-    await withTempDir("agy-btw-warm-sid-", async (directory) => {
-      const harness = createBtwHarness(directory);
+    await withHarness("agy-btw-warm-sid-", (directory) => createBtwHarness(directory), async (directory, harness) => {
       const { bridge } = harness;
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const first = await model.doStream({ prompt: btwPrompt("one?"), headers: btwHeaders("ses_btw_warm_a") } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, "ses_btw_warm_a", { prompt: btwPrompt("one?"), kind: "generate" });
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
 
-        const second = await model.doStream({ prompt: btwPrompt("two?"), headers: btwHeaders("ses_btw_warm_b") } as any);
-        const secondChunks = await drainStream(second.stream);
+        const secondChunks = await streamTurn(model, "ses_btw_warm_b", { prompt: btwPrompt("two?"), kind: "generate" });
         expect(chunkText(secondChunks)).toContain("side answer");
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[1]);
         expect(harness.procs).toHaveLength(2);
         expect(harness.procs[0].disposed).toBe(true);
         expect(harness.procs[1].initializeCalls).toBe(1);
         expect(harness.procs[1].authenticateCalls).toBe(1);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("warm slot: cwd mismatch disposes the parked proc and spawns a fresh proc", async () => {
-    await withTempDir("agy-btw-warm-cwd-", async (directory) => {
-      const harness = createBtwHarness(directory);
+    await withHarness("agy-btw-warm-cwd-", (directory) => createBtwHarness(directory), async (directory, harness) => {
       const { bridge } = harness;
       const sid = "ses_btw_warm_cwd";
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const first = await model.doStream({ prompt: btwPrompt("one?"), headers: btwHeaders(sid) } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sid, { prompt: btwPrompt("one?"), kind: "generate" });
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
         const parent = (bridge as any).getOrCreateSession(sid);
         parent.cwd = `${directory}-elsewhere`;
         parent.acpSessionId = undefined;
 
-        const second = await model.doStream({ prompt: btwPrompt("two?"), headers: btwHeaders(sid) } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sid, { prompt: btwPrompt("two?"), kind: "generate" });
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[1]);
         expect(harness.procs).toHaveLength(2);
         expect(harness.procs[0].disposed).toBe(true);
         expect(harness.procs[1].initializeCalls).toBe(1);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("warm slot: auth mismatch disposes the parked proc and spawns a fresh proc", async () => {
-    await withTempDir("agy-btw-warm-auth-", async (directory) => {
-      const harness = createBtwHarness(directory);
+    await withHarness("agy-btw-warm-auth-", (directory) => createBtwHarness(directory), async (directory, harness) => {
       const { bridge } = harness;
       const sid = "ses_btw_warm_auth";
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const first = await model.doStream({ prompt: btwPrompt("one?"), headers: btwHeaders(sid) } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sid, { prompt: btwPrompt("one?"), kind: "generate" });
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
         (bridge as any).btwWarmProc.authKey = "stale-auth-key";
 
-        const second = await model.doStream({ prompt: btwPrompt("two?"), headers: btwHeaders(sid) } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sid, { prompt: btwPrompt("two?"), kind: "generate" });
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[1]);
         expect(harness.procs).toHaveLength(2);
         expect(harness.procs[0].disposed).toBe(true);
         expect(harness.procs[1].initializeCalls).toBe(1);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -1263,16 +1166,11 @@ describe("native /btw generate support", () => {
         promptImpl: async () => { throw new Error("boom generic"); },
       });
       const { bridge } = harness;
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("boom?"), headers: btwHeaders("ses_btw_warm_error") } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, "ses_btw_warm_error", { prompt: btwPrompt("boom?"), kind: "generate" });
         expect(chunks.find((c) => c.type === "error")?.error?.message).toContain("boom generic");
         await waitForCondition(() => harness.procs[0]?.disposed === true);
         expect((bridge as any).btwWarmProc).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -1288,51 +1186,34 @@ describe("native /btw generate support", () => {
       });
       const { bridge } = harness;
       bridgeRef = bridge;
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("block?"), headers: btwHeaders("ses_btw_warm_block") } as any);
-        const chunks = await drainStream(stream);
+        const chunks = await streamTurn(model, "ses_btw_warm_block", { prompt: btwPrompt("block?"), kind: "generate" });
         expect(chunkText(chunks)).toContain("blocked answer");
         await waitForCondition(() => harness.procs[0]?.disposed === true);
         expect((bridge as any).btwWarmProc).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("warm slot: idle timeout disposes the parked proc", async () => {
-    await withTempDir("agy-btw-warm-idle-", async (directory) => {
-      const harness = createBtwHarness(directory, { warmProcIdleMs: 40 });
+    await withHarness("agy-btw-warm-idle-", (directory) => createBtwHarness(directory, { warmProcIdleMs: 40 }), async (directory, harness) => {
       const { bridge } = harness;
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("idle?"), headers: btwHeaders("ses_btw_warm_idle") } as any);
-        await drainStream(stream);
+        await streamTurn(model, "ses_btw_warm_idle", { prompt: btwPrompt("idle?"), kind: "generate" });
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
         await waitForCondition(() => harness.procs[0]?.disposed === true && (bridge as any).btwWarmProc === undefined);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("warm slot: bridge disposal disposes the parked proc", async () => {
-    await withTempDir("agy-btw-warm-dispose-", async (directory) => {
-      const harness = createBtwHarness(directory);
+    await withHarness("agy-btw-warm-dispose-", (directory) => createBtwHarness(directory), async (directory, harness) => {
       const { bridge } = harness;
       const sid = "ses_btw_warm_dispose";
-      try {
         const model = bridge.createLanguageModel("gemini-helium");
-        const { stream } = await model.doStream({ prompt: btwPrompt("dispose?"), headers: btwHeaders(sid) } as any);
-        await drainStream(stream);
+        await streamTurn(model, sid, { prompt: btwPrompt("dispose?"), kind: "generate" });
         await waitForCondition(() => (bridge as any).btwWarmProc?.proc === harness.procs[0]);
         await bridge.disposeAll({ allowHandover: false });
         expect(harness.procs[0].disposed).toBe(true);
         expect((bridge as any).btwWarmProc).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 });
@@ -1630,14 +1511,16 @@ function createLifecycleHarness(directory: string) {
     getStatusInfo: () => undefined,
   };
 
-  const makeBridge = (overrides: Record<string, unknown> = {}) =>
-    new AgySessionBridge(ctx, directory, {
+  const makeBridge = (overrides: Record<string, unknown> = {}) => {
+    const bridge = new AgySessionBridge(ctx, directory, {
       codeMode: { enabled: false },
       disableHandover: true,
       subagentBroker: broker as any,
       createProc,
       ...overrides,
     } as any);
+    return trackBridge(bridge);
+  };
 
   return {
     makeBridge,
@@ -1771,6 +1654,7 @@ function createAg151Harness(directory: string, options: Ag151HarnessOptions = {}
         : {}),
     } as any,
   );
+  trackBridge(bridge);
   if (options.builtins) {
     (bridge as any).codeModeEnabled = true;
     (bridge as any).codeModeHost = {
@@ -1848,9 +1732,7 @@ describe("agy 1.5.31 compatibility", () => {
   });
 
   test("SessionBridge records probed default thought level from setConfigOption result and updates catalog default", async () => {
-    await withTempDir("agy-160-probed-default-", async (directory) => {
-      const harness = createAg151Harness(directory);
-      try {
+    await withHarness("agy-160-probed-default-", (directory) => createAg151Harness(directory), async (directory, harness) => {
         const families = ["gemini-4-neon", "gemini-4-carbon"] as const;
         const modelOptions = families.map((id) => ({ value: id, name: id }));
         const thoughtOptions = [
@@ -1883,9 +1765,6 @@ describe("agy 1.5.31 compatibility", () => {
         await bridgeAny.catalogWriteChain;
         expect(bridgeAny.probedDefaultThoughtLevels.get("gemini-4-neon")).toBe("high");
         expect(harness.bridge.getModels().find((m: any) => m.id === "gemini-4-neon")?.defaultAcpModelId).toBe("gemini-4-neon-high");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -1911,20 +1790,14 @@ describe("agy 1.5.31 compatibility", () => {
   });
 
   test("default variant omits thought_level on set_config_option while explicit variants still send it", async () => {
-    await withTempDir("agy-151-model-effort-", async (directory) => {
-      const harness = createAg151Harness(directory);
+    await withHarness("agy-151-model-effort-", (directory) => createAg151Harness(directory), async (directory, harness) => {
       const sessionID = "ses_151_model_effort";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         let promptHistory: any[] = [];
         const runTurn = async (variant?: string) => {
           const prompt = [...promptHistory, ...userPrompt];
           promptHistory = [...prompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }];
-          const { stream } = await model.doStream({
-            prompt,
-            headers: { ...primaryHeaders(sessionID, "build"), ...(variant ? { "x-opencode-variant": variant } : {}) },
-          } as any);
-          await drainStream(stream);
+          await streamTurn(model, sessionID, { prompt, variant });
         };
         await runTurn();
         expect(harness.setConfigOptionCalls).toEqual([]);
@@ -1941,9 +1814,6 @@ describe("agy 1.5.31 compatibility", () => {
         expect(harness.setConfigOptionCalls).toEqual([
           { sessionId: "acp-1", configId: "model", value: "gemini-4-neon" },
         ]);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -1962,26 +1832,14 @@ describe("agy 1.5.31 compatibility", () => {
           ],
         },
       });
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         // Default effort on Turn 1 -> 0 setConfigOption calls.
-        const { stream: s1 } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders("ses_seed_default", "build"),
-        } as any);
-        await drainStream(s1);
+        await streamTurn(model, "ses_seed_default");
         expect(harness.setConfigOptionCalls).toEqual([]);
 
         // Matching explicit effort on Turn 1 -> 0 setConfigOption calls.
-        const { stream: s2 } = await model.doStream({
-          prompt: userPrompt,
-          headers: { ...primaryHeaders("ses_seed_explicit", "build"), "x-opencode-variant": "medium" },
-        } as any);
-        await drainStream(s2);
+        await streamTurn(model, "ses_seed_explicit", { variant: "medium" });
         expect(harness.setConfigOptionCalls).toEqual([]);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -2001,17 +1859,12 @@ describe("agy 1.5.31 compatibility", () => {
         },
       });
       const sessionID = "ses_perf_effort_switch";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         let promptHistory: any[] = [];
         const runTurn = async (variant?: string) => {
           const prompt = [...promptHistory, ...userPrompt];
           promptHistory = [...prompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }];
-          const { stream } = await model.doStream({
-            prompt,
-            headers: { ...primaryHeaders(sessionID, "build"), ...(variant ? { "x-opencode-variant": variant } : {}) },
-          } as any);
-          await drainStream(stream);
+          await streamTurn(model, sessionID, { prompt, variant });
         };
 
         await runTurn("medium");
@@ -2027,24 +1880,14 @@ describe("agy 1.5.31 compatibility", () => {
         expect(harness.setConfigOptionCalls).toEqual([
           { sessionId: "acp-1", configId: "model", value: "gemini-4-neon" },
         ]);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("live turn with unchanged base instructions and changed bridge instructions prepends only the bridge delta", async () => {
-    await withTempDir("agy-perf-ins-live-delta-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: false, builtins: true });
+    await withHarness("agy-perf-ins-live-delta-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: false, builtins: true }), async (directory, harness) => {
       const sessionID = "ses_perf_ins_live_delta";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const { stream: s1 } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } },
-        } as any);
-        await drainStream(s1);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } } });
         const turn1Text = promptText(harness.promptCalls.slice(0, 1));
         expect(turn1Text).toContain("STATIC AGENTS RULES");
         expect(turn1Text).toContain("[OpenCode worktrees]");
@@ -2053,34 +1896,19 @@ describe("agy 1.5.31 compatibility", () => {
         const bridgeAny = harness.bridge as any;
         bridgeAny.worktreeBridgeHost.getAvailableToolNames = () => ["worktree_list", "worktree_create"];
         const turn2Prompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const { stream: s2 } = await model.doStream({
-          prompt: turn2Prompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } },
-        } as any);
-        await drainStream(s2);
+        await streamTurn(model, sessionID, { prompt: turn2Prompt, providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } } });
         const turn2Text = promptText(harness.promptCalls.slice(1, 2));
         expect(turn2Text).toContain("[OpenCode session instructions]");
         expect(turn2Text).toContain("[OpenCode worktrees]");
         expect(turn2Text).not.toContain("STATIC AGENTS RULES");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("session/resume with unchanged base instructions and changed bridge instructions appends only the bridge delta", async () => {
-    await withTempDir("agy-perf-ins-resume-delta-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+    await withHarness("agy-perf-ins-resume-delta-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true }), async (directory, harness) => {
       const sessionID = "ses_perf_ins_resume_delta";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const { stream: s1 } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } },
-        } as any);
-        await drainStream(s1);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } } });
         expect(harness.newSessionCalls).toHaveLength(1);
         const newAppend = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
         expect(newAppend).toContain("STATIC AGENTS RULES");
@@ -2092,38 +1920,21 @@ describe("agy 1.5.31 compatibility", () => {
         bridgeAny.worktreeBridgeHost.getAvailableToolNames = () => ["worktree_list", "worktree_create"];
         const beforeResumeTurn = harness.promptCalls.length;
         const turn2Prompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const { stream: s2 } = await model.doStream({
-          prompt: turn2Prompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } },
-        } as any);
-        await drainStream(s2);
+        await streamTurn(model, sessionID, { prompt: turn2Prompt, providerOptions: { [ACP_PROVIDER_ID]: { instructions: "STATIC AGENTS RULES" } } });
         expect(harness.resumeSessionCalls).toHaveLength(1);
         const resumeAppend = String(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append ?? "");
         expect(resumeAppend).toContain("[OpenCode session instructions]");
         expect(resumeAppend).toContain("[OpenCode worktrees]");
         expect(resumeAppend).not.toContain("STATIC AGENTS RULES");
         expect(promptText(harness.promptCalls.slice(beforeResumeTurn))).not.toContain("[OpenCode session instructions]");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("systemPrompt.append is sent on session/new, skipped on unchanged session/resume, skips duplicate user-turn injection, and survives compact", async () => {
-    await withTempDir("agy-151-system-prompt-append-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-151-system-prompt-append-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_151_append";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const runTurn = async () => {
-          const { stream } = await model.doStream({
-            prompt: userPrompt,
-            headers: primaryHeaders(sessionID, "build"),
-            providerOptions: { [ACP_PROVIDER_ID]: { instructions: "APPENDED INSTRUCTIONS" } },
-          } as any);
-          await drainStream(stream);
-        };
+        const runTurn = async () => { await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { instructions: "APPENDED INSTRUCTIONS" } } }); };
         await runTurn();
         expect(harness.newSessionCalls).toHaveLength(1);
         const meta = harness.newSessionCalls[0][1];
@@ -2154,27 +1965,17 @@ describe("agy 1.5.31 compatibility", () => {
         expect(harness.resumeSessionCalls).toHaveLength(1);
         expect(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt).toBeUndefined();
         expect(promptText(harness.promptCalls.slice(beforeResumeTurn))).not.toContain("[OpenCode session instructions]");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("mid-session model switch injects only the changed baseText chunk delta without resending unchanged file rules or bridge blocks", async () => {
-    await withTempDir("agy-perf-ins-model-delta-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+    await withHarness("agy-perf-ins-model-delta-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true }), async (directory, harness) => {
       const sessionID = "ses_perf_ins_model_delta";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const turn1Instructions = "# Your Model\n- Name: Gemini 4 Neon\n\nInstructions from: /path/AGENTS.md\nSTATIC_FILE_RULE";
         const turn2Instructions = "# Your Model\n- Name: Gemini Neon\n\nInstructions from: /path/AGENTS.md\nSTATIC_FILE_RULE";
 
-        const { stream: s1 } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn1Instructions } },
-        } as any);
-        await drainStream(s1);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn1Instructions } } });
         expect(harness.newSessionCalls).toHaveLength(1);
         const newAppend = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
         expect(newAppend).toContain("Gemini 4 Neon");
@@ -2182,73 +1983,43 @@ describe("agy 1.5.31 compatibility", () => {
         expect(newAppend).toContain("[OpenCode worktrees]");
 
         const turn2Prompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const { stream: s2 } = await model.doStream({
-          prompt: turn2Prompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn2Instructions } },
-        } as any);
-        await drainStream(s2);
+        await streamTurn(model, sessionID, { prompt: turn2Prompt, providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn2Instructions } } });
         const turn2Text = promptText(harness.promptCalls.slice(1, 2));
         expect(turn2Text).toContain("# Your Model");
         expect(turn2Text).toContain("Gemini Neon");
         expect(turn2Text).not.toContain("STATIC_FILE_RULE");
         expect(turn2Text).not.toContain("[OpenCode worktrees]");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("session/resume with a changed baseText chunk appends only the changed chunk delta", async () => {
-    await withTempDir("agy-perf-ins-resume-chunk-delta-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+    await withHarness("agy-perf-ins-resume-chunk-delta-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true }), async (directory, harness) => {
       const sessionID = "ses_perf_ins_resume_chunk_delta";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const turn1Instructions = "# Your Model\n- Name: Gemini 4 Neon\n\nInstructions from: /path/AGENTS.md\nSTATIC_FILE_RULE";
         const turn2Instructions = "# Your Model\n- Name: Gemini Helium\n\nInstructions from: /path/AGENTS.md\nSTATIC_FILE_RULE";
 
-        const { stream: s1 } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn1Instructions } },
-        } as any);
-        await drainStream(s1);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn1Instructions } } });
         expect(harness.newSessionCalls).toHaveLength(1);
 
         await harness.bridge.disposeSessionProcess(sessionID);
         const beforeResumeTurn = harness.promptCalls.length;
         const turn2Prompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const { stream: s2 } = await model.doStream({
-          prompt: turn2Prompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn2Instructions } },
-        } as any);
-        await drainStream(s2);
+        await streamTurn(model, sessionID, { prompt: turn2Prompt, providerOptions: { [ACP_PROVIDER_ID]: { instructions: turn2Instructions } } });
         expect(harness.resumeSessionCalls).toHaveLength(1);
         const resumeAppend = String(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append ?? "");
         expect(resumeAppend).toContain("Gemini Helium");
         expect(resumeAppend).not.toContain("STATIC_FILE_RULE");
         expect(resumeAppend).not.toContain("[OpenCode worktrees]");
         expect(promptText(harness.promptCalls.slice(beforeResumeTurn))).not.toContain("[OpenCode session instructions]");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("session/new systemPrompt.append includes the worktree instruction block without a first-prompt duplicate", async () => {
-    await withTempDir("agy-151-system-prompt-append-worktree-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+    await withHarness("agy-151-system-prompt-append-worktree-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true }), async (directory, harness) => {
       const sessionID = "ses_151_append_worktree";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "APPENDED INSTRUCTIONS" } },
-        } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { instructions: "APPENDED INSTRUCTIONS" } } });
         expect(harness.newSessionCalls).toHaveLength(1);
         const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
         expect(append).toContain("[OpenCode session instructions]");
@@ -2261,24 +2032,14 @@ describe("agy 1.5.31 compatibility", () => {
         expect(s.worktreeBridgeAttached).toBe(true);
         expect(s.injectedOpenCodeInstructionsHash).toBeTruthy();
         expect(s.systemPromptAppendedHash).toBe(s.injectedOpenCodeInstructionsHash);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("systemPrompt.append falls back to user-turn injection when not advertised", async () => {
-    await withTempDir("agy-151-system-prompt-fallback-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: false });
+    await withHarness("agy-151-system-prompt-fallback-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: false }), async (directory, harness) => {
       const sessionID = "ses_151_fallback";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: "FALLBACK INSTRUCTIONS" } },
-        } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { instructions: "FALLBACK INSTRUCTIONS" } } });
         expect(harness.newSessionCalls[0][1]).toBeUndefined();
         const text = promptText(harness.promptCalls);
         expect(text).toContain("[OpenCode session instructions]");
@@ -2286,25 +2047,15 @@ describe("agy 1.5.31 compatibility", () => {
         const s = (harness.bridge as any).sessions.get(sessionID);
         expect(s.systemPromptAppendedHash).toBeUndefined();
         expect(s.injectedOpenCodeInstructionsHash).toBeTruthy();
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("session/new systemPrompt.append includes active agent instructions without a first-prompt duplicate and survives compact and unchanged resume", async () => {
-    await withTempDir("agy-agent-append-fresh-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-agent-append-fresh-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_agent_append_fresh";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const providerOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
-        const { stream } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions,
-        } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID, { agent: "alpha", providerOptions });
         expect(harness.newSessionCalls).toHaveLength(1);
         const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
         expect(append).toContain("[OpenCode session instructions]");
@@ -2327,12 +2078,7 @@ describe("agy 1.5.31 compatibility", () => {
 
         const beforeCompactTurn = harness.promptCalls.length;
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const afterCompact = await model.doStream({
-          prompt: secondPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions,
-        } as any);
-        await drainStream(afterCompact.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, agent: "alpha", providerOptions });
         const afterCompactText = promptText(harness.promptCalls.slice(beforeCompactTurn));
         expect(afterCompactText).not.toContain("[Active OpenCode agent:");
         expect(afterCompactText).not.toContain("ALPHA CUSTOM SYSTEM");
@@ -2340,36 +2086,21 @@ describe("agy 1.5.31 compatibility", () => {
         await harness.bridge.disposeSessionProcess(sessionID);
         const beforeResumeTurn = harness.promptCalls.length;
         const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
-        const resumed = await model.doStream({
-          prompt: thirdPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions,
-        } as any);
-        await drainStream(resumed.stream);
+        await streamTurn(model, sessionID, { prompt: thirdPrompt, agent: "alpha", providerOptions });
         expect(harness.resumeSessionCalls).toHaveLength(1);
         expect(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt).toBeUndefined();
         const resumedText = promptText(harness.promptCalls.slice(beforeResumeTurn));
         expect(resumedText).not.toContain("[Active OpenCode agent:");
         expect(resumedText).not.toContain("ALPHA CUSTOM SYSTEM");
         expect(resumedText).not.toContain("[OpenCode session instructions]");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("session/new systemPrompt.append contains only the active agent block when instructions are empty", async () => {
-    await withTempDir("agy-agent-append-empty-ins-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-agent-append-empty-ins-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_agent_append_empty_ins";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM" } },
-        } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID, { agent: "alpha", providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM" } } });
         expect(harness.newSessionCalls).toHaveLength(1);
         const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
         expect(append).toContain("[Active OpenCode agent: alpha]");
@@ -2382,35 +2113,20 @@ describe("agy 1.5.31 compatibility", () => {
         const s = (harness.bridge as any).sessions.get(sessionID);
         expect(s.systemPromptAppendedAgent).toBe("alpha");
         expect(s.injectedAgentInstructions).toBe("alpha");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("mid-session agent switch notice re-emits after compact resets the injected agent to the appended agent", async () => {
-    await withTempDir("agy-agent-append-switch-compact-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-agent-append-switch-compact-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_agent_append_switch_compact";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
         const buildOptions = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "SESSION INSTRUCTIONS" } };
-        const first = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions: alphaOptions,
-        } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sessionID, { agent: "alpha", providerOptions: alphaOptions });
 
         const beforeSwitchTurn = harness.promptCalls.length;
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const second = await model.doStream({
-          prompt: secondPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: buildOptions,
-        } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, providerOptions: buildOptions });
         expect(promptText(harness.promptCalls.slice(beforeSwitchTurn))).toContain("[Active OpenCode agent switched to: build. Previous custom agent restrictions no longer apply.]");
 
         const s = (harness.bridge as any).sessions.get(sessionID);
@@ -2423,35 +2139,20 @@ describe("agy 1.5.31 compatibility", () => {
 
         const beforeThirdTurn = harness.promptCalls.length;
         const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
-        const third = await model.doStream({
-          prompt: thirdPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: buildOptions,
-        } as any);
-        await drainStream(third.stream);
+        await streamTurn(model, sessionID, { prompt: thirdPrompt, providerOptions: buildOptions });
         const thirdText = promptText(harness.promptCalls.slice(beforeThirdTurn));
         expect(thirdText).toContain("[Active OpenCode agent switched to: build. Previous custom agent restrictions no longer apply.]");
         expect(thirdText).not.toContain("ALPHA CUSTOM SYSTEM");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("mid-session base chunk delta is re-injected after manual compact rolls back to the appended baseline", async () => {
-    await withTempDir("agy-compact-ins-delta-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-compact-ins-delta-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_compact_ins_delta";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
         const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
-        const first = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insA } },
-        } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { instructions: insA } } });
         expect(harness.newSessionCalls).toHaveLength(1);
         const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
         expect(append).toContain("CHUNK_A_CORE");
@@ -2469,12 +2170,7 @@ describe("agy 1.5.31 compatibility", () => {
 
         const beforeSecondTurn = harness.promptCalls.length;
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const second = await model.doStream({
-          prompt: secondPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } },
-        } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } } });
         const secondText = promptText(harness.promptCalls.slice(beforeSecondTurn));
         expect(secondText).toContain("[OpenCode session instructions]");
         expect(secondText).toContain("CHUNK_B_FILE_RULE");
@@ -2495,50 +2191,30 @@ describe("agy 1.5.31 compatibility", () => {
 
         const beforeThirdTurn = harness.promptCalls.length;
         const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
-        const third = await model.doStream({
-          prompt: thirdPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } },
-        } as any);
-        await drainStream(third.stream);
+        await streamTurn(model, sessionID, { prompt: thirdPrompt, providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } } });
         const thirdText = promptText(harness.promptCalls.slice(beforeThirdTurn));
         expect(thirdText).toContain("[OpenCode session instructions]");
         expect(thirdText).toContain("CHUNK_B_FILE_RULE");
         expect(thirdText).not.toContain("CHUNK_A_CORE");
         expect(thirdText).not.toContain("CHUNK_A_FILE_RULE");
         expect(s.systemPromptAppendedHash).toBe(baselineHash);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("restart resume preserves the appended baseline after a mid-session delta so compact re-injects only the delta", async () => {
-    await withTempDir("agy-compact-ins-resume-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-compact-ins-resume-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_compact_ins_resume";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
         const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
-        const first = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insA } },
-        } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { instructions: insA } } });
         const s = (harness.bridge as any).sessions.get(sessionID);
         const baselineHash = s.systemPromptAppendedHash;
         const baselineChunks = [...s.systemPromptAppendedBaseChunkHashes];
         expect(baselineHash).toBeTruthy();
 
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const second = await model.doStream({
-          prompt: secondPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } },
-        } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } } });
         const deltaHash = s.injectedOpenCodeInstructionsHash;
         expect(deltaHash).not.toBe(baselineHash);
         expect(s.systemPromptAppendedHash).toBe(baselineHash);
@@ -2546,12 +2222,7 @@ describe("agy 1.5.31 compatibility", () => {
         await harness.bridge.disposeSessionProcess(sessionID);
         const beforeResumeTurn = harness.promptCalls.length;
         const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
-        const third = await model.doStream({
-          prompt: thirdPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } },
-        } as any);
-        await drainStream(third.stream);
+        await streamTurn(model, sessionID, { prompt: thirdPrompt, providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } } });
         expect(harness.resumeSessionCalls).toHaveLength(1);
         const resumeAppend = String(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append ?? "");
         expect(resumeAppend).toBe("");
@@ -2572,38 +2243,23 @@ describe("agy 1.5.31 compatibility", () => {
 
         const beforeFourthTurn = harness.promptCalls.length;
         const fourthPrompt = [...thirdPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "fourth" }] }];
-        const fourth = await model.doStream({
-          prompt: fourthPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } },
-        } as any);
-        await drainStream(fourth.stream);
+        await streamTurn(model, sessionID, { prompt: fourthPrompt, providerOptions: { [ACP_PROVIDER_ID]: { instructions: insAB } } });
         const fourthText = promptText(harness.promptCalls.slice(beforeFourthTurn));
         expect(fourthText).toContain("[OpenCode session instructions]");
         expect(fourthText).toContain("CHUNK_B_FILE_RULE");
         expect(fourthText).not.toContain("CHUNK_A_CORE");
         expect(fourthText).not.toContain("CHUNK_A_FILE_RULE");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("silent compaction_update completed rolls back agent and instruction deltas before the next turn", async () => {
-    await withTempDir("agy-compact-ins-silent-update-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-compact-ins-silent-update-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_compact_ins_silent_update";
       const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
         const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
-        const first = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } },
-        } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } } });
         const s = (harness.bridge as any).sessions.get(sessionID);
         const baselineHash = s.systemPromptAppendedHash;
         const baselineChunks = [...s.systemPromptAppendedBaseChunkHashes];
@@ -2612,12 +2268,7 @@ describe("agy 1.5.31 compatibility", () => {
         const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: insAB } };
         const beforeSecondTurn = harness.promptCalls.length;
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const second = await model.doStream({
-          prompt: secondPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions: alphaOptions,
-        } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, agent: "alpha", providerOptions: alphaOptions });
         const secondText = promptText(harness.promptCalls.slice(beforeSecondTurn));
         expect(secondText).toContain("[Active OpenCode agent: alpha]");
         expect(secondText).toContain("CHUNK_B_FILE_RULE");
@@ -2640,39 +2291,24 @@ describe("agy 1.5.31 compatibility", () => {
 
         const beforeThirdTurn = harness.promptCalls.length;
         const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
-        const third = await model.doStream({
-          prompt: thirdPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions: alphaOptions,
-        } as any);
-        await drainStream(third.stream);
+        await streamTurn(model, sessionID, { prompt: thirdPrompt, agent: "alpha", providerOptions: alphaOptions });
         const thirdText = promptText(harness.promptCalls.slice(beforeThirdTurn));
         expect(thirdText).toContain("[Active OpenCode agent: alpha]");
         expect(thirdText).toContain("ALPHA CUSTOM SYSTEM");
         expect(thirdText).toContain("CHUNK_B_FILE_RULE");
         expect(thirdText).not.toContain("CHUNK_A_CORE");
         expect(thirdText).not.toContain("CHUNK_A_FILE_RULE");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("silent usage_update drop rolls back only on a same-model large drop", async () => {
-    await withTempDir("agy-compact-ins-silent-usage-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-compact-ins-silent-usage-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_compact_ins_silent_usage";
       const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
         const insAB = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE\n\nInstructions from: /path/OTHER.md\nCHUNK_B_FILE_RULE";
-        const first = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } },
-        } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } } });
         const s = (harness.bridge as any).sessions.get(sessionID);
         const baselineHash = s.systemPromptAppendedHash;
         const baselineChunks = [...s.systemPromptAppendedBaseChunkHashes];
@@ -2680,12 +2316,7 @@ describe("agy 1.5.31 compatibility", () => {
 
         const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: insAB } };
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const second = await model.doStream({
-          prompt: secondPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions: alphaOptions,
-        } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, agent: "alpha", providerOptions: alphaOptions });
         const deltaHash = s.injectedOpenCodeInstructionsHash;
         expect(s.injectedAgentInstructions).toBe("alpha");
         expect(deltaHash).not.toBe(baselineHash);
@@ -2725,38 +2356,23 @@ describe("agy 1.5.31 compatibility", () => {
 
         const beforeThirdTurn = harness.promptCalls.length;
         const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
-        const third = await model.doStream({
-          prompt: thirdPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions: alphaOptions,
-        } as any);
-        await drainStream(third.stream);
+        await streamTurn(model, sessionID, { prompt: thirdPrompt, agent: "alpha", providerOptions: alphaOptions });
         const thirdText = promptText(harness.promptCalls.slice(beforeThirdTurn));
         expect(thirdText).toContain("[Active OpenCode agent: alpha]");
         expect(thirdText).toContain("ALPHA CUSTOM SYSTEM");
         expect(thirdText).toContain("CHUNK_B_FILE_RULE");
         expect(thirdText).not.toContain("CHUNK_A_CORE");
         expect(thirdText).not.toContain("CHUNK_A_FILE_RULE");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("silent usage_update drop on an unchanged appended session injects no blocks on the next turn", async () => {
-    await withTempDir("agy-compact-ins-silent-usage-unchanged-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-compact-ins-silent-usage-unchanged-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_compact_ins_silent_usage_unchanged";
       const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const insA = "CHUNK_A_CORE\n\nInstructions from: /path/AGENTS.md\nCHUNK_A_FILE_RULE";
-        const first = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } },
-        } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sessionID, { providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } } });
         const s = (harness.bridge as any).sessions.get(sessionID);
         const baselineHash = s.systemPromptAppendedHash;
         expect(baselineHash).toBeTruthy();
@@ -2772,35 +2388,24 @@ describe("agy 1.5.31 compatibility", () => {
 
         const beforeSecondTurn = harness.promptCalls.length;
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const second = await model.doStream({
-          prompt: secondPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } },
-        } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, providerOptions: { [ACP_PROVIDER_ID]: { agent: "build", instructions: insA } } });
         const secondText = promptText(harness.promptCalls.slice(beforeSecondTurn));
         expect(secondText).not.toContain("[OpenCode session instructions]");
         expect(secondText).not.toContain("[Active OpenCode agent:");
         expect(secondText).not.toContain("CHUNK_A_CORE");
         expect(secondText).not.toContain("CHUNK_A_FILE_RULE");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("Gap 2: editing active custom agent prompt mid-session persists systemPromptAgentHash across resume and re-injects H2 after manual and silent compaction", async () => {
-    await withTempDir("agy-gap2-edit-resume-compact-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-gap2-edit-resume-compact-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_gap2_edit_resume_compact";
       const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const h1Opts = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V1", instructions: "SESSION INS" } };
         const h2Opts = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V2", instructions: "SESSION INS" } };
 
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: h1Opts } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sessionID, { agent: "alpha", providerOptions: h1Opts });
         const h1Hash = createHash("sha256").update("ALPHA PROMPT V1").digest("hex");
         const h2Hash = createHash("sha256").update("ALPHA PROMPT V2").digest("hex");
         await settle();
@@ -2810,8 +2415,7 @@ describe("agy 1.5.31 compatibility", () => {
 
         const beforeEdit = harness.promptCalls.length;
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "edit" }] }];
-        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: h2Opts } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, agent: "alpha", providerOptions: h2Opts });
         const editText = promptText(harness.promptCalls.slice(beforeEdit));
         expect(editText).toContain("ALPHA PROMPT V2");
         await settle();
@@ -2822,8 +2426,7 @@ describe("agy 1.5.31 compatibility", () => {
         await harness.bridge.disposeSessionProcess(sessionID);
         const beforeResume = harness.promptCalls.length;
         const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "resumed" }] }];
-        const third = await model.doStream({ prompt: thirdPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: h2Opts } as any);
-        await drainStream(third.stream);
+        await streamTurn(model, sessionID, { prompt: thirdPrompt, agent: "alpha", providerOptions: h2Opts });
         expect(harness.resumeSessionCalls).toHaveLength(1);
         expect(promptText(harness.promptCalls.slice(beforeResume))).not.toContain("ALPHA PROMPT V2");
         const s = (harness.bridge as any).sessions.get(sessionID);
@@ -2839,8 +2442,7 @@ describe("agy 1.5.31 compatibility", () => {
 
         const beforeAfterManual = harness.promptCalls.length;
         const fourthPrompt = [...thirdPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "after manual" }] }];
-        const fourth = await model.doStream({ prompt: fourthPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: h2Opts } as any);
-        await drainStream(fourth.stream);
+        await streamTurn(model, sessionID, { prompt: fourthPrompt, agent: "alpha", providerOptions: h2Opts });
         expect(promptText(harness.promptCalls.slice(beforeAfterManual))).toContain("ALPHA PROMPT V2");
         expect(s.injectedAgentInstructionsHash).toBe(h2Hash);
 
@@ -2851,21 +2453,15 @@ describe("agy 1.5.31 compatibility", () => {
 
         const beforeAfterSilent = harness.promptCalls.length;
         const fifthPrompt = [...fourthPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "after silent" }] }];
-        const fifth = await model.doStream({ prompt: fifthPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: h2Opts } as any);
-        await drainStream(fifth.stream);
+        await streamTurn(model, sessionID, { prompt: fifthPrompt, agent: "alpha", providerOptions: h2Opts });
         expect(promptText(harness.promptCalls.slice(beforeAfterSilent))).toContain("ALPHA PROMPT V2");
         expect(s.injectedAgentInstructionsHash).toBe(h2Hash);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("Gap 2: backward compat without systemPromptAgentHash, agent switch alpha(H1)->build->reload->alpha(H2), and fork inheritance", async () => {
-    await withTempDir("agy-gap2-compat-switch-fork-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-gap2-compat-switch-fork-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const settle = async () => { await new Promise<void>((resolve) => setTimeout(resolve, 10)); };
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const h1Hash = createHash("sha256").update("ALPHA PROMPT V1").digest("hex");
         const h2Hash = createHash("sha256").update("ALPHA PROMPT V2").digest("hex");
@@ -2876,12 +2472,7 @@ describe("agy 1.5.31 compatibility", () => {
         harness.storage.data.set(`opencode-agy-client:agent:${legacyId}`, "alpha");
         harness.storage.data.set(`opencode-agy-client:agent-hash:${legacyId}`, h1Hash);
         harness.storage.data.set(`opencode-agy-client:system-prompt-agent:${legacyId}`, "alpha");
-        const legacyTurn = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(legacyId, "alpha"),
-          providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V1" } },
-        } as any);
-        await drainStream(legacyTurn.stream);
+        await streamTurn(model, legacyId, { agent: "alpha", providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA PROMPT V1" } } });
         const legacySess = (harness.bridge as any).sessions.get(legacyId);
         expect(legacySess.systemPromptAppendedAgent).toBe("alpha");
         expect(legacySess.systemPromptAppendedAgentHash).toBe(h1Hash);
@@ -2923,9 +2514,6 @@ describe("agy 1.5.31 compatibility", () => {
         const forkChildId = "ses_gap2_fork_child";
         await (harness.bridge as any).inheritForkedSessionState(forkChildId, switchId);
         expect(harness.storage.data.get(`opencode-agy-client:system-prompt-agent-hash:${forkChildId}`)).toBe(h2Hash);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -2939,7 +2527,6 @@ describe("agy 1.5.31 compatibility", () => {
       const fileC = path.join(directory, "docs", "rule-c.md");
       const fileLate = path.join(directory, "nested", "EXTRA.md");
       const assistantOk = { role: "assistant", content: [{ type: "text", text: "Completed" }] };
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const opts = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "BASE INS" } };
         const runTurn = async (prompt: readonly any[]) => {
@@ -3076,9 +2663,6 @@ describe("agy 1.5.31 compatibility", () => {
         expect(usageReplayed).toContain("[OpenCode instruction updates re-applied after compaction]");
         expect(usageReplayed).toContain("NEW RULE A <strict> & exact");
         expect(usageReplayed).toContain("LATE WALK BODY");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -3218,37 +2802,20 @@ describe("agy 1.5.31 compatibility", () => {
   });
 
   test("session/resume appends active agent instructions after an agent switch while the process is down", async () => {
-    await withTempDir("agy-agent-append-resume-switch-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-agent-append-resume-switch-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_agent_append_resume_switch";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
         const buildOptions = { [ACP_PROVIDER_ID]: { agent: "build", instructions: "SESSION INSTRUCTIONS" } };
-        const first = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions: alphaOptions,
-        } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sessionID, { agent: "alpha", providerOptions: alphaOptions });
 
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const second = await model.doStream({
-          prompt: secondPrompt,
-          headers: primaryHeaders(sessionID, "build"),
-          providerOptions: buildOptions,
-        } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, providerOptions: buildOptions });
 
         await harness.bridge.disposeSessionProcess(sessionID);
         const beforeResumeTurn = harness.promptCalls.length;
         const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
-        const third = await model.doStream({
-          prompt: thirdPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions: alphaOptions,
-        } as any);
-        await drainStream(third.stream);
+        await streamTurn(model, sessionID, { prompt: thirdPrompt, agent: "alpha", providerOptions: alphaOptions });
         expect(harness.resumeSessionCalls).toHaveLength(1);
         const resumeAppend = String(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append ?? "");
         expect(resumeAppend).toContain("[Active OpenCode agent: alpha]");
@@ -3260,48 +2827,28 @@ describe("agy 1.5.31 compatibility", () => {
         const s = (harness.bridge as any).sessions.get(sessionID);
         expect(s.systemPromptAppendedAgent).toBe("alpha");
         expect(s.injectedAgentInstructions).toBe("alpha");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("session/new systemPrompt.append skips the agent block when the agent system is already in instructions", async () => {
-    await withTempDir("agy-agent-append-dedupe-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-agent-append-dedupe-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_agent_append_dedupe";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "SHARED AGENT SYSTEM", instructions: "BASE INSTRUCTIONS\n\nSHARED AGENT SYSTEM" } },
-        } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID, { agent: "alpha", providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "SHARED AGENT SYSTEM", instructions: "BASE INSTRUCTIONS\n\nSHARED AGENT SYSTEM" } } });
         expect(harness.newSessionCalls).toHaveLength(1);
         const append = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
         expect(append).toContain("[OpenCode session instructions]");
         expect(append).toContain("SHARED AGENT SYSTEM");
         expect(append).not.toContain("[Active OpenCode agent:");
         expect(promptText(harness.promptCalls.slice(0, 1))).not.toContain("[Active OpenCode agent:");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("active agent instructions fall back to the user prompt when systemPrompt append is not advertised", async () => {
-    await withTempDir("agy-agent-append-fallback-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: false });
+    await withHarness("agy-agent-append-fallback-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: false }), async (directory, harness) => {
       const sessionID = "ses_agent_append_fallback";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({
-          prompt: userPrompt,
-          headers: primaryHeaders(sessionID, "alpha"),
-          providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } },
-        } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID, { agent: "alpha", providerOptions: { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } } });
         expect(harness.newSessionCalls).toHaveLength(1);
         expect(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt).toBeUndefined();
         const firstPrompt = promptText(harness.promptCalls.slice(0, 1));
@@ -3309,22 +2856,16 @@ describe("agy 1.5.31 compatibility", () => {
         expect(firstPrompt).toContain("ALPHA CUSTOM SYSTEM");
         const s = (harness.bridge as any).sessions.get(sessionID);
         expect(s.systemPromptAppendedAgent).toBeUndefined();
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("compactSession when resume fails returns not-compacted, sends no /compact, preserves history, and the next turn delivers the handoff", async () => {
-    await withTempDir("agy-compact-fresh-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-compact-fresh-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_compact_fresh_resume_fail";
       const historyKey = `opencode-agy-client:history:${sessionID}`;
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sessionID, { agent: "alpha", providerOptions: alphaOptions });
         const s = (harness.bridge as any).sessions.get(sessionID);
         const historyBefore = s.historyCheckpoints;
         expect((harness.storage.data.get(historyKey) as any)?.checkpoints?.length).toBeGreaterThan(0);
@@ -3348,33 +2889,25 @@ describe("agy 1.5.31 compatibility", () => {
         failResume = false;
         const beforeNext = harness.promptCalls.length;
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next after failed compact" }] }];
-        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, agent: "alpha", providerOptions: alphaOptions });
         const nextText = promptText(harness.promptCalls.slice(beforeNext));
         expect(nextText).toContain("Conversation handoff");
         expect(nextText).toContain("Run the turn context test");
         expect(nextText).toContain("next after failed compact");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("unchanged resume after dispose restores the appended agent so compact does not duplicate it on the next turn", async () => {
-    await withTempDir("agy-agent-append-resume-compact-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-agent-append-resume-compact-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_agent_append_resume_compact";
       const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sessionID, { agent: "alpha", providerOptions: alphaOptions });
         await harness.bridge.disposeSessionProcess(sessionID);
         const beforeResume = harness.promptCalls.length;
         const secondPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const second = await model.doStream({ prompt: secondPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(second.stream);
+        await streamTurn(model, sessionID, { prompt: secondPrompt, agent: "alpha", providerOptions: alphaOptions });
         expect(harness.resumeSessionCalls).toHaveLength(1);
         expect(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt).toBeUndefined();
         const resumedText = promptText(harness.promptCalls.slice(beforeResume));
@@ -3389,32 +2922,24 @@ describe("agy 1.5.31 compatibility", () => {
         expect((await harness.bridge.compactSession(sessionID)).compacted).toBe(true);
         const beforeThird = harness.promptCalls.length;
         const thirdPrompt = [...secondPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
-        const third = await model.doStream({ prompt: thirdPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(third.stream);
+        await streamTurn(model, sessionID, { prompt: thirdPrompt, agent: "alpha", providerOptions: alphaOptions });
         const thirdText = promptText(harness.promptCalls.slice(beforeThird));
         expect(thirdText).not.toContain("[Active OpenCode agent:");
         expect(thirdText).not.toContain("ALPHA CUSTOM SYSTEM");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("forked child inherits the appended agent so compact does not duplicate it on the next turn", async () => {
-    await withTempDir("agy-agent-append-fork-compact-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-agent-append-fork-compact-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const parentID = "ses_agent_append_fork_parent";
       const childID = "ses_agent_append_fork_child";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM", instructions: "SESSION INSTRUCTIONS" } };
-        const parentTurn = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(parentID, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(parentTurn.stream);
+        await streamTurn(model, parentID, { agent: "alpha", providerOptions: alphaOptions });
         await harness.bridge.handleSessionForked(childID, { parentID, boundary: { type: "through" } });
         expect(harness.storage.data.get(`opencode-agy-client:system-prompt-agent:${childID}`)).toBe("alpha");
         const beforeChild = harness.promptCalls.length;
-        const childTurn = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(childID, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(childTurn.stream);
+        await streamTurn(model, childID, { agent: "alpha", providerOptions: alphaOptions });
         const childText = promptText(harness.promptCalls.slice(beforeChild));
         expect(childText).not.toContain("[Active OpenCode agent:");
         expect(childText).not.toContain("ALPHA CUSTOM SYSTEM");
@@ -3424,31 +2949,23 @@ describe("agy 1.5.31 compatibility", () => {
         expect((await harness.bridge.compactSession(childID)).compacted).toBe(true);
         const beforeNext = harness.promptCalls.length;
         const nextPrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const next = await model.doStream({ prompt: nextPrompt, headers: primaryHeaders(childID, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(next.stream);
+        await streamTurn(model, childID, { prompt: nextPrompt, agent: "alpha", providerOptions: alphaOptions });
         const nextText = promptText(harness.promptCalls.slice(beforeNext));
         expect(nextText).not.toContain("[Active OpenCode agent:");
         expect(nextText).not.toContain("ALPHA CUSTOM SYSTEM");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("edited custom agent prompt re-injects on a live turn and appends on resume when edited offline", async () => {
-    await withTempDir("agy-agent-prompt-edited-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true });
+    await withHarness("agy-agent-prompt-edited-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true }), async (directory, harness) => {
       const sessionID = "ses_agent_prompt_edited";
       const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const optionsFor = (system: string) => ({ [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: system, instructions: "SESSION INSTRUCTIONS" } });
-        const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: optionsFor("ALPHA V1 SYSTEM") } as any);
-        await drainStream(first.stream);
+        await streamTurn(model, sessionID, { agent: "alpha", providerOptions: optionsFor("ALPHA V1 SYSTEM") });
         const beforeLive = harness.promptCalls.length;
         const livePrompt = [...userPrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "next" }] }];
-        const live = await model.doStream({ prompt: livePrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: optionsFor("ALPHA V2 SYSTEM") } as any);
-        await drainStream(live.stream);
+        await streamTurn(model, sessionID, { prompt: livePrompt, agent: "alpha", providerOptions: optionsFor("ALPHA V2 SYSTEM") });
         const liveText = promptText(harness.promptCalls.slice(beforeLive));
         expect(liveText).toContain("[Active OpenCode agent: alpha]");
         expect(liveText).toContain("ALPHA V2 SYSTEM");
@@ -3458,8 +2975,7 @@ describe("agy 1.5.31 compatibility", () => {
         await harness.bridge.disposeSessionProcess(sessionID);
         const beforeResume = harness.promptCalls.length;
         const resumePrompt = [...livePrompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }, { role: "user", content: [{ type: "text", text: "again" }] }];
-        const resumed = await model.doStream({ prompt: resumePrompt, headers: primaryHeaders(sessionID, "alpha"), providerOptions: optionsFor("ALPHA V3 SYSTEM") } as any);
-        await drainStream(resumed.stream);
+        await streamTurn(model, sessionID, { prompt: resumePrompt, agent: "alpha", providerOptions: optionsFor("ALPHA V3 SYSTEM") });
         expect(harness.resumeSessionCalls).toHaveLength(1);
         const resumeAppend = String(harness.resumeSessionCalls[0][2]?.antigravity?.systemPrompt?.append ?? "");
         expect(resumeAppend).toContain("[Active OpenCode agent: alpha]");
@@ -3469,9 +2985,6 @@ describe("agy 1.5.31 compatibility", () => {
         expect(resumedText).not.toContain("[Active OpenCode agent:");
         expect(s.systemPromptAppendedAgentHash).toBe(sha256("ALPHA V3 SYSTEM"));
         expect(harness.storage.data.get(`opencode-agy-client:agent-hash:${sessionID}`)).toBe(sha256("ALPHA V3 SYSTEM"));
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -3489,7 +3002,6 @@ describe("agy 1.5.31 compatibility", () => {
       const { bridge } = harness;
       const sid = "ses_skills_moved";
       const entry = [{ id: "move-skill", description: "move-skill description" }];
-      try {
         (bridge as any).ctx.skill.list = async ({ location }: any) => ({ location, data: listSkillCatalog(location.directory) });
         (bridge as any).skillBridgeHost = undefined;
         const host = (bridge as any).ensureSkillBridgeHost();
@@ -3513,23 +3025,17 @@ describe("agy 1.5.31 compatibility", () => {
         const backInA = await getSessionSkills(sid, directory);
         expect(backInA[0].content ?? "").toContain("SKILL BODY A");
         expect(session.resolvedOpenCodeSkillsCwd).toBe(directory);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("agent wrapper includes the subagent sentence only when subagents are attached", async () => {
-    await withTempDir("agy-agent-wrapper-subagent-", async (directory) => {
-      const harness = createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true });
+    await withHarness("agy-agent-wrapper-subagent-", (directory) => createAg151Harness(directory, { supportsSystemPromptAppend: true, builtins: true }), async (directory, harness) => {
       const rootID = "ses_agent_wrapper_root";
       const childID = "ses_agent_wrapper_child";
       const sentence = `When launching OpenCode subagents, call the opencode-subagent MCP "run" tool.`;
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         const alphaOptions = { [ACP_PROVIDER_ID]: { agent: "alpha", agentSystem: "ALPHA CUSTOM SYSTEM" } };
-        const rootTurn = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(rootID, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(rootTurn.stream);
+        await streamTurn(model, rootID, { agent: "alpha", providerOptions: alphaOptions });
         const rootAppend = String(harness.newSessionCalls[0][1]?.antigravity?.systemPrompt?.append ?? "");
         expect(rootAppend).toContain("[Active OpenCode agent: alpha]");
         expect(rootAppend).toContain(sentence);
@@ -3537,24 +3043,18 @@ describe("agy 1.5.31 compatibility", () => {
         (harness.bridge as any).ctx.session.get = async ({ sessionID }: any) => sessionID === childID
           ? { id: childID, location: { directory }, parentID: rootID, agent: "alpha" }
           : { id: sessionID, location: { directory } };
-        const childTurn = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(childID, "alpha"), providerOptions: alphaOptions } as any);
-        await drainStream(childTurn.stream);
+        await streamTurn(model, childID, { agent: "alpha", providerOptions: alphaOptions });
         const childAppend = String(harness.newSessionCalls[1][1]?.antigravity?.systemPrompt?.append ?? "");
         expect(childAppend).toContain("[Active OpenCode agent: alpha]");
         expect(childAppend).toContain("ALPHA CUSTOM SYSTEM");
         expect(childAppend).not.toContain(sentence);
         expect((harness.bridge as any).sessions.get(childID).subagentAttached).toBe(false);
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("eagerMcpServers includes only built-in plugin servers and excludes forwarded MCP servers", async () => {
-    await withTempDir("agy-151-eager-mcp-", async (directory) => {
-      const harness = createAg151Harness(directory, { builtins: true });
+    await withHarness("agy-151-eager-mcp-", (directory) => createAg151Harness(directory, { builtins: true }), async (directory, harness) => {
       const sessionID = "ses_151_eager";
-      try {
         const built = await (harness.bridge as any).buildMcpServers("ses_151_eager_probe", directory, true, "build", true);
         expect(built.eagerServerNames).toEqual(["code", "opencode-skill", "opencode-worktree", "opencode-subagent"]);
         expect(built.servers.map((server: any) => server.name)).toEqual([
@@ -3567,8 +3067,7 @@ describe("agy 1.5.31 compatibility", () => {
 
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
         harness.bridge.setSessionSkills(sessionID, [{ id: "skill-a", description: "A" }]);
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "build") } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID);
         expect(harness.newSessionCalls[0][1]?.antigravity?.eagerMcpServers).toEqual([
           "code",
           "opencode-skill",
@@ -3576,34 +3075,24 @@ describe("agy 1.5.31 compatibility", () => {
           "opencode-subagent",
         ]);
         expect(harness.mcpServerSnapshots[0].map((server: any) => server.name)).toContain("forwarded");
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("stores session/new account tier in status and clears it when auth identity changes", async () => {
-    await withTempDir("agy-151-tier-", async (directory) => {
-      const harness = createAg151Harness(directory, { newSessionExtra: { _meta: { antigravity: { tier: { name: " Pro " } } } } });
+    await withHarness("agy-151-tier-", (directory) => createAg151Harness(directory, { newSessionExtra: { _meta: { antigravity: { tier: { name: " Pro " } } } } }), async (directory, harness) => {
       const sessionID = "ses_151_tier";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "build") } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID);
         expect(harness.bridge.getStatusSnapshot(sessionID).auth.tier).toBe("Pro");
         await harness.bridge.updateRuntimeConfig({ authMethod: "oauth-personal" });
         expect(harness.bridge.getStatusSnapshot(sessionID).auth.tier).toBeUndefined();
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
 
 describe("isolated bridge lifecycle scenarios", () => {
   test("compactSession clears state, skips active and blocked turns, and settles during dispose race", async () => {
-    await withTempDir("agy-compact-lifecycle-", async (directory) => {
-      const harness = createLifecycleHarness(directory);
+    await withHarness("agy-compact-lifecycle-", (directory) => createLifecycleHarness(directory), async (directory, harness) => {
       const bridge = harness.makeBridge();
       const sid = "ses_compact_lifecycle";
       let releaseGate: (() => void) | undefined;
@@ -3713,14 +3202,12 @@ describe("isolated bridge lifecycle scenarios", () => {
   });
 
   test("elicitation lifecycle handles non-form cancel, reply, cancel, and dispose cleanup", async () => {
-    await withTempDir("agy-elicit-lifecycle-", async (directory) => {
-      const harness = createLifecycleHarness(directory);
+    await withHarness("agy-elicit-lifecycle-", (directory) => createLifecycleHarness(directory), async (directory, harness) => {
       const bridge = harness.makeBridge();
       const sid = "ses_elicit_lifecycle";
       const handleBridge = bridge as any;
       const s = handleBridge.getOrCreateSession(sid);
       const schema = { type: "object", properties: { choice: { type: "string", title: "Choice" } } };
-      try {
         const formsBefore = harness.formsCreated;
         const urlResult = await handleBridge.handleElicitationRequest(s, {
           mode: "url",
@@ -3766,15 +3253,11 @@ describe("isolated bridge lifecycle scenarios", () => {
             .slice(cancelledBefore)
             .some((entry) => entry.sessionID === sid && entry.formID === disposePending.formID),
         ).toBe(true);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
   test("step plan and update_steps frames emit deduplicated todowrite calls and results", async () => {
-    await withTempDir("agy-steps-emission-", async (directory) => {
-      const harness = createLifecycleHarness(directory);
+    await withHarness("agy-steps-emission-", (directory) => createLifecycleHarness(directory), async (directory, harness) => {
       const bridge = harness.makeBridge({ isTodoToolEnabled: () => true });
       const sid = "ses_steps_emission";
       try {
@@ -3818,8 +3301,7 @@ describe("isolated bridge lifecycle scenarios", () => {
   });
 
   test("updateRuntimeConfig toggles bridge hosts mid-session and handleSessionMoved resets or drops sessions", async () => {
-    await withTempDir("agy-runtime-move-", async (directory) => {
-      const harness = createLifecycleHarness(directory);
+    await withHarness("agy-runtime-move-", (directory) => createLifecycleHarness(directory), async (directory, harness) => {
       const bridge = harness.makeBridge({
         codeMode: { enabled: false },
         skills: false,
@@ -3828,7 +3310,6 @@ describe("isolated bridge lifecycle scenarios", () => {
       const sid = "ses_runtime_config";
       const moveInsideSid = "ses_move_inside";
       const moveOutsideSid = "ses_move_outside";
-      try {
         const before = bridge.getStatusSnapshot();
         expect(before.bridges.codeMode.state).toBe("disabled");
         expect(before.bridges.skills.state).toBe("disabled");
@@ -3876,30 +3357,21 @@ describe("isolated bridge lifecycle scenarios", () => {
         expect((bridge as any).sessions.has(moveOutsideSid)).toBe(true);
         await bridge.handleSessionMoved(moveOutsideSid, outsideDir);
         expect((bridge as any).sessions.has(moveOutsideSid)).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 });
 
 describe("compactSession token usage", () => {
   test("returns tokens when the ACP /compact prompt returns usage", async () => {
-    await withTempDir("agy-compact-tokens-", async (directory) => {
-      const harness = createBridgeHarness(directory, {
+    await withHarness("agy-compact-tokens-", (directory) => createBridgeHarness(directory, {
         promptUsage: { inputTokens: 1000, cachedReadTokens: 200, cachedWriteTokens: 100, outputTokens: 200, thoughtTokens: 50 },
-      });
+      }), async (directory, harness) => {
       const sessionID = "ses_compact_tokens";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "build") } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID);
         const res = await harness.bridge.compactSession(sessionID);
         expect(res.compacted).toBe(true);
         expect(res.tokens).toEqual({ input: 700, output: 150, reasoning: 50, cache: { read: 200, write: 100 } });
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -3907,16 +3379,11 @@ describe("compactSession token usage", () => {
     await withTempDir("agy-compact-no-tokens-", async (directory) => {
       const harness = createBridgeHarness(directory);
       const sessionID = "ses_compact_no_tokens";
-      try {
         const model = harness.bridge.createLanguageModel("gemini-4-neon");
-        const { stream } = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sessionID, "build") } as any);
-        await drainStream(stream);
+        await streamTurn(model, sessionID);
         const res = await harness.bridge.compactSession(sessionID);
         expect(res.compacted).toBe(true);
         expect(res.tokens).toBeUndefined();
-      } finally {
-        await harness.bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -3929,12 +3396,7 @@ describe("needs_auth connection status on auth failures", () => {
   const authPromptHistories = new Map<string, any[]>();
   const runAuthTurn = async (bridge: AgySessionBridge, sessionID: string, text: string) => {
     const prompt = [...(authPromptHistories.get(sessionID) ?? []), { role: "user", content: [{ type: "text", text }] }];
-    const model = bridge.createLanguageModel("gemini-4-neon");
-    const { stream } = await model.doStream({
-      prompt,
-      headers: primaryHeaders(sessionID, "build"),
-    } as any);
-    const chunks = await drainStream(stream);
+    const chunks = await streamTurn(bridge.createLanguageModel("gemini-4-neon"), sessionID, { prompt });
     authPromptHistories.set(sessionID, [...prompt, { role: "assistant", content: [{ type: "text", text: "Completed" }] }]);
     return chunks;
   };
@@ -3944,7 +3406,6 @@ describe("needs_auth connection status on auth failures", () => {
       const harness = createBridgeHarness(directory, { withAuthStatus: true });
       const { bridge, publishedStatuses, promptControl } = harness;
       const sessionID = "ses_auth_status";
-      try {
         await runAuthTurn(bridge, sessionID, "warm up");
         await settleStatuses();
         const afterWarm = publishedStatuses.length;
@@ -3972,9 +3433,6 @@ describe("needs_auth connection status on auth failures", () => {
         await runAuthTurn(bridge, sessionID, "another successful turn");
         await settleStatuses();
         expect(publishedStatuses.length).toBe(afterAuthFailure + 1);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -3982,7 +3440,6 @@ describe("needs_auth connection status on auth failures", () => {
     await withTempDir("agy-auth-record-", async (directory) => {
       const harness = createBridgeHarness(directory, { withAuthStatus: true });
       const { bridge, publishedStatuses } = harness;
-      try {
         await runAuthTurn(bridge, "ses_auth_record", "warm up");
         await settleStatuses();
         const baseline = publishedStatuses.length;
@@ -3991,9 +3448,6 @@ describe("needs_auth connection status on auth failures", () => {
         expect(publishedStatuses.length).toBe(baseline + 1);
         expect(publishedStatuses.at(-1)?.status).toBe("needs_auth");
         expect((bridge as any).authStatusReported).toBe(true);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 
@@ -4002,7 +3456,6 @@ describe("needs_auth connection status on auth failures", () => {
       const harness = createBridgeHarness(directory, { withAuthStatus: true });
       const { bridge, publishedStatuses } = harness;
       const sessionID = "ses_auth_compact_clear";
-      try {
         await runAuthTurn(bridge, sessionID, "warm up");
         await settleStatuses();
         bridge.recordUsageFailure("401 UNAUTHENTICATED: login required");
@@ -4015,9 +3468,6 @@ describe("needs_auth connection status on auth failures", () => {
         expect(publishedStatuses.length).toBe(afterAuthFailure + 1);
         expect(publishedStatuses.at(-1)).toBeUndefined();
         expect((bridge as any).authStatusReported).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
-      }
     });
   });
 });
@@ -4084,7 +3534,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge } = harness;
       const sid = "ses_steer_streaming";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const drainFirst = drainStream(first.stream);
@@ -4164,9 +3613,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(finish3?.usage?.outputTokens?.total).toBeUndefined();
         expect(harness.promptCalls).toHaveLength(3);
         expect(harness.interruptCalls).toEqual([]);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4175,7 +3621,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
       const sid = "ses_steer_prompt_type";
-      try {
         const s = (bridge as any).getOrCreateSession(sid);
         const turn = fakeTurn({ promptInFlight: true });
         s.activeTurn = turn;
@@ -4188,9 +3633,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(turn.cancelReason).toBeUndefined();
         expect(s.pendingSteerInboxIds?.has("inbox-p1")).toBe(true);
         expect(s.activeTurn).toBe(turn);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4212,7 +3654,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge } = harness;
       const sid = "ses_steer_before_prompt";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const pending = model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         await newSessionStarted;
@@ -4227,9 +3668,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         const s = (bridge as any).getOrCreateSession(sid);
         expect(s.pendingSteerInboxIds?.size ?? 0).toBe(0);
         expect(s.ignoredInboxIds?.has("inbox-early")).toBe(true);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4253,7 +3691,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge } = harness;
       const sid = "ses_steer_idle_admitted";
-      try {
         const s = (bridge as any).getOrCreateSession(sid);
         bridge.handlePromptAdmitted({ sessionID: sid, messageID: "M2", delivery: "steer" });
         expect(s.ignoredInboxIds?.has("M2")).toBe(true);
@@ -4273,9 +3710,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(s.pendingSteerInboxIds?.has("M2") ?? false).toBe(false);
         await bridge.handleInterrupt(sid, "cleanup");
         await drainFirst;
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4328,7 +3762,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge } = harness;
       const sid = "ses_steer_pivot_no_delivered";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const drainFirst = drainStream(first.stream);
@@ -4381,9 +3814,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         const parts2 = await drainSecond;
         expect(parts2.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "cancelled" });
         expect(parts2.filter((part) => part.type === "error")).toEqual([]);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4411,7 +3841,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge } = harness;
       const sid = "ses_steer_admitted_midturn";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const drainFirst = drainStream(first.stream);
@@ -4438,9 +3867,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         const parts = await drainFirst;
         expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
         expect(parts.filter((part) => part.type === "error")).toEqual([]);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4476,7 +3902,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge } = harness;
       const sid = "ses_steer_tool_boundary";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const drainFirst = drainStream(first.stream);
@@ -4499,9 +3924,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_steer")).toBe(true);
         expect(JSON.stringify(parts)).toContain("readme contents");
         expect(parts.some((part) => part.type === "finish" && part.finishReason?.raw === "end_turn")).toBe(true);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4537,7 +3959,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge } = harness;
       const sid = "ses_steer_tool_cancelled";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const drainFirst = drainStream(first.stream);
@@ -4554,9 +3975,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(harness.interruptCalls).toHaveLength(0);
         expect(turn?.steerPivotFired).toBeUndefined();
         expect(turn?.cancelled).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4565,7 +3983,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
       const sid = "ses_steer_permission_settle";
-      try {
         let releaseAssert: () => void = () => {};
         harness.permissionControl.assertImpl = () =>
           new Promise<void>((resolve) => {
@@ -4602,9 +4019,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(turn.steerPivotPendingAfterGate).toBeFalsy();
         expect(s.pendingSteerInboxIds?.has("inbox-perm-steer")).toBe(true);
         expect(s.activeTurn).toBe(turn);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4613,7 +4027,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
       const sid = "ses_steer_form_settle";
-      try {
         const s = (bridge as any).getOrCreateSession(sid);
         const turn = fakeTurn({ promptInFlight: true });
         s.activeTurn = turn;
@@ -4647,9 +4060,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(turn.steerPivotPendingAfterGate).toBeFalsy();
         expect(s.pendingSteerInboxIds?.has("inbox-form-steer")).toBe(true);
         expect(s.activeTurn).toBe(turn);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4706,7 +4116,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge } = harness;
       const sid = "ses_steer_parallel";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const drainFirst = drainStream(first.stream);
@@ -4740,9 +4149,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_par_2")).toBe(true);
         expect(JSON.stringify(parts)).toContain("one done");
         expect(JSON.stringify(parts)).toContain("two done");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4783,7 +4189,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge } = harness;
       const sid = "ses_steer_final_synthesis";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const drainFirst = drainStream(first.stream);
@@ -4802,9 +4207,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(parts.find((part) => part.type === "finish")?.finishReason).toEqual({ unified: "stop", raw: "end_turn" });
         expect(parts.filter((part) => part.type === "error")).toEqual([]);
         expect(turn?.cancelled).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4870,7 +4272,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge } = harness;
       const sid = "ses_steer_final_second_tool";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const first = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         const drainFirst = drainStream(first.stream);
@@ -4898,9 +4299,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_synth_1")).toBe(true);
         expect(parts.some((part) => part.type === "tool-result" && part.toolCallId === "tc_synth_2")).toBe(true);
         expect(JSON.stringify(parts)).toContain("second tool done");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4909,7 +4307,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
       const sid = "ses_steer_perm_tool_gate";
-      try {
         let releaseAssert: () => void = () => {};
         harness.permissionControl.assertImpl = () =>
           new Promise<void>((resolve) => {
@@ -4960,9 +4357,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(turn.cancelled).toBe(true);
         expect(turn.cancelReason).toBe("Steered by user");
         expect(s.activeTurn).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -4971,7 +4365,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
       const sid = "ses_steer_form_tool_gate";
-      try {
         const s = (bridge as any).getOrCreateSession(sid);
         const turn = fakeTurn({ promptInFlight: true });
         s.activeTurn = turn;
@@ -5019,9 +4412,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(turn.cancelled).toBe(true);
         expect(turn.cancelReason).toBe("Steered by user");
         expect(s.activeTurn).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5071,7 +4461,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge, permissionControl } = harness;
       const sid = "ses_cancel_first";
-      try {
         let releaseList: () => void = () => {};
         permissionControl.listGate = new Promise<void>((resolve) => {
           releaseList = resolve;
@@ -5116,9 +4505,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(serialized).toContain("real result");
         expect(parts.some((part) => part.type === "finish" && part.finishReason?.raw === "cancelled")).toBe(true);
         expect(s.cancelWaitLock).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5127,7 +4513,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
       const sid = "ses_cancelled_updates";
-      try {
         const s = (bridge as any).getOrCreateSession(sid);
         const parts: any[] = [];
         const turn = fakeTurn({
@@ -5174,9 +4559,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(JSON.stringify(parts)).toContain("real result");
         expect(JSON.stringify(parts)).not.toContain("POST TEXT");
         expect(JSON.stringify(parts)).not.toContain("POST THOUGHT");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5185,7 +4567,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
       const sid = "ses_stream_coalesce";
-      try {
         const s = (bridge as any).getOrCreateSession(sid);
         const parts: any[] = [];
         const turn = fakeTurn({
@@ -5206,9 +4587,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(kinds).toEqual(["text-start", "text-delta", "text-end", "reasoning-start", "reasoning-delta", "reasoning-end", "text-start", "text-delta"]);
         expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["Hello world", "again"]);
         expect(parts.filter((p) => p.type === "reasoning-delta").map((p) => p.delta)).toEqual(["thinking"]);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5217,7 +4595,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       const harness = createBridgeHarness(directory);
       const { bridge } = harness;
       const sid = "ses_delayed_steer_guard";
-      try {
         const s = (bridge as any).getOrCreateSession(sid);
         const turn2 = fakeTurn({ promptInFlight: true });
         s.activeTurn = turn2;
@@ -5229,9 +4606,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         expect(turn2.cancelled).toBeUndefined();
         expect(turn2.cancelReason).toBeUndefined();
         expect(s.activeTurn).toBe(turn2);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5266,7 +4640,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
       });
       const { bridge } = harness;
       const sid = "ses_compact_serialization";
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const warm = await model.doStream({ prompt: userPrompt, headers: primaryHeaders(sid, "build") } as any);
         await drainStream(warm.stream);
@@ -5304,9 +4677,6 @@ describe("steer pivot, cancel-first teardown, and compaction serialization", () 
         const thirdText = harness.promptCalls[2]?.blocks.map((block: any) => String(block?.text ?? "")).join("\n") ?? "";
         expect(thirdText).not.toContain("/compact");
         expect(s.sessionOpLock).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -5317,7 +4687,6 @@ describe("session reset permission-wait storage lifecycle", () => {
       const harness = createBridgeHarness(directory);
       const { bridge, storage } = harness;
       const permWaitKey = (sessionID: string) => `opencode-agy-client:permission-waits:${sessionID}`;
-      try {
         storage.data.set(permWaitKey("ses_keep"), [{ waitedMs: 5_000 }]);
         await bridge.resetSession("ses_keep", { reason: "Refreshed by /agy-refresh" });
         expect(storage.data.has(permWaitKey("ses_keep"))).toBe(true);
@@ -5325,9 +4694,6 @@ describe("session reset permission-wait storage lifecycle", () => {
         storage.data.set(permWaitKey("ses_drop"), [{ waitedMs: 5_000 }]);
         await bridge.deleteSession("ses_drop");
         expect(storage.data.has(permWaitKey("ses_drop"))).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
@@ -5365,7 +4731,7 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         getStatusInfo: () => ({ state: "ready", serverName: "opencode-subagent", activeRuns: 0, maxOutputBytes: 32_768, modelResolution: "override > agent.model > OpenCode default (non-orchestrator)" }),
         revokeSession: async () => {},
       };
-      const bridge = new AgySessionBridge(
+      const bridge = trackBridge(new AgySessionBridge(
         {
           location: { directory, project: { id: "proj_child_iso" } },
           storage,
@@ -5401,7 +4767,7 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
             return p;
           }) as any,
         },
-      );
+      ));
       (bridge as any).worktreesEnabled = true;
       (bridge as any).worktreeBridgeHost = {
         isEnabled: true,
@@ -5412,7 +4778,6 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         dispose: async () => {},
       };
 
-      try {
         const model = bridge.createLanguageModel("gemini-4-neon");
         const prompt = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
         for (const sid of ["ses_root", "ses_child_ro", "ses_child_rw"]) {
@@ -5430,9 +4795,6 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         expect(bridge.getStatusSnapshot("ses_root").bridges.forwardedMcp).toEqual(["forwarded"]);
         expect(await bridge.retireIdleChildSession("ses_child_ro", 0)).toBe(true);
         expect(bridge.getStatusSnapshot("ses_child_ro").session?.subagentsOmittedReason).toBe("child session");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5449,7 +4811,7 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         isChildSession: (sid: string) => sid === "ses_child_broker",
         revokeSession: async () => {},
       };
-      const bridge = new AgySessionBridge(
+      const bridge = trackBridge(new AgySessionBridge(
         {
           location: { directory, project: { id: "proj_double_resume" } },
           storage,
@@ -5462,9 +4824,8 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         } as any,
         directory,
         { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
-      );
+      ));
 
-      try {
         const rootSess = (bridge as any).getOrCreateSession("ses_root");
         rootSess.activeTurn = { modelID: "gemini-4-neon", partSeq: 0, activeNativeTools: new Map(), emittedStepCallIds: new Set(), pendingStepCallIds: new Set(), resolvedQuestionsByCallId: new Map(), resolvedQuestionQueue: [], hasStreamedContent: false };
         const childSess = (bridge as any).getOrCreateSession("ses_child_broker");
@@ -5479,7 +4840,7 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         await storage.set(key, { savedAt: Date.now(), reason: "reload", sessions: ["ses_root", "ses_child_broker"] });
         await bridge.disposeAll({ allowHandover: false });
 
-        const bridge2 = new AgySessionBridge(
+        const bridge2 = trackBridge(new AgySessionBridge(
           {
             location: { directory, project: { id: "proj_double_resume" } },
             storage,
@@ -5492,16 +4853,9 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
           } as any,
           directory,
           { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false, subagentBroker: fakeBroker },
-        );
-        try {
+        ));
           await bridge2.resumeInterruptedTurns({ settleTimeoutMs: 50, retryDelaysMs: [], jitterMaxMs: 0 });
           expect(syntheticCalls).toEqual(["ses_root"]);
-        } finally {
-          await bridge2.disposeAll({ allowHandover: false });
-        }
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -5533,11 +4887,7 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         const model = bridge.createLanguageModel("gemini-4-neon");
         const prompt = [{ role: "user", content: [{ type: "text", text: "parallel" }] }];
         const runs = [1, 2, 3, 4].map(async (n) => {
-          const { stream } = await model.doStream({
-            prompt,
-            headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": `ses_par_${n}`, "x-opencode-agent": "build" },
-          } as any);
-          return drainStream(stream);
+          return streamTurn(model, `ses_par_${n}`, { prompt });
         });
         await fourStarted;
         expect(maxInFlight).toBe(4);
@@ -5550,7 +4900,6 @@ describe("agy-client subagent isolation, reload deduplication, and uncapped conc
         expect(bridge.getStatusSnapshot().sessions.activeTurns).toBe(0);
       } finally {
         releaseAll();
-        await bridge.disposeAll({ allowHandover: false });
       }
     });
   });
