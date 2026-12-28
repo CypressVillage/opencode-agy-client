@@ -5567,3 +5567,49 @@ describe("Code Mode PEM redaction across read windows and grep paths", () => {
     });
   });
 });
+
+describe("Bugs 44-45: PEM redaction and HTML placeholder nesting", () => {
+  const runToolScript = (ws: string, code: string) => executeCodeModeScript(
+    { code, workspaceRoot: ws, timeoutMs: 5_000, maxOutputBytes: 65_536, maxFileBytes: 512 * 1024 },
+    { search: async () => [], call: async () => null },
+  );
+
+  test("Bugs 44: read redacts long, prefixed, and digit-label PEM blocks", async () => {
+    await withTempDir("cm-bug44-pem-", async (ws) => {
+      const longBody = "MIIEowIBAAKCAQEA" + "A".repeat(20_000);
+      fs.writeFileSync(path.join(ws, "long-pem.txt"), ["-----BEGIN PRIVATE KEY-----", longBody, "-----END PRIVATE KEY-----", "after long"].join("\n"), "utf8");
+      fs.writeFileSync(path.join(ws, "export-pem.txt"), ['export K="-----BEGIN PRIVATE KEY-----', "exportpemsecret123", '-----END PRIVATE KEY-----"', "after export"].join("\n"), "utf8");
+      fs.writeFileSync(path.join(ws, "pkcs7-pem.txt"), ["-----BEGIN PKCS7-----", "SECRET", "-----END PKCS7-----", "after pkcs7"].join("\n"), "utf8");
+      const res = await runToolScript(ws, [
+        "return {",
+        '  long: await tools.read({ path: "long-pem.txt", lineNumbers: true }),',
+        '  exported: await tools.read({ path: "export-pem.txt", lineNumbers: true }),',
+        '  pkcs7: await tools.read({ path: "pkcs7-pem.txt", lineNumbers: true }),',
+        "};",
+      ].join("\n"));
+      const { long, exported, pkcs7 } = res.output.result;
+      expect(long.totalLines).toBe(4);
+      expect(long.content).toBe("1: [REDACTED]\n2: [REDACTED]\n3: [REDACTED]\n4: after long");
+      expect(exported.totalLines).toBe(4);
+      expect(exported.content).toBe("1: [REDACTED]\n2: [REDACTED]\n3: [REDACTED]\n4: after export");
+      expect(pkcs7.totalLines).toBe(4);
+      expect(pkcs7.content).toBe("1: [REDACTED]\n2: [REDACTED]\n3: [REDACTED]\n4: after pkcs7");
+      for (const text of [JSON.stringify(long), JSON.stringify(exported), JSON.stringify(pkcs7)]) {
+        expect(text).not.toContain("-----BEGIN");
+        expect(text).not.toContain("-----END");
+        expect(text).not.toContain("SECRET");
+        expect(text).not.toContain("exportpemsecret123");
+      }
+      expect(JSON.stringify(long)).not.toContain("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    });
+  });
+
+  test("Bugs 45: nested placeholders survive and encoded placeholders do not alias", () => {
+    expect(htmlToMarkdown("<strong><code>x</code></strong>")).toBe("**`x`**");
+    expect(htmlToMarkdown("<blockquote><pre>hi</pre></blockquote>")).toBe("> ```\n> hi\n> ```");
+    const entity = htmlToMarkdown("<pre>BIG</pre><p>&#0;MD0&#0; &#0;MD0&#0;</p>");
+    expect(entity).not.toContain("\u0000");
+    expect(entity.match(/BIG/g)).toHaveLength(1);
+    expect(entity).toContain("```\nBIG\n```");
+  });
+});

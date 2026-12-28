@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import dns from "node:dns/promises";
 import fs from "node:fs/promises";
 import http from "node:http";
@@ -521,8 +522,6 @@ async function readTextFile(boundary, absolute, maxFileBytes, knownStat, isExter
   return text.startsWith("\uFEFF") ? text.slice(1) : text;
 }
 
-const MULTILINE_REDACTED_LINES = (block) => Array.from({ length: block.split(/\r?\n/).length }, () => "[REDACTED]").join("\n");
-
 function countNewlines(str) {
   let count = 0;
   for (let index = str.indexOf("\n"); index !== -1; index = str.indexOf("\n", index + 1)) count += 1;
@@ -530,12 +529,11 @@ function countNewlines(str) {
 }
 
 function redactMultilineSecrets(rawText) {
-  const replaced = PEM_TRIGGER_RE.test(rawText)
-    ? rawText.replace(
-      /(^|\r?\n)[ \t]*(?:(?:[A-Za-z0-9_]*key["']?[ \t]*[:=][ \t]*)?["']?[ \t]*)?-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?[ \t]*(?=\r?\n|$)/gi,
-      (match, lead) => lead + MULTILINE_REDACTED_LINES(match.slice(lead.length)),
-    )
-    : rawText;
+  let replaced = rawText;
+  if (PEM_TRIGGER_RE.test(rawText)) {
+    const redactPemLine = createPemLineRedactor();
+    replaced = rawText.split(/\r?\n/).map(redactPemLine).join("\n");
+  }
   if (!mightContainSecret(replaced)) {
     return replaced.includes("\r") ? replaced.replace(/\r\n/g, "\n") : replaced;
   }
@@ -1121,9 +1119,20 @@ function resolveSafeMarkdownUrl(rawHref, baseUrl) {
   try { const u = baseUrl ? new URL(t, baseUrl) : new URL(t); return u.protocol === "http:" || u.protocol === "https:" ? u.href : undefined; } catch { return undefined; }
 }
 
-function convertInlineHtmlToMarkdown(fragment, baseUrl) {
+function createHtmlPlaceholderContext() {
+  const token = randomBytes(6).toString("hex");
+  return {
+    token,
+    md: [],
+    ic: [],
+    mdRe: new RegExp(`\u0000MD_${token}_(\\d+)\u0000`, "g"),
+    icRe: new RegExp(`\u0000IC_${token}_(\\d+)\u0000`, "g"),
+  };
+}
+
+function convertInlineHtmlToMarkdown(fragment, baseUrl, context) {
   if (!fragment.includes("<") && !fragment.includes("&") && !fragment.includes("\u00a0") && !fragment.includes("\u0000")) return fragment;
-  const codes = [];
+  const ctx = context ?? createHtmlPlaceholderContext(), codes = ctx.ic;
   let s = fragment;
   if (s.includes("<")) {
     s = s.replace(HTML_CODE_RE, (_m, inner) => {
@@ -1132,38 +1141,41 @@ function convertInlineHtmlToMarkdown(fragment, baseUrl) {
       const fence = "`".repeat(Math.max(0, ...(text.match(HTML_BACKTICK_RUN_RE) ?? []).map((r) => r.length)) + 1);
       const pad = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ")) ? " " : "";
       codes.push(`${fence}${pad}${text}${pad}${fence}`);
-      return `\u0000IC${codes.length - 1}\u0000`;
+      return `\u0000IC_${ctx.token}_${codes.length - 1}\u0000`;
     });
     s = s.replace(HTML_IMG_RE, (_m, attrs) => {
       const alt = (getHtmlAttr(attrs, "alt") ?? "").replace(HTML_ALT_BRACKET_RE, "\\$&").trim(), src = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "src"), baseUrl);
       return src && alt ? `![${alt}](${src})` : alt;
     });
     s = s.replace(HTML_A_RE, (_m, attrs, inner) => {
-      const label = convertInlineHtmlToMarkdown(inner, baseUrl).replace(HTML_WS_RE, " ").trim(), href = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "href"), baseUrl);
+      const label = convertInlineHtmlToMarkdown(inner, baseUrl, ctx).replace(HTML_WS_RE, " ").trim(), href = resolveSafeMarkdownUrl(getHtmlAttr(attrs, "href"), baseUrl);
       if (!href) return label;
       return !label || label === href ? href : `[${label.replace(HTML_LABEL_OPEN_BRACKET_RE, "\\[").replace(HTML_LABEL_CLOSE_BRACKET_RE, "\\]")}](${href})`;
     });
     for (const [re, wrap] of [[HTML_STRONG_RE, "**"], [HTML_EM_RE, "*"], [HTML_DEL_RE, "~~"]]) {
-      s = s.replace(re, (_m, inner) => { const t = convertInlineHtmlToMarkdown(inner, baseUrl).trim(); return t ? `${wrap}${t}${wrap}` : ""; });
+      s = s.replace(re, (_m, inner) => { const t = convertInlineHtmlToMarkdown(inner, baseUrl, ctx).trim(); return t ? `${wrap}${t}${wrap}` : ""; });
     }
     s = s.replace(HTML_BR_RE, "\n").replace(HTML_TAG_RE, "");
   }
   s = decodeHtmlEntities(s);
-  return s.includes("\u0000") ? s.replace(HTML_IC_RE, (_m, i) => codes[Number(i)] ?? "") : s;
+  if (!s.includes("\u0000")) return s;
+  s = s.replace(ctx.icRe, (_m, i) => codes[Number(i)] ?? "");
+  return s.includes("\u0000") ? s.replace(HTML_IC_RE, "") : s;
 }
 
-function convertTableToMarkdown(tableHtml, baseUrl) {
+function convertTableToMarkdown(tableHtml, baseUrl, context) {
   const rows = [...tableHtml.matchAll(HTML_TR_RE)]
-    .map((rm) => [...rm[1].matchAll(HTML_CELL_RE)].map((cm) => convertInlineHtmlToMarkdown(cm[2], baseUrl).replace(HTML_CRLF_RE, " ").replace(HTML_WS_RE, " ").replace(HTML_PIPE_RE, "\\|").trim()))
+    .map((rm) => [...rm[1].matchAll(HTML_CELL_RE)].map((cm) => convertInlineHtmlToMarkdown(cm[2], baseUrl, context).replace(HTML_CRLF_RE, " ").replace(HTML_WS_RE, " ").replace(HTML_PIPE_RE, "\\|").trim()))
     .filter((cells) => cells.length > 0);
   if (rows.length === 0) return "";
   const w = Math.max(...rows.map((r) => r.length)), pad = (r) => `| ${(r.length < w ? [...r, ...Array(w - r.length).fill("")] : r).join(" | ")} |`;
   return `\n\n${[pad(rows[0]), `| ${Array(w).fill("---").join(" | ")} |`, ...rows.slice(1).map(pad)].join("\n")}\n\n`;
 }
 
-export function htmlToMarkdown(html, baseUrl) {
+export function htmlToMarkdown(html, baseUrl, context) {
   if (typeof html !== "string" || !html) return "";
-  const placeholders = [], put = (v) => `\n\n\u0000MD${placeholders.push(v) - 1}\u0000\n\n`;
+  const ctx = context ?? createHtmlPlaceholderContext();
+  const placeholders = ctx.md, put = (v) => `\n\n\u0000MD_${ctx.token}_${placeholders.push(v) - 1}\u0000\n\n`;
   let s = html.replace(HTML_CRLF_ANY_RE, "\n").replace(HTML_COMMENT_RE, "").replace(HTML_HIDDEN_BLOCK_RE, "");
   s = s.replace(HTML_PRE_RE, (_m, ca, ci, pi) => {
     const raw = decodeHtmlEntities((ci ?? pi ?? "").replace(HTML_TAG_RE, ""));
@@ -1171,23 +1183,25 @@ export function htmlToMarkdown(html, baseUrl) {
     const fence = "`".repeat(Math.max(2, ...(raw.match(HTML_FENCE_RUN_RE) ?? []).map((r) => r.length)) + 1);
     return put(`\n\n${fence}${lang.replace(HTML_LANG_STRIP_RE, "")}\n${raw.replace(HTML_LEADING_NL_RE, "").replace(HTML_TRAILING_NL_RE, "")}\n${fence}\n\n`);
   });
-  s = s.replace(HTML_TABLE_RE, (m) => { const md = convertTableToMarkdown(m, baseUrl); return md ? put(md) : ""; });
-  s = s.replace(HTML_HEADING_RE, (_m, l, i) => { const t = convertInlineHtmlToMarkdown(i, baseUrl).replace(HTML_WS_RE, " ").trim(); return t ? `\n\n${"#".repeat(Number(l))} ${t}\n\n` : ""; });
-  s = s.replace(HTML_BLOCKQUOTE_RE, (_m, i) => { const t = htmlToMarkdown(i, baseUrl); return t ? put(`\n\n${t.split("\n").map((line) => (line.trim() ? `> ${line}` : ">")).join("\n")}\n\n`) : ""; });
+  s = s.replace(HTML_TABLE_RE, (m) => { const md = convertTableToMarkdown(m, baseUrl, ctx); return md ? put(md) : ""; });
+  s = s.replace(HTML_HEADING_RE, (_m, l, i) => { const t = convertInlineHtmlToMarkdown(i, baseUrl, ctx).replace(HTML_WS_RE, " ").trim(); return t ? `\n\n${"#".repeat(Number(l))} ${t}\n\n` : ""; });
+  s = s.replace(HTML_BLOCKQUOTE_RE, (_m, i) => { const t = htmlToMarkdown(i, baseUrl, ctx); return t ? put(`\n\n${t.split("\n").map((line) => (line.trim() ? `> ${line}` : ">")).join("\n")}\n\n`) : ""; });
   s = s.replace(HTML_LIST_RE, (_m, tag, inner) => {
     const ord = tag.toLowerCase() === "ol";
     const items = [...inner.matchAll(HTML_LI_RE)]
-      .map((m) => convertInlineHtmlToMarkdown(m[1], baseUrl).replace(HTML_TRAILING_SPACE_NL_RE, "\n").replace(HTML_LEADING_SPACE_NL_RE, "\n").replace(HTML_MULTI_NL_RE, "\n  ").trim())
+      .map((m) => convertInlineHtmlToMarkdown(m[1], baseUrl, ctx).replace(HTML_TRAILING_SPACE_NL_RE, "\n").replace(HTML_LEADING_SPACE_NL_RE, "\n").replace(HTML_MULTI_NL_RE, "\n  ").trim())
       .filter(Boolean).map((t, idx) => (ord ? `${idx + 1}. ${t}` : `- ${t}`));
     return items.length > 0 ? put(`\n\n${items.join("\n")}\n\n`) : "";
   });
   s = convertInlineHtmlToMarkdown(s
     .replace(HTML_HR_RE, "\n\n---\n\n")
     .replace(HTML_BLOCK_CLOSE_RE, "\n\n")
-    .replace(HTML_BLOCK_OPEN_RE, "\n"), baseUrl);
+    .replace(HTML_BLOCK_OPEN_RE, "\n"), baseUrl, ctx);
   return s
     .replace(HTML_TRAILING_SPACE_NL_RE, "\n").replace(HTML_LEADING_SPACE_NL_RE, "\n").replace(HTML_TWO_SPACE_RE, " ").replace(HTML_MULTI_NL3_RE, "\n\n")
-    .replace(HTML_MD_RE, (_m, i) => placeholders[Number(i)] ?? "").replace(HTML_MULTI_NL3_RE, "\n\n").trim();
+    .replace(ctx.mdRe, (_m, i) => placeholders[Number(i)] ?? "")
+    .replace(HTML_MD_RE, "")
+    .replace(HTML_MULTI_NL3_RE, "\n\n").trim();
 }
 
 export function htmlToText(html) {
