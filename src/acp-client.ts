@@ -540,7 +540,7 @@ export class AcpProcess {
   prompt = (sessionId: string, prompt: readonly AcpContentBlock[], options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<AcpPromptResult> =>
     this.request("session/prompt", { sessionId, prompt }, options?.timeoutMs ?? 0, options?.signal);
   notifyCancel = (sessionId: string): void => this.notify("session/cancel", { sessionId });
-  closeSession = (sessionId: string, timeoutMs = 5_000) => this.request("session/close", { sessionId }, timeoutMs).catch(() => undefined);
+  closeSession = (sessionId: string, timeoutMs = 5_000) => this.request("session/close", { sessionId }, timeoutMs).catch(() => false);
 
   async authenticateIfConfigured(authMethod?: string): Promise<boolean> {
     const methodId = resolveExplicitAcpAuthMethod({ ...process.env, ...this.options.env }, authMethod ?? this.options.authMethod);

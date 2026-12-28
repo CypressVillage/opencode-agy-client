@@ -5647,3 +5647,36 @@ describe("upstream error and data URL regressions (B16/B17/B18)", () => {
     }
   });
 });
+
+describe("AcpProcess closeSession failure signal", () => {
+  test("returns false when session/close rejects or times out and returns the result on success", async () => {
+    const script = `
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  let nl;
+  while ((nl = buf.indexOf("\\n")) !== -1) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method !== "session/close") continue;
+    if (msg.params.sessionId === "hang") continue;
+    const reply = msg.params.sessionId === "fail"
+      ? { jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "close failed" } }
+      : { jsonrpc: "2.0", id: msg.id, result: { closed: msg.params.sessionId } };
+    process.stdout.write(JSON.stringify(reply) + "\\n");
+  }
+});
+`;
+    const proc = new AcpProcess({ command: process.execPath, args: ["-e", script] });
+    try {
+      await expect(proc.closeSession("fail", 500)).resolves.toBe(false);
+      await expect(proc.closeSession("hang", 50)).resolves.toBe(false);
+      await expect(proc.closeSession("ok", 500)).resolves.toEqual({ closed: "ok" });
+    } finally {
+      await proc.dispose(0);
+    }
+  });
+});
