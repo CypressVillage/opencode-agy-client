@@ -20,104 +20,178 @@ import { callMcpRpc, withTempDir } from "./helpers/mcp-harness.js";
 
 const PACKAGE_VERSION: string = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
-function tokenOf(server: { headers: readonly { readonly name: string; readonly value: string }[] }): string {
+type ToolServer = { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] };
+type ToolResult = { content: Array<{ type: string; text: string }>; isError?: boolean };
+type ActiveServer = NonNullable<Awaited<ReturnType<WorktreeBridgeHost["buildMcpServer"]>>>;
+type WorktreeSetup = {
+  ctx: OpenCodeWorktreeHostContext;
+  agent?: (sessionID: string) => string | undefined;
+  cwd?: string | ((root: string) => string);
+};
+type RemoveErrorCase = { name: string; message: string; contains: readonly string[]; absent: readonly string[] };
+type CreateInvalidArgCase = { name: string; args: (root: string) => unknown; contains?: readonly string[]; absent?: readonly string[] };
+type PermissionMappingCase = { tool: string; args: (root: string) => unknown; action: string; resources: (root: string) => string[] };
+type ForceErrorMode = "forceRequiredDirect" | "forceRequiredWrapped" | "forceRequiredFlat" | "forceRequiredGitMessage" | "genericWorktree";
+type BridgeInternals = {
+  getOrCreateSession(sessionID: string): { cwd: string };
+  sessions: Map<string, { cwd: string }>;
+  handlePermissionRequest(session: unknown, request: unknown): Promise<unknown>;
+};
+
+const noop = async () => {};
+
+const fullHostContext = (root: string): OpenCodeWorktreeHostContext => ({
+  projectID: "proj_1",
+  worktree: { list: async () => [], create: async () => ({ directory: root }), remove: noop },
+  session: { move: noop },
+  permission: { assert: noop },
+});
+
+const WORKTREE_REMOVE_ERROR_CASES: readonly RemoveErrorCase[] = [
+  { name: "generic", message: "fatal: git prose exploded token=ghp_1234567890abcdef", contains: ["Failed to remove worktree", "Call worktree_list"], absent: ["fatal:", "git prose exploded", "ghp_1234567890abcdef"] },
+  { name: "missing", message: "fatal: '/gone' does not exist raw-git-prose", contains: ["no longer exists", "Call worktree_list"], absent: ["fatal:", "raw-git-prose"] },
+  { name: "strategy", message: "No removal strategy is available on this platform raw-git-prose", contains: ["removal strategy is unavailable", "Call worktree_list"], absent: ["raw-git-prose"] },
+];
+
+const CREATE_INVALID_ARG_CASES: readonly CreateInvalidArgCase[] = [
+  { name: "git ref from", args: () => ({ from: "HEAD" }), contains: ['"from"', "branch"] },
+  { name: "missing source directory", args: () => ({ from: "missing-source-dir" }), contains: ['"from"', "branch"] },
+  { name: "control characters", args: () => ({ name: "bad\u0001name" }), contains: ["control characters"] },
+  { name: "non-string name", args: () => ({ name: 7 }) },
+  { name: "unknown key", args: (root) => ({ path: path.join(root, "dest") }), contains: ["Unknown argument"] },
+  { name: "sensitive directory", args: () => ({ directory: ".ssh" }), contains: ["Refused sensitive path"] },
+  { name: "sensitive from dot ssh", args: () => ({ from: ".ssh" }), contains: ["Refused sensitive path"] },
+  { name: "sensitive from dot env", args: () => ({ from: ".env" }), contains: ["Refused sensitive path"], absent: ["does not exist"] },
+  ...["../outside", "sub/dir", "sub\\dir", "C:leaf", ".", "..", ".env", ".git", ".ssh"].map((name) => ({
+    name: `invalid leaf name ${name}`, args: () => ({ name }), contains: ['"name"'],
+  })),
+];
+
+const PERMISSION_TOOL_MAPPING_CASES: readonly PermissionMappingCase[] = [
+  { tool: "worktree_list", args: () => ({}), action: "read", resources: (root) => [root] },
+  { tool: "worktree_create", args: () => ({ name: "feat-mcp" }), action: "antigravity.opencode_worktree", resources: () => ["feat-mcp"] },
+  { tool: "worktree_create", args: () => ({}), action: "antigravity.opencode_worktree", resources: (root) => [root] },
+  { tool: "worktree_remove", args: (root) => ({ directory: path.join(root, "..", "wt1") }), action: "edit", resources: (root) => [path.resolve(root, "..", "wt1")] },
+  { tool: "session_move", args: () => ({ directory: "sub" }), action: "antigravity.opencode_session_move", resources: (root) => [path.resolve(root, "sub")] },
+  { tool: "session_move", args: () => ({}), action: "antigravity.opencode_session_move", resources: (root) => [root] },
+];
+
+const FORCE_ERROR_CASES: ReadonlyArray<readonly [ForceErrorMode, boolean, readonly string[], readonly string[]]> = [
+  ["forceRequiredDirect", false, ["forceRequired: true", "force: true", "uncommitted changes", "token=[REDACTED]"], []],
+  ["forceRequiredWrapped", false, ["forceRequired: true", "untracked files"], []],
+  ["forceRequiredFlat", false, ["forceRequired: true", "force: true"], []],
+  ["forceRequiredGitMessage", false, ["forceRequired: true", "contains modified or untracked files"], []],
+  ["genericWorktree", true, ["Failed to remove worktree", "Call worktree_list"], ["Git failed to prune worktree", "forceRequired: true"]],
+];
+
+function makeRemoveError(mode: ForceErrorMode): never {
+  if (mode === "forceRequiredDirect") {
+    throw Object.assign(new Error("WorktreeError"), { _tag: "WorktreeError", name: "WorktreeError", data: { message: "Worktree has uncommitted changes token=ghp_1234567890abcdef", forceRequired: true } });
+  }
+  if (mode === "forceRequiredWrapped") {
+    const causeSym = Symbol.for("effect/Runtime/FiberFailure/Cause");
+    const wrapped = new Error("FiberFailure");
+    (wrapped as unknown as Record<symbol, unknown>)[causeSym] = { _tag: "Fail", error: { _tag: "WorktreeError", name: "WorktreeError", data: { message: "Worktree has untracked files", forceRequired: true } } };
+    throw wrapped;
+  }
+  if (mode === "forceRequiredFlat") throw Object.assign(new Error("Worktree contains modified files"), { _tag: "RemoveError", forceRequired: true });
+  if (mode === "forceRequiredGitMessage") throw new Error("fatal: 'wt-dirty' contains modified or untracked files, use --force to delete it");
+  throw { _tag: "WorktreeError", name: "WorktreeError", data: { message: "Git failed to prune worktree" } };
+}
+
+const toolCallInput = (rawInput: unknown, title = "Run call_mcp_tool") =>
+  ({ sessionUpdate: "tool_call", title, rawInput }) as unknown as Parameters<typeof deriveToolTitle>[0];
+
+function bridgeInternals(bridge: AgySessionBridge): BridgeInternals {
+  return bridge as unknown as BridgeInternals;
+}
+
+function removeDirLink(linkPath: string): void {
+  try {
+    if (process.platform === "win32") fs.rmdirSync(linkPath);
+    else fs.unlinkSync(linkPath);
+  } catch {}
+}
+
+function tokenOf(server: ToolServer): string {
   return server.headers[0]!.value.replace(/^Bearer /, "");
 }
 
-async function callTool(
-  server: { readonly url: string; readonly headers: readonly { readonly name: string; readonly value: string }[] },
-  name: string,
-  args?: unknown,
-) {
+async function callTool(server: ToolServer, name: string, args?: unknown): Promise<ToolResult> {
   const res = await callMcpRpc(server.url, tokenOf(server), "tools/call", { name, ...(args === undefined ? {} : { arguments: args }) });
   expect(res.status).toBe(200);
-  return res.body.result as { content: Array<{ type: string; text: string }>; isError?: boolean };
+  return res.body.result as ToolResult;
+}
+
+function expectToolError(result: ToolResult, ...fragments: string[]): string {
+  expect(result.isError).toBe(true);
+  const text = result.content[0]!.text;
+  for (const fragment of fragments) expect(text).toContain(fragment);
+  return text;
+}
+
+function expectToolOk(result: ToolResult): string {
+  expect(result.isError).toBeUndefined();
+  return result.content[0]!.text;
+}
+
+async function withWorktreeServer(
+  prefix: string,
+  sessionID: string,
+  setup: WorktreeSetup | ((root: string) => WorktreeSetup),
+  run: (server: ActiveServer, root: string, host: WorktreeBridgeHost) => Promise<void>,
+): Promise<void> {
+  await withTempDir(prefix, async (root) => {
+    const { ctx, agent = () => "build", cwd } = typeof setup === "function" ? setup(root) : setup;
+    const host = new WorktreeBridgeHost(ctx, agent);
+    try {
+      const server = await host.buildMcpServer(sessionID, typeof cwd === "function" ? cwd(root) : (cwd ?? root));
+      expect(server).toBeDefined();
+      await run(server!, root, host);
+    } finally {
+      await host.dispose();
+    }
+  });
 }
 
 describe("opencode-worktree tool names and instructions", () => {
   test("isOpenCodeWorktreeToolName matches ACP and MCP names only", () => {
-    for (const name of [
-      "opencode-worktree",
-      "mcp_opencode-worktree",
-      "mcp_opencode-worktree_worktree_list",
-      "mcp_opencode-worktree_worktree_create",
-      "mcp_opencode-worktree_worktree_remove",
-      "mcp_opencode-worktree_session_move",
-      "opencode_worktree_session_move",
-      "opencode_worktree_remove",
-      "opencode_worktree_create",
-      "opencode_worktree_list",
-      "opencode-worktree_remove",
-      "mcp_opencode_worktree_remove",
-      "opencode_worktree_deadbeef_remove",
-    ]) {
-      expect(isOpenCodeWorktreeToolName(name)).toBe(true);
-    }
-    for (const name of ["opencode-skill", "mcp_opencode-skill_load", "opencode-worktree_other", "opencode_worktree_other", "worktree_list"]) {
-      expect(isOpenCodeWorktreeToolName(name)).toBe(false);
-    }
+    const valid = ["opencode-worktree", "mcp_opencode-worktree", "mcp_opencode-worktree_worktree_list", "mcp_opencode-worktree_worktree_create", "mcp_opencode-worktree_worktree_remove", "mcp_opencode-worktree_session_move", "opencode_worktree_session_move", "opencode_worktree_remove", "opencode_worktree_create", "opencode_worktree_list", "opencode-worktree_remove", "mcp_opencode_worktree_remove", "opencode_worktree_deadbeef_remove"];
+    for (const name of valid) expect(isOpenCodeWorktreeToolName(name)).toBe(true);
+    for (const name of ["opencode-skill", "mcp_opencode-skill_load", "opencode-worktree_other", "opencode_worktree_other", "worktree_list"]) expect(isOpenCodeWorktreeToolName(name)).toBe(false);
   });
 
   test("resolveWorktreeToolKind resolves flattened worktree tool names", () => {
-    expect(resolveWorktreeToolKind("opencode_worktree_remove")).toBe("remove");
-    expect(resolveWorktreeToolKind("opencode_worktree_create")).toBe("create");
-    expect(resolveWorktreeToolKind("opencode_worktree_list")).toBe("list");
-    expect(resolveWorktreeToolKind("opencode_worktree_session_move")).toBe("session_move");
-    expect(resolveWorktreeToolKind("mcp_opencode-worktree_worktree_remove")).toBe("remove");
-    expect(resolveWorktreeToolKind("antigravity.opencode_worktree_remove")).toBe("remove");
+    for (const [name, kind] of [["opencode_worktree_remove", "remove"], ["opencode_worktree_create", "create"], ["opencode_worktree_list", "list"], ["opencode_worktree_session_move", "session_move"], ["mcp_opencode-worktree_worktree_remove", "remove"], ["antigravity.opencode_worktree_remove", "remove"]] as const) expect(resolveWorktreeToolKind(name)).toBe(kind);
   });
 
   test("buildOpenCodeWorktreeInstructionBlock lists only available tools and notes queued moves", () => {
     expect(buildOpenCodeWorktreeInstructionBlock([])).toBeUndefined();
-
     const listOnly = buildOpenCodeWorktreeInstructionBlock(["worktree_list"]);
     expect(listOnly).toContain("[OpenCode worktrees]");
     expect(listOnly).toContain("worktree_list");
     expect(listOnly).not.toContain("session_move");
-
     const full = buildOpenCodeWorktreeInstructionBlock(["worktree_list", "worktree_create", "worktree_remove", "session_move"]);
     expect(full).toContain("worktree_create");
     expect(full).toContain("session_move");
     expect(full).toContain("after the current turn completes");
-
     const withCreate = buildOpenCodeWorktreeInstructionBlock(["worktree_list", "worktree_create"]);
     expect(withCreate).toContain("worktree.directory");
     expect(withCreate).toMatch(/omit/i);
-
-    const withoutCreate = buildOpenCodeWorktreeInstructionBlock(["worktree_list"]);
-    expect(withoutCreate).not.toContain("worktree.directory");
+    expect(buildOpenCodeWorktreeInstructionBlock(["worktree_list"])).not.toContain("worktree.directory");
   });
 });
 
 describe("opencode-worktree tools/list annotations", () => {
   test("tools/list returns exact annotations for all four tools", async () => {
-    await withTempDir("agy-worktree-annotations-", async (root) => {
-      const host = new WorktreeBridgeHost(
-        {
-          projectID: "proj_1",
-          worktree: {
-            list: async () => [],
-            create: async () => ({ directory: root }),
-            remove: async () => {},
-          },
-          session: { move: async () => {} },
-          permission: { assert: async () => {} },
-        } as OpenCodeWorktreeHostContext,
-        () => "build",
-      );
-      try {
-        const server = await host.buildMcpServer("ses_annotations", root);
-        expect(server).toBeDefined();
-        const listRes = await callMcpRpc(server!.url, tokenOf(server!), "tools/list");
-        expect(listRes.status).toBe(200);
-        const byName = new Map<string, any>((listRes.body.result.tools as any[]).map((t) => [t.name, t]));
-        expect(byName.get("worktree_list")?.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-        expect(byName.get("worktree_create")?.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
-        expect(byName.get("worktree_remove")?.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false });
-        expect(byName.get("session_move")?.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-      } finally {
-        await host.dispose();
-      }
+    await withWorktreeServer("agy-worktree-annotations-", "ses_annotations", (root) => ({ ctx: fullHostContext(root) }), async (server) => {
+      const listRes = await callMcpRpc(server.url, tokenOf(server), "tools/list");
+      expect(listRes.status).toBe(200);
+      const byName = new Map<string, Record<string, unknown>>((listRes.body.result.tools as Array<{ name: string; annotations?: unknown }>).map((t) => [t.name, t as unknown as Record<string, unknown>]));
+      expect(byName.get("worktree_list")?.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+      expect(byName.get("worktree_create")?.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+      expect(byName.get("worktree_remove")?.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false });
+      expect(byName.get("session_move")?.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     });
   });
 });
@@ -125,30 +199,24 @@ describe("opencode-worktree tools/list annotations", () => {
 describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
   test("advertises only host-supported tools, returns undefined without APIs, and serves initialize", async () => {
     await withTempDir("agy-worktree-host-", async (root) => {
-      const listOnly: OpenCodeWorktreeHostContext = {
-        projectID: "proj_1",
-        worktree: { list: async () => [] },
-      };
+      const listOnly: OpenCodeWorktreeHostContext = { projectID: "proj_1", worktree: { list: async () => [] } };
       const host = new WorktreeBridgeHost(listOnly, () => "build");
       try {
         const server = await host.buildMcpServer("ses_list", root);
         expect(server).toBeDefined();
         expect(server!.name).toBe("opencode-worktree");
-
         const init = await callMcpRpc(server!.url, tokenOf(server!), "initialize", { protocolVersion: "2025-06-18" });
         expect(init.status).toBe(200);
         expect(init.body.result.serverInfo).toEqual({ name: "opencode-worktree", version: PACKAGE_VERSION });
         expect(init.body.result.instructions).toContain("opencode-worktree");
         expect(init.body.result.instructions).toContain("worktree_list");
         expect(init.body.result.instructions).not.toContain("worktree_create");
-
         const listRes = await callMcpRpc(server!.url, tokenOf(server!), "tools/list");
         expect(listRes.body.result.tools.map((t: any) => t.name)).toEqual(["worktree_list"]);
         expect(listRes.body.result.tools[0].inputSchema.additionalProperties).toBe(false);
       } finally {
         await host.dispose();
       }
-
       const emptyHost = new WorktreeBridgeHost({ projectID: "proj_1" }, () => undefined);
       try {
         expect(emptyHost.getAvailableToolNames()).toEqual([]);
@@ -156,44 +224,19 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       } finally {
         await emptyHost.dispose();
       }
-
-      const disabledHost = new WorktreeBridgeHost({ projectID: "proj_1", worktree: { list: async () => [] } }, () => undefined, {
-        enabled: false,
-      });
+      const disabledHost = new WorktreeBridgeHost({ projectID: "proj_1", worktree: { list: async () => [] } }, () => undefined, { enabled: false });
       try {
         expect(await disabledHost.buildMcpServer("ses_off", root)).toBeUndefined();
-        expect(disabledHost.getStatusInfo()).toEqual({
-          enabled: false,
-          tools: ["worktree_list"],
-          activeSessions: 0,
-        });
+        expect(disabledHost.getStatusInfo()).toEqual({ enabled: false, tools: ["worktree_list"], activeSessions: 0 });
       } finally {
         await disabledHost.dispose();
       }
-
-      const fullHost = new WorktreeBridgeHost(
-        {
-          projectID: "proj_1",
-          worktree: {
-            list: async () => [],
-            create: async () => ({ directory: root }),
-            remove: async () => {},
-          },
-          session: { move: async () => {} },
-          permission: { assert: async () => {} },
-        },
-        () => "build",
-      );
+      const fullHost = new WorktreeBridgeHost(fullHostContext(root), () => "build");
       try {
         expect(fullHost.getAvailableToolNames()).toEqual(["worktree_list", "worktree_create", "worktree_remove", "session_move"]);
         const server = await fullHost.buildMcpServer("ses_full", root);
         const listRes = await callMcpRpc(server!.url, tokenOf(server!), "tools/list");
-        expect(listRes.body.result.tools.map((t: any) => t.name)).toEqual([
-          "worktree_list",
-          "worktree_create",
-          "worktree_remove",
-          "session_move",
-        ]);
+        expect(listRes.body.result.tools.map((t: any) => t.name)).toEqual(["worktree_list", "worktree_create", "worktree_remove", "session_move"]);
         const fullInit = await callMcpRpc(server!.url, tokenOf(server!), "initialize", { protocolVersion: "2025-06-18" });
         expect(fullInit.body.result.instructions).toContain("worktree_create");
         expect(fullInit.body.result.instructions).toContain("session_move is queued");
@@ -201,7 +244,6 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         const sessionMove = listRes.body.result.tools.find((t: any) => t.name === "session_move");
         expect(sessionMove.inputSchema.required).toEqual(["directory"]);
         expect(sessionMove.inputSchema.additionalProperties).toBe(false);
-
         const createTool = listRes.body.result.tools.find((t: any) => t.name === "worktree_create");
         expect(createTool.description).toContain("worktree.directory");
         expect(createTool.description).toMatch(/omit/i);
@@ -221,15 +263,9 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
   test("worktree_remove stays hidden without a permission API or list API", () => {
     const remove = async () => {};
     const list = async () => [];
-    expect(new WorktreeBridgeHost({ projectID: "p", worktree: { list, remove } }, () => undefined).getAvailableToolNames()).toEqual([
-      "worktree_list",
-    ]);
-    expect(new WorktreeBridgeHost({ projectID: "p", worktree: { remove }, permission: { assert: async () => {} } }, () => undefined).getAvailableToolNames()).toEqual(
-      [],
-    );
-    expect(new WorktreeBridgeHost({ worktree: { list, remove }, permission: { assert: async () => {} } }, () => undefined).getAvailableToolNames()).toEqual(
-      [],
-    );
+    expect(new WorktreeBridgeHost({ projectID: "p", worktree: { list, remove } }, () => undefined).getAvailableToolNames()).toEqual(["worktree_list"]);
+    expect(new WorktreeBridgeHost({ projectID: "p", worktree: { remove }, permission: { assert: async () => {} } }, () => undefined).getAvailableToolNames()).toEqual([]);
+    expect(new WorktreeBridgeHost({ worktree: { list, remove }, permission: { assert: async () => {} } }, () => undefined).getAvailableToolNames()).toEqual([]);
   });
 
   test("worktree_list normalizes the WorktreeDomain array response and rejects unexpected arguments", async () => {
@@ -237,129 +273,57 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       const first = path.join(root, "wt-a");
       const second = path.join(root, "wt-b");
       let current: unknown = [{ directory: first }, { directory: second, strategy: "branch" }, { directory: "" }, null];
-      const host = new WorktreeBridgeHost(
-        { projectID: "proj_1", worktree: { list: async () => current } },
-        () => "build",
-      );
+      const host = new WorktreeBridgeHost({ projectID: "proj_1", worktree: { list: async () => current } }, () => "build");
       try {
         const server = await host.buildMcpServer("ses_list", root);
-        const fromArray = await callTool(server!, "worktree_list", {});
-        expect(fromArray.isError).toBeUndefined();
-        expect(JSON.parse(fromArray.content[0].text)).toEqual({
-          worktrees: [{ directory: first }, { directory: second, strategy: "branch" }],
-        });
-
-        const omitted = await callTool(server!, "worktree_list");
-        expect(JSON.parse(omitted.content[0].text).worktrees.length).toBe(2);
-
+        expect(JSON.parse(expectToolOk(await callTool(server!, "worktree_list", {})))).toEqual({ worktrees: [{ directory: first }, { directory: second, strategy: "branch" }] });
+        expect(JSON.parse(expectToolOk(await callTool(server!, "worktree_list"))).worktrees.length).toBe(2);
         current = { worktrees: [{ directory: first, strategy: "root" }] };
-        const nonArray = await callTool(server!, "worktree_list", {});
-        expect(JSON.parse(nonArray.content[0].text)).toEqual({ worktrees: [] });
-
-        const unexpected = await callTool(server!, "worktree_list", { projectID: "other" });
-        expect(unexpected.isError).toBe(true);
-        expect(unexpected.content[0].text).toContain("Unknown argument");
-
-        const unknownTool = await callTool(server!, "worktree_move", {});
-        expect(unknownTool.isError).toBe(true);
-        expect(unknownTool.content[0].text).toContain("Unknown tool");
+        expect(JSON.parse(expectToolOk(await callTool(server!, "worktree_list", {})))).toEqual({ worktrees: [] });
+        expectToolError(await callTool(server!, "worktree_list", { projectID: "other" }), "Unknown argument");
+        expectToolError(await callTool(server!, "worktree_move", {}), "Unknown tool");
       } finally {
         await host.dispose();
       }
     });
   });
 
-  test("worktree_create validates arguments, rejects Git refs and missing source directories, and scrubs secrets", async () => {
+  test.each(CREATE_INVALID_ARG_CASES)("worktree_create rejects invalid arguments: $name", async ({ args, contains, absent }) => {
+    await withTempDir("agy-worktree-create-invalid-", async (root) => {
+      for (const dir of ["dest", "source", "src-wt", ".ssh"]) fs.mkdirSync(path.join(root, dir));
+      const host = new WorktreeBridgeHost({ projectID: "proj_1", worktree: { create: async () => ({ directory: root }) } }, () => "build");
+      try {
+        const server = await host.buildMcpServer("ses_create", root);
+        const text = expectToolError(await callTool(server!, "worktree_create", args(root)), ...(contains ?? []));
+        for (const fragment of absent ?? []) expect(text).not.toContain(fragment);
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
+
+  test("worktree_create validates arguments, resolves paths, and scrubs secrets", async () => {
     await withTempDir("agy-worktree-create-", async (root) => {
       const inputs: any[] = [];
       const host = new WorktreeBridgeHost(
-        {
-          projectID: "proj_1",
-          worktree: {
-            list: async () => [],
-            create: async (input: any) => {
-              inputs.push(input);
-              return { directory: `${input.directory ?? root} token=ghp_1234567890abcdef` };
-            },
-          },
-        },
+        { projectID: "proj_1", worktree: { list: async () => [], create: async (input: any) => { inputs.push(input); return { directory: `${input.directory ?? root} token=ghp_1234567890abcdef` }; } } },
         () => "build",
       );
       try {
         const server = await host.buildMcpServer("ses_create", root);
         const destination = path.join(root, "dest");
         const source = path.join(root, "source");
-        fs.mkdirSync(destination);
-        fs.mkdirSync(source);
-        fs.mkdirSync(path.join(root, "src-wt"));
-        fs.mkdirSync(path.join(root, ".ssh"));
-        const created = await callTool(server!, "worktree_create", {
-          name: "demo",
-          branch: "feat/x",
-          from: source,
-          directory: destination,
-        });
-        expect(created.isError).toBeUndefined();
+        for (const dir of [destination, source, path.join(root, "src-wt"), path.join(root, ".ssh")]) fs.mkdirSync(dir);
+        const created = await callTool(server!, "worktree_create", { name: "demo", branch: "feat/x", from: source, directory: destination });
+        const createdPayload = JSON.parse(expectToolOk(created));
         expect(inputs[0]).toEqual({ projectID: "proj_1", name: "demo", branch: "feat/x", from: source, directory: destination });
-        const createdPayload = JSON.parse(created.content[0].text);
         expect(createdPayload.directory).toBe(`${destination} token=[REDACTED]`);
-
-        const relative = await callTool(server!, "worktree_create", { directory: "../dest-rel", from: "./src-wt" });
-        expect(relative.isError).toBeUndefined();
-        expect(inputs[1]).toEqual({
-          projectID: "proj_1",
-          directory: path.resolve(root, "..", "dest-rel"),
-          from: path.resolve(root, "src-wt"),
-        });
-
-        const home = await callTool(server!, "worktree_create", { directory: "~", from: "~" });
-        expect(home.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "worktree_create", { directory: "../dest-rel", from: "./src-wt" }));
+        expect(inputs[1]).toEqual({ projectID: "proj_1", directory: path.resolve(root, "..", "dest-rel"), from: path.resolve(root, "src-wt") });
+        expectToolOk(await callTool(server!, "worktree_create", { directory: "~", from: "~" }));
         expect(inputs[2]).toEqual({ projectID: "proj_1", directory: os.homedir(), from: os.homedir() });
-
-        const gitRef = await callTool(server!, "worktree_create", { from: "HEAD" });
-        expect(gitRef.isError).toBe(true);
-        expect(gitRef.content[0].text).toContain('"from"');
-        expect(gitRef.content[0].text).toContain("branch");
-
-        const missingSource = await callTool(server!, "worktree_create", { from: "missing-source-dir" });
-        expect(missingSource.isError).toBe(true);
-        expect(missingSource.content[0].text).toContain('"from"');
-        expect(missingSource.content[0].text).toContain("branch");
-
-        const controlChars = await callTool(server!, "worktree_create", { name: "bad\u0001name" });
-        expect(controlChars.isError).toBe(true);
-        expect(controlChars.content[0].text).toContain("control characters");
-
-        const nonString = await callTool(server!, "worktree_create", { name: 7 });
-        expect(nonString.isError).toBe(true);
-
-        const unknownKey = await callTool(server!, "worktree_create", { path: destination });
-        expect(unknownKey.isError).toBe(true);
-        expect(unknownKey.content[0].text).toContain("Unknown argument");
-
-        const sensitiveDirectory = await callTool(server!, "worktree_create", { directory: ".ssh" });
-        expect(sensitiveDirectory.isError).toBe(true);
-        expect(sensitiveDirectory.content[0].text).toContain("Refused sensitive path");
-
-        const sensitiveFrom = await callTool(server!, "worktree_create", { from: ".ssh" });
-        expect(sensitiveFrom.isError).toBe(true);
-        expect(sensitiveFrom.content[0].text).toContain("Refused sensitive path");
-
-        const sensitiveFromEnv = await callTool(server!, "worktree_create", { from: ".env" });
-        expect(sensitiveFromEnv.isError).toBe(true);
-        expect(sensitiveFromEnv.content[0].text).toContain("Refused sensitive path");
-        expect(sensitiveFromEnv.content[0].text).not.toContain("does not exist");
-
-        for (const badName of ["../outside", "sub/dir", "sub\\dir", "C:leaf", ".", "..", ".env", ".git", ".ssh"]) {
-          const invalidName = await callTool(server!, "worktree_create", { name: badName });
-          expect(invalidName.isError).toBe(true);
-          expect(invalidName.content[0].text).toContain('"name"');
-        }
-
-        const validLeaf = await callTool(server!, "worktree_create", { name: "release.1" });
-        expect(validLeaf.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "worktree_create", { name: "release.1" }));
         expect(inputs[3]).toEqual({ projectID: "proj_1", name: "release.1" });
-
         expect(inputs.length).toBe(4);
       } finally {
         await host.dispose();
@@ -373,86 +337,45 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       const worktreeDir = path.join(root, "wt1");
       const junctionTarget = path.join(root, "wt-junction-target");
       const junctionLink = path.join(root, "wt-junction-link");
-      const parentDir = root;
-      fs.mkdirSync(cwd);
-      fs.mkdirSync(worktreeDir);
-      fs.mkdirSync(junctionTarget);
+      for (const dir of [cwd, worktreeDir, junctionTarget]) fs.mkdirSync(dir);
       fs.symlinkSync(junctionTarget, junctionLink, "junction");
-
       const permissionRequests: any[] = [];
       const removeCalls: any[] = [];
       let permissionOutcome: "allow" | "deny" = "allow";
-      const recorded = [{ directory: worktreeDir }, { directory: junctionLink }, { directory: cwd }, { directory: parentDir }];
+      const recorded = [{ directory: worktreeDir }, { directory: junctionLink }, { directory: cwd }, { directory: root }];
       const host = new WorktreeBridgeHost(
         {
           projectID: "proj_1",
-          worktree: {
-            list: async () => recorded,
-            remove: async (input: any) => {
-              removeCalls.push(input);
-            },
-          },
-          permission: {
-            assert: async (request: any) => {
-              permissionRequests.push(request);
-              if (permissionOutcome === "deny") throw new Error("permission denied by test");
-            },
-          },
+          worktree: { list: async () => recorded, remove: async (input: any) => { removeCalls.push(input); } },
+          permission: { assert: async (request: any) => { permissionRequests.push(request); if (permissionOutcome === "deny") throw new Error("permission denied by test"); } },
         },
         (sessionID) => (sessionID === "ses_remove" ? "build" : undefined),
       );
       try {
         const server = await host.buildMcpServer("ses_remove", cwd);
-
-        const unrecorded = await callTool(server!, "worktree_remove", { directory: path.join(root, "not-recorded") });
-        expect(unrecorded.isError).toBe(true);
-        expect(unrecorded.content[0].text).toContain("not a recorded OpenCode worktree");
+        expectToolError(await callTool(server!, "worktree_remove", { directory: path.join(root, "not-recorded") }), "not a recorded OpenCode worktree");
         expect(permissionRequests.length).toBe(0);
         expect(removeCalls.length).toBe(0);
-
-        const current = await callTool(server!, "worktree_remove", { directory: cwd });
-        expect(current.isError).toBe(true);
-        expect(current.content[0].text).toContain("session_move");
+        expectToolError(await callTool(server!, "worktree_remove", { directory: cwd }), "session_move");
         expect(permissionRequests.length).toBe(0);
-
-        const parent = await callTool(server!, "worktree_remove", { directory: parentDir });
-        expect(parent.isError).toBe(true);
-        expect(parent.content[0].text).toContain("session_move");
+        expectToolError(await callTool(server!, "worktree_remove", { directory: root }), "session_move");
         expect(permissionRequests.length).toBe(0);
-
-        const badForce = await callTool(server!, "worktree_remove", { directory: worktreeDir, force: "yes" });
-        expect(badForce.isError).toBe(true);
-        expect(badForce.content[0].text).toContain('Parameter "force" must be a boolean');
-
+        expectToolError(await callTool(server!, "worktree_remove", { directory: worktreeDir, force: "yes" }), 'Parameter "force" must be a boolean');
         permissionOutcome = "deny";
-        const denied = await callTool(server!, "worktree_remove", { directory: worktreeDir });
-        expect(denied.isError).toBe(true);
-        expect(denied.content[0].text).toContain("was not approved");
+        expectToolError(await callTool(server!, "worktree_remove", { directory: worktreeDir }), "was not approved");
         expect(removeCalls.length).toBe(0);
-
         permissionOutcome = "allow";
-        const allowed = await callTool(server!, "worktree_remove", { directory: path.relative(cwd, worktreeDir) });
-        expect(allowed.isError).toBeUndefined();
+        const allowedText = expectToolOk(await callTool(server!, "worktree_remove", { directory: path.relative(cwd, worktreeDir) }));
         const canonicalWorktree = fs.realpathSync.native(worktreeDir);
-        expect(permissionRequests.at(-1)).toEqual({
-          sessionID: "ses_remove",
-          agent: "build",
-          action: "edit",
-          resources: [canonicalWorktree],
-          metadata: { tool: "worktree_remove", directory: canonicalWorktree, force: false },
-        });
+        expect(permissionRequests.at(-1)).toEqual({ sessionID: "ses_remove", agent: "build", action: "edit", resources: [canonicalWorktree], metadata: { tool: "worktree_remove", directory: canonicalWorktree, force: false } });
         expect(removeCalls).toEqual([{ projectID: "proj_1", directory: worktreeDir, force: false }]);
-        expect(JSON.parse(allowed.content[0].text)).toEqual({ removed: true, directory: canonicalWorktree, force: false });
-
-        const forced = await callTool(server!, "worktree_remove", { directory: worktreeDir, force: true });
-        expect(forced.isError).toBeUndefined();
+        expect(JSON.parse(allowedText)).toEqual({ removed: true, directory: canonicalWorktree, force: false });
+        expectToolOk(await callTool(server!, "worktree_remove", { directory: worktreeDir, force: true }));
         expect(removeCalls[1]).toEqual({ projectID: "proj_1", directory: worktreeDir, force: true });
-
         const canonicalJunctionTarget = fs.realpathSync.native(junctionTarget);
         expect(fs.realpathSync.native(junctionLink)).toBe(canonicalJunctionTarget);
         expect(junctionLink).not.toBe(canonicalJunctionTarget);
-        const linked = await callTool(server!, "worktree_remove", { directory: path.relative(cwd, junctionTarget), force: true });
-        expect(linked.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "worktree_remove", { directory: path.relative(cwd, junctionTarget), force: true }));
         expect(removeCalls[2]).toEqual({ projectID: "proj_1", directory: junctionLink, force: true });
         expect(permissionRequests.at(-1)?.resources).toEqual([canonicalJunctionTarget]);
       } finally {
@@ -469,64 +392,36 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       fs.mkdirSync(sensitive);
       const file = path.join(root, "file.txt");
       fs.writeFileSync(file, "x", "utf8");
-
       const moveCalls: any[] = [];
       const host = new WorktreeBridgeHost(
         {
           projectID: "proj_1",
           worktree: { list: async () => [] },
-          session: {
-            move: async (input: any) => {
-              moveCalls.push(input);
-            },
-          },
+          session: { move: async (input: any) => { moveCalls.push(input); } },
           permission: { assert: async () => {} },
         } as OpenCodeWorktreeHostContext,
         () => "build",
       );
       try {
         const server = await host.buildMcpServer("ses_move", root);
-
-        const relative = await callTool(server!, "session_move", { directory: "target" });
-        expect(relative.isError).toBeUndefined();
+        const relativeText = expectToolOk(await callTool(server!, "session_move", { directory: "target" }));
         const canonicalTarget = fs.realpathSync.native(target);
         expect(moveCalls[0]).toEqual({ sessionID: "ses_move", directory: canonicalTarget, delivery: "queue" });
-        const payload = JSON.parse(relative.content[0].text);
-        expect(payload).toEqual({
+        expect(JSON.parse(relativeText)).toEqual({
           sessionID: "ses_move",
           directory: canonicalTarget,
           applied: "after_turn",
           note: "Session move is queued and takes effect after this turn completes. End this turn without running destination-dependent edits or commands so the next turn starts in the destination directory.",
         });
-
-        const absolute = await callTool(server!, "session_move", { directory: target });
-        expect(absolute.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "session_move", { directory: target }));
         expect(moveCalls[1]).toEqual({ sessionID: "ses_move", directory: canonicalTarget, delivery: "queue" });
-
-        const home = await callTool(server!, "session_move", { directory: "~" });
-        expect(home.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "session_move", { directory: "~" }));
         expect(moveCalls[2]).toEqual({ sessionID: "ses_move", directory: fs.realpathSync.native(os.homedir()), delivery: "queue" });
-
-        const missing = await callTool(server!, "session_move", { directory: "missing-dir" });
-        expect(missing.isError).toBe(true);
-        expect(missing.content[0].text).toContain("does not exist");
-
-        const tildeMissing = await callTool(server!, "session_move", { directory: "~/agy-worktree-missing-dir-xyz" });
-        expect(tildeMissing.isError).toBe(true);
-        expect(tildeMissing.content[0].text).toContain(path.join(os.homedir(), "agy-worktree-missing-dir-xyz"));
-
-        const notDirectory = await callTool(server!, "session_move", { directory: file });
-        expect(notDirectory.isError).toBe(true);
-        expect(notDirectory.content[0].text).toContain("is not a directory");
-
-        const sensitivePath = await callTool(server!, "session_move", { directory: sensitive });
-        expect(sensitivePath.isError).toBe(true);
-        expect(sensitivePath.content[0].text).toContain("Refused sensitive destination");
-
-        const extraSession = await callTool(server!, "session_move", { directory: target, sessionID: "ses_other" });
-        expect(extraSession.isError).toBe(true);
-        expect(extraSession.content[0].text).toContain("Unknown argument");
-
+        expectToolError(await callTool(server!, "session_move", { directory: "missing-dir" }), "does not exist");
+        expectToolError(await callTool(server!, "session_move", { directory: "~/agy-worktree-missing-dir-xyz" }), path.join(os.homedir(), "agy-worktree-missing-dir-xyz"));
+        expectToolError(await callTool(server!, "session_move", { directory: file }), "is not a directory");
+        expectToolError(await callTool(server!, "session_move", { directory: sensitive }), "Refused sensitive destination");
+        expectToolError(await callTool(server!, "session_move", { directory: target, sessionID: "ses_other" }), "Unknown argument");
         expect(moveCalls.length).toBe(3);
       } finally {
         await host.dispose();
@@ -543,7 +438,6 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       const externalDir = path.join(root, "external");
       const externalDenied = path.join(root, "external-denied");
       for (const dir of [insideRoot, recordedSub, externalDir, externalDenied]) fs.mkdirSync(dir, { recursive: true });
-
       const moveCalls: any[] = [];
       const permissionCalls: any[] = [];
       let workspaceID: string | undefined;
@@ -558,70 +452,45 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
               if (getThrows) throw new Error("session lookup failed");
               return { id: "ses_move_gate", location: { directory: projectRoot, ...(workspaceID !== undefined ? { workspaceID } : {}) } };
             },
-            move: async (input: any) => {
-              moveCalls.push(input);
-            },
+            move: async (input: any) => { moveCalls.push(input); },
           },
-          permission: {
-            assert: async (request: any) => {
-              permissionCalls.push(request);
-              if (denyExternal) throw new Error("external directory denied by test");
-            },
-          },
+          permission: { assert: async (request: any) => { permissionCalls.push(request); if (denyExternal) throw new Error("external directory denied by test"); } },
         } as unknown as OpenCodeWorktreeHostContext,
         () => "build",
       );
       try {
         const server = await host.buildMcpServer("ses_move_gate", projectRoot);
-
         // Workspace-managed sessions are refused with the fixed message and never move.
         workspaceID = "ws_1";
-        const refused = await callTool(server!, "session_move", { directory: insideRoot });
-        expect(refused.isError).toBe(true);
-        expect(refused.content[0].text).toBe("Cannot move a workspace-managed session to another directory.");
+        expect(expectToolError(await callTool(server!, "session_move", { directory: insideRoot }))).toBe("Cannot move a workspace-managed session to another directory.");
         expect(moveCalls.length).toBe(0);
         expect(permissionCalls.length).toBe(0);
         workspaceID = undefined;
-
         // A failing session lookup fails open and the move proceeds.
         getThrows = true;
-        const lookupFailOpen = await callTool(server!, "session_move", { directory: insideRoot });
-        expect(lookupFailOpen.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "session_move", { directory: insideRoot }));
         getThrows = false;
         expect(moveCalls.length).toBe(1);
         expect(permissionCalls.length).toBe(0);
-
         // Moving inside the project root needs no external-directory prompt.
         const movesBeforeInside = moveCalls.length;
-        const inside = await callTool(server!, "session_move", { directory: insideRoot });
-        expect(inside.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "session_move", { directory: insideRoot }));
         expect(moveCalls.length).toBe(movesBeforeInside + 1);
         expect(permissionCalls.length).toBe(0);
-
         // Moving to a recorded worktree (or inside it) needs no external-directory prompt.
-        const recorded = await callTool(server!, "session_move", { directory: recordedWt });
-        expect(recorded.isError).toBeUndefined();
-        const recordedNested = await callTool(server!, "session_move", { directory: recordedSub });
-        expect(recordedNested.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "session_move", { directory: recordedWt }));
+        expectToolOk(await callTool(server!, "session_move", { directory: recordedSub }));
         expect(permissionCalls.length).toBe(0);
-
         // Moving outside the project root and recorded worktrees asserts external_directory without save.
-        const external = await callTool(server!, "session_move", { directory: externalDir });
-        expect(external.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "session_move", { directory: externalDir }));
         expect(permissionCalls.length).toBe(1);
-        expect(permissionCalls[0]).toEqual({
-          sessionID: "ses_move_gate",
-          action: "external_directory",
-          resources: [fs.realpathSync.native(externalDir)],
-        });
+        expect(permissionCalls[0]).toEqual({ sessionID: "ses_move_gate", action: "external_directory", resources: [fs.realpathSync.native(externalDir)] });
         expect("save" in permissionCalls[0]).toBe(false);
         expect(moveCalls.at(-1)).toEqual({ sessionID: "ses_move_gate", directory: fs.realpathSync.native(externalDir), delivery: "queue" });
-
         // A denied external-directory assertion blocks the move.
         denyExternal = true;
         const movesBeforeDenied = moveCalls.length;
-        const denied = await callTool(server!, "session_move", { directory: externalDenied });
-        expect(denied.isError).toBe(true);
+        expectToolError(await callTool(server!, "session_move", { directory: externalDenied }));
         expect(moveCalls.length).toBe(movesBeforeDenied);
       } finally {
         await host.dispose();
@@ -629,39 +498,19 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
     });
   });
 
-  test("worktree_remove maps non-forceRequired failures to fixed strings without leaking raw Git prose", async () => {
+  test.each(WORKTREE_REMOVE_ERROR_CASES)("worktree_remove maps $name failures to fixed strings without leaking raw Git prose", async ({ message, contains, absent }) => {
     await withTempDir("agy-worktree-remove-fixed-", async (root) => {
       const cwd = path.join(root, "current");
       const worktreeDir = path.join(root, "wt-fixed");
       fs.mkdirSync(cwd);
       fs.mkdirSync(worktreeDir);
-
-      let failureMode: "generic" | "missing" | "strategy" = "generic";
       const host = new WorktreeBridgeHost(
         {
           projectID: "proj_1",
           worktree: {
             list: async () => [{ directory: worktreeDir }],
             remove: async () => {
-              if (failureMode === "missing") {
-                throw Object.assign(new Error("fatal: '/gone' does not exist raw-git-prose"), {
-                  _tag: "WorktreeError",
-                  name: "WorktreeError",
-                  data: { message: "fatal: '/gone' does not exist raw-git-prose" },
-                });
-              }
-              if (failureMode === "strategy") {
-                throw Object.assign(new Error("No removal strategy is available on this platform raw-git-prose"), {
-                  _tag: "WorktreeError",
-                  name: "WorktreeError",
-                  data: { message: "No removal strategy is available on this platform raw-git-prose" },
-                });
-              }
-              throw Object.assign(new Error("fatal: git prose exploded token=ghp_1234567890abcdef"), {
-                _tag: "WorktreeError",
-                name: "WorktreeError",
-                data: { message: "fatal: git prose exploded token=ghp_1234567890abcdef" },
-              });
+              throw Object.assign(new Error(message), { _tag: "WorktreeError", name: "WorktreeError", data: { message } });
             },
           },
           permission: { assert: async () => {} },
@@ -670,29 +519,8 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       );
       try {
         const server = await host.buildMcpServer("ses_remove_fixed", cwd);
-
-        const generic = await callTool(server!, "worktree_remove", { directory: worktreeDir, force: true });
-        expect(generic.isError).toBe(true);
-        expect(generic.content[0].text).toContain("Failed to remove worktree");
-        expect(generic.content[0].text).toContain("Call worktree_list");
-        expect(generic.content[0].text).not.toContain("fatal:");
-        expect(generic.content[0].text).not.toContain("git prose exploded");
-        expect(generic.content[0].text).not.toContain("ghp_1234567890abcdef");
-
-        failureMode = "missing";
-        const missing = await callTool(server!, "worktree_remove", { directory: worktreeDir, force: true });
-        expect(missing.isError).toBe(true);
-        expect(missing.content[0].text).toContain("no longer exists");
-        expect(missing.content[0].text).toContain("Call worktree_list");
-        expect(missing.content[0].text).not.toContain("fatal:");
-        expect(missing.content[0].text).not.toContain("raw-git-prose");
-
-        failureMode = "strategy";
-        const strategy = await callTool(server!, "worktree_remove", { directory: worktreeDir, force: true });
-        expect(strategy.isError).toBe(true);
-        expect(strategy.content[0].text).toContain("removal strategy is unavailable");
-        expect(strategy.content[0].text).toContain("Call worktree_list");
-        expect(strategy.content[0].text).not.toContain("raw-git-prose");
+        const text = expectToolError(await callTool(server!, "worktree_remove", { directory: worktreeDir, force: true }), ...contains);
+        for (const fragment of absent) expect(text).not.toContain(fragment);
       } finally {
         await host.dispose();
       }
@@ -703,29 +531,19 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
     await withTempDir("agy-worktree-token-", async (root) => {
       const other = path.join(root, "other");
       fs.mkdirSync(other);
-      const host = new WorktreeBridgeHost(
-        { projectID: "proj_1", worktree: { list: async () => [] } },
-        () => "build",
-      );
+      const host = new WorktreeBridgeHost({ projectID: "proj_1", worktree: { list: async () => [] } }, () => "build");
       try {
         const first = await host.buildMcpServer("ses_token", root);
         const second = await host.buildMcpServer("ses_token", root);
         expect(tokenOf(second!)).toBe(tokenOf(first!));
-
         const rotated = await host.buildMcpServer("ses_token", other);
         expect(tokenOf(rotated!)).not.toBe(tokenOf(first!));
-
-        expect((await callMcpRpc(rotated!.url, "", "tools/list")).status).toBe(401);
-        expect((await callMcpRpc(rotated!.url, "wrong-token", "tools/list")).status).toBe(401);
-        expect((await callMcpRpc(rotated!.url, tokenOf(first!), "tools/list")).status).toBe(401);
+        for (const token of ["", "wrong-token", tokenOf(first!)]) expect((await callMcpRpc(rotated!.url, token, "tools/list")).status).toBe(401);
         expect((await callMcpRpc(rotated!.url, tokenOf(rotated!), "tools/list")).status).toBe(200);
-
         await host.revokeSession("ses_token");
         expect((await callMcpRpc(rotated!.url, tokenOf(rotated!), "tools/list")).status).toBe(401);
-
         const reissued = await host.buildMcpServer("ses_token", other);
         expect(tokenOf(reissued!)).not.toBe(tokenOf(rotated!));
-
         await host.dispose();
         expect(await host.buildMcpServer("ses_token", other)).toBeUndefined();
       } finally {
@@ -741,7 +559,6 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       let recorded = [{ directory: initialDir }];
       const refreshCalls: Array<{ projectID: string }> = [];
       let failRefresh = false;
-
       const host = new WorktreeBridgeHost(
         {
           projectID: "proj_refresh",
@@ -750,11 +567,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
             refresh: async (input) => {
               refreshCalls.push(input);
               if (failRefresh) {
-                throw Object.assign(new Error("git worktree list failed"), {
-                  _tag: "WorktreeError",
-                  name: "WorktreeError",
-                  data: { message: "git worktree list failed token=ghp_1234567890abcdef" },
-                });
+                throw Object.assign(new Error("git worktree list failed"), { _tag: "WorktreeError", name: "WorktreeError", data: { message: "git worktree list failed token=ghp_1234567890abcdef" } });
               }
               recorded = [{ directory: initialDir }, { directory: externalDir, strategy: "branch" }];
             },
@@ -766,31 +579,16 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         const server = await host.buildMcpServer("ses_refresh_list", root);
         const listRes = await callMcpRpc(server!.url, tokenOf(server!), "tools/list");
         const listTool = listRes.body.result.tools.find((t: any) => t.name === "worktree_list");
-        expect(listTool.inputSchema.properties.refresh).toEqual({
-          type: "boolean",
-          description: expect.stringContaining("reconcile"),
-        });
-
-        const before = await callTool(server!, "worktree_list", {});
-        expect(JSON.parse(before.content[0].text)).toEqual({ worktrees: [{ directory: initialDir }] });
+        expect(listTool.inputSchema.properties.refresh).toEqual({ type: "boolean", description: expect.stringContaining("reconcile") });
+        expect(JSON.parse(expectToolOk(await callTool(server!, "worktree_list", {})))).toEqual({ worktrees: [{ directory: initialDir }] });
         expect(refreshCalls).toEqual([]);
-
-        const badRefresh = await callTool(server!, "worktree_list", { refresh: "yes" });
-        expect(badRefresh.isError).toBe(true);
-        expect(badRefresh.content[0].text).toContain('Parameter "refresh" must be a boolean');
-
+        expectToolError(await callTool(server!, "worktree_list", { refresh: "yes" }), 'Parameter "refresh" must be a boolean');
         const after = await callTool(server!, "worktree_list", { refresh: true });
-        expect(after.isError).toBeUndefined();
+        const afterText = expectToolOk(after);
         expect(refreshCalls).toEqual([{ projectID: "proj_refresh" }]);
-        expect(JSON.parse(after.content[0].text)).toEqual({
-          worktrees: [{ directory: initialDir }, { directory: externalDir, strategy: "branch" }],
-        });
-
+        expect(JSON.parse(afterText)).toEqual({ worktrees: [{ directory: initialDir }, { directory: externalDir, strategy: "branch" }] });
         failRefresh = true;
-        const failed = await callTool(server!, "worktree_list", { refresh: true });
-        expect(failed.isError).toBe(true);
-        expect(failed.content[0].text).toContain("Failed to refresh OpenCode worktrees");
-        expect(failed.content[0].text).toContain("token=[REDACTED]");
+        expectToolError(await callTool(server!, "worktree_list", { refresh: true }), "Failed to refresh OpenCode worktrees", "token=[REDACTED]");
       } finally {
         await host.dispose();
       }
@@ -805,16 +603,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       let releaseRefresh: (() => void) | undefined;
       const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
       const host = new WorktreeBridgeHost(
-        {
-          projectID: "proj_single",
-          worktree: {
-            list: async () => recorded,
-            refresh: async (input) => {
-              refreshCalls.push(input);
-              await refreshGate;
-            },
-          },
-        },
+        { projectID: "proj_single", worktree: { list: async () => recorded, refresh: async (input) => { refreshCalls.push(input); await refreshGate; } } },
         () => "build",
       );
       try {
@@ -827,11 +616,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
         await wait(50);
         expect(refreshCalls.length).toBe(1);
         releaseRefresh?.();
-        const results = await Promise.all(calls);
-        for (const result of results) {
-          expect(result.isError).toBeUndefined();
-          expect(JSON.parse(result.content[0].text)).toEqual({ worktrees: recorded });
-        }
+        for (const result of await Promise.all(calls)) expect(JSON.parse(expectToolOk(result))).toEqual({ worktrees: recorded });
         expect(refreshCalls).toEqual([{ projectID: "proj_single" }]);
       } finally {
         await host.dispose().catch(() => {});
@@ -846,19 +631,11 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       const dirtyWt = path.join(root, "wt-dirty");
       const unrecordedDir = path.join(root, "wt-unrecorded");
       for (const dir of [cwd, externalWt, dirtyWt, unrecordedDir]) fs.mkdirSync(dir);
-
       let recorded: Array<{ directory: string }> = [{ directory: dirtyWt }];
       const refreshCalls: Array<{ projectID: string }> = [];
       const permissionCalls: any[] = [];
       const removeCalls: any[] = [];
-      let removeErrorMode:
-        | "none"
-        | "forceRequiredDirect"
-        | "forceRequiredWrapped"
-        | "forceRequiredFlat"
-        | "forceRequiredGitMessage"
-        | "genericWorktree" = "none";
-
+      let removeErrorMode: "none" | ForceErrorMode = "none";
       const host = new WorktreeBridgeHost(
         {
           projectID: "proj_rem",
@@ -866,118 +643,34 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
             list: async () => recorded,
             refresh: async (input) => {
               refreshCalls.push(input);
-              if (!recorded.some((entry) => entry.directory === externalWt)) {
-                recorded = [...recorded, { directory: externalWt }];
-              }
+              if (!recorded.some((entry) => entry.directory === externalWt)) recorded = [...recorded, { directory: externalWt }];
             },
             remove: async (input) => {
               removeCalls.push(input);
-              if (removeErrorMode === "forceRequiredDirect") {
-                throw Object.assign(new Error("WorktreeError"), {
-                  _tag: "WorktreeError",
-                  name: "WorktreeError",
-                  data: {
-                    message: "Worktree has uncommitted changes token=ghp_1234567890abcdef",
-                    forceRequired: true,
-                  },
-                });
-              }
-              if (removeErrorMode === "forceRequiredWrapped") {
-                const causeSym = Symbol.for("effect/Runtime/FiberFailure/Cause");
-                const wrapped = new Error("FiberFailure");
-                (wrapped as any)[causeSym] = {
-                  _tag: "Fail",
-                  error: {
-                    _tag: "WorktreeError",
-                    name: "WorktreeError",
-                    data: { message: "Worktree has untracked files", forceRequired: true },
-                  },
-                };
-                throw wrapped;
-              }
-              if (removeErrorMode === "forceRequiredFlat") {
-                throw Object.assign(new Error("Worktree contains modified files"), {
-                  _tag: "RemoveError",
-                  forceRequired: true,
-                });
-              }
-              if (removeErrorMode === "forceRequiredGitMessage") {
-                throw new Error("fatal: 'wt-dirty' contains modified or untracked files, use --force to delete it");
-              }
-              if (removeErrorMode === "genericWorktree") {
-                throw {
-                  _tag: "WorktreeError",
-                  name: "WorktreeError",
-                  data: { message: "Git failed to prune worktree" },
-                };
-              }
+              if (removeErrorMode !== "none") throw makeRemoveError(removeErrorMode);
             },
           },
-          permission: {
-            assert: async (req) => {
-              permissionCalls.push(req);
-            },
-          },
+          permission: { assert: async (req) => { permissionCalls.push(req); } },
         },
         () => "build",
       );
-
       try {
         const server = await host.buildMcpServer("ses_rem_refresh", cwd);
-
         // Lookup miss reconciles via refresh and still enforces edit permission
-        const reconciled = await callTool(server!, "worktree_remove", { directory: externalWt });
-        expect(reconciled.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "worktree_remove", { directory: externalWt }));
         expect(refreshCalls).toEqual([{ projectID: "proj_rem" }]);
         expect(permissionCalls).toHaveLength(1);
         expect(permissionCalls[0].action).toBe("edit");
         expect(removeCalls).toEqual([{ projectID: "proj_rem", directory: externalWt, force: false }]);
-
         // Still refuses unrecorded directory even after refresh
-        const stillUnrecorded = await callTool(server!, "worktree_remove", { directory: unrecordedDir });
-        expect(stillUnrecorded.isError).toBe(true);
-        expect(stillUnrecorded.content[0].text).toContain("not a recorded OpenCode worktree");
+        expectToolError(await callTool(server!, "worktree_remove", { directory: unrecordedDir }), "not a recorded OpenCode worktree");
         expect(permissionCalls).toHaveLength(1);
         expect(removeCalls).toHaveLength(1);
-
-        // Direct WorktreeError with forceRequired: true returns actionable tool error (not JSON-RPC -32603)
-        removeErrorMode = "forceRequiredDirect";
-        const forceDirect = await callTool(server!, "worktree_remove", { directory: dirtyWt });
-        expect(forceDirect.isError).toBe(true);
-        expect(forceDirect.content[0].text).toContain("forceRequired: true");
-        expect(forceDirect.content[0].text).toContain("force: true");
-        expect(forceDirect.content[0].text).toContain("uncommitted changes");
-        expect(forceDirect.content[0].text).toContain("token=[REDACTED]");
-
-        // Effect FiberFailure-wrapped WorktreeError with forceRequired: true
-        removeErrorMode = "forceRequiredWrapped";
-        const forceWrapped = await callTool(server!, "worktree_remove", { directory: dirtyWt });
-        expect(forceWrapped.isError).toBe(true);
-        expect(forceWrapped.content[0].text).toContain("forceRequired: true");
-        expect(forceWrapped.content[0].text).toContain("untracked files");
-
-        // Flat Core error with top-level forceRequired: true
-        removeErrorMode = "forceRequiredFlat";
-        const forceFlat = await callTool(server!, "worktree_remove", { directory: dirtyWt });
-        expect(forceFlat.isError).toBe(true);
-        expect(forceFlat.content[0].text).toContain("forceRequired: true");
-        expect(forceFlat.content[0].text).toContain("force: true");
-
-        // Raw git dirty-worktree Error from SDK host.worktree.remove
-        removeErrorMode = "forceRequiredGitMessage";
-        const forceGitMsg = await callTool(server!, "worktree_remove", { directory: dirtyWt });
-        expect(forceGitMsg.isError).toBe(true);
-        expect(forceGitMsg.content[0].text).toContain("forceRequired: true");
-        expect(forceGitMsg.content[0].text).toContain("contains modified or untracked files");
-
-        // Generic WorktreeError without forceRequired maps to a fixed string (raw prose must not leak)
-        removeErrorMode = "genericWorktree";
-        const genericErr = await callTool(server!, "worktree_remove", { directory: dirtyWt, force: true });
-        expect(genericErr.isError).toBe(true);
-        expect(genericErr.content[0].text).toContain("Failed to remove worktree");
-        expect(genericErr.content[0].text).toContain("Call worktree_list");
-        expect(genericErr.content[0].text).not.toContain("Git failed to prune worktree");
-        expect(genericErr.content[0].text).not.toContain("forceRequired: true");
+        for (const [mode, force, contains, absent] of FORCE_ERROR_CASES) {
+          removeErrorMode = mode;
+          const text = expectToolError(await callTool(server!, "worktree_remove", { directory: dirtyWt, ...(force ? { force: true } : {}) }), ...contains);
+          for (const fragment of absent) expect(text).not.toContain(fragment);
+        }
       } finally {
         await host.dispose();
       }
@@ -990,7 +683,6 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       fs.mkdirSync(realParent);
       const link = path.join(root, "benign-link");
       fs.symlinkSync(realParent, link, process.platform === "win32" ? "junction" : "dir");
-
       const expectedMissing = path.join(fs.realpathSync.native(realParent), "missing", "leaf.txt");
       expect(normalizePathKey(canonicalizePath(path.join(link, "missing", "leaf.txt")))).toBe(normalizePathKey(expectedMissing));
       expect(normalizePathKey(canonicalizePath(link))).toBe(normalizePathKey(fs.realpathSync.native(realParent)));
@@ -1003,26 +695,14 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       fs.mkdirSync(sensitiveDir);
       const link = path.join(root, "benign-parent");
       fs.symlinkSync(sensitiveDir, link, process.platform === "win32" ? "junction" : "dir");
-
       const created: any[] = [];
       const host = new WorktreeBridgeHost(
-        {
-          projectID: "proj_canon",
-          worktree: {
-            create: async (input) => {
-              created.push(input);
-              return { directory: path.join(root, "created-wt") };
-            },
-          },
-        },
+        { projectID: "proj_canon", worktree: { create: async (input) => { created.push(input); return { directory: path.join(root, "created-wt") }; } } },
         () => "build",
       );
       try {
         const server = await host.buildMcpServer("ses_create_canon", root);
-        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", {
-          name: "worktree_create",
-          arguments: { directory: path.join(link, "new-worktree") },
-        });
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", { name: "worktree_create", arguments: { directory: path.join(link, "new-worktree") } });
         expect(res.body.result.isError).toBe(true);
         expect(res.body.result.content[0].text).toContain('Refused sensitive path "directory"');
         expect(created).toHaveLength(0);
@@ -1035,35 +715,22 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
   test("worktree_remove re-checks the capability after the permission await and skips the mutation", async () => {
     await withTempDir("agy-worktree-remove-race-", async (root) => {
       const workspaceRoot = path.join(root, "workspace");
-      fs.mkdirSync(workspaceRoot);
       const removable = path.join(root, "recorded-wt");
+      fs.mkdirSync(workspaceRoot);
       fs.mkdirSync(removable);
-
       const removeCalls: any[] = [];
       let host!: WorktreeBridgeHost;
       host = new WorktreeBridgeHost(
         {
           projectID: "proj_race",
-          worktree: {
-            list: async () => [{ directory: removable }],
-            remove: async (input) => {
-              removeCalls.push(input);
-            },
-          },
-          permission: {
-            assert: async () => {
-              await host.revokeSession("ses_remove_race");
-            },
-          },
+          worktree: { list: async () => [{ directory: removable }], remove: async (input) => { removeCalls.push(input); } },
+          permission: { assert: async () => { await host.revokeSession("ses_remove_race"); } },
         },
         () => "build",
       );
       try {
         const server = await host.buildMcpServer("ses_remove_race", workspaceRoot);
-        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", {
-          name: "worktree_remove",
-          arguments: { directory: removable },
-        });
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", { name: "worktree_remove", arguments: { directory: removable } });
         expect(res.body.result).toBeUndefined();
         expect(String(res.body.error?.message ?? "")).toContain("revoked");
         expect(removeCalls).toHaveLength(0);
@@ -1079,12 +746,7 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
       host = new WorktreeBridgeHost(
         {
           projectID: "proj_race",
-          worktree: {
-            list: async () => {
-              await host.revokeSession("ses_list_race");
-              return [{ directory: path.join(root, "wt") }];
-            },
-          },
+          worktree: { list: async () => { await host.revokeSession("ses_list_race"); return [{ directory: path.join(root, "wt") }]; } },
         },
         () => "build",
       );
@@ -1107,7 +769,6 @@ describe("session-bridge worktree integration", () => {
       const outside = path.join(root, "other");
       const inside = path.join(defaultCwd, "nested");
       for (const dir of [defaultCwd, outside, inside]) fs.mkdirSync(dir, { recursive: true });
-
       const ctx: any = {
         location: { directory: defaultCwd, project: { id: "proj_1" } },
         storage: { get: async () => undefined, set: async () => {}, remove: async () => {} },
@@ -1116,17 +777,17 @@ describe("session-bridge worktree integration", () => {
         worktree: { list: async () => [] },
       };
       const bridge = new AgySessionBridge(ctx, defaultCwd, { disableHandover: true, codeMode: { enabled: false }, skills: false });
+      const internals = bridgeInternals(bridge);
       try {
-        (bridge as any).getOrCreateSession("ses_out");
-        expect((bridge as any).sessions.has("ses_out")).toBe(true);
+        internals.getOrCreateSession("ses_out");
+        expect(internals.sessions.has("ses_out")).toBe(true);
         await bridge.handleSessionMoved("ses_out", outside);
-        expect((bridge as any).sessions.has("ses_out")).toBe(false);
+        expect(internals.sessions.has("ses_out")).toBe(false);
         expect(bridge.getStatusSummary()).toContain("0 tracked,");
-
-        (bridge as any).getOrCreateSession("ses_in");
+        internals.getOrCreateSession("ses_in");
         await bridge.handleSessionMoved("ses_in", inside);
-        expect((bridge as any).sessions.has("ses_in")).toBe(true);
-        expect((bridge as any).sessions.get("ses_in").cwd).toBe(inside);
+        expect(internals.sessions.has("ses_in")).toBe(true);
+        expect(internals.sessions.get("ses_in")!.cwd).toBe(inside);
         expect(bridge.getStatusSummary()).toMatch(/Worktrees\s+enabled/);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
@@ -1134,60 +795,30 @@ describe("session-bridge worktree integration", () => {
     });
   });
 
-  test("handlePermissionRequest maps opencode-worktree tools to actions and resources", async () => {
+  test.each(PERMISSION_TOOL_MAPPING_CASES)("handlePermissionRequest maps $tool to $action with expected resources", async ({ tool, args, action, resources }) => {
     await withTempDir("agy-bridge-worktree-perm-", async (root) => {
       const asserted: any[] = [];
       const ctx: any = {
         location: { directory: root, project: { id: "proj_1" } },
         storage: { get: async () => undefined, set: async () => {}, remove: async () => {} },
-        permission: {
-          assert: async (request: any) => {
-            asserted.push(request);
-          },
-        },
+        permission: { assert: async (request: any) => { asserted.push(request); } },
         session: { get: async () => ({}), move: async () => {} },
         worktree: { list: async () => [] },
       };
       const bridge = new AgySessionBridge(ctx, root, { disableHandover: true, codeMode: { enabled: false }, skills: false });
+      const internals = bridgeInternals(bridge);
       try {
-        const session = (bridge as any).getOrCreateSession("ses_perm");
-        const ask = (tool: string, args: unknown) =>
-          (bridge as any).handlePermissionRequest(session, {
-            sessionId: "acp_1",
-            toolCall: {
-              toolCallId: `p-${tool}`,
-              name: `mcp_opencode-worktree_${tool}`,
-              title: "Run call_mcp_tool",
-              rawInput: args,
-            },
-            options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
-          });
-
-        await ask("worktree_list", {});
-        await ask("worktree_create", { name: "feat-mcp" });
-        await ask("worktree_create", {});
-        await ask("worktree_remove", { directory: path.join(root, "..", "wt1") });
-        await ask("session_move", { directory: "sub" });
-        await ask("session_move", {});
-
-        expect(asserted.map((request) => request.action)).toEqual([
-          "read",
-          "antigravity.opencode_worktree",
-          "antigravity.opencode_worktree",
-          "edit",
-          "antigravity.opencode_session_move",
-          "antigravity.opencode_session_move",
-        ]);
-        expect(asserted[0].resources).toEqual([root]);
-        expect(asserted[1].resources).toEqual(["feat-mcp"]);
-        expect(asserted[2].resources).toEqual([root]);
-        expect(asserted[3].resources).toEqual([path.resolve(root, "..", "wt1")]);
-        expect(asserted[4].resources).toEqual([path.resolve(root, "sub")]);
-        expect(asserted[5].resources).toEqual([root]);
+        const session = internals.getOrCreateSession("ses_perm");
+        await internals.handlePermissionRequest(session, {
+          sessionId: "acp_1",
+          toolCall: { toolCallId: `p-${tool}`, name: `mcp_opencode-worktree_${tool}`, title: "Run call_mcp_tool", rawInput: args(root) },
+          options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }],
+        });
+        expect(asserted).toHaveLength(1);
+        expect(asserted[0].action).toBe(action);
+        expect(asserted[0].resources).toEqual(resources(root));
         expect(asserted[0].agent).toBe("build");
-        for (const request of asserted) {
-          expect("save" in request).toBe(false);
-        }
+        expect("save" in asserted[0]).toBe(false);
       } finally {
         await bridge.disposeAll({ allowHandover: false });
       }
@@ -1195,87 +826,27 @@ describe("session-bridge worktree integration", () => {
   });
 
   test("normalizeToolDisplayName and deriveToolTitle cover all opencode-worktree tools", () => {
-    expect(normalizeToolDisplayName("mcp_opencode-worktree_worktree_list")).toBe("worktree list");
-    expect(normalizeToolDisplayName("mcp_opencode-worktree_worktree_create")).toBe("worktree create");
-    expect(normalizeToolDisplayName("mcp_opencode-worktree_worktree_remove")).toBe("worktree remove");
-    expect(normalizeToolDisplayName("mcp_opencode-worktree_session_move")).toBe("session move");
-
-    const generic = (rawInput: unknown) =>
-      deriveToolTitle({ sessionUpdate: "tool_call", title: "Run call_mcp_tool", rawInput } as any, "worktree list");
-    expect(generic({})).toBe("List OpenCode worktrees");
-
-    expect(
-      deriveToolTitle({ sessionUpdate: "tool_call", title: "Run call_mcp_tool", rawInput: { name: "feat-mcp" } } as any, "worktree create"),
-    ).toBe("Create worktree feat-mcp");
-    expect(
-      deriveToolTitle({ sessionUpdate: "tool_call", title: "Run call_mcp_tool", rawInput: { branch: "main" } } as any, "worktree create"),
-    ).toBe("Create worktree main");
-    expect(deriveToolTitle({ sessionUpdate: "tool_call", title: "Run call_mcp_tool", rawInput: {} } as any, "worktree create")).toBe(
-      "Create worktree",
-    );
-    expect(
-      deriveToolTitle(
-        { sessionUpdate: "tool_call", title: "Run call_mcp_tool", rawInput: { directory: "C:\\repo\\wt1" } } as any,
-        "worktree remove",
-      ),
-    ).toBe("Remove worktree C:\\repo\\wt1");
-    expect(
-      deriveToolTitle(
-        { sessionUpdate: "tool_call", title: "Run call_mcp_tool", rawInput: { directory: "C:\\repo\\dest" } } as any,
-        "session move",
-      ),
-    ).toBe("Move session to C:\\repo\\dest");
-    expect(
-      deriveToolTitle(
-        { sessionUpdate: "tool_call", title: "Remove worktree C:\\repo\\wt1", rawInput: { directory: "C:\\repo\\wt1" } } as any,
-        "worktree remove",
-      ),
-    ).toBe("Remove worktree C:\\repo\\wt1");
+    for (const [name, display] of [["mcp_opencode-worktree_worktree_list", "worktree list"], ["mcp_opencode-worktree_worktree_create", "worktree create"], ["mcp_opencode-worktree_worktree_remove", "worktree remove"], ["mcp_opencode-worktree_session_move", "session move"]] as const) expect(normalizeToolDisplayName(name)).toBe(display);
+    for (const [rawInput, kind, expected] of [
+      [{}, "worktree list", "List OpenCode worktrees"],
+      [{ name: "feat-mcp" }, "worktree create", "Create worktree feat-mcp"],
+      [{ branch: "main" }, "worktree create", "Create worktree main"],
+      [{}, "worktree create", "Create worktree"],
+      [{ directory: "C:\\repo\\wt1" }, "worktree remove", "Remove worktree C:\\repo\\wt1"],
+      [{ directory: "C:\\repo\\dest" }, "session move", "Move session to C:\\repo\\dest"],
+    ] as const) expect(deriveToolTitle(toolCallInput(rawInput), kind)).toBe(expected);
+    expect(deriveToolTitle(toolCallInput({ directory: "C:\\repo\\wt1" }, "Remove worktree C:\\repo\\wt1"), "worktree remove")).toBe("Remove worktree C:\\repo\\wt1");
   });
 
   test("SubagentBroker blocks opencode-worktree tools and namespaces", () => {
-    for (const name of [
-      "mcp_opencode-worktree_worktree_list",
-      "mcp_opencode-worktree_worktree_create",
-      "mcp_opencode-worktree_worktree_remove",
-      "mcp_opencode-worktree_session_move",
-      "opencode-worktree:worktree_remove",
-      "opencode-worktree/session_move",
-      "opencode-worktree",
-      "opencode_worktree",
-      "opencode_worktree_remove",
-      "opencode_worktree_create",
-      "opencode_worktree_list",
-      "opencode_worktree_session_move",
-      "opencode-worktree_worktree_remove",
-      "mcp_opencode_worktree_worktree_remove",
-      "mcp_opencode_worktree_deadbeef_worktree_create",
-      "opencode_worktree_deadbeef_remove",
-      "opencode_subagent_run",
-      "opencode-subagent_run",
-      "mcp_opencode_subagent_run",
-      "opencode_delegate_run",
-      "opencode_worktree:remove",
-      "opencode_worktree/remove",
-    ]) {
-      expect(isBlockedSubagentName(name)).toBe(true);
-    }
-    expect(isBlockedSubagentName("read_tool", "opencode-worktree")).toBe(true);
-    expect(isBlockedSubagentName("read_tool", "opencode_worktree")).toBe(true);
-    expect(isBlockedSubagentName("read")).toBe(false);
-    expect(isBlockedSubagentName("opencode_execute")).toBe(false);
-    expect(isBlockedSubagentName("worktree_notes")).toBe(false);
-    expect(isBlockedSubagentName("mcp_opencode-skill_load")).toBe(false);
+    const blocked = ["mcp_opencode-worktree_worktree_list", "mcp_opencode-worktree_worktree_create", "mcp_opencode-worktree_worktree_remove", "mcp_opencode-worktree_session_move", "opencode-worktree:worktree_remove", "opencode-worktree/session_move", "opencode-worktree", "opencode_worktree", "opencode_worktree_remove", "opencode_worktree_create", "opencode_worktree_list", "opencode_worktree_session_move", "opencode-worktree_worktree_remove", "mcp_opencode_worktree_worktree_remove", "mcp_opencode_worktree_deadbeef_worktree_create", "opencode_worktree_deadbeef_remove", "opencode_subagent_run", "opencode-subagent_run", "mcp_opencode_subagent_run", "opencode_delegate_run", "opencode_worktree:remove", "opencode_worktree/remove"];
+    for (const name of blocked) expect(isBlockedSubagentName(name)).toBe(true);
+    for (const [name, server] of [["read_tool", "opencode-worktree"], ["read_tool", "opencode_worktree"]] as const) expect(isBlockedSubagentName(name, server)).toBe(true);
+    for (const name of ["read", "opencode_execute", "worktree_notes", "mcp_opencode-skill_load"]) expect(isBlockedSubagentName(name)).toBe(false);
   });
 });
 
-// ---------------------------------------------------------------------------
-// Tear Property-Based Tests — Worktree Tool Matching & Recorded Worktree Normalization
-// ---------------------------------------------------------------------------
-
-const worktreeHex8Gen = gen
-  .array(gen.constantFrom(..."0123456789abcdefABCDEF"), { minLength: 8, maxLength: 8 })
-  .map((chars) => chars.join(""));
+const worktreeHex8Gen = gen.array(gen.constantFrom(..."0123456789abcdefABCDEF"), { minLength: 8, maxLength: 8 }).map((chars) => chars.join(""));
 
 propTest(
   "isOpenCodeWorktreeToolName matches optional 8-hex suffixes without false positives",
@@ -1289,15 +860,7 @@ propTest(
       invalidName: gen.oneOf(
         worktreeHex8Gen.map((h) => `mcp_opencode-worktree_${h.slice(0, 7)}_worktree_create`),
         worktreeHex8Gen.map((h) => `mcp_opencode-worktree_${h}f_session_move`),
-        gen.constantFrom(
-          "mcp_opencode-worktree_zzzzzzzz_worktree_list",
-          "opencode-worktree_other",
-          "opencode-worktree_list_extra",
-          "my_opencode-worktree_session_move",
-          "mcp_opencode-skill_load",
-          "worktree_list",
-          "",
-        ),
+        gen.constantFrom("mcp_opencode-worktree_zzzzzzzz_worktree_list", "opencode-worktree_other", "opencode-worktree_list_extra", "my_opencode-worktree_session_move", "mcp_opencode-skill_load", "worktree_list", ""),
       ),
     }),
     ({ prefix, server, hex8, tool, pad, invalidName }) => {
@@ -1306,35 +869,20 @@ propTest(
       expect(isOpenCodeWorktreeToolName(invalidName)).toBe(false);
     },
   )
-    .example([
-      {
-        prefix: "mcp_",
-        server: "opencode-worktree",
-        hex8: "31d11329",
-        tool: "_worktree_create",
-        pad: "",
-        invalidName: "mcp_opencode-worktree_31d1132_worktree_create",
-      },
-    ])
-    .example([
-      {
-        prefix: "",
-        server: "opencode_worktree",
-        hex8: "deadbeef",
-        tool: "_session_move",
-        pad: " ",
-        invalidName: "opencode-worktree_other",
-      },
-    ]),
+    .example([{ prefix: "mcp_", server: "opencode-worktree", hex8: "31d11329", tool: "_worktree_create", pad: "", invalidName: "mcp_opencode-worktree_31d1132_worktree_create" }])
+    .example([{ prefix: "", server: "opencode_worktree", hex8: "deadbeef", tool: "_session_move", pad: " ", invalidName: "opencode-worktree_other" }]),
 );
 
 const worktreeItemGen = gen.oneOf(
   gen.record({
     directory: gen.constantFrom("/repo/wt-a", "/repo/wt-b", "C:\\work\\wt-1"),
-    strategy: gen.oneOf(gen.constant(undefined), gen.constantFrom("branch", "  root  ", "   ", "", 42 as any)),
+    strategy: gen.oneOf(gen.constant(undefined), gen.constantFrom("branch", "  root  ", "   ", "", 42 as unknown as string)),
   }),
   gen.constantFrom(null, undefined, 42, "str", {}, { directory: "" }, { directory: "   " }, { directory: 123 }),
 );
+
+const isRecordedItem = (item: unknown): item is { directory: string; strategy?: unknown } =>
+  Boolean(item && typeof item === "object" && typeof (item as { directory?: unknown }).directory === "string" && (item as { directory: string }).directory.trim());
 
 propTest(
   "normalizeRecordedWorktrees is idempotent, accepts the WorktreeDomain array, trims strategies, and drops malformed entries",
@@ -1345,24 +893,13 @@ propTest(
     }),
     ({ items, wrapper }) => {
       const input = wrapper === "array" ? items : wrapper === "malformed_null" ? null : { data: "not-an-array" };
-
       const normalized = normalizeRecordedWorktrees(input);
-
       if (wrapper === "malformed_null" || wrapper === "malformed_obj") {
         expect(normalized).toEqual([]);
       } else {
-        const expected = items
-          .filter(
-            (item): item is { directory: string; strategy?: unknown } =>
-              Boolean(item && typeof item === "object" && typeof (item as any).directory === "string" && (item as any).directory.trim()),
-          )
-          .map((item) => ({
-            directory: item.directory,
-            ...(typeof item.strategy === "string" && item.strategy.trim() ? { strategy: item.strategy.trim() } : {}),
-          }));
+        const expected = items.filter(isRecordedItem).map((item) => ({ directory: item.directory, ...(typeof item.strategy === "string" && item.strategy.trim() ? { strategy: item.strategy.trim() } : {}) }));
         expect(normalized).toEqual(expected);
       }
-
       for (const entry of normalized) {
         expect(typeof entry.directory).toBe("string");
         expect(entry.directory.trim().length).toBeGreaterThan(0);
@@ -1372,50 +909,20 @@ propTest(
           expect(entry.strategy).toBe(entry.strategy!.trim());
         }
       }
-
       // Idempotency on the normalized array
       expect(normalizeRecordedWorktrees(normalized)).toEqual(normalized);
       expect(normalizeRecordedWorktrees({ data: normalized })).toEqual([]);
     },
   )
-    .example([
-      {
-        items: [
-          { directory: "/wt/a", strategy: "  branch  " },
-          { directory: "   " },
-          null,
-          { directory: "/wt/b", strategy: "   " },
-        ],
-        wrapper: "array",
-      },
-    ])
-    .example([
-      {
-        items: [{ directory: "/wt/a", strategy: "root" }],
-        wrapper: "malformed_obj",
-      },
-    ]),
+    .example([{ items: [{ directory: "/wt/a", strategy: "  branch  " }, { directory: "   " }, null, { directory: "/wt/b", strategy: "   " }], wrapper: "array" }])
+    .example([{ items: [{ directory: "/wt/a", strategy: "root" }], wrapper: "malformed_obj" }])
+    .example([{ items: Array.from({ length: 40 }, (_, i) => ({ directory: `/wt/stress-${i}`, strategy: i % 2 ? "  branch  " : "root" })), wrapper: "array" }]),
 );
 
-// ---------------------------------------------------------------------------
-// Tear Property-Based Tests — Worktree Instruction Block, Error Extraction & Path Validation
-// ---------------------------------------------------------------------------
-
-const errorLeafStyleGen = gen.constantFrom(
-  "worktreeData",
-  "dataBoolean",
-  "flatTag",
-  "flatBoolean",
-  "errorMessage",
-);
+const errorLeafStyleGen = gen.constantFrom("worktreeData", "dataBoolean", "flatTag", "flatBoolean", "errorMessage");
 const errorLeafTextGen = gen.constantFrom(
-  { text: "Worktree has uncommitted changes", dirty: true },
-  { text: "working tree contains modified files", dirty: true },
-  { text: "untracked files present", dirty: true },
-  { text: "worktree is dirty", dirty: true },
-  { text: "git worktree prune failed", dirty: false },
-  { text: "permission denied by repository", dirty: false },
-  { text: "fatal: cannot remove worktree", dirty: false },
+  { text: "Worktree has uncommitted changes", dirty: true }, { text: "working tree contains modified files", dirty: true }, { text: "untracked files present", dirty: true }, { text: "worktree is dirty", dirty: true },
+  { text: "git worktree prune failed", dirty: false }, { text: "permission denied by repository", dirty: false }, { text: "fatal: cannot remove worktree", dirty: false },
 );
 const errorWrapperFieldGen = gen.constantFrom("cause", "error", "failure", "reason", "reasons");
 const errorForceFlagGen = gen.oneOf(gen.constant(undefined), gen.constant(true), gen.constant(false));
@@ -1425,23 +932,14 @@ async function callRemoveWithThrownError(makeError: () => unknown, force = false
   const cwd = path.join(base, "cwd");
   const target = path.join(base, "recorded-wt");
   const host = new WorktreeBridgeHost(
-    {
-      projectID: "proj_pbt",
-      worktree: {
-        list: async () => [{ directory: target }],
-        remove: async () => {
-          throw makeError();
-        },
-      },
-      permission: { assert: async () => {} },
-    },
+    { projectID: "proj_pbt", worktree: { list: async () => [{ directory: target }], remove: async () => { throw makeError(); } }, permission: { assert: async () => {} } },
     () => undefined,
   );
   const cap = { sessionID: "ses_pbt", cwd, token: "pbt-token", tokenHash: Buffer.alloc(0) };
   (host as unknown as { readonly httpServer: { readonly capabilities: Map<string, unknown> } }).httpServer.capabilities.set(cap.sessionID, cap);
   try {
-    const result = await (host as any).callRemove(cap, { directory: target, force });
-    return { threw: false as const, isError: result.isError === true, text: result.content[0].text as string };
+    const result = await (host as unknown as { callRemove(cap: unknown, input: unknown): Promise<ToolResult> }).callRemove(cap, { directory: target, force });
+    return { threw: false as const, isError: result.isError === true, text: result.content[0]!.text };
   } catch (error) {
     return { threw: true as const, message: error instanceof Error ? error.message : String(error) };
   } finally {
@@ -1463,24 +961,13 @@ propTest(
     async ({ fields, style, leaf, forceFlag, cycle, force }) => {
       const pathFields = cycle ? fields.map((field) => (field === "cause" ? "error" : field)) : fields;
       let leafNode: unknown;
-      if (style === "worktreeData") {
-        leafNode = {
-          _tag: "WorktreeError",
-          name: "WorktreeError",
-          data: { message: leaf.text, ...(forceFlag === undefined ? {} : { forceRequired: forceFlag }) },
-        };
-      } else if (style === "dataBoolean") {
-        leafNode = { data: { message: leaf.text, forceRequired: forceFlag === true } };
-      } else if (style === "flatTag") {
-        leafNode =
-          forceFlag === undefined
-            ? { _tag: "WorktreeError", message: leaf.text }
-            : { _tag: "RemoveError", message: leaf.text, forceRequired: forceFlag };
-      } else if (style === "flatBoolean") {
-        leafNode = { message: leaf.text, forceRequired: forceFlag === true };
-      } else {
+      if (style === "worktreeData") leafNode = { _tag: "WorktreeError", name: "WorktreeError", data: { message: leaf.text, ...(forceFlag === undefined ? {} : { forceRequired: forceFlag }) } };
+      else if (style === "dataBoolean") leafNode = { data: { message: leaf.text, forceRequired: forceFlag === true } };
+      else if (style === "flatTag") leafNode = forceFlag === undefined ? { _tag: "WorktreeError", message: leaf.text } : { _tag: "RemoveError", message: leaf.text, forceRequired: forceFlag };
+      else if (style === "flatBoolean") leafNode = { message: leaf.text, forceRequired: forceFlag === true };
+      else {
         const error = new Error(leaf.text);
-        if (forceFlag !== undefined) (error as any).forceRequired = forceFlag;
+        if (forceFlag !== undefined) (error as unknown as Record<string, unknown>).forceRequired = forceFlag;
         leafNode = error;
       }
       let current: unknown = leafNode;
@@ -1505,54 +992,22 @@ propTest(
         expect(outcome.text).not.toContain(leaf.text);
       }
     },
-  ).example([
-    {
-      fields: ["cause", "reasons"],
-      style: "worktreeData",
-      leaf: { text: "Worktree has uncommitted changes", dirty: true },
-      forceFlag: true,
-      cycle: false,
-      force: false,
-    },
-  ]),
+  ).example([{ fields: ["cause", "reasons"], style: "worktreeData", leaf: { text: "Worktree has uncommitted changes", dirty: true }, forceFlag: true, cycle: false, force: false }]),
 );
 
-const throwingGetterFieldGen = gen.constantFrom(
-  "data",
-  "_tag",
-  "name",
-  "message",
-  "forceRequired",
-  "cause",
-  "error",
-  "failure",
-  "reason",
-  "reasons",
-  "symbol",
-);
+const throwingGetterFieldGen = gen.constantFrom("data", "_tag", "name", "message", "forceRequired", "cause", "error", "failure", "reason", "reasons", "symbol");
 
 propTest(
   "extractWorktreeError via WorktreeBridgeHost never reports success for errors with throwing getters",
   property(
-    gen.record({
-      field: throwingGetterFieldGen,
-    }),
+    gen.record({ field: throwingGetterFieldGen }),
     async ({ field }) => {
       const error = new Error("outer message");
-      const explode = () => {
-        throw new Error("getter exploded");
-      };
-      if (field === "symbol") {
-        const sym = Symbol("throwing");
-        Object.defineProperty(error, sym, { get: explode, configurable: true });
-      } else {
-        Object.defineProperty(error, field, { get: explode, configurable: true });
-      }
+      const explode = () => { throw new Error("getter exploded"); };
+      Object.defineProperty(error, field === "symbol" ? Symbol("throwing") : field, { get: explode, configurable: true });
       const outcome = await callRemoveWithThrownError(() => error, false);
       expect(outcome.threw).toBe(true);
-      if (outcome.threw) {
-        expect(outcome.message).toContain("getter exploded");
-      }
+      if (outcome.threw) expect(outcome.message).toContain("getter exploded");
     },
   ).example([{ field: "cause" }]),
 );
@@ -1560,24 +1015,11 @@ propTest(
 propTest(
   "extractWorktreeError via WorktreeBridgeHost ignores unvisited throwing getters when forceRequired data is present",
   property(
-    gen.record({
-      field: gen.constantFrom("cause", "error", "failure", "reason", "reasons", "symbol"),
-    }),
+    gen.record({ field: gen.constantFrom("cause", "error", "failure", "reason", "reasons", "symbol") }),
     async ({ field }) => {
-      const error: Record<string, unknown> = {
-        _tag: "WorktreeError",
-        name: "WorktreeError",
-        data: { message: "Worktree has uncommitted changes", forceRequired: true },
-      };
-      const explode = () => {
-        throw new Error("getter exploded");
-      };
-      if (field === "symbol") {
-        const sym = Symbol("throwing-unvisited");
-        Object.defineProperty(error, sym, { get: explode, configurable: true });
-      } else {
-        Object.defineProperty(error, field, { get: explode, configurable: true });
-      }
+      const error: Record<string, unknown> = { _tag: "WorktreeError", name: "WorktreeError", data: { message: "Worktree has uncommitted changes", forceRequired: true } };
+      const explode = () => { throw new Error("getter exploded"); };
+      Object.defineProperty(error, field === "symbol" ? Symbol("throwing-unvisited") : field, { get: explode, configurable: true });
       const outcome = await callRemoveWithThrownError(() => error, false);
       expect(outcome.threw).toBe(false);
       if (outcome.threw) return;
@@ -1590,18 +1032,15 @@ propTest(
 
 async function validatePathArgViaHost(raw: unknown, field: "directory" | "from", cwd: string) {
   const host = new WorktreeBridgeHost({}, () => undefined);
-  return (await (host as any).validatePathArg(raw, field, cwd)) as
+  return (await (host as unknown as { validatePathArg(raw: unknown, field: string, cwd: string): Promise<unknown> }).validatePathArg(raw, field, cwd)) as
     | { readonly resolved: string; readonly canonical: string }
     | { readonly content: readonly { readonly text: string }[]; readonly isError?: boolean };
 }
 
+const PBT_CWD = path.join(os.tmpdir(), "agy-worktree-pbt-safe-cwd");
+
 const malformedPathGen = gen.oneOf(
-  gen.constant(undefined),
-  gen.constant(42),
-  gen.constant(true),
-  gen.constant(null),
-  gen.constant({}),
-  gen.constant([]),
+  gen.constant(undefined), gen.constant(42), gen.constant(true), gen.constant(null), gen.constant({}), gen.constant([]),
   gen.constantFrom("", "   ", "\t\n", "bad\u0000path", "bad\u0001path", "bad\u007fpath"),
   gen.string({ minLength: 513, maxLength: 540 }),
 );
@@ -1609,13 +1048,9 @@ const malformedPathGen = gen.oneOf(
 propTest(
   "validatePathArg rejects malformed path arguments without resolving them",
   property(
-    gen.record({
-      raw: malformedPathGen,
-      field: gen.constantFrom("directory", "from"),
-    }),
+    gen.record({ raw: malformedPathGen, field: gen.constantFrom("directory", "from") }),
     async ({ raw, field }) => {
-      const cwd = path.join(os.tmpdir(), "agy-worktree-pbt-safe-cwd");
-      const result = await validatePathArgViaHost(raw, field, cwd);
+      const result = await validatePathArgViaHost(raw, field, PBT_CWD);
       expect("content" in result).toBe(true);
       if (!("content" in result)) return;
       expect(result.isError).toBe(true);
@@ -1624,31 +1059,14 @@ propTest(
   ).example([{ raw: "bad\u0001path", field: "directory" }]),
 );
 
-const sensitivePathGen = gen.constantFrom(
-  ".env",
-  ".env.local",
-  ".ssh/config",
-  "id_rsa",
-  "id_ed25519.pub",
-  ".aws/credentials",
-  "secrets/api.txt",
-  "credentials.json",
-  "nested/.git/config",
-  "keys/server.pem",
-  "nested/deep/.npmrc",
-  "token.json",
-);
+const sensitivePathGen = gen.constantFrom(".env", ".env.local", ".ssh/config", "id_rsa", "id_ed25519.pub", ".aws/credentials", "secrets/api.txt", "credentials.json", "nested/.git/config", "keys/server.pem", "nested/deep/.npmrc", "token.json");
 
 propTest(
   "validatePathArg refuses sensitive paths after resolving relative and nested segments",
   property(
-    gen.record({
-      raw: sensitivePathGen,
-      field: gen.constantFrom("directory", "from"),
-    }),
+    gen.record({ raw: sensitivePathGen, field: gen.constantFrom("directory", "from") }),
     async ({ raw, field }) => {
-      const cwd = path.join(os.tmpdir(), "agy-worktree-pbt-safe-cwd");
-      const result = await validatePathArgViaHost(raw, field, cwd);
+      const result = await validatePathArgViaHost(raw, field, PBT_CWD);
       expect("content" in result).toBe(true);
       if (!("content" in result)) return;
       expect(result.isError).toBe(true);
@@ -1666,17 +1084,9 @@ propTest(
       field: gen.constantFrom("directory", "from"),
     }),
     async ({ form, name, field }) => {
-      const cwd = path.join(os.tmpdir(), "agy-worktree-pbt-safe-cwd");
-      const raw =
-        form === "relative"
-          ? name
-          : form === "absolute"
-            ? path.join(cwd, "abs", name)
-            : form === "tilde"
-              ? `~/${name}`
-              : path.join("..", name);
-      const expected = form === "tilde" ? path.join(os.homedir(), name) : path.resolve(cwd, raw);
-      const result = await validatePathArgViaHost(raw, field, cwd);
+      const raw = form === "relative" ? name : form === "absolute" ? path.join(PBT_CWD, "abs", name) : form === "tilde" ? `~/${name}` : path.join("..", name);
+      const expected = form === "tilde" ? path.join(os.homedir(), name) : path.resolve(PBT_CWD, raw);
+      const result = await validatePathArgViaHost(raw, field, PBT_CWD);
       expect("content" in result).toBe(false);
       if ("content" in result) return;
       expect(result.resolved).toBe(expected);
@@ -1697,26 +1107,14 @@ describe("worktree_remove hardening regressions", () => {
       const host = new WorktreeBridgeHost(
         {
           projectID: "proj_sensitive",
-          worktree: {
-            list: async () => {
-              listCalls += 1;
-              return [{ directory: sensitiveWt }];
-            },
-            remove: async () => {},
-          },
-          permission: {
-            assert: async (request) => {
-              permissionCalls.push(request);
-            },
-          },
+          worktree: { list: async () => { listCalls += 1; return [{ directory: sensitiveWt }]; }, remove: async () => {} },
+          permission: { assert: async (request) => { permissionCalls.push(request); } },
         },
         () => "build",
       );
       try {
         const server = await host.buildMcpServer("ses_sens_remove", cwd);
-        const res = await callTool(server!, "worktree_remove", { directory: sensitiveWt });
-        expect(res.isError).toBe(true);
-        expect(res.content[0].text).toContain('Refused sensitive path "directory"');
+        expectToolError(await callTool(server!, "worktree_remove", { directory: sensitiveWt }), 'Refused sensitive path "directory"');
         expect(listCalls).toBe(0);
         expect(permissionCalls).toHaveLength(0);
       } finally {
@@ -1735,29 +1133,17 @@ describe("worktree_remove hardening regressions", () => {
       const host = new WorktreeBridgeHost(
         {
           projectID: "proj_no_agent",
-          worktree: {
-            list: async () => [{ directory: removable }],
-            remove: async () => {},
-          },
-          permission: {
-            assert: async (request) => {
-              requests.push(request);
-            },
-          },
+          worktree: { list: async () => [{ directory: removable }], remove: async () => {} },
+          permission: { assert: async (request) => { requests.push(request); } },
         },
         () => undefined,
       );
       try {
         const server = await host.buildMcpServer("ses_no_agent", cwd);
-        const res = await callTool(server!, "worktree_remove", { directory: removable });
-        expect(res.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "worktree_remove", { directory: removable }));
         expect(requests).toHaveLength(1);
         expect("agent" in requests[0]).toBe(false);
-        expect(requests[0]).toMatchObject({
-          sessionID: "ses_no_agent",
-          action: "edit",
-          resources: [fs.realpathSync.native(removable)],
-        });
+        expect(requests[0]).toMatchObject({ sessionID: "ses_no_agent", action: "edit", resources: [fs.realpathSync.native(removable)] });
       } finally {
         await host.dispose();
       }
@@ -1780,15 +1166,11 @@ describe("worktree_remove hardening regressions", () => {
   test("createNdjsonLineParser handles multi-line chunks and maxBytes UTF-8 boundaries", () => {
     const lines: string[] = [];
     let overflowed = 0;
-    const parser = createNdjsonLineParser((line) => lines.push(line), {
-      maxBytes: 10,
-      onOverflow: () => { overflowed += 1; },
-    });
+    const parser = createNdjsonLineParser((line) => lines.push(line), { maxBytes: 10, onOverflow: () => { overflowed += 1; } });
     parser.push(Buffer.from('{"a":1}\n\n  {"b":2}  \n{"c":', "utf8"));
     parser.push(Buffer.from('3}\n', "utf8"));
     expect(lines).toEqual(['{"a":1}', '{"b":2}', '{"c":3}']);
     expect(overflowed).toBe(0);
-
     // 4 emoji chars = 8 UTF-16 code units (<= 10) but 16 UTF-8 bytes (> 10).
     parser.push(Buffer.from("😀😀😀😀\n", "utf8"));
     expect(overflowed).toBe(1);
@@ -1809,7 +1191,7 @@ describe("worktree bridge parallel canonicalization", () => {
         if ("content" in result) return;
         expect(normalizePathKey(result.canonical)).toBe(normalizePathKey(fs.realpathSync.native(realDir)));
       } finally {
-        try { if (process.platform === "win32") fs.rmdirSync(aliasDir); else fs.unlinkSync(aliasDir); } catch {}
+        removeDirLink(aliasDir);
       }
     });
   });
@@ -1830,9 +1212,7 @@ describe("worktree bridge parallel canonicalization", () => {
           projectID: "proj_parallel_remove",
           worktree: {
             list: async () => [...others.map((directory) => ({ directory })), { directory: realWt }],
-            remove: async (input: { directory: string }) => {
-              removedDirs.push(input.directory);
-            },
+            remove: async (input: { directory: string }) => { removedDirs.push(input.directory); },
           },
           permission: { assert: async () => {} },
         } as OpenCodeWorktreeHostContext,
@@ -1840,13 +1220,11 @@ describe("worktree bridge parallel canonicalization", () => {
       );
       try {
         const server = await host.buildMcpServer("ses_parallel_remove", cwd);
-        const res = await callTool(server!, "worktree_remove", { directory: aliasWt });
-        expect(res.isError).toBeUndefined();
-        expect(res.content[0].text).toContain('"removed": true');
+        expect(expectToolOk(await callTool(server!, "worktree_remove", { directory: aliasWt }))).toContain('"removed": true');
         expect(removedDirs).toEqual([realWt]);
       } finally {
         await host.dispose();
-        try { if (process.platform === "win32") fs.rmdirSync(aliasWt); else fs.unlinkSync(aliasWt); } catch {}
+        removeDirLink(aliasWt);
       }
     });
   });
@@ -1863,13 +1241,8 @@ describe("worktree bridge parallel canonicalization", () => {
         {
           projectID: "proj_recheck",
           worktree: {
-            list: async () => {
-              listCalls += 1;
-              return listCalls === 1 ? [{ directory: removable }] : [];
-            },
-            remove: async () => {
-              removeCalls += 1;
-            },
+            list: async () => { listCalls += 1; return listCalls === 1 ? [{ directory: removable }] : []; },
+            remove: async () => { removeCalls += 1; },
           },
           permission: { assert: async () => {} },
         } as OpenCodeWorktreeHostContext,
@@ -1877,9 +1250,7 @@ describe("worktree bridge parallel canonicalization", () => {
       );
       try {
         const server = await host.buildMcpServer("ses_recheck", cwd);
-        const res = await callTool(server!, "worktree_remove", { directory: removable });
-        expect(res.isError).toBe(true);
-        expect(res.content[0].text).toContain("no longer a recorded OpenCode worktree");
+        expectToolError(await callTool(server!, "worktree_remove", { directory: removable }), "no longer a recorded OpenCode worktree");
         expect(removeCalls).toBe(0);
         expect(listCalls).toBeGreaterThanOrEqual(2);
       } finally {
@@ -1903,34 +1274,22 @@ describe("worktree bridge parallel canonicalization", () => {
       const host = new WorktreeBridgeHost(
         {
           projectID: "proj_move_alias",
-          worktree: {
-            list: async () => [{ directory: recordedWt }],
-          },
-          session: {
-            get: async () => ({ location: { directory: cwd } }),
-            move: async (input: any) => {
-              moveCalls.push(input);
-            },
-          },
-          permission: {
-            assert: async (request: any) => {
-              permissionCalls.push(request);
-            },
-          },
+          worktree: { list: async () => [{ directory: recordedWt }] },
+          session: { get: async () => ({ location: { directory: cwd } }), move: async (input: any) => { moveCalls.push(input); } },
+          permission: { assert: async (request: any) => { permissionCalls.push(request); } },
         } as OpenCodeWorktreeHostContext,
         () => "build",
       );
       try {
         const server = await host.buildMcpServer("ses_move_alias", cwd);
-        const res = await callTool(server!, "session_move", { directory: destinationViaAlias });
-        expect(res.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "session_move", { directory: destinationViaAlias }));
         expect(permissionCalls).toHaveLength(0);
         expect(moveCalls).toHaveLength(1);
         expect(normalizePathKey(moveCalls[0].directory)).toBe(normalizePathKey(await canonicalizePathAsync(destinationViaAlias)));
         expect(moveCalls[0].delivery).toBe("queue");
       } finally {
         await host.dispose();
-        try { if (process.platform === "win32") fs.rmdirSync(aliasWt); else fs.unlinkSync(aliasWt); } catch {}
+        removeDirLink(aliasWt);
       }
     });
   });
@@ -1940,9 +1299,7 @@ describe("worktree bridge parallel canonicalization", () => {
       const cwd = path.join(root, "cwd");
       const recorded = path.join(root, "recorded-wt");
       const other = path.join(root, "other-wt");
-      fs.mkdirSync(cwd, { recursive: true });
-      fs.mkdirSync(recorded, { recursive: true });
-      fs.mkdirSync(other, { recursive: true });
+      for (const dir of [cwd, recorded, other]) fs.mkdirSync(dir, { recursive: true });
       let listCalls = 0;
       let refreshCalls = 0;
       const removed: string[] = [];
@@ -1950,16 +1307,9 @@ describe("worktree bridge parallel canonicalization", () => {
         {
           projectID: "proj_canonical_once",
           worktree: {
-            list: async () => {
-              listCalls += 1;
-              return listCalls === 1 ? [{ directory: other }] : [{ directory: recorded }, { directory: other }];
-            },
-            refresh: async () => {
-              refreshCalls += 1;
-            },
-            remove: async (input: { directory: string }) => {
-              removed.push(input.directory);
-            },
+            list: async () => { listCalls += 1; return listCalls === 1 ? [{ directory: other }] : [{ directory: recorded }, { directory: other }]; },
+            refresh: async () => { refreshCalls += 1; },
+            remove: async (input: { directory: string }) => { removed.push(input.directory); },
           },
           permission: { assert: async () => {} },
         } as OpenCodeWorktreeHostContext,
@@ -1968,13 +1318,11 @@ describe("worktree bridge parallel canonicalization", () => {
       const realpathSpy = spyOn(fs.realpath, "native");
       try {
         const server = await host.buildMcpServer("ses_canonical_once", cwd);
-        const res = await callTool(server!, "worktree_remove", { directory: path.relative(cwd, recorded) });
-        expect(res.isError).toBeUndefined();
+        expectToolOk(await callTool(server!, "worktree_remove", { directory: path.relative(cwd, recorded) }));
         expect(refreshCalls).toBe(1);
         expect(listCalls).toBe(3);
         expect(removed).toEqual([recorded]);
-        const canonicalCalls = (target: string) =>
-          realpathSpy.mock.calls.filter(([p]) => normalizePathKey(String(p)) === normalizePathKey(target)).length;
+        const canonicalCalls = (target: string) => realpathSpy.mock.calls.filter(([p]) => normalizePathKey(String(p)) === normalizePathKey(target)).length;
         expect(canonicalCalls(recorded)).toBe(1);
         expect(canonicalCalls(other)).toBe(1);
         expect(canonicalCalls(cwd)).toBe(1);
@@ -1990,29 +1338,19 @@ describe("worktree bridge parallel canonicalization", () => {
       const cwd = path.join(root, "cwd");
       const first = path.join(root, "wt-a");
       const second = path.join(root, "wt-b");
-      fs.mkdirSync(cwd, { recursive: true });
-      fs.mkdirSync(first, { recursive: true });
-      fs.mkdirSync(second, { recursive: true });
+      for (const dir of [cwd, first, second]) fs.mkdirSync(dir, { recursive: true });
       let refreshCalls = 0;
       let refreshed = false;
       let releaseRefresh!: () => void;
-      const refreshGate = new Promise<void>((resolve) => {
-        releaseRefresh = resolve;
-      });
+      const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
       const removed: string[] = [];
       const host = new WorktreeBridgeHost(
         {
           projectID: "proj_coalesce",
           worktree: {
             list: async () => (refreshed ? [{ directory: first }, { directory: second }] : []),
-            refresh: async () => {
-              refreshCalls += 1;
-              await refreshGate;
-              refreshed = true;
-            },
-            remove: async (input: { directory: string }) => {
-              removed.push(input.directory);
-            },
+            refresh: async () => { refreshCalls += 1; await refreshGate; refreshed = true; },
+            remove: async (input: { directory: string }) => { removed.push(input.directory); },
           },
           permission: { assert: async () => {} },
         } as OpenCodeWorktreeHostContext,
@@ -2026,8 +1364,8 @@ describe("worktree bridge parallel canonicalization", () => {
         expect(refreshCalls).toBe(1);
         releaseRefresh();
         const [res1, res2] = await Promise.all([r1, r2]);
-        expect(res1.isError).toBeUndefined();
-        expect(res2.isError).toBeUndefined();
+        expectToolOk(res1);
+        expectToolOk(res2);
         expect(refreshCalls).toBe(1);
         expect(removed.sort()).toEqual([first, second].sort());
       } finally {
@@ -2052,16 +1390,12 @@ describe("worktree bridge parallel canonicalization", () => {
       );
       try {
         const server = await host.buildMcpServer("ses_scrub_keys", root);
-        const listRes = await callTool(server!, "worktree_list", {});
-        expect(listRes.isError).toBeUndefined();
-        expect(listRes.content[0].text).not.toContain(secretToken);
-        expect(listRes.content[0].text).toContain("[REDACTED]");
-
-        const createRes = await callTool(server!, "worktree_create", {});
-        expect(createRes.isError).toBeUndefined();
-        expect(createRes.content[0].text).not.toContain(secretToken);
-        expect(createRes.content[0].text).toContain("[REDACTED]");
-
+        const listText = expectToolOk(await callTool(server!, "worktree_list", {}));
+        expect(listText).not.toContain(secretToken);
+        expect(listText).toContain("[REDACTED]");
+        const createText = expectToolOk(await callTool(server!, "worktree_create", {}));
+        expect(createText).not.toContain(secretToken);
+        expect(createText).toContain("[REDACTED]");
         const protoBefore = ({} as Record<string, unknown>).polluted;
         const payload = JSON.parse(`{"${secretToken}":"ok","__proto__":{"polluted":"${secretToken}"}}`);
         const scrubbedObj = JSON.stringify((await import("../src/security.mjs")).scrubDeepValue(payload));
@@ -2081,19 +1415,16 @@ describe("worktree bridge parallel canonicalization", () => {
       const missing = path.join(target, "missing", "file.txt");
       const nativeSpy = spyOn(fs.realpath, "native");
       try {
-        const resolved = await canonicalizePathAsync(missing);
-        expect(resolved).toBe(canonicalizePath(missing));
+        expect(await canonicalizePathAsync(missing)).toBe(canonicalizePath(missing));
         expect(nativeSpy.mock.calls.some(([p]) => normalizePathKey(String(p)) === normalizePathKey(target))).toBe(true);
       } finally {
         nativeSpy.mockRestore();
       }
-
       const originalNative = fs.realpath.native;
       const promisesSpy = spyOn(fs.promises, "realpath");
       try {
         Object.defineProperty(fs.realpath, "native", { value: undefined, configurable: true, writable: true });
-        const fallback = await canonicalizePathAsync(missing);
-        expect(fallback).toBe(canonicalizePath(missing));
+        expect(await canonicalizePathAsync(missing)).toBe(canonicalizePath(missing));
         expect(promisesSpy.mock.calls.some(([p]) => normalizePathKey(String(p)) === normalizePathKey(target))).toBe(true);
       } finally {
         Object.defineProperty(fs.realpath, "native", { value: originalNative, configurable: true, writable: true });
@@ -2115,24 +1446,16 @@ describe("worktree bridge parallel canonicalization", () => {
           {
             projectID: "proj_move_no_perm",
             worktree: { list: async () => [{ directory: recorded }] },
-            session: {
-              move: async (input: { sessionID: string; directory: string; delivery: string }) => {
-                moveCalls.push(input);
-              },
-            },
+            session: { move: async (input: { sessionID: string; directory: string; delivery: string }) => { moveCalls.push(input); } },
             ...(permission ? { permission } : {}),
           } as unknown as OpenCodeWorktreeHostContext,
           () => "build",
         );
         try {
           const server = await host.buildMcpServer("ses_move_no_perm", cwd);
-          const insideRes = await callTool(server!, "session_move", { directory: inside });
-          expect(insideRes.isError).toBeUndefined();
-          const recordedRes = await callTool(server!, "session_move", { directory: recorded });
-          expect(recordedRes.isError).toBeUndefined();
-          const externalRes = await callTool(server!, "session_move", { directory: external });
-          expect(externalRes.isError).toBe(true);
-          expect(externalRes.content[0].text).toContain("unavailable");
+          expectToolOk(await callTool(server!, "session_move", { directory: inside }));
+          expectToolOk(await callTool(server!, "session_move", { directory: recorded }));
+          expectToolError(await callTool(server!, "session_move", { directory: external }), "unavailable");
           expect(moveCalls).toHaveLength(2);
         } finally {
           await host.dispose();
@@ -2149,19 +1472,11 @@ describe("worktree bridge parallel canonicalization", () => {
       fs.mkdirSync(removable);
       let removeCalls = 0;
       let releaseRemove!: () => void;
-      const removeGate = new Promise<void>((resolve) => {
-        releaseRemove = resolve;
-      });
+      const removeGate = new Promise<void>((resolve) => { releaseRemove = resolve; });
       const host = new WorktreeBridgeHost(
         {
           projectID: "proj_cancel",
-          worktree: {
-            list: async () => [{ directory: removable }],
-            remove: async () => {
-              removeCalls += 1;
-              await removeGate;
-            },
-          },
+          worktree: { list: async () => [{ directory: removable }], remove: async () => { removeCalls += 1; await removeGate; } },
           permission: { assert: async () => {} },
         },
         () => "build",
@@ -2170,18 +1485,8 @@ describe("worktree bridge parallel canonicalization", () => {
       try {
         const server = await host.buildMcpServer("ses_cancel_remove", workspaceRoot);
         const token = tokenOf(server!);
-        const rpc = (body: unknown) =>
-          fetch(server!.url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-            body: JSON.stringify(body),
-          });
-        pending = rpc({
-          jsonrpc: "2.0",
-          id: 77,
-          method: "tools/call",
-          params: { name: "worktree_remove", arguments: { directory: removable } },
-        });
+        const rpc = (body: unknown) => fetch(server!.url, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+        pending = rpc({ jsonrpc: "2.0", id: 77, method: "tools/call", params: { name: "worktree_remove", arguments: { directory: removable } } });
         const deadline = Date.now() + 2_000;
         while (removeCalls === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
         expect(removeCalls).toBe(1);
@@ -2211,15 +1516,7 @@ describe("worktree bridge parallel canonicalization", () => {
       let createCalls = 0;
       let host!: WorktreeBridgeHost;
       host = new WorktreeBridgeHost(
-        {
-          projectID: "proj_create_validate_revoke",
-          worktree: {
-            create: async () => {
-              createCalls += 1;
-              return { directory: path.join(root, "created-wt") };
-            },
-          },
-        },
+        { projectID: "proj_create_validate_revoke", worktree: { create: async () => { createCalls += 1; return { directory: path.join(root, "created-wt") }; } } },
         () => "build",
       );
       const originalNative = fs.realpath.native;
@@ -2227,15 +1524,9 @@ describe("worktree bridge parallel canonicalization", () => {
       const realpathSpy = spyOn(fs.promises, "realpath");
       try {
         Object.defineProperty(fs.realpath, "native", { value: undefined, configurable: true, writable: true });
-        realpathSpy.mockImplementation((async (p: fs.PathLike) => {
-          await host.revokeSession("ses_create_validate_revoke");
-          return originalRealpath(p);
-        }) as never);
+        realpathSpy.mockImplementation((async (p: fs.PathLike) => { await host.revokeSession("ses_create_validate_revoke"); return originalRealpath(p); }) as never);
         const server = await host.buildMcpServer("ses_create_validate_revoke", cwd);
-        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", {
-          name: "worktree_create",
-          arguments: { directory: path.join(root, "new-wt") },
-        });
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", { name: "worktree_create", arguments: { directory: path.join(root, "new-wt") } });
         expect(res.body.result).toBeUndefined();
         expect(String(res.body.error?.message ?? "")).toContain("revoked");
         expect(createCalls).toBe(0);
@@ -2256,15 +1547,7 @@ describe("worktree bridge parallel canonicalization", () => {
       let createCalls = 0;
       let host!: WorktreeBridgeHost;
       host = new WorktreeBridgeHost(
-        {
-          projectID: "proj_create_stat_revoke",
-          worktree: {
-            create: async () => {
-              createCalls += 1;
-              return { directory: path.join(root, "created-wt") };
-            },
-          },
-        },
+        { projectID: "proj_create_stat_revoke", worktree: { create: async () => { createCalls += 1; return { directory: path.join(root, "created-wt") }; } } },
         () => "build",
       );
       const realStat = fs.promises.stat.bind(fs.promises);
@@ -2276,10 +1559,7 @@ describe("worktree bridge parallel canonicalization", () => {
       }) as typeof fs.promises.stat);
       try {
         const server = await host.buildMcpServer("ses_create_stat_revoke", cwd);
-        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", {
-          name: "worktree_create",
-          arguments: { from: fromDir },
-        });
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", { name: "worktree_create", arguments: { from: fromDir } });
         expect(res.body.result).toBeUndefined();
         expect(String(res.body.error?.message ?? "")).toContain("revoked");
         expect(createCalls).toBe(0);
@@ -2301,11 +1581,7 @@ describe("worktree bridge parallel canonicalization", () => {
         {
           projectID: "proj_move_canon_revoke",
           worktree: { list: async () => [] },
-          session: {
-            move: async () => {
-              moveCalls += 1;
-            },
-          },
+          session: { move: async () => { moveCalls += 1; } },
           permission: { assert: async () => {} },
         },
         () => "build",
@@ -2320,10 +1596,7 @@ describe("worktree bridge parallel canonicalization", () => {
           return originalRealpath(p);
         }) as never);
         const server = await host.buildMcpServer("ses_move_canon_revoke", cwd);
-        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", {
-          name: "session_move",
-          arguments: { directory: destination },
-        });
+        const res = await callMcpRpc(server!.url, tokenOf(server!), "tools/call", { name: "session_move", arguments: { directory: destination } });
         expect(res.body.result).toBeUndefined();
         expect(String(res.body.error?.message ?? "")).toContain("revoked");
         expect(moveCalls).toBe(0);
