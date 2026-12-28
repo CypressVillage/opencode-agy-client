@@ -16,6 +16,83 @@ const refDecodeQueryName = (name: string) => {
   try { return decodeURIComponent(name); } catch { return name; }
 };
 
+function referenceScrubSecrets(text: string, secrets?: readonly string[]): string {
+  if (!text) return text;
+  let scrubbed: string = text;
+  if (secrets) {
+    const sorted = [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
+    for (const v of sorted) scrubbed = scrubbed.split(v).join("[REDACTED]");
+  }
+  return scrubbed
+    .replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]")
+    .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m: string, scheme: string, _user: string, password?: string) =>
+      password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
+    )
+    .replace(/([?&])((?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+)=([^&#\s"']+)/g, (match: string, sep: string, name: string) =>
+      refIsSensitiveQueryName(refDecodeQueryName(name)) ? `${sep}${name}=[REDACTED]` : match,
+    )
+    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
+    .replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m: string, h: string) => `${h}: [REDACTED]`)
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
+    .replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
+    .replace(/\b1\/\/[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_-]{6,}/g, "[REDACTED]")
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g, "[REDACTED]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]")
+    .replace(/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED]")
+    .replace(/\b(?:npm|hf)_[A-Za-z0-9]{16,}\b/g, "[REDACTED]")
+    .replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
+    .replace(
+      /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+      (_m: string, name: string) => `${name}=[REDACTED]`,
+    );
+}
+
+const prefixPayloads = [
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123",
+  "ya29.AbCdEfGhij123456",
+  "1//0gAbCdEfGhij123456",
+  "sk-1234567890abcdef",
+  "AIzaSyD1234567890abcd",
+  "ghp_1234567890abcdefghij",
+  "gho_1234567890abcdefghij",
+  "ghu_1234567890abcdefghij",
+  "ghs_1234567890abcdefghij",
+  "ghr_1234567890abcdefghij",
+  "github_pat_1234567890abcdefghijklmnop",
+  "sk_live_1234567890abcd",
+  "sk_test_1234567890abcd",
+  "npm_1234567890abcdef",
+  "hf_1234567890abcdef",
+  "glpat-1234567890abcdef",
+  "AKIAIOSFODNN7EXAMPLE",
+  "ASIAIOSFODNN7EXAMPLE",
+  "xoxb-1234567890-abcdef",
+  "xoxa-1234567890-abcdef",
+  "xoxp-1234567890-abcdef",
+  "xoxr-1234567890-abcdef",
+  "xoxs-1234567890-abcdef",
+];
+
+const LONG_PAD = "prose words with: colons = equals and commas, ".repeat(16);
+
+async function withLoopbackServer(handler: http.RequestListener, run: (port: number) => Promise<void>): Promise<void> {
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try { await run((server.address() as { readonly port: number }).port); } finally { await new Promise<void>((resolve) => server.close(() => resolve())); }
+}
+
+function expectScrubCoverage(shortText: string, longText: string, payload: string): void {
+  for (const text of [shortText, longText]) {
+    const out = scrubSecrets(text);
+    expect(out).not.toContain(payload);
+    expect(out).toContain("[REDACTED]");
+  }
+}
+
 const lowerAlnum = (minLength: number, maxLength: number) =>
   gen.string({ charset: "alphanumeric", minLength, maxLength }).map((value) => value.toLowerCase());
 
@@ -348,19 +425,10 @@ const sensitiveQueryName = gen.constantFrom(
 const benignQueryName = gen.constantFrom("page", "q", "limit", "cursor", "sort", "lang", "monkey");
 const queryPosition = gen.constantFrom("first", "second");
 
-const sensitiveQueryUrl = gen
-  .tuple(sensitiveQueryName, queryPosition, gen.bool())
-  .map(([name, position, secure]) => {
-    const query = position === "first" ? `${name}=abc123&page=2` : `page=2&${name}=abc123`;
-    return `${secure ? "https" : "http"}://api.example.com/v1/items?${query}`;
-  });
-
-const benignQueryUrl = gen
-  .tuple(benignQueryName, queryPosition)
-  .map(([name, position]) => {
-    const query = position === "first" ? `${name}=abc123&page=2` : `page=2&${name}=abc123`;
-    return `https://api.example.com/v1/items?${query}`;
-  });
+const buildQueryUrl = (name: string, position: string, secure = true) =>
+  `${secure ? "https" : "http"}://api.example.com/v1/items?${position === "first" ? `${name}=abc123&page=2` : `page=2&${name}=abc123`}`;
+const sensitiveQueryUrl = gen.tuple(sensitiveQueryName, queryPosition, gen.bool()).map(([name, position, secure]) => buildQueryUrl(name, position, secure));
+const benignQueryUrl = gen.tuple(benignQueryName, queryPosition).map(([name, position]) => buildQueryUrl(name, position));
 
 propTest(
   "isSensitiveResource flags credential query parameters regardless of position in the query string",
@@ -427,15 +495,11 @@ propTest(
 describe("webfetch pinned transport", () => {
   test("requestPinnedTarget dials the validated address while keeping the Host header and path", async () => {
     const seen: Array<{ host: string | undefined; url: string | undefined }> = [];
-    const server = http.createServer((req, res) => {
+    await withLoopbackServer((req, res) => {
       seen.push({ host: req.headers.host, url: req.url });
       res.writeHead(200, { "content-type": "text/plain" });
       res.end("pinned-ok");
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    try {
-      const address = server.address();
-      const port = typeof address === "object" && address !== null ? address.port : 0;
+    }, async (port) => {
       const target = {
         url: new URL(`http://pinned.example:${port}/probe?x=1`),
         hostname: "pinned.example",
@@ -447,9 +511,7 @@ describe("webfetch pinned transport", () => {
       for await (const chunk of response) chunks.push(Buffer.from(chunk));
       expect(Buffer.concat(chunks).toString("utf8")).toBe("pinned-ok");
       expect(seen).toEqual([{ host: `pinned.example:${port}`, url: "/probe?x=1" }]);
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
+    });
   });
 });
 
@@ -492,41 +554,7 @@ describe("isSensitiveResource URL handling", () => {
 });
 
 describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
-  function unguardedScrubSecrets(text: string, secrets?: readonly string[]): string {
-    if (!text) return text;
-    let scrubbed: string = text;
-    if (secrets) {
-      const sorted = [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
-      for (const v of sorted) scrubbed = scrubbed.split(v).join("[REDACTED]");
-    }
-    return scrubbed
-      .replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]")
-      .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m: string, scheme: string, _user: string, password?: string) =>
-        password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
-      )
-      .replace(/([?&])((?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+)=([^&#\s"']+)/g, (match: string, sep: string, name: string) =>
-        refIsSensitiveQueryName(refDecodeQueryName(name)) ? `${sep}${name}=[REDACTED]` : match,
-      )
-      .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
-      .replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m: string, h: string) => `${h}: [REDACTED]`)
-      .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
-      .replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
-      .replace(/\b1\/\/[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
-      .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]")
-      .replace(/\bAIza[0-9A-Za-z_-]{6,}/g, "[REDACTED]")
-      .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g, "[REDACTED]")
-      .replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]")
-      .replace(/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED]")
-      .replace(/\b(?:npm|hf)_[A-Za-z0-9]{16,}\b/g, "[REDACTED]")
-      .replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
-      .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
-      .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
-      .replace(
-        /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
-        (_m: string, name: string) => `${name}=[REDACTED]`,
-      );
-  }
-
+  const PREFIX_LABELS = ["jwt", "oauth", "refresh", "key", "google", "gh", "gh", "gh", "gh", "gh", "pat", "stripe", "stripe", "npm", "hf", "gl", "aws", "aws", "slack", "slack", "slack", "slack", "slack"];
   const differentialCases: Array<{ text: string; secrets?: string[] }> = [
     { text: "-----BEGIN RSA PRIVATE KEY-----\nMIIsecret1234567890abcdef\n-----END RSA PRIVATE KEY----- tail" },
     { text: "-----BEGIN PRIVATE KEY-----\nabc123\n-----END PRIVATE KEY-----" },
@@ -539,29 +567,7 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
     { text: "x-api-key: abcdef123456789" },
     { text: "Cookie: session=abc123456789" },
     { text: "Set-Cookie: sid=abc123456789; HttpOnly" },
-    { text: "jwt " + ["eyJ", "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", ".", "eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".", "sig", "naturepart123"].join("") + " end" },
-    { text: "oauth " + ["ya2", "9.AbC", "dEfGhij123456"].join("") + " end" },
-    { text: "refresh " + ["1//", "0gAbC", "dEfGhij123456"].join("") + " end" },
-    { text: "key " + ["sk", "-", "123456", "7890abcdef"].join("") + " end" },
-    { text: "google " + ["AI", "za", "SyD123", "4567890abcd"].join("") + " end" },
-    { text: "gh " + ["gh", "p_", "123456", "7890abcdefghij"].join("") + " end" },
-    { text: "gh " + ["gh", "o_", "123456", "7890abcdefghij"].join("") + " end" },
-    { text: "gh " + ["gh", "u_", "123456", "7890abcdefghij"].join("") + " end" },
-    { text: "gh " + ["gh", "s_", "123456", "7890abcdefghij"].join("") + " end" },
-    { text: "gh " + ["gh", "r_", "123456", "7890abcdefghij"].join("") + " end" },
-    { text: "pat " + ["github", "_pat_", "123456", "7890abcdefghijklmnop"].join("") + " end" },
-    { text: "stripe " + ["sk_l", "ive_", "123456", "7890abcd"].join("") + " end" },
-    { text: "stripe " + ["sk_t", "est_", "123456", "7890abcd"].join("") + " end" },
-    { text: "npm " + ["np", "m_", "123456", "7890abcdef"].join("") + " end" },
-    { text: "hf " + ["hf", "_", "123456", "7890abcdef"].join("") + " end" },
-    { text: "gl " + ["glp", "at-", "123456", "7890abcdef"].join("") + " end" },
-    { text: "aws " + ["AK", "IA", "IOSFOD", "NN7EXAMPLE"].join("") + " end" },
-    { text: "aws " + ["AS", "IA", "IOSFOD", "NN7EXAMPLE"].join("") + " end" },
-    { text: "slack " + ["xox", "a-", "123456", "7890-abcdef"].join("") + " end" },
-    { text: "slack " + ["xox", "b-", "123456", "7890-abcdef"].join("") + " end" },
-    { text: "slack " + ["xox", "p-", "123456", "7890-abcdef"].join("") + " end" },
-    { text: "slack " + ["xox", "r-", "123456", "7890-abcdef"].join("") + " end" },
-    { text: "slack " + ["xox", "s-", "123456", "7890-abcdef"].join("") + " end" },
+    ...prefixPayloads.map((payload, index) => ({ text: `${PREFIX_LABELS[index]!} ${payload} end` })),
     { text: "password=hunter2secret end" },
     { text: "passwd=hunter2secret end" },
     { text: "pwd=hunter2secret end" },
@@ -572,12 +578,8 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
     { text: "access_key=abc123secret end" },
     { text: "private_key=abc123secret end" },
     { text: "client_secret: xyzsecret123 end" },
-    { text: "MY_KEY=topsecretvalue end" },
-    { text: "MY_TOKEN=topsecretvalue end" },
-    { text: "MY_SECRET=topsecretvalue end" },
-    { text: "MY_PASSWORD=topsecretvalue end" },
-    { text: "BEARER abcdefghijklmnop" },
-    { text: "BeArEr abcdefghijklmnop" },
+    ...["KEY", "TOKEN", "SECRET", "PASSWORD"].map((name) => ({ text: `MY_${name}=topsecretvalue end` })),
+    ...["BEARER", "BeArEr"].map((word) => ({ text: `${word} abcdefghijklmnop` })),
     { text: "AUTHORIZATION: abcdef123456789" },
     { text: "PrOxY-AuThOrIzAtIoN: abcdef123456789" },
     { text: "X-API-KEY: abcdef123456789" },
@@ -597,7 +599,7 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
 
   test("guarded scrubSecrets equals the unguarded chain across all secret families", () => {
     for (const { text, secrets } of differentialCases) {
-      expect(scrubSecrets(text, secrets)).toBe(unguardedScrubSecrets(text, secrets));
+      expect(scrubSecrets(text, secrets)).toBe(referenceScrubSecrets(text, secrets));
     }
   });
 
@@ -607,17 +609,17 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
       { text: "-----BEGIN PRIVATE KEY-----\nbodysecret123456\n-----END PRIVATE KEY-----", secrets: ["-----BEGIN PRIVATE KEY-----"] },
       { text: "-----BEGIN PRIVATE KEY-----\nbodysecret123456\n-----END PRIVATE KEY-----", secrets: ["-----"] },
       { text: "Bearer abcdefghijklmnop Authorization: abcdefghijklmnop", secrets: ["Bearer abcdefghijklmnop"] },
-      { text: "jwt " + ["eyJ", "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", ".", "eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".", "sig", "naturepart123"].join("") + "", secrets: ["eyJ"] },
+      { text: "jwt " + prefixPayloads[0]!, secrets: ["eyJ"] },
       { text: "password=hunter2secret token=abc123secret", secrets: ["password="] },
       { text: "https://e.com/?token=abc123456&page=2", secrets: ["?"] },
       { text: "https://e.com/?page=2&token=abc123456", secrets: ["&"] },
       { text: "Authorization: Bearer abcdefghijklmnop" },
       { text: "Bearer token=abc123456789 password=hunter2secret" },
       { text: "https://user:pass@example.com/?token=abc123456 Bearer abcdefghijklmnop" },
-      { text: ["sk", "-", "123456", "7890abcdef"].join("") + " and literal123456", secrets: ["literal123456"] },
+      { text: `${prefixPayloads[3]!} and literal123456`, secrets: ["literal123456"] },
     ];
     for (const { text, secrets } of chained) {
-      expect(scrubSecrets(text, secrets)).toBe(unguardedScrubSecrets(text, secrets));
+      expect(scrubSecrets(text, secrets)).toBe(referenceScrubSecrets(text, secrets));
     }
   });
 
@@ -635,11 +637,11 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
     ];
     for (const text of clean) {
       expect(scrubSecrets(text)).toBe(text);
-      expect(scrubSecrets(text)).toBe(unguardedScrubSecrets(text));
+      expect(scrubSecrets(text)).toBe(referenceScrubSecrets(text));
     }
     const nearMiss = ["Bearer appears as a word", "-----".repeat(100), "https://" + "a".repeat(5_000)];
     for (const text of nearMiss) {
-      expect(scrubSecrets(text)).toBe(unguardedScrubSecrets(text));
+      expect(scrubSecrets(text)).toBe(referenceScrubSecrets(text));
     }
   });
 
@@ -659,7 +661,7 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
       "ghp_" + "g".repeat(10_000) + " password=" + "h".repeat(10_000),
     ];
     for (const text of cases) {
-      expect(scrubSecrets(text)).toBe(unguardedScrubSecrets(text));
+      expect(scrubSecrets(text)).toBe(referenceScrubSecrets(text));
     }
   });
 
@@ -680,7 +682,7 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
   propTest(
     "guarded scrubSecrets matches the unguarded chain on generated case variants",
     property(differentialCase, (text) => {
-      expect(scrubSecrets(text)).toBe(unguardedScrubSecrets(text));
+      expect(scrubSecrets(text)).toBe(referenceScrubSecrets(text));
     }),
   );
 
@@ -689,11 +691,11 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
       const text = `${name}=hyphensecretvalue123 end`;
       const out = scrubSecrets(text);
       expect(out).toBe(`${name}=[REDACTED] end`);
-      expect(out).toBe(unguardedScrubSecrets(text));
+      expect(out).toBe(referenceScrubSecrets(text));
       expect(mightContainSecret(text)).toBe(true);
     }
-    const longText = `${"prose words with: colons = equals and commas, ".repeat(16)} x-api-key=hyphensecretvalue123 tail`;
-    expect(scrubSecrets(longText)).toBe(unguardedScrubSecrets(longText));
+    const longText = `${LONG_PAD} x-api-key=hyphensecretvalue123 tail`;
+    expect(scrubSecrets(longText)).toBe(referenceScrubSecrets(longText));
     expect(scrubSecrets(longText)).toContain("x-api-key=[REDACTED]");
   });
 });
@@ -762,7 +764,34 @@ describe("isSensitiveRelativePath segment-boundary scanner parity", () => {
     { allowDrivePrefix: false, blockGitDir: "truthy", blockColonSegments: false },
   ];
 
-  const parityCases: Array<[unknown, Record<string, any>, boolean]> = [
+  type ParityCase = [unknown, Record<string, any>, boolean];
+  const asCases = (inputs: unknown[], expected: boolean): ParityCase[] =>
+    inputs.map((input): ParityCase => [input, {}, expected]);
+  const parityCases: ParityCase[] = [
+    ...asCases([
+      "SRC\\Nested\\ID_RSA", "REPO\\SECRETS\\file.txt", ".env", "config/.env.local", "config/.env.production",
+      "config/.env.example.bak", "config/.envrc", ".env.", ".env . ", ".ssh. /config", "certs/key.pem. ",
+      "HEAD:.env", ".env::$DATA", "foo:token.json", "foo:key.pem", "foo:bar:key.pem",
+      ".gemini/config/skills/../../settings.json", "../.gemini/config/skills/my-skill/SKILL.md",
+      ".gemini/../config/skills/x", ".gemini/config/../skills/x", ".gemini/config/skills/../x",
+      ".gemini/.. /config/skills/x", ".gemini/config/skillsx/x", ".gemini/config/x/skills",
+      ".gemini/config/skills/.env", "config/serviceaccount-prod.json", "config/service-account.json",
+      "config/service_account.json", "config/serviceaccount1.json", "config/token.json", "config/tokendata.json",
+      "infra/terraform.tfstate", "infra/terraform.tfstate.backup", "infra/terraform.tfstate.", "keys/id_rsa",
+      "keys/id_ed25519.pub", "keys/id_ecdsa.pub.old", "keys/id_dsa.txt", "keys/ID_RSA", "src/credentials/file.txt",
+      "a/b/.aws/credentials", "a/b/secrets/c.txt", "a/b/gcloud/config", "a/b/.kube/config", ["a/.env"],
+      "İ/.env", "ΟΣ/.ENV", "K/.env",
+    ], true),
+    ...asCases([
+      "Repo\\.GEMINI\\CONFIG\\SKILLS\\MySkill\\SKILL.md", "config/.env.example", "config/.env.sample",
+      "config/.env.template", "config/.ENV.EXAMPLE", ".env\t", ".env.example.",
+      ".gemini. /config/skills/a/SKILL.md", "notes.txt:Zone.Identifier", "src/file.txt::$DATA",
+      ".gemini:foo/config/skills/x", "foo:.gemini/config/skills/x", "foo:bar:baz.txt", ":::",
+      ".gemini/config/skills/my-skill/SKILL.md", "foo/.gemini/config/skills/x", ".gemini/config/skills",
+      ".gemini//config//skills//x", ".gemini\\config\\skills\\x", "config/serviceaccount.json",
+      "config/token.json.bak", "infra/terraform.tfstatex", "keys/id_rsax", "keys/my_id_rsa", "a/b/git/config",
+      "", "///", "\\\\", null, undefined, 42, false, [], ["a", ".env"],
+    ], false),
     ["C:\\repo\\src\\index.ts", { allowDrivePrefix: true }, false],
     ["C:\\repo\\src\\index.ts", { allowDrivePrefix: true, blockColonSegments: true }, false],
     ["C:\\repo\\src\\index.ts", { blockColonSegments: true }, true],
@@ -772,99 +801,17 @@ describe("isSensitiveRelativePath segment-boundary scanner parity", () => {
     ["C:relative\\.env", { allowDrivePrefix: true }, true],
     ["//C:/repo/src/index.ts", { allowDrivePrefix: true, blockColonSegments: true }, true],
     ["1:/repo/src/index.ts", { allowDrivePrefix: true }, false],
-    ["SRC\\Nested\\ID_RSA", {}, true],
-    ["Repo\\.GEMINI\\CONFIG\\SKILLS\\MySkill\\SKILL.md", {}, false],
-    ["REPO\\SECRETS\\file.txt", {}, true],
-    [".env", {}, true],
-    ["config/.env.local", {}, true],
-    ["config/.env.production", {}, true],
-    ["config/.env.example", {}, false],
-    ["config/.env.sample", {}, false],
-    ["config/.env.template", {}, false],
-    ["config/.ENV.EXAMPLE", {}, false],
-    ["config/.env.example.bak", {}, true],
-    ["config/.envrc", {}, true],
-    [".env.", {}, true],
-    [".env . ", {}, true],
-    [".env\t", {}, false],
-    [".env.example.", {}, false],
-    [".ssh. /config", {}, true],
-    [".gemini. /config/skills/a/SKILL.md", {}, false],
-    ["certs/key.pem. ", {}, true],
-    ["notes.txt:Zone.Identifier", {}, false],
     ["notes.txt:Zone.Identifier", { blockColonSegments: true }, true],
-    ["src/file.txt::$DATA", {}, false],
     ["src/file.txt::$DATA", { blockColonSegments: true }, true],
-    ["HEAD:.env", {}, true],
     ["HEAD:.env", { blockColonSegments: true }, true],
-    [".env::$DATA", {}, true],
-    [".gemini:foo/config/skills/x", {}, false],
     [".gemini:foo/config/skills/x", { blockColonSegments: true }, true],
-    ["foo:.gemini/config/skills/x", {}, false],
     ["foo:.gemini/config/skills/x", { blockColonSegments: true }, true],
-    ["foo:bar:baz.txt", {}, false],
-    ["foo:token.json", {}, true],
-    ["foo:key.pem", {}, true],
-    ["foo:bar:key.pem", {}, true],
-    [":::", {}, false],
     [":::", { blockColonSegments: true }, true],
-    [".gemini/config/skills/my-skill/SKILL.md", {}, false],
-    [".gemini/config/skills/../../settings.json", {}, true],
-    ["../.gemini/config/skills/my-skill/SKILL.md", {}, true],
-    [".gemini/../config/skills/x", {}, true],
-    [".gemini/config/../skills/x", {}, true],
-    [".gemini/config/skills/../x", {}, true],
-    [".gemini/.. /config/skills/x", {}, true],
-    ["foo/.gemini/config/skills/x", {}, false],
-    [".gemini/config/skills", {}, false],
-    [".gemini/config/skillsx/x", {}, true],
-    [".gemini/config/x/skills", {}, true],
-    [".gemini//config//skills//x", {}, false],
-    [".gemini\\config\\skills\\x", {}, false],
-    [".gemini/config/skills/.env", {}, true],
     [".gemini/config/skills/.git/config", { blockGitDir: true }, true],
     [".gemini/config/skills/.git/config", { blockGitDir: false }, false],
-    ["config/serviceaccount.json", {}, false],
-    ["config/serviceaccount-prod.json", {}, true],
-    ["config/service-account.json", {}, true],
-    ["config/service_account.json", {}, true],
-    ["config/serviceaccount1.json", {}, true],
-    ["config/token.json", {}, true],
-    ["config/token.json.bak", {}, false],
-    ["config/tokendata.json", {}, true],
-    ["infra/terraform.tfstate", {}, true],
-    ["infra/terraform.tfstate.backup", {}, true],
-    ["infra/terraform.tfstatex", {}, false],
-    ["infra/terraform.tfstate.", {}, true],
-    ["keys/id_rsa", {}, true],
-    ["keys/id_ed25519.pub", {}, true],
-    ["keys/id_ecdsa.pub.old", {}, true],
-    ["keys/id_dsa.txt", {}, true],
-    ["keys/id_rsax", {}, false],
-    ["keys/my_id_rsa", {}, false],
-    ["keys/ID_RSA", {}, true],
-    ["src/credentials/file.txt", {}, true],
-    ["a/b/.aws/credentials", {}, true],
-    ["a/b/secrets/c.txt", {}, true],
-    ["a/b/gcloud/config", {}, true],
-    ["a/b/.kube/config", {}, true],
     ["a/b/.git/config", { blockGitDir: true }, true],
     ["a/b/.git/config", { blockGitDir: false }, false],
-    ["a/b/git/config", {}, false],
-    ["", {}, false],
-    ["///", {}, false],
-    ["\\\\", {}, false],
-    [null, {}, false],
-    [undefined, {}, false],
     [null, { allowDrivePrefix: true }, false],
-    [42, {}, false],
-    [false, {}, false],
-    [[], {}, false],
-    [["a", ".env"], {}, false],
-    [["a/.env"], {}, true],
-    ["İ/.env", {}, true],
-    ["ΟΣ/.ENV", {}, true],
-    ["K/.env", {}, true],
   ];
 
   test("matches the original implementation on explicit edge cases", () => {
@@ -929,31 +876,6 @@ test("mightContainSecret matches benign text as false and secret triggers as tru
 });
 
 describe("scrubSecrets and mightContainSecret differential parity", () => {
-  const prefixPayloads = [
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123",
-    "ya29.AbCdEfGhij123456",
-    "1//0gAbCdEfGhij123456",
-    "sk-1234567890abcdef",
-    "AIzaSyD1234567890abcd",
-    "ghp_1234567890abcdefghij",
-    "gho_1234567890abcdefghij",
-    "ghu_1234567890abcdefghij",
-    "ghs_1234567890abcdefghij",
-    "ghr_1234567890abcdefghij",
-    "github_pat_1234567890abcdefghijklmnop",
-    "sk_live_1234567890abcd",
-    "sk_test_1234567890abcd",
-    "npm_1234567890abcdef",
-    "hf_1234567890abcdef",
-    "glpat-1234567890abcdef",
-    "AKIAIOSFODNN7EXAMPLE",
-    "ASIAIOSFODNN7EXAMPLE",
-    "xoxb-1234567890-abcdef",
-    "xoxa-1234567890-abcdef",
-    "xoxp-1234567890-abcdef",
-    "xoxr-1234567890-abcdef",
-    "xoxs-1234567890-abcdef",
-  ];
   const longPad = "lorem ipsum dolor sit amet ".repeat(12);
 
   test("every scrubbed secret family is detected by mightContainSecret", () => {
@@ -972,19 +894,12 @@ describe("scrubSecrets and mightContainSecret differential parity", () => {
       "x-api-key: abcdefghijklmnop",
       "Cookie: session=abcdefghijklmnop",
       "Set-Cookie: sid=abcdefghijklmnop",
-      `${longPad} aUtHoRiZaTiOn: abcdefghijklmnop`,
-      `${longPad} PrOxY-AuThOrIzAtIoN: abcdefghijklmnop`,
-      `${longPad} X-ApI-KeY: abcdefghijklmnop`,
-      `${longPad} CoOkIe: session=abcdefghijklmnop`,
-      `${longPad} SeT-CoOkIe: sid=abcdefghijklmnop`,
-      `${longPad} PaSsWoRd=hunter2secret`,
-      `${longPad} ToKeN=abc123secret`,
-      `${longPad} SeCrEt=abc123secret`,
-      `${longPad} My_KeY=topsecretvalue`,
-      `${longPad} My_ToKeN=topsecretvalue`,
-      `${longPad} My_SeCrEt=topsecretvalue`,
-      `${longPad} My_PaSsWoRd=topsecretvalue`,
-      `${longPad} API_KEY=abc123secret`,
+      ...[
+        "aUtHoRiZaTiOn: abcdefghijklmnop", "PrOxY-AuThOrIzAtIoN: abcdefghijklmnop", "X-ApI-KeY: abcdefghijklmnop",
+        "CoOkIe: session=abcdefghijklmnop", "SeT-CoOkIe: sid=abcdefghijklmnop", "PaSsWoRd=hunter2secret",
+        "ToKeN=abc123secret", "SeCrEt=abc123secret", "My_KeY=topsecretvalue", "My_ToKeN=topsecretvalue",
+        "My_SeCrEt=topsecretvalue", "My_PaSsWoRd=topsecretvalue", "API_KEY=abc123secret",
+      ].map((s) => `${longPad} ${s}`),
     ];
     for (const text of cases) {
       expect(scrubSecrets(text)).not.toBe(text);
@@ -1011,42 +926,26 @@ describe("scrubSecrets and mightContainSecret differential parity", () => {
 
 test("utf8SafePrefixEnd never splits multi-byte UTF-8 sequences", () => {
   expect(utf8SafePrefixEnd(Buffer.from(""), 10)).toBe(0);
-  expect(utf8SafePrefixEnd(Buffer.from("hello"), 0)).toBe(0);
-  expect(utf8SafePrefixEnd(Buffer.from("hello"), -5)).toBe(0);
-  expect(utf8SafePrefixEnd(Buffer.from("hello"), 10)).toBe(5);
+  const hello = Buffer.from("hello");
+  expect(utf8SafePrefixEnd(hello, 0)).toBe(0);
+  expect(utf8SafePrefixEnd(hello, -5)).toBe(0);
+  expect(utf8SafePrefixEnd(hello, 10)).toBe(5);
   // "a" (1 byte) + "é" (2 bytes) + "中" (3 bytes) + "😀" (4 bytes) = 10 bytes
   const buf = Buffer.from("aé中😀", "utf8");
   expect(buf.byteLength).toBe(10);
-  expect(utf8SafePrefixEnd(buf, 1)).toBe(1);
-  expect(utf8SafePrefixEnd(buf, 2)).toBe(1);
-  expect(utf8SafePrefixEnd(buf, 3)).toBe(3);
-  expect(utf8SafePrefixEnd(buf, 4)).toBe(3);
-  expect(utf8SafePrefixEnd(buf, 5)).toBe(3);
-  expect(utf8SafePrefixEnd(buf, 6)).toBe(6);
-  expect(utf8SafePrefixEnd(buf, 7)).toBe(6);
-  expect(utf8SafePrefixEnd(buf, 8)).toBe(6);
-  expect(utf8SafePrefixEnd(buf, 9)).toBe(6);
-  expect(utf8SafePrefixEnd(buf, 10)).toBe(10);
+  for (const [offset, expected] of [[1, 1], [2, 1], [3, 3], [4, 3], [5, 3], [6, 6], [7, 6], [8, 6], [9, 6], [10, 10]]) expect(utf8SafePrefixEnd(buf, offset)).toBe(expected);
 });
 
 test("utf8SafeSuffixStart never splits multi-byte UTF-8 sequences", () => {
   expect(utf8SafeSuffixStart(Buffer.from(""), 10)).toBe(0);
-  expect(utf8SafeSuffixStart(Buffer.from("hello"), 0)).toBe(5);
-  expect(utf8SafeSuffixStart(Buffer.from("hello"), -5)).toBe(5);
-  expect(utf8SafeSuffixStart(Buffer.from("hello"), 10)).toBe(0);
+  const hello = Buffer.from("hello");
+  expect(utf8SafeSuffixStart(hello, 0)).toBe(5);
+  expect(utf8SafeSuffixStart(hello, -5)).toBe(5);
+  expect(utf8SafeSuffixStart(hello, 10)).toBe(0);
   // "a" (1 byte) + "é" (2 bytes) + "中" (3 bytes) + "😀" (4 bytes) = 10 bytes
   const buf = Buffer.from("aé中😀", "utf8");
   expect(buf.byteLength).toBe(10);
-  expect(utf8SafeSuffixStart(buf, 1)).toBe(10);
-  expect(utf8SafeSuffixStart(buf, 2)).toBe(10);
-  expect(utf8SafeSuffixStart(buf, 3)).toBe(10);
-  expect(utf8SafeSuffixStart(buf, 4)).toBe(6);
-  expect(utf8SafeSuffixStart(buf, 5)).toBe(6);
-  expect(utf8SafeSuffixStart(buf, 6)).toBe(6);
-  expect(utf8SafeSuffixStart(buf, 7)).toBe(3);
-  expect(utf8SafeSuffixStart(buf, 8)).toBe(3);
-  expect(utf8SafeSuffixStart(buf, 9)).toBe(1);
-  expect(utf8SafeSuffixStart(buf, 10)).toBe(0);
+  for (const [offset, expected] of [[1, 10], [2, 10], [3, 10], [4, 6], [5, 6], [6, 6], [7, 3], [8, 3], [9, 1], [10, 0]]) expect(utf8SafeSuffixStart(buf, offset)).toBe(expected);
 });
 
 test("scrubDeepValue recursively scrubs strings, arrays, and object keys and values", () => {
@@ -1074,14 +973,7 @@ test("scrubSecrets covers every AUTH_HEADER_TRIGGER_RE branch on short and long 
   const headers = ["Authorization", "Proxy-Authorization", "X-Api-Key", "Cookie", "Set-Cookie", "AUTHORIZATION", "x-api-key", "COOKIE"];
   for (const header of headers) {
     const payload = "authpayload123456";
-    const short = scrubSecrets(`${header}: ${payload}`);
-    expect(short).not.toContain(payload);
-    expect(short).toContain("[REDACTED]");
-    const longPad = "prose words with: colons = equals and commas, ".repeat(16);
-    const longText = `${longPad} ${header}: ${payload} tail`;
-    const long = scrubSecrets(longText);
-    expect(long).not.toContain(payload);
-    expect(long).toContain("[REDACTED]");
+    expectScrubCoverage(`${header}: ${payload}`, `${LONG_PAD} ${header}: ${payload} tail`, payload);
   }
 });
 
@@ -1092,14 +984,7 @@ test("scrubSecrets covers every KEY_VALUE_TRIGGER_RE branch on short and long st
   ];
   for (const name of names) {
     const payload = "keyvaluepayload987";
-    const short = scrubSecrets(`${name}=${payload} end`);
-    expect(short).not.toContain(payload);
-    expect(short).toContain("[REDACTED]");
-    const longPad = "prose words with: colons = equals and commas, ".repeat(16);
-    const longText = `${longPad} ${name}=${payload} tail`;
-    const long = scrubSecrets(longText);
-    expect(long).not.toContain(payload);
-    expect(long).toContain("[REDACTED]");
+    expectScrubCoverage(`${name}=${payload} end`, `${LONG_PAD} ${name}=${payload} tail`, payload);
   }
   const cleanLong = "alpha: beta = gamma, delta: epsilon = zeta. ".repeat(20);
   expect(cleanLong.length).toBeGreaterThan(512);
@@ -1190,32 +1075,7 @@ describe("scrubSecrets URL precheck and SECRET_PREFIX_RE gate equivalence", () =
   });
 
   test("redacts a payload for every SECRET_PREFIXES family and leaves too-short near misses unchanged", () => {
-    const payloads = [
-      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123",
-      "ya29.AbCdEfGhij123456",
-      "1//0gAbCdEfGhij123456",
-      "sk-1234567890abcdef",
-      "AIzaSyD1234567890abcd",
-      "ghp_1234567890abcdefghij",
-      "gho_1234567890abcdefghij",
-      "ghu_1234567890abcdefghij",
-      "ghs_1234567890abcdefghij",
-      "ghr_1234567890abcdefghij",
-      "github_pat_1234567890abcdefghijklmnop",
-      "sk_live_1234567890abcd",
-      "sk_test_1234567890abcd",
-      "npm_1234567890abcdef",
-      "hf_1234567890abcdef",
-      "glpat-1234567890abcdef",
-      "AKIAIOSFODNN7EXAMPLE",
-      "ASIAIOSFODNN7EXAMPLE",
-      "xoxb-1234567890-abcdef",
-      "xoxa-1234567890-abcdef",
-      "xoxp-1234567890-abcdef",
-      "xoxr-1234567890-abcdef",
-      "xoxs-1234567890-abcdef",
-    ];
-    for (const payload of payloads) {
+    for (const payload of prefixPayloads) {
       const text = `leak ${payload} end`;
       const out = scrubSecrets(text);
       expect(out).not.toContain(payload);
@@ -1250,43 +1110,15 @@ describe("scrubSecrets URL precheck and SECRET_PREFIX_RE gate equivalence", () =
 });
 
 describe("scrubSecrets query parameter scanner parity", () => {
-  function referenceScrubSecrets(text: string, secrets?: readonly string[]): string {
-    if (!text) return text;
-    let scrubbed: string = text;
-    if (secrets) {
-      const sorted = [...secrets].filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
-      for (const v of sorted) scrubbed = scrubbed.split(v).join("[REDACTED]");
+  function expectScrubParity(cases: ReadonlyArray<readonly [string, string]>): void {
+    for (const [input, expected] of cases) {
+      expect(scrubSecrets(input)).toBe(expected);
+      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
     }
-    return scrubbed
-      .replace(/(?:\b[A-Za-z0-9_]*key["']?\s*[:=]\s*)?["']?\s*-----BEGIN[A-Z ]*-----[\s\S]{0,16384}?-----END [A-Z ]+-----["']?/gi, "[REDACTED]")
-      .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m: string, scheme: string, _user: string, password?: string) =>
-        password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
-      )
-      .replace(/([?&])((?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+)=([^&#\s"']+)/g, (match: string, sep: string, name: string) =>
-        refIsSensitiveQueryName(refDecodeQueryName(name)) ? `${sep}${name}=[REDACTED]` : match,
-      )
-      .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
-      .replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m: string, h: string) => `${h}: [REDACTED]`)
-      .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
-      .replace(/\bya29\.[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
-      .replace(/\b1\/\/[A-Za-z0-9._-]{10,}\b/g, "[REDACTED]")
-      .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]")
-      .replace(/\bAIza[0-9A-Za-z_-]{6,}/g, "[REDACTED]")
-      .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/g, "[REDACTED]")
-      .replace(/\bgithub_pat_[A-Za-z0-9_]{22,}/g, "[REDACTED]")
-      .replace(/\bsk_(?:live|test)_[A-Za-z0-9]{10,}\b/g, "[REDACTED]")
-      .replace(/\b(?:npm|hf)_[A-Za-z0-9]{16,}\b/g, "[REDACTED]")
-      .replace(/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
-      .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
-      .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
-      .replace(
-        /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
-        (_m: string, name: string) => `${name}=[REDACTED]`,
-      );
   }
 
   test("redacts sensitive camelCase, dotted, hyphenated, and underscored query names", () => {
-    const cases: Array<[string, string]> = [
+    expectScrubParity([
       ["?accessToken=abc", "?accessToken=[REDACTED]"],
       ["?apiKey=abc", "?apiKey=[REDACTED]"],
       ["?clientSecret=abc", "?clientSecret=[REDACTED]"],
@@ -1295,44 +1127,32 @@ describe("scrubSecrets query parameter scanner parity", () => {
       ["?x-api-key=abc", "?x-api-key=[REDACTED]"],
       ["?user_password=abc", "?user_password=[REDACTED]"],
       ["&token=a=b", "&token=[REDACTED]"],
-    ];
-    for (const [input, expected] of cases) {
-      expect(scrubSecrets(input)).toBe(expected);
-      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
-    }
+    ]);
   });
 
   test("decodes percent-encoded sensitive query parameter names and matches the reference scanner", () => {
-    const cases: Array<[string, string]> = [
+    expectScrubParity([
       ["?%74oken=supersecret", "?%74oken=[REDACTED]"],
       ["?api%5Fkey=secret", "?api%5Fkey=[REDACTED]"],
       ["?api%2Dkey=secret&page=2", "?api%2Dkey=[REDACTED]&page=2"],
       ["?%ZZtoken=abc", "?%ZZtoken=abc"],
       ["?page=%74oken", "?page=%74oken"],
-    ];
-    for (const [input, expected] of cases) {
-      expect(scrubSecrets(input)).toBe(expected);
-      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
-    }
+    ]);
     expect(mightContainSecret("?%74oken=supersecret")).toBe(true);
     expect(mightContainSecret("?api%5Fkey=secret")).toBe(true);
   });
 
   test("leaves non-sensitive query parameters unchanged", () => {
-    const cases = [
-      "?page=1&sort=asc&q=hello",
-      "https://example.com/path?page=2&cursor=abc&monkey=banana",
-      "?page=a?sig=abc",
-      "?page=a&sign=abc",
-    ];
-    for (const input of cases) {
-      expect(scrubSecrets(input)).toBe(input);
-      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
-    }
+    expectScrubParity([
+      ["?page=1&sort=asc&q=hello", "?page=1&sort=asc&q=hello"],
+      ["https://example.com/path?page=2&cursor=abc&monkey=banana", "https://example.com/path?page=2&cursor=abc&monkey=banana"],
+      ["?page=a?sig=abc", "?page=a?sig=abc"],
+      ["?page=a&sign=abc", "?page=a&sign=abc"],
+    ]);
   });
 
   test("handles empty values, fragments, quote boundaries, Unicode whitespace, and repeated separators", () => {
-    const cases: Array<[string, string]> = [
+    expectScrubParity([
       ["?sig=&next=1", "?sig=&next=1"],
       ["?token=&next=1", "?token=[REDACTED]"],
       ["?token=abc#frag", "?token=[REDACTED]#frag"],
@@ -1345,11 +1165,7 @@ describe("scrubSecrets query parameter scanner parity", () => {
       ["?foo?token=abc", "?foo?token=[REDACTED]"],
       ["?=abc&token=xyz", "?=abc&token=[REDACTED]"],
       ["?token", "?token"],
-    ];
-    for (const [input, expected] of cases) {
-      expect(scrubSecrets(input)).toBe(expected);
-      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
-    }
+    ]);
   });
 
   test("matches the reference regex semantics on deterministic fuzz inputs", () => {
@@ -1368,7 +1184,7 @@ describe("scrubSecrets query parameter scanner parity", () => {
   });
 
   test("matches reference on query separator, terminator, and camelCase edge cases", () => {
-    const cases: Array<[string, string]> = [
+    expectScrubParity([
       ["??token=abc&&key=def&page=1&sig=xyz", "??token=[REDACTED]&&key=[REDACTED]&page=1&sig=[REDACTED]"],
       ["?foo?token=abc&key=def", "?foo?token=[REDACTED]&key=[REDACTED]"],
       ["?token=a=b&key=c?d", "?token=[REDACTED]&key=[REDACTED]"],
@@ -1384,15 +1200,11 @@ describe("scrubSecrets query parameter scanner parity", () => {
       ["?clientSecret=shh&apiKey=123&page=2", "?clientSecret=[REDACTED]&apiKey=[REDACTED]&page=2"],
       ["?authToken=aaa&user_password=bbb", "?authToken=[REDACTED]&user_password=[REDACTED]"],
       ["?monkey=banana&tokenizer=abc", "?monkey=banana&tokenizer=abc"],
-    ];
-    for (const [input, expected] of cases) {
-      expect(scrubSecrets(input)).toBe(expected);
-      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
-    }
+    ]);
   });
 
   test("matches reference on mixed-case Bearer variants and gate edge cases", () => {
-    const cases: Array<[string, string]> = [
+    expectScrubParity([
       ["Bearer abcdefghijklmnop", "Bearer [REDACTED]"],
       ["bEaReR abcdef", "Bearer [REDACTED]"],
       ["BEARER\tabc==", "Bearer [REDACTED]"],
@@ -1405,39 +1217,30 @@ describe("scrubSecrets query parameter scanner parity", () => {
       ["Bearerabc token", "Bearerabc token"],
       ["XBearer token", "XBearer token"],
       ["bearer\t===", "bearer\t==="],
-    ];
-    for (const [input, expected] of cases) {
-      expect(scrubSecrets(input)).toBe(expected);
-      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
-    }
+    ]);
   });
 });
 
   test("requestPinnedTarget supports HEAD while keeping Host authoritative", async () => {
     const seen: Array<{ readonly method?: string; readonly host?: string; readonly marker?: string }> = [];
-    const server = http.createServer((req, res) => {
+    await withLoopbackServer((req, res) => {
       seen.push({ method: req.method, host: req.headers.host, marker: typeof req.headers["x-marker"] === "string" ? req.headers["x-marker"] : undefined });
       res.writeHead(200, { "Content-Type": "text/plain", "X-Reply": "ok" });
       if (req.method === "HEAD") res.end(); else res.end("hello");
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-    try {
-      const address = server.address() as { readonly port: number };
-      const expectedHost = "127.0.0.1:" + address.port;
-      const target = { url: new URL("http://127.0.0.1:" + address.port + "/path?x=1"), hostname: "127.0.0.1", address: "127.0.0.1", family: 4 };
-      const headRes = await requestPinnedTarget(target as any, { Host: "evil.example", "X-Marker": "head" }, undefined, "HEAD");
+    }, async (port) => {
+      const expectedHost = "127.0.0.1:" + port;
+      const target = { url: new URL("http://127.0.0.1:" + port + "/path?x=1"), hostname: "127.0.0.1", address: "127.0.0.1", family: 4 as const };
+      const headRes = await requestPinnedTarget(target, { Host: "evil.example", "X-Marker": "head" }, undefined, "HEAD");
       expect(headRes.statusCode).toBe(200);
       expect(headRes.headers["x-reply"]).toBe("ok");
       headRes.resume();
       expect(seen).toEqual([{ method: "HEAD", host: expectedHost, marker: "head" }]);
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
+    });
   });
 
 describe("scoped permission save patterns", () => {
+  const cwd = process.cwd();
   test("deriveSafeShellSavePattern scopes clean single commands and fails closed on unsafe, compound, or sensitive commands", () => {
-    const cwd = process.cwd();
     const insideFile = path.join(cwd, "test", "guardrails.test.ts");
 
     // Clean guardrails-specific commands not covered by the security property cases
@@ -1458,8 +1261,8 @@ describe("scoped permission save patterns", () => {
     expect(deriveSafeShellSavePattern('rg "foo\\$bar" src', cwd)).toBe("rg *");
     expect(deriveSafeShellSavePattern("Get-ChildItem src", cwd)).toBe("Get-ChildItem *");
 
-    // Guardrails-specific compound forms not covered by the security property cases
-    for (const compound of [
+    // Guardrails-specific compound, sensitive, and unsafe forms not covered by the security property cases
+    for (const blocked of [
       'Get-Content "$env:APPDATA/file"',
       "echo %APPDATA%",
       "(git status)",
@@ -1467,20 +1270,8 @@ describe("scoped permission save patterns", () => {
       'git commit -m "unclosed',
       "",
       "   ",
-    ]) {
-      expect(deriveSafeShellSavePattern(compound, cwd)).toBeUndefined();
-    }
-
-    // Sensitive forms not covered by the security property cases
-    for (const sensitive of [
       "bun test --config=/etc/hosts",
       "git log --author=sk-ant-api03-1234567890abcdef1234",
-    ]) {
-      expect(deriveSafeShellSavePattern(sensitive, cwd)).toBeUndefined();
-    }
-
-    // Unsafe executables, destructive/exec subcommands, ambiguous flags, and incomplete arity
-    for (const unsafe of [
       "rm -rf tmp",
       "Remove-Item -Recurse tmp",
       'bash -c "git status"',
@@ -1513,38 +1304,32 @@ describe("scoped permission save patterns", () => {
       "docker exec -it app sh",
       "rg --pre evil foo",
     ]) {
-      expect(deriveSafeShellSavePattern(unsafe, cwd)).toBeUndefined();
-    }
-  });
-
-  test("deriveSafeShellSavePattern exempts search pattern tokens while still blocking unsafe targets and flags", () => {
-    const cwd = process.cwd();
-
-    expect(deriveSafeShellSavePattern('rg "process\\.env" src/', cwd)).toBe("rg *");
-    expect(deriveSafeShellSavePattern('rg "process\\.env\\.[A-Z_]+" src', cwd)).toBe("rg *");
-    expect(deriveSafeShellSavePattern('rg "credentials" src/', cwd)).toBe("rg *");
-    expect(deriveSafeShellSavePattern('rg "foo/../bar" src/', cwd)).toBe("rg *");
-    expect(deriveSafeShellSavePattern('rg -- "/api/v1" src/', cwd)).toBe("rg *");
-    expect(deriveSafeShellSavePattern('grep -e "process\\.env" src/index.ts', cwd)).toBe("grep *");
-    expect(deriveSafeShellSavePattern('grep --regexp="process\\.env" src/index.ts', cwd)).toBe("grep *");
-    expect(deriveSafeShellSavePattern('git grep "process\\.env" src/', cwd)).toBe("git grep *");
-
-    for (const blocked of [
-      'rg "process\\.env" .env',
-      'rg "process\\.env" ../outside',
-      "grep -f .env foo",
-      "grep --file=.env foo",
-      "rg -g .env foo",
-      'git grep "process\\.env" .env',
-      "rg --pre evil foo",
-      'cat "process\\.env"',
-    ]) {
       expect(deriveSafeShellSavePattern(blocked, cwd)).toBeUndefined();
     }
   });
 
+  test("deriveSafeShellSavePattern exempts search pattern tokens while still blocking unsafe targets and flags", () => {
+    for (const [command, expected] of [
+      ['rg "process\\.env" src/', "rg *"],
+      ['rg "process\\.env\\.[A-Z_]+" src', "rg *"],
+      ['rg "credentials" src/', "rg *"],
+      ['rg "foo/../bar" src/', "rg *"],
+      ['rg -- "/api/v1" src/', "rg *"],
+      ['grep -e "process\\.env" src/index.ts', "grep *"],
+      ['grep --regexp="process\\.env" src/index.ts', "grep *"],
+      ['git grep "process\\.env" src/', "git grep *"],
+      ['rg "process\\.env" .env', undefined],
+      ['rg "process\\.env" ../outside', undefined],
+      ["grep -f .env foo", undefined],
+      ["grep --file=.env foo", undefined],
+      ["rg -g .env foo", undefined],
+      ['git grep "process\\.env" .env', undefined],
+      ["rg --pre evil foo", undefined],
+      ['cat "process\\.env"', undefined],
+    ] as const) expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
+  });
+
   test("deriveSafeShellSavePattern handles attached search options, rejects unsafe interpreters and globs, and allows safe workspace globs", () => {
-    const cwd = process.cwd();
     for (const [command, expected] of [
       ["grep -efoo src/index.ts", "grep *"],
       ["grep -e=foo src/index.ts", "grep *"],
@@ -1728,16 +1513,34 @@ describe("security regression fixes", () => {
     expect(isSensitiveResource(resource)).toBe(expected);
   });
 
-  const savePatternCases: Array<[string, string | undefined]> = [
-    ["cat [z-a]", "cat *"],
-    ["cat foo*/secrets/config.json", undefined],
-    ["cat src/*.ts", "cat *"],
-    ["cat foo/*.ts", "cat *"],
+  const shellSaveCases: Array<[string, string | undefined, boolean]> = [
+    ["cat [z-a]", "cat *", true],
+    ["cat foo*/secrets/config.json", undefined, true],
+    ["cat src/*.ts", "cat *", true],
+    ["cat foo/*.ts", "cat *", true],
+    ["Select-String -Path .env foo", undefined, false],
+    ["Select-String -LiteralPath .env foo", undefined, false],
+    ["Select-String -Pattern:secret .env", undefined, false],
+    ["Select-String -Path:.env foo", undefined, false],
+    ["Select-String -Path src/a.ts secret", "Select-String *", false],
+    ["grep -if .env", undefined, false],
+    ["rg -if.env foo", undefined, false],
+    ["rg -g*.env foo src", undefined, false],
+    ["rg -ig*.env foo src", undefined, false],
+    ["grep -iefoo .env", undefined, false],
+    ["grep -if patterns.txt src/a.ts", "grep *", false],
+    ["rg -g*.ts foo src", "rg *", false],
+    ["rg -ig*.ts foo src", "rg *", false],
+    ["grep -iefoo src/a.ts", "grep *", false],
+    ["cat C:..\\secret.txt", undefined, false],
+    ["cat C:secret.txt", undefined, false],
+    ["cat \\secret.txt", undefined, false],
+    ["cat \\Windows\\win.ini", undefined, false],
+    ["cat src\\index.ts", "cat *", false],
   ];
-  test.each(savePatternCases)("deriveSafeShellSavePattern handles %s", (command, expected) => {
-    const cwd = process.cwd();
-    expect(() => deriveSafeShellSavePattern(command, cwd)).not.toThrow();
-    expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
+  test.each(shellSaveCases)("deriveSafeShellSavePattern handles shell-save edge case %s", (command, expected, checkNoThrow) => {
+    if (checkNoThrow) expect(() => deriveSafeShellSavePattern(command, process.cwd())).not.toThrow();
+    expect(deriveSafeShellSavePattern(command, process.cwd())).toBe(expected);
   });
 
   const bracketedQueryCases: Array<[string, string, boolean]> = [
@@ -1786,40 +1589,4 @@ describe("security regression fixes", () => {
     expect(targets.map((target) => target.name)).toEqual([expected]);
   });
 
-  const powershellSearchSaveCases: Array<[string, string | undefined]> = [
-    ["Select-String -Path .env foo", undefined],
-    ["Select-String -LiteralPath .env foo", undefined],
-    ["Select-String -Pattern:secret .env", undefined],
-    ["Select-String -Path:.env foo", undefined],
-    ["Select-String -Path src/a.ts secret", "Select-String *"],
-  ];
-  test.each(powershellSearchSaveCases)("deriveSafeShellSavePattern handles PowerShell Select-String options in %s", (command, expected) => {
-    expect(deriveSafeShellSavePattern(command, process.cwd())).toBe(expected);
-  });
-
-  const clusteredSearchFlagCases: Array<[string, string | undefined]> = [
-    ["grep -if .env", undefined],
-    ["rg -if.env foo", undefined],
-    ["rg -g*.env foo src", undefined],
-    ["rg -ig*.env foo src", undefined],
-    ["grep -iefoo .env", undefined],
-    ["grep -if patterns.txt src/a.ts", "grep *"],
-    ["rg -g*.ts foo src", "rg *"],
-    ["rg -ig*.ts foo src", "rg *"],
-    ["grep -iefoo src/a.ts", "grep *"],
-  ];
-  test.each(clusteredSearchFlagCases)("deriveSafeShellSavePattern handles clustered search flags in %s", (command, expected) => {
-    expect(deriveSafeShellSavePattern(command, process.cwd())).toBe(expected);
-  });
-
-  const windowsRootPathCases: Array<[string, string | undefined]> = [
-    ["cat C:..\\secret.txt", undefined],
-    ["cat C:secret.txt", undefined],
-    ["cat \\secret.txt", undefined],
-    ["cat \\Windows\\win.ini", undefined],
-    ["cat src\\index.ts", "cat *"],
-  ];
-  test.each(windowsRootPathCases)("deriveSafeShellSavePattern handles Windows root and drive-relative paths in %s", (command, expected) => {
-    expect(deriveSafeShellSavePattern(command, process.cwd())).toBe(expected);
-  });
 });
