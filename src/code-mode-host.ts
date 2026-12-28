@@ -586,8 +586,18 @@ function collectSchemaPropertyNames(schema: unknown, depth = 0, out: string[] = 
 }
 
 const toolSignatureCache = new WeakMap<object, string>();
+const toolExecuteIdentityIds = new WeakMap<object, number>();
+let toolExecuteIdentitySeq = 0;
 let lastToolListSnapshot: readonly RegisteredOpenCodeTool[] | undefined;
 let lastToolListSignature: string | undefined;
+
+function toolExecuteIdentityId(execute: unknown): number | null {
+  if (typeof execute !== "function" && (typeof execute !== "object" || execute === null)) return null;
+  const key = execute as object;
+  let id = toolExecuteIdentityIds.get(key);
+  if (id === undefined) { id = ++toolExecuteIdentitySeq; toolExecuteIdentityIds.set(key, id); }
+  return id;
+}
 
 function registeredToolListSignature(tools: readonly RegisteredOpenCodeTool[]): string | undefined {
   if (
@@ -605,7 +615,7 @@ function registeredToolListSignature(tools: readonly RegisteredOpenCodeTool[]): 
       if (cached === undefined) {
         const record = tool as unknown as Record<string, unknown>;
         const options = isPlainObject(record.options) ? record.options : {};
-        cached = JSON.stringify([record.id ?? null, record.name ?? null, record.description ?? null, record.title ?? null, options.namespace ?? null, options.codemode ?? null, options.permission ?? null, options.annotations ?? null, record.input ?? null, record.annotations ?? null]);
+        cached = JSON.stringify([record.id ?? null, record.name ?? null, record.description ?? null, record.title ?? null, options.namespace ?? null, options.codemode ?? null, options.permission ?? null, options.annotations ?? null, record.input ?? null, record.annotations ?? null, toolExecuteIdentityId(record.execute)]);
         toolSignatureCache.set(tool as unknown as object, cached);
       }
       parts.push(cached);
@@ -972,7 +982,7 @@ export class CodeModeHost {
   private readonly activeCallsByExecution = new Map<string, Map<string, CodeModeLiveToolCallRecord>>(); private readonly recentExecutions: CodeModeExecutionRecord[] = [];
   private readonly executionWaiters: Array<{ readonly sessionID: string; readonly resolve: () => void; readonly reject: (e: Error) => void; readonly cleanup: () => void }> = [];
   private readonly proxiedClients = new Map<string, StdioMcpProxyClient>(); private readonly proxiedConnectLocks = new Map<string, { readonly promise: Promise<StdioMcpProxyClient>; readonly signature: string; readonly controller: AbortController; stale: boolean }>();
-  private readonly proxiedCatalogCache = new Map<string, readonly McpToolRecord[]>();
+  private readonly proxiedCatalogCache = new Map<string, { readonly signature: string; readonly tools: readonly McpToolRecord[] }>();
   private readonly stdioAnnotationCache = new Map<string, { readonly annotations?: ReadonlyMap<string, McpToolAnnotations>; readonly expiresAt: number }>();
   private readonly stdioAnnotationProbeLocks = new Map<string, { readonly signature: string; readonly controller: AbortController; readonly promise: Promise<boolean>; stale: boolean }>();
   private readonly searchCatalogCache = new Map<string, readonly IndexedSearchTool[]>();
@@ -1394,7 +1404,7 @@ export class CodeModeHost {
     for (const t of this.resolveMcpTargets()) if (t.type === "stdio") desired.set(t.name, proxiedTargetSignature(t));
     const desiredSignatures = new Set(desired.values());
     const closing: Promise<void>[] = [];
-    for (const name of [...this.proxiedCatalogCache.keys()]) if (!desired.has(name)) this.proxiedCatalogCache.delete(name);
+    for (const [name, cached] of [...this.proxiedCatalogCache]) if (!desired.has(name) || cached.signature !== desired.get(name)) this.proxiedCatalogCache.delete(name);
     this.clearStdioAnnotationCache((sig) => !desiredSignatures.has(sig));
     for (const [name, client] of this.proxiedClients) {
       const sig = proxiedTargetSignature(client.target);
@@ -1415,7 +1425,12 @@ export class CodeModeHost {
       if (inflight) targetSigs.add(inflight.signature);
     }
     this.clearStdioAnnotationCache((sig) => !trimmed || targetSigs.has(sig));
-    if (trimmed) { this.proxiedClients.get(trimmed)?.invalidateTools(); return; }
+    if (trimmed) {
+      this.proxiedCatalogCache.delete(trimmed);
+      this.proxiedClients.get(trimmed)?.invalidateTools();
+      return;
+    }
+    this.proxiedCatalogCache.clear();
     for (const c of this.proxiedClients.values()) c.invalidateTools();
   }
 
@@ -1584,6 +1599,10 @@ export class CodeModeHost {
     return match;
   }
 
+  private cacheProxiedCatalog(target: CodeModeStdioMcpTarget, tools: readonly McpToolRecord[]): void {
+    setBoundedMapEntry(this.proxiedCatalogCache, target.name, { signature: proxiedTargetSignature(target), tools }, MAX_HOST_MCP_CACHE_ENTRIES);
+  }
+
   private async getOrConnectProxiedClient(target: CodeModeStdioMcpTarget): Promise<StdioMcpProxyClient> {
     if (this.server.disposed) throw new Error("CodeModeHost disposed");
     const sig = proxiedTargetSignature(target);
@@ -1608,7 +1627,7 @@ export class CodeModeHost {
         await this.trackTermination(superseded.close());
         if (this.server.disposed || lock.stale) { await client.close(); throw new Error(this.server.disposed ? "CodeModeHost disposed" : `MCP server "${target.name}" was reconfigured or removed during connect`); }
       }
-      this.proxiedClients.set(target.name, client); setBoundedMapEntry(this.proxiedCatalogCache, target.name, client.tools, MAX_HOST_MCP_CACHE_ENTRIES); return client;
+      this.proxiedClients.set(target.name, client); this.cacheProxiedCatalog(target, client.tools); return client;
     })().finally(() => { if (this.proxiedConnectLocks.get(target.name) === lock) this.proxiedConnectLocks.delete(target.name); });
     lock.promise = connectPromise; this.proxiedConnectLocks.set(target.name, lock);
     return connectPromise;
@@ -1958,7 +1977,7 @@ export class CodeModeHost {
       if (t.type === "remote") throw new Error(`Remote MCP server "${t.name}" is not connected or has no registered tools in OpenCode`);
       try {
         const existing = this.proxiedClients.get(t.name), cachedCatalog = this.proxiedCatalogCache.get(t.name);
-        if (!existing && !serverFilter && cachedCatalog && cachedCatalog.length > 0) return { server: t.name, tools: cachedCatalog, identity: cachedCatalog };
+        if (!existing && !serverFilter && cachedCatalog && cachedCatalog.tools.length > 0) return { server: t.name, tools: cachedCatalog.tools, identity: cachedCatalog.tools };
         if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
         const c = existing ?? (await this.proxiedSearchConnectLimit(() => {
           if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
@@ -1967,13 +1986,14 @@ export class CodeModeHost {
         if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
         await c.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
         if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
-        setBoundedMapEntry(this.proxiedCatalogCache, t.name, c.tools, MAX_HOST_MCP_CACHE_ENTRIES);
+        this.cacheProxiedCatalog(t, c.tools);
         return { server: t.name, tools: c.tools, identity: c.tools };
       } catch (error) {
         if (abortSignal?.aborted) throw new Error("Code Mode search was aborted");
         const cached = this.proxiedCatalogCache.get(t.name);
+        const cachedTools = cached?.tools;
         const clientTools = this.proxiedClients.get(t.name)?.tools;
-        const fallback = cached && cached.length > 0 ? cached : clientTools && clientTools.length > 0 ? clientTools : undefined;
+        const fallback = cachedTools && cachedTools.length > 0 ? cachedTools : clientTools && clientTools.length > 0 ? clientTools : undefined;
         if (fallback) return { server: t.name, tools: fallback, identity: fallback };
         throw error;
       }
@@ -2282,7 +2302,7 @@ export class CodeModeHost {
     }
     const client = await this.getOrConnectProxiedClient(target);
     await client.ensureToolsFresh(Math.max(1_000, deadlineMs - Date.now()));
-    setBoundedMapEntry(this.proxiedCatalogCache, target.name, client.tools, MAX_HOST_MCP_CACHE_ENTRIES);
+    this.cacheProxiedCatalog(target, client.tools);
     if (!client.allowedNames.has(toolName)) throw unavailableErr("server", serverName, [...client.allowedNames]);
     const stdioTool = client.tools.find((t) => t.name === toolName);
     const callArgs = validateAndCheckProxiedArgs(toolName, normalizeToolInputSchema(stdioTool?.inputSchema), input.args);
@@ -2745,9 +2765,7 @@ export class CodeModeHost {
           }
         }
         if (job.backgrounded) {
-          const matched = [...this.jobWaiters].filter((w) => w.sessionID === cap.sessionID);
-          const jobWaiters = matched.filter((w) => w.jobId === jobId), sessionWide = matched.find((w) => w.jobId === undefined);
-          const claimed = jobWaiters.length > 0 ? jobWaiters : sessionWide ? [sessionWide] : [];
+          const claimed = [...this.jobWaiters].filter((w) => w.sessionID === cap.sessionID && (w.jobId === jobId || w.jobId === undefined));
           if (claimed.length > 0) {
             for (const waiter of claimed) {
               this.jobWaiters.delete(waiter); waiter.cleanup();

@@ -4066,7 +4066,8 @@ describe("Code Mode host perf caches", () => {
   test("registered tool list refresh keeps version and caches when content is unchanged", async () => {
     let description = "Lookup things";
     let namespace = "regsvc";
-    const makeTools = () => [{ name: "lookup", description, options: { namespace }, input: { type: "object", properties: {} }, execute: async () => ({ output: { ok: true } }) }];
+    const execute = async () => ({ output: { ok: true } });
+    const makeTools = () => [{ name: "lookup", description, options: { namespace }, input: { type: "object", properties: {} }, execute }];
     const host = new CodeModeHost(process.cwd(), { enabled: true, mcpAllow: ["regsvc"] }, () => [], { tool: { list: async () => makeTools() } } as any, () => "build");
     try {
       const hostAny = host as any;
@@ -7791,7 +7792,7 @@ describe("CodeModeHost Round 2 perf and reliability invariants", () => {
     const entries = names.map((name) => [name, { type: "local", enabled: true, command: [process.execPath, "-e", "0"] }]) as Array<readonly [string, any]>;
     const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: names }, () => entries, { tool: { list: async () => [] } } as any, () => "build");
     const hostAny = host as any;
-    hostAny.proxiedCatalogCache.set("cached", [{ name: "cached_tool", description: "cached", inputSchema: { type: "object", properties: {} } }]);
+    hostAny.cacheProxiedCatalog(hostAny.resolveMcpTargets().find((t: any) => t.name === "cached"), [{ name: "cached_tool", description: "cached", inputSchema: { type: "object", properties: {} } }]);
     hostAny.proxiedClients.set("connected", { tools: [{ name: "conn_tool", description: "connected", inputSchema: { type: "object", properties: {} } }], ensureToolsFresh: async () => {}, close: async () => {} });
     let active = 0, maxActive = 0;
     const connectNames: string[] = [];
@@ -8442,6 +8443,127 @@ describe("Round 2b regressions: runtime probe cache, dotted bare names, proxied 
       expect(full[0]!.inputSchema.properties.mode.default).toBe("[REDACTED]-default");
       expect(compact[0]!.params.mode).toContain("[REDACTED]-mode");
       expect(compact[0]!.signature).toContain("[REDACTED]-mode");
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+});
+
+describe("Bugs 39-41 regressions", () => {
+  test("Bug 39: finish wakes all concurrent session-wide and jobId waiters for the completed job", async () => {
+    const s = makeScenarioHost();
+    try {
+      const server = await s.host.buildMcpServer("s1", s.cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      // SAFETY: test inspects private job waiter and completed-job maps.
+      const hostAny = s.host as any;
+      const start = async (marker: string) => {
+        const started = await runExecute(target, `await tools.fake.get_weather({ delayMs: 300 }); return { marker: "${marker}" };`, { background: true });
+        expect(started.ok).toBe(true);
+        return started.result.jobId as string;
+      };
+      const expected = (jobId: string, marker: string) => ({ status: "completed", jobId, output: { result: { marker } } });
+
+      const job1 = await start("wide");
+      const wide1 = runWait(target, { timeoutMs: 3_000 });
+      const wide2 = runWait(target, { timeoutMs: 3_000 });
+      await waitForJobWaiters(hostAny, 2);
+      const [r1, r2] = await Promise.all([wide1, wide2]);
+      expect(r1.ok).toBe(true);
+      expect(r2.ok).toBe(true);
+      expect(r1.result).toEqual(expected(job1, "wide"));
+      expect(r2.result).toEqual(expected(job1, "wide"));
+      expect(hostAny.jobWaiters.size).toBe(0);
+      expect(hostAny.completedJobs.size).toBe(0);
+
+      const job2 = await start("mixed");
+      const byId = runWait(target, { jobId: job2, timeoutMs: 3_000 });
+      const byWide = runWait(target, { timeoutMs: 3_000 });
+      await waitForJobWaiters(hostAny, 2);
+      const [r3, r4] = await Promise.all([byId, byWide]);
+      expect(r3.ok).toBe(true);
+      expect(r4.ok).toBe(true);
+      expect(r3.result).toEqual(expected(job2, "mixed"));
+      expect(r4.result).toEqual(expected(job2, "mixed"));
+      await sleep(80);
+      expect(s.state.syntheticCalls.length).toBe(0);
+      expect(hostAny.jobWaiters.size).toBe(0);
+      expect(hostAny.completedJobs.size).toBe(0);
+      expect(hostAny.activeJobs.size).toBe(0);
+    } finally {
+      await s.host.dispose().catch(() => {});
+    }
+  });
+
+  test("Bug 40: proxied catalog cache tracks target signatures and clears on invalidation", async () => {
+    const cwd = process.cwd();
+    let entries: Array<readonly [string, any]> = [
+      ["one", { type: "local", enabled: true, command: [process.execPath, "-e", "0", "v1"] }],
+      ["two", { type: "local", enabled: true, command: [process.execPath, "-e", "0", "v1"] }],
+    ];
+    // SAFETY: minimal OpenCode context supplies an empty registered tool list.
+    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["one", "two"] }, () => entries, { tool: { list: async () => [] } } as any, () => "build");
+    // SAFETY: test stubs private stdio connect and inspects private proxied catalog cache.
+    const hostAny = host as any;
+    hostAny.getOrConnectProxiedClient = async (t: { readonly name: string }) => ({
+      tools: [{ name: `${t.name}_tool`, description: t.name, inputSchema: { type: "object", properties: {} } }],
+      ensureToolsFresh: async () => {},
+    });
+    try {
+      const deadline = Date.now() + 5_000;
+      await hostAny.handleProxiedSearch({}, deadline);
+      expect([...hostAny.proxiedCatalogCache.keys()].sort()).toEqual(["one", "two"]);
+
+      hostAny.invalidateProxiedToolList("one");
+      expect(hostAny.proxiedCatalogCache.has("one")).toBe(false);
+      expect(hostAny.proxiedCatalogCache.has("two")).toBe(true);
+      hostAny.invalidateProxiedToolList();
+      expect(hostAny.proxiedCatalogCache.size).toBe(0);
+
+      await hostAny.handleProxiedSearch({}, deadline);
+      expect(hostAny.proxiedCatalogCache.has("one")).toBe(true);
+      entries = [
+        ["one", { type: "local", enabled: true, command: [process.execPath, "-e", "0", "v2"] }],
+        ["two", { type: "local", enabled: true, command: [process.execPath, "-e", "0", "v1"] }],
+      ];
+      await hostAny.reconcileProxiedClients();
+      expect(hostAny.proxiedCatalogCache.has("one")).toBe(false);
+      expect(hostAny.proxiedCatalogCache.has("two")).toBe(true);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("Bug 41: registered tool list refresh invalidates when execute handler identity changes", async () => {
+    const cwd = process.cwd();
+    const handlerV1 = async () => ({ output: { v: 1 } });
+    const handlerV2 = async () => ({ output: { v: 2 } });
+    let currentExecute = handlerV1;
+    const baseTool = { name: "lookup", description: "Lookup", options: { namespace: "reg" }, input: { type: "object", properties: {} } };
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["reg"] },
+      () => [["reg", { type: "remote", url: "https://reg.example.com" }]],
+      // SAFETY: minimal OpenCode context supplies a registered tool with a mutable execute handler.
+      { tool: { list: async () => [{ ...baseTool, execute: currentExecute }] } } as any,
+      () => "build",
+    );
+    try {
+      // SAFETY: test inspects private registered tool cache/version state.
+      const hostAny = host as any;
+      const first = await hostAny.getOpenCodeRegisteredTools();
+      const version = hostAny.openCodeToolListVersion;
+      expect(first[0].execute).toBe(handlerV1);
+
+      currentExecute = handlerV2;
+      hostAny.openCodeToolListCache.expiresAt = Date.now() - 1;
+      expect(await hostAny.getOpenCodeRegisteredTools()).toBe(first);
+      await hostAny.openCodeToolListInFlight?.promise;
+      const refreshed = await hostAny.getOpenCodeRegisteredTools();
+      expect(refreshed).not.toBe(first);
+      expect(hostAny.openCodeToolListVersion).toBe(version + 1);
+      expect(refreshed[0].execute).toBe(handlerV2);
     } finally {
       await host.dispose().catch(() => {});
     }
