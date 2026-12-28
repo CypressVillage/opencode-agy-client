@@ -25,19 +25,19 @@ export function getRootMcpNamespace(name: string): string {
 
 export const normalizeMcpNamespace = (serverName: string): string => serverName.replace(/[^a-zA-Z0-9_-]+/g, "_");
 
+function matchesNameVariant(set: ReadonlySet<string>, lower: string): boolean {
+  const root = getRootMcpNamespace(lower);
+  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some((candidate) => set.has(candidate));
+}
+
 function matchesReservedMcpName(name: string): boolean {
   const lower = name.trim().toLowerCase();
-  if (!lower) return true;
-  const root = getRootMcpNamespace(lower);
-  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some((candidate) => RESERVED_MCP_NAMES.has(candidate));
+  return !lower || matchesNameVariant(RESERVED_MCP_NAMES, lower);
 }
 
 export function isReservedOrBuiltinMcpName(name: string): boolean {
   const lower = name.trim().toLowerCase();
-  if (!lower) return true;
-  if (matchesReservedMcpName(lower)) return true;
-  const root = getRootMcpNamespace(lower);
-  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some((candidate) => CODE_MODE_BUILTIN_NAMES.has(candidate));
+  return matchesReservedMcpName(lower) || matchesNameVariant(CODE_MODE_BUILTIN_NAMES, lower);
 }
 const CODE_MODE_LOCAL_MCP_PROTOCOLS = new Set(["legacy", "auto", "2026-07-28"]);
 type CodeModeLocalMcpProtocol = "legacy" | "auto" | "2026-07-28";
@@ -162,19 +162,10 @@ function runtimeProbeResultFromVersion(binaryPath: string, stdout: string, ok: b
   const label = runtime === "bun" ? "Bun" : "Node.js";
   const rawVersion = stdout.trim();
   const parsed = parseSemver(rawVersion);
-  if (!ok || !parsed) {
-    return { runtime, ok: false, error: `Could not verify ${label} version at ${binaryPath}.` };
-  }
+  if (!ok || !parsed) return { runtime, ok: false, error: `Could not verify ${label} version at ${binaryPath}.` };
   const version = parsed.join(".");
   const min = runtime === "bun" ? MIN_CODE_MODE_BUN_VERSION : MIN_CODE_MODE_NODE_VERSION;
-  if (!isVersionAtLeast(rawVersion, min)) {
-    return {
-      runtime,
-      version,
-      ok: false,
-      error: `${label} v${version} at ${binaryPath} is below the required version (Node.js 24+ or Bun 1.4+).`,
-    };
-  }
+  if (!isVersionAtLeast(rawVersion, min)) return { runtime, version, ok: false, error: `${label} v${version} at ${binaryPath} is below the required version (Node.js 24+ or Bun 1.4+).` };
   return { runtime, version, ok: true };
 }
 
@@ -228,21 +219,14 @@ function runtimeDiagnosticCacheKey(env: NodeJS.ProcessEnv, platform: NodeJS.Plat
 }
 
 function getLiveDiagnosticEntry(probeFn: object, key: string): { readonly cache: Map<string, CachedCodeModeRuntimeDiagnostic>; readonly entry: CachedCodeModeRuntimeDiagnostic } | undefined {
-  const cache = diagnosticCacheByProbe.get(probeFn);
-  const entry = cache?.get(key);
+  const cache = diagnosticCacheByProbe.get(probeFn), entry = cache?.get(key);
   if (!cache || !entry) return undefined;
-  if (Date.now() >= entry.expiresAt) {
-    cache.delete(key);
-    return undefined;
-  }
+  if (Date.now() >= entry.expiresAt) { cache.delete(key); return undefined; }
   return { cache, entry };
 }
 
 function validateDiagnosticStat(cache: Map<string, CachedCodeModeRuntimeDiagnostic>, key: string, entry: CachedCodeModeRuntimeDiagnostic, stat: fs.Stats | undefined): CodeModeRuntimeDiagnostic | undefined {
-  if (!stat || stat.mtimeMs !== entry.mtimeMs || stat.size !== entry.size) {
-    cache.delete(key);
-    return undefined;
-  }
+  if (!stat || stat.mtimeMs !== entry.mtimeMs || stat.size !== entry.size) { cache.delete(key); return undefined; }
   return { ...entry.diagnostic };
 }
 
@@ -255,16 +239,8 @@ function finishRuntimeDiagnostic(probeFn: object, key: string, diagnostic: CodeM
 
 function rememberRuntimeDiagnostic(probeFn: object, key: string, diagnostic: CodeModeRuntimeDiagnostic, mtimeMs?: number, size?: number): void {
   let cache = diagnosticCacheByProbe.get(probeFn);
-  if (!cache) {
-    cache = new Map();
-    diagnosticCacheByProbe.set(probeFn, cache);
-  }
-  cache.set(key, {
-    diagnostic: { ...diagnostic },
-    expiresAt: Date.now() + CODE_MODE_RUNTIME_DIAGNOSTIC_TTL_MS,
-    ...(mtimeMs !== undefined ? { mtimeMs } : {}),
-    ...(size !== undefined ? { size } : {}),
-  });
+  if (!cache) { cache = new Map(); diagnosticCacheByProbe.set(probeFn, cache); }
+  cache.set(key, { diagnostic: { ...diagnostic }, expiresAt: Date.now() + CODE_MODE_RUNTIME_DIAGNOSTIC_TTL_MS, ...(mtimeMs !== undefined ? { mtimeMs } : {}), ...(size !== undefined ? { size } : {}) });
 }
 
 function collectRuntimeCandidatePaths(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
@@ -293,33 +269,21 @@ function collectRuntimeCandidatePaths(env: NodeJS.ProcessEnv, platform: NodeJS.P
   for (const fb of fallbacks) addCandidate(fb || undefined);
 
   const execName = path.basename(process.execPath).toLowerCase();
-  if (execName === "node" || execName === "node.exe" || execName === "bun" || execName === "bun.exe") {
-    addCandidate(process.execPath);
-  }
+  if (/^(?:node|bun)(?:\.exe)?$/.test(execName)) addCandidate(process.execPath);
 
   return candidates;
 }
 
+const versionField = (version: string | undefined): { readonly version?: string } => (version ? { version } : {});
+
 function overrideRuntimeDiagnostic(override: string, probe: CodeModeRuntimeProbeResult): CodeModeRuntimeDiagnostic {
   const resolved = path.resolve(override);
-  if (!probe.ok) {
-    return {
-      path: null,
-      runtime: probe.runtime,
-      ...(probe.version ? { version: probe.version } : {}),
-      error: `OPENCODE_AGY_CLIENT_NODE_BIN (${resolved}) is incompatible: ${probe.error} Install Node.js 24+ or Bun 1.4+, update OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.`,
-    };
-  }
-  return { path: resolved, runtime: probe.runtime, ...(probe.version ? { version: probe.version } : {}) };
+  if (!probe.ok) return { path: null, runtime: probe.runtime, ...versionField(probe.version), error: `OPENCODE_AGY_CLIENT_NODE_BIN (${resolved}) is incompatible: ${probe.error} Install Node.js 24+ or Bun 1.4+, update OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.` };
+  return { path: resolved, runtime: probe.runtime, ...versionField(probe.version) };
 }
 
 function firstFailureDiagnostic(firstFailure: CodeModeRuntimeProbeResult): CodeModeRuntimeDiagnostic {
-  return {
-    path: null,
-    runtime: firstFailure.runtime,
-    ...(firstFailure.version ? { version: firstFailure.version } : {}),
-    error: `${firstFailure.error} Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.`,
-  };
+  return { path: null, runtime: firstFailure.runtime, ...versionField(firstFailure.version), error: `${firstFailure.error} Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.` };
 }
 
 const NO_RUNTIME_DIAGNOSTIC: CodeModeRuntimeDiagnostic = {
@@ -327,16 +291,9 @@ const NO_RUNTIME_DIAGNOSTIC: CodeModeRuntimeDiagnostic = {
   error: "No Node.js 24+ or Bun 1.4+ executable was found. Install Node.js 24+ or Bun 1.4+, set OPENCODE_AGY_CLIENT_NODE_BIN, or turn off Code Mode in Antigravity Settings.",
 };
 
-const missingOverrideDiagnostic = (resolved: string): CodeModeRuntimeDiagnostic => ({
-  path: null,
-  error: `OPENCODE_AGY_CLIENT_NODE_BIN does not point to a Node.js or Bun executable: ${resolved}`,
-});
+const missingOverrideDiagnostic = (resolved: string): CodeModeRuntimeDiagnostic => ({ path: null, error: `OPENCODE_AGY_CLIENT_NODE_BIN does not point to a Node.js or Bun executable: ${resolved}` });
 
-const foundRuntimeDiagnostic = (candidate: string, probe: CodeModeRuntimeProbeResult): CodeModeRuntimeDiagnostic => ({
-  path: candidate,
-  runtime: probe.runtime,
-  ...(probe.version ? { version: probe.version } : {}),
-});
+const foundRuntimeDiagnostic = (candidate: string, probe: CodeModeRuntimeProbeResult): CodeModeRuntimeDiagnostic => ({ path: candidate, runtime: probe.runtime, ...versionField(probe.version) });
 
 /** Resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
 export function resolveCodeModeRuntimeDiagnostic(
@@ -348,36 +305,26 @@ export function resolveCodeModeRuntimeDiagnostic(
   const live = getLiveDiagnosticEntry(probeFn, cacheKey);
   if (live) {
     const foundPath = live.entry.diagnostic.path;
-    const cached = foundPath
-      ? validateDiagnosticStat(live.cache, cacheKey, live.entry, statOrUndefinedSync(foundPath))
-      : { ...live.entry.diagnostic };
+    const cached = foundPath ? validateDiagnosticStat(live.cache, cacheKey, live.entry, statOrUndefinedSync(foundPath)) : { ...live.entry.diagnostic };
     if (cached !== undefined) return cached;
   }
 
-  const isWin = platform === "win32";
-  const override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
+  const isWin = platform === "win32", override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
   let diagnostic: CodeModeRuntimeDiagnostic | undefined;
   if (override) {
     const abs = path.resolve(override);
-    diagnostic = isExecutableFile(abs, isWin)
-      ? overrideRuntimeDiagnostic(override, probeFn(abs))
-      : missingOverrideDiagnostic(abs);
+    diagnostic = isExecutableFile(abs, isWin) ? overrideRuntimeDiagnostic(override, probeFn(abs)) : missingOverrideDiagnostic(abs);
   } else {
     let firstFailure: CodeModeRuntimeProbeResult | undefined;
     for (const candidate of collectRuntimeCandidatePaths(env, platform)) {
       if (!isExecutableFile(candidate, isWin)) continue;
       const probe = probeFn(candidate);
-      if (probe.ok) {
-        diagnostic = foundRuntimeDiagnostic(candidate, probe);
-        break;
-      }
+      if (probe.ok) { diagnostic = foundRuntimeDiagnostic(candidate, probe); break; }
       firstFailure ??= probe;
     }
     diagnostic ??= firstFailure ? firstFailureDiagnostic(firstFailure) : { ...NO_RUNTIME_DIAGNOSTIC };
   }
-
-  if (!diagnostic.path) return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic);
-  return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic, statOrUndefinedSync(diagnostic.path));
+  return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic, diagnostic.path ? statOrUndefinedSync(diagnostic.path) : undefined);
 }
 
 /** Asynchronously resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
@@ -390,36 +337,26 @@ export async function resolveCodeModeRuntimeDiagnosticAsync(
   const live = getLiveDiagnosticEntry(probeFn, cacheKey);
   if (live) {
     const foundPath = live.entry.diagnostic.path;
-    const cached = foundPath
-      ? validateDiagnosticStat(live.cache, cacheKey, live.entry, await statOrUndefinedAsync(foundPath))
-      : { ...live.entry.diagnostic };
+    const cached = foundPath ? validateDiagnosticStat(live.cache, cacheKey, live.entry, await statOrUndefinedAsync(foundPath)) : { ...live.entry.diagnostic };
     if (cached !== undefined) return cached;
   }
 
-  const isWin = platform === "win32";
-  const override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
+  const isWin = platform === "win32", override = env.OPENCODE_AGY_CLIENT_NODE_BIN?.trim();
   let diagnostic: CodeModeRuntimeDiagnostic | undefined;
   if (override) {
     const abs = path.resolve(override);
-    diagnostic = await isExecutableFileAsync(abs, isWin)
-      ? overrideRuntimeDiagnostic(override, await probeFn(abs))
-      : missingOverrideDiagnostic(abs);
+    diagnostic = (await isExecutableFileAsync(abs, isWin)) ? overrideRuntimeDiagnostic(override, await probeFn(abs)) : missingOverrideDiagnostic(abs);
   } else {
     let firstFailure: CodeModeRuntimeProbeResult | undefined;
     for (const candidate of collectRuntimeCandidatePaths(env, platform)) {
       if (!(await isExecutableFileAsync(candidate, isWin))) continue;
       const probe = await probeFn(candidate);
-      if (probe.ok) {
-        diagnostic = foundRuntimeDiagnostic(candidate, probe);
-        break;
-      }
+      if (probe.ok) { diagnostic = foundRuntimeDiagnostic(candidate, probe); break; }
       firstFailure ??= probe;
     }
     diagnostic ??= firstFailure ? firstFailureDiagnostic(firstFailure) : { ...NO_RUNTIME_DIAGNOSTIC };
   }
-
-  if (!diagnostic.path) return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic);
-  return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic, await statOrUndefinedAsync(diagnostic.path));
+  return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic, diagnostic.path ? await statOrUndefinedAsync(diagnostic.path) : undefined);
 }
 
 /** Asynchronously resolves a compatible Node.js 24+ or Bun 1.4+ executable, without blocking the event loop on version probes. */
@@ -442,11 +379,7 @@ function filterNonEmptyStrings(values: unknown): string[] {
 }
 
 export function normalizeCodeModeOptions(options?: CodeModeOptions): NormalizedCodeModeOptions {
-  return {
-    enabled: options?.enabled !== false,
-    mcpAllow: filterNonEmptyStrings(options?.mcpAllow),
-    mcpDeny: filterNonEmptyStrings(options?.mcpDeny),
-  };
+  return { enabled: options?.enabled !== false, mcpAllow: filterNonEmptyStrings(options?.mcpAllow), mcpDeny: filterNonEmptyStrings(options?.mcpDeny) };
 }
 
 function recordFromConfigMap(raw: unknown): Record<string, string> {
@@ -466,17 +399,9 @@ export function resolveValidatedProxiedMcpCwd(rawCwd: string, baseDir?: string):
   const candidate = baseDir && !path.isAbsolute(trimmed) ? path.resolve(baseDir, trimmed) : path.resolve(trimmed);
   if (isSensitiveExternalPath(candidate)) throw new Error(`Refusing sensitive MCP server cwd: ${trimmed}`);
   let realPath: string;
-  try {
-    realPath = fs.realpathSync(candidate);
-  } catch {
-    throw new Error(`MCP server cwd does not exist or is inaccessible: ${trimmed}`);
-  }
+  try { realPath = fs.realpathSync(candidate); } catch { throw new Error(`MCP server cwd does not exist or is inaccessible: ${trimmed}`); }
   let stat: fs.Stats;
-  try {
-    stat = fs.statSync(realPath);
-  } catch {
-    throw new Error(`MCP server cwd is inaccessible: ${trimmed}`);
-  }
+  try { stat = fs.statSync(realPath); } catch { throw new Error(`MCP server cwd is inaccessible: ${trimmed}`); }
   if (!stat.isDirectory()) throw new Error(`MCP server cwd is not a directory: ${trimmed}`);
   if (isSensitiveExternalPath(realPath)) throw new Error(`Refusing sensitive MCP server cwd: ${trimmed}`);
   return realPath;
@@ -486,11 +411,9 @@ function parseEligibleRemoteUrl(rawUrl: unknown): string | undefined {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) return undefined;
   const trimmed = rawUrl.trim();
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return undefined;
-  } catch {
-    return undefined;
-  }
+    const protocol = new URL(trimmed).protocol;
+    if (protocol !== "https:" && protocol !== "http:") return undefined;
+  } catch { return undefined; }
   return trimmed;
 }
 
@@ -536,42 +459,20 @@ function collectEligibleMcpEntries(
 
     if (config.type === "local") {
       if (!Array.isArray(config.command) || config.command.length === 0 || !config.command.every((a: unknown) => typeof a === "string" && a.length > 0)) continue;
-      const base: CodeModeStdioMcpTarget = {
-        type: "stdio",
-        name,
-        command: config.command[0],
-        args: config.command.slice(1),
-        env: recordFromConfigMap(config.environment),
-      };
-      if (!options.respectCodeModeFlag) {
-        targets.push(base);
-        continue;
-      }
+      const base: CodeModeStdioMcpTarget = { type: "stdio", name, command: config.command[0], args: config.command.slice(1), env: recordFromConfigMap(config.environment) };
+      if (!options.respectCodeModeFlag) { targets.push(base); continue; }
       const cwd = typeof config.cwd === "string" && config.cwd.trim() ? config.cwd.trim() : undefined;
       const protocol = typeof config.protocol === "string" && CODE_MODE_LOCAL_MCP_PROTOCOLS.has(config.protocol) ? config.protocol as CodeModeLocalMcpProtocol : undefined;
       const startupTimeoutMs = parseClampedTimeoutMs(config.timeout?.startup);
       const catalogTimeoutMs = parseClampedTimeoutMs(config.timeout?.catalog);
       const executionTimeoutMs = parseClampedTimeoutMs(config.timeout?.execution, CODE_MODE_BACKGROUND_TIMEOUT_MS);
-      targets.push({
-        ...base,
-        ...(cwd !== undefined ? { cwd } : {}),
-        ...(protocol !== undefined ? { protocol } : {}),
-        ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}),
-        ...(catalogTimeoutMs !== undefined ? { catalogTimeoutMs } : {}),
-        ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
-      });
+      targets.push({ ...base, ...(cwd !== undefined ? { cwd } : {}), ...(protocol !== undefined ? { protocol } : {}), ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}), ...(catalogTimeoutMs !== undefined ? { catalogTimeoutMs } : {}), ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}) });
     } else if (config.type === "remote") {
       const url = parseEligibleRemoteUrl(config.url);
       if (!url) continue;
       if (options.remoteCodeMode === true) {
         const executionTimeoutMs = parseClampedTimeoutMs(config.timeout?.execution, CODE_MODE_BACKGROUND_TIMEOUT_MS);
-        targets.push({
-          type: "remote",
-          name,
-          url,
-          oauth: Boolean(config.oauth),
-          ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}),
-        });
+        targets.push({ type: "remote", name, url, oauth: Boolean(config.oauth), ...(executionTimeoutMs !== undefined ? { executionTimeoutMs } : {}) });
       } else {
         if (config.oauth || (typeof config.identity === "string" && config.identity.trim().length > 0)) continue;
         targets.push({ type: "http", name, url, headers: recordFromConfigMap(config.headers) });
@@ -589,48 +490,31 @@ export function resolveCodeModeMcpTargets(
 ): CodeModeProxiedMcpTarget[] {
   const norm = normalizeCodeModeOptions(options);
   if (!norm.enabled) return [];
-  const allowAll = norm.mcpAllow.length === 0;
-  const allowSet = new Set(norm.mcpAllow);
-  const denySet = new Set(norm.mcpDeny);
-  const staticTargets = collectEligibleMcpEntries(entries, allowSet, denySet, {
-    remoteCodeMode: true,
-    respectCodeModeFlag: true,
-    allowAll,
-  }).filter((t) => !isReservedOrBuiltinMcpName(t.name));
+  const allowAll = norm.mcpAllow.length === 0, allowSet = new Set(norm.mcpAllow), denySet = new Set(norm.mcpDeny);
+  const staticTargets = collectEligibleMcpEntries(entries, allowSet, denySet, { remoteCodeMode: true, respectCodeModeFlag: true, allowAll }).filter((t) => !isReservedOrBuiltinMcpName(t.name));
 
   const configuredNames = new Set<string>();
+  const addConfiguredName = (name: string) => { configuredNames.add(name); configuredNames.add(name.toLowerCase()); };
   for (const [rawName] of entries) {
     if (typeof rawName !== "string") continue;
     const trimmed = rawName.trim();
     if (!trimmed) continue;
-    configuredNames.add(trimmed);
-    configuredNames.add(trimmed.toLowerCase());
-    const normalized = normalizeMcpNamespace(trimmed);
-    configuredNames.add(normalized);
-    configuredNames.add(normalized.toLowerCase());
+    addConfiguredName(trimmed);
+    addConfiguredName(normalizeMcpNamespace(trimmed));
   }
 
   const seen = new Set(staticTargets.map((t) => t.name));
   const combined: CodeModeProxiedMcpTarget[] = [...staticTargets];
   const hasPluginToolTarget = (registeredNamespaces ?? []).some((rawNs) => typeof rawNs === "string" && rawNs.trim() === CODE_MODE_PLUGIN_TOOL_TARGET);
-  if (hasPluginToolTarget && (allowAll || allowSet.has(CODE_MODE_PLUGIN_TOOL_TARGET)) && !denySet.has(CODE_MODE_PLUGIN_TOOL_TARGET)) {
-    seen.add(CODE_MODE_PLUGIN_TOOL_TARGET);
-    combined.push({ type: "registered", name: CODE_MODE_PLUGIN_TOOL_TARGET });
-  }
+  if (hasPluginToolTarget && (allowAll || allowSet.has(CODE_MODE_PLUGIN_TOOL_TARGET)) && !denySet.has(CODE_MODE_PLUGIN_TOOL_TARGET)) { seen.add(CODE_MODE_PLUGIN_TOOL_TARGET); combined.push({ type: "registered", name: CODE_MODE_PLUGIN_TOOL_TARGET }); }
   for (const rawNs of registeredNamespaces ?? []) {
     if (typeof rawNs !== "string") continue;
     const ns = rawNs.trim(), rootNs = getSafeRootMcpNamespace(rawNs);
     if (!rootNs) continue;
     if (denySet.has(rootNs) || denySet.has(ns)) continue;
     if (!allowAll && !allowSet.has(rootNs) && !allowSet.has(ns)) continue;
-    const rootNorm = normalizeMcpNamespace(rootNs);
-    const nsNorm = normalizeMcpNamespace(ns);
-    if (
-      configuredNames.has(rootNs) || configuredNames.has(rootNs.toLowerCase()) ||
-      configuredNames.has(rootNorm) || configuredNames.has(rootNorm.toLowerCase()) ||
-      configuredNames.has(ns) || configuredNames.has(ns.toLowerCase()) ||
-      configuredNames.has(nsNorm) || configuredNames.has(nsNorm.toLowerCase())
-    ) continue;
+    const rootNorm = normalizeMcpNamespace(rootNs), nsNorm = normalizeMcpNamespace(ns);
+    if ([rootNs, rootNorm, ns, nsNorm].some((name) => configuredNames.has(name) || configuredNames.has(name.toLowerCase()))) continue;
     if (seen.has(rootNs)) continue;
     seen.add(rootNs);
     combined.push({ type: "registered", name: rootNs });

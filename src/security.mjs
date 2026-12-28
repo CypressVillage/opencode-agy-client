@@ -20,14 +20,10 @@ const isSensitiveQueryName = (name) => {
     return cached;
   }
   const result = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => SENSITIVE_QUERY_WORDS.has(w));
-  if (sensitiveQueryNameCache.size >= SENSITIVE_QUERY_NAME_CACHE_LIMIT) {
-    const oldest = sensitiveQueryNameCache.keys().next();
-    if (!oldest.done) sensitiveQueryNameCache.delete(oldest.value);
-  }
+  if (sensitiveQueryNameCache.size >= SENSITIVE_QUERY_NAME_CACHE_LIMIT) sensitiveQueryNameCache.delete(sensitiveQueryNameCache.keys().next().value);
   sensitiveQueryNameCache.set(name, result);
   return result;
 };
-const isHexCode = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
 const decodeQueryName = (name) => {
   if (!name.includes("%")) return name;
   try { return decodeURIComponent(name); } catch { return name; }
@@ -59,8 +55,7 @@ const sortedSecretsCache = new WeakMap();
 function sortedSecretsFor(secrets) {
   if (!secrets) return undefined;
   const isArray = Array.isArray(secrets);
-  const isSet = !isArray && secrets instanceof Set;
-  if (isArray || isSet) {
+  if (isArray || secrets instanceof Set) {
     const cached = sortedSecretsCache.get(secrets);
     if (cached) {
       const matches = isArray
@@ -68,8 +63,7 @@ function sortedSecretsFor(secrets) {
         : cached.raw.length === secrets.size && cached.raw.every((v) => secrets.has(v));
       if (matches) return cached.sorted;
     }
-    const raw = [...secrets];
-    const sorted = raw.filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
+    const raw = [...secrets], sorted = raw.filter((s) => typeof s === "string" && s.length > 0).sort((a, b) => b.length - a.length);
     sortedSecretsCache.set(secrets, { raw, sorted });
     return sorted;
   }
@@ -119,20 +113,13 @@ export function mightContainSecret(text) {
 export function utf8SafePrefixEnd(buffer, maxBytes) {
   let end = Math.min(Math.max(0, maxBytes), buffer.byteLength);
   if (end === 0) return 0;
-  if (end < buffer.byteLength) {
-    while (end > 0 && (buffer[end] & 0xc0) === 0x80) end -= 1;
-  }
+  if (end < buffer.byteLength) while (end > 0 && (buffer[end] & 0xc0) === 0x80) end -= 1;
   if (end === 0) return 0;
   let seqStart = end - 1;
   while (seqStart >= 0 && seqStart >= end - 4 && (buffer[seqStart] & 0xc0) === 0x80) seqStart -= 1;
   if (seqStart >= 0) {
     const lead = buffer[seqStart];
-    const expectedLen =
-      lead < 0x80 ? 1
-      : (lead & 0xe0) === 0xc0 ? 2
-      : (lead & 0xf0) === 0xe0 ? 3
-      : (lead & 0xf8) === 0xf0 ? 4
-      : 0;
+    const expectedLen = lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 0;
     if (expectedLen > 0 && seqStart + expectedLen > end) end = seqStart;
   }
   return end;
@@ -190,34 +177,13 @@ export function truncateUtf8(text, maxBytes, marker = "\n...[truncated middle]..
 }
 
 function redactSensitiveQueryParams(text) {
-  let out = null;
-  let last = 0;
-  let i = 0;
-  const length = text.length;
-  let nextQ = text.indexOf("?");
-  let nextAmp = text.indexOf("&");
-  while (i < length) {
-    if (nextQ !== -1 && nextQ < i) nextQ = text.indexOf("?", i);
-    if (nextAmp !== -1 && nextAmp < i) nextAmp = text.indexOf("&", i);
-    if (nextQ === -1) {
-      if (nextAmp === -1) break;
-      i = nextAmp;
-    } else if (nextAmp === -1 || nextQ < nextAmp) {
-      i = nextQ;
-    } else {
-      i = nextAmp;
-    }
-    let j = i + 1;
-    while (j < length) {
-      const c = text.charCodeAt(j);
-      if (c === 37) {
-        if (!isHexCode(text.charCodeAt(j + 1)) || !isHexCode(text.charCodeAt(j + 2))) break;
-        j += 3;
-        continue;
-      }
-      if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 45 || c === 91 || c === 93)) break;
-      j += 1;
-    }
+  let out = null, last = 0, i = 0, sep;
+  const length = text.length, sepRe = /[?&]/g, nameRe = /(?:%[0-9A-Fa-f]{2}|[\w.\-\[\]])+/y;
+  while ((sepRe.lastIndex = i, sep = sepRe.exec(text))) {
+    i = sep.index;
+    nameRe.lastIndex = i + 1;
+    const nameMatch = nameRe.exec(text);
+    const j = i + 1 + (nameMatch ? nameMatch[0].length : 0);
     if (j === i + 1 || text.charCodeAt(j) !== 61) {
       i = j;
       continue;
@@ -226,11 +192,7 @@ function redactSensitiveQueryParams(text) {
     let k = valueStart;
     while (k < length) {
       const c = text.charCodeAt(k);
-      const valueChar = c > 32 && c < 127
-        ? c !== 34 && c !== 35 && c !== 38 && c !== 39
-        : c <= 32
-          ? !(c === 32 || (c >= 9 && c <= 13))
-          : !/\s/.test(text[k]);
+      const valueChar = c > 32 && c < 127 ? c !== 34 && c !== 35 && c !== 38 && c !== 39 : c <= 32 ? c !== 32 && (c < 9 || c > 13) : !/\s/.test(text[k]);
       if (!valueChar) break;
       k += 1;
     }
@@ -248,18 +210,14 @@ function scrubDeepWithSorted(value, sorted, seen = new WeakSet(), depth = 0) {
   if (typeof value !== "object" || value === null || value instanceof Date || ArrayBuffer.isView(value)) return value;
   if (depth >= 64) return "[MaxDepth]";
   if (seen.has(value)) return "[Circular]";
-  const isArray = Array.isArray(value);
-  if (!isArray) {
-    const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) return value;
-  }
+  const isArray = Array.isArray(value), proto = isArray ? undefined : Object.getPrototypeOf(value);
+  if (!isArray && proto !== Object.prototype && proto !== null) return value;
   seen.add(value);
   try {
     if (isArray) return value.map((item) => scrubDeepWithSorted(item, sorted, seen, depth + 1));
     const out = {};
     for (const key of Object.keys(value)) {
-      const scrubbedKey = scrubSecretsWithSorted(key, sorted);
-      const scrubbedVal = scrubDeepWithSorted(value[key], sorted, seen, depth + 1);
+      const scrubbedKey = scrubSecretsWithSorted(key, sorted), scrubbedVal = scrubDeepWithSorted(value[key], sorted, seen, depth + 1);
       if (scrubbedKey === "__proto__") Object.defineProperty(out, scrubbedKey, { value: scrubbedVal, enumerable: true, writable: true, configurable: true });
       else out[scrubbedKey] = scrubbedVal;
     }
@@ -310,14 +268,8 @@ function scrubSecretsWithSorted(text, sorted) {
     scrubbed = scrubbed.replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m, h) => `${h}: [REDACTED]`);
   }
   if (hasNonPunctTrigger) {
-    for (let i = 0; i < SECRET_PREFIX_RULES.length; i += 1) {
-      const [tokens, re] = SECRET_PREFIX_RULES[i];
-      for (let j = 0; j < tokens.length; j += 1) {
-        if (scrubbed.includes(tokens[j])) {
-          scrubbed = scrubbed.replace(re, "[REDACTED]");
-          break;
-        }
-      }
+    for (const [tokens, re] of SECRET_PREFIX_RULES) {
+      if (tokens.some((t) => scrubbed.includes(t))) scrubbed = scrubbed.replace(re, "[REDACTED]");
     }
   }
   if (hasColonOrEq && (scrubbed.length <= 256 || KEY_VALUE_HINT_RE.test(scrubbed))) {
@@ -376,13 +328,7 @@ export function isPathInsideRoot(root, candidate) {
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }
 
-function hasUppercaseOrNonAscii(text) {
-  for (let i = 0; i < text.length; i += 1) {
-    const c = text.charCodeAt(i);
-    if ((c >= 65 && c <= 90) || c > 127) return true;
-  }
-  return false;
-}
+const UPPER_OR_NON_ASCII_RE = /[\u0041-\u005a\u0080-\uffff]/;
 
 function nextPathSegment(text, length, from) {
   const isSlash = (c) => c === 47 || c === 92;
@@ -404,21 +350,13 @@ function hasPathTraversalSegment(text, start, length) {
 }
 
 function segmentLowerEquals(text, start, end, expected) {
-  const length = end - start;
-  if (length === expected.length) {
-    let ascii = true;
-    for (let i = 0; i < length; i += 1) {
-      let c = text.charCodeAt(start + i);
-      if (c > 127) {
-        ascii = false;
-        break;
-      }
-      if (c >= 65 && c <= 90) c += 32;
-      if (c !== expected.charCodeAt(i)) return false;
-    }
-    if (ascii) return true;
+  if (end - start !== expected.length) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    const c = text.charCodeAt(start + i);
+    if (c > 127) return text.slice(start, end).toLowerCase() === expected;
+    if ((c >= 65 && c <= 90 ? c + 32 : c) !== expected.charCodeAt(i)) return false;
   }
-  return text.slice(start, end).toLowerCase() === expected;
+  return true;
 }
 
 function forEachColonPart(lowerSegment, visit) {
@@ -436,27 +374,12 @@ function forEachColonPart(lowerSegment, visit) {
 }
 
 export function isSensitiveRelativePath(relativePath, options = {}) {
-  let raw = relativePath ?? "";
-  if (typeof raw !== "string") raw = String(raw);
+  const raw = typeof relativePath === "string" ? relativePath : String(relativePath ?? "");
   const length = raw.length;
   let scanStart = 0;
   if (options.allowDrivePrefix === true) {
-    let p = 0;
-    if (p < length) {
-      const c = raw.charCodeAt(p);
-      if (c === 47 || c === 92) p += 1;
-    }
-    if (p + 2 < length) {
-      const drive = raw.charCodeAt(p);
-      const sep = raw.charCodeAt(p + 2);
-      if (
-        ((drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122)) &&
-        raw.charCodeAt(p + 1) === 58 &&
-        (sep === 47 || sep === 92)
-      ) {
-        scanStart = p + 3;
-      }
-    }
+    const drive = /^[\\/]?[A-Za-z]:[\\/]/.exec(raw);
+    if (drive) scanStart = drive[0].length;
   }
   let pos = scanStart;
   let sawSegment = false;
@@ -467,7 +390,7 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
     pos = segmentEnd;
     if (pos <= segmentStart) break;
     const segment = raw.slice(segmentStart, segmentEnd);
-    const lowerSegment = hasUppercaseOrNonAscii(segment) ? segment.toLowerCase() : segment;
+    const lowerSegment = UPPER_OR_NON_ASCII_RE.test(segment) ? segment.toLowerCase() : segment;
     lastLowerSegment = lowerSegment;
     sawSegment = true;
     if (options.blockColonSegments === true && lowerSegment.includes(":")) return true;
@@ -508,14 +431,12 @@ function globSegmentRegExp(segment, checkRelativePath) {
       const ch = segment[i];
       if (ch === "*") pattern += star;
       else if (ch === "?") pattern += single;
-      else if (ch === "[" && allowCharacterClasses) {
+      else if (ch === "[" && allowCharacterClasses && segment.indexOf("]", i + 1) > i + 1) {
         const end = segment.indexOf("]", i + 1);
-        if (end > i + 1) {
-          let body = segment.slice(i + 1, end);
-          if (body.startsWith("!") || body.startsWith("^")) body = `^${body.slice(1)}`;
-          pattern += `[${body.replaceAll("\\", "\\\\")}]`;
-          i = end;
-        } else pattern += "\\[";
+        let body = segment.slice(i + 1, end);
+        if (body.startsWith("!") || body.startsWith("^")) body = `^${body.slice(1)}`;
+        pattern += `[${body.replaceAll("\\", "\\\\")}]`;
+        i = end;
       } else pattern += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     }
     return pattern;
@@ -534,16 +455,13 @@ function globSegmentRegExp(segment, checkRelativePath) {
  */
 export function matchesSensitiveGlobToken(raw, { targets, skipDoubleStar = false, checkRelativePath = false }) {
   if (!/[*?[\]]/.test(raw)) return false;
+  const lowerTargets = targets.map((target) => target.toLowerCase());
   for (const segment of raw.replaceAll("\\", "/").split("/")) {
     if (!segment || (skipDoubleStar && segment === "**")) continue;
     if (/[*?[\]]/.test(segment)) {
       const re = globSegmentRegExp(segment, checkRelativePath);
       if (targets.some((target) => re.test(target))) return true;
-    } else {
-      const lowerSegment = segment.toLowerCase();
-      if (targets.some((target) => target.toLowerCase() === lowerSegment)) return true;
-      if (checkRelativePath && isSensitiveRelativePath(segment, { blockGitDir: true })) return true;
-    }
+    } else if (lowerTargets.includes(segment.toLowerCase()) || (checkRelativePath && isSensitiveRelativePath(segment, { blockGitDir: true }))) return true;
   }
   return false;
 }
@@ -554,45 +472,28 @@ const EXTERNAL_SENSITIVE_OPTIONS = Object.freeze({ allowDrivePrefix: true, block
 function inspectSensitiveResource(resource) {
   let value = String(resource ?? "").trim();
   if (!value) return { blocked: false, relative: undefined };
-  if (/^https?:/i.test(value)) {
-    value = value.replace(/^(https?:)[\\/]*/i, "$1//");
-    const portVarMatch = SHELL_PORT_VAR_URL_RE.exec(value);
-    const portVarName = portVarMatch ? (portVarMatch[2] ?? portVarMatch[3] ?? portVarMatch[4] ?? "") : "";
-    const parseable = portVarMatch && portVarName && !isSensitiveQueryName(portVarName)
-      ? `${portVarMatch[1]}:0${value.slice(portVarMatch[0].length)}`
-      : value;
-    try {
-      const url = new URL(parseable);
-      if (url.username || url.password) return { blocked: true, relative: undefined };
-      if ([...url.searchParams.keys()].some(isSensitiveQueryName)) return { blocked: true, relative: undefined };
-      try {
-        value = decodeURIComponent(url.pathname);
-      } catch {
-        value = url.pathname;
-      }
-    } catch {
-      return { blocked: true, relative: undefined };
+  const isHttp = /^https?:/i.test(value);
+  if (isHttp || /^file:/i.test(value)) {
+    if (isHttp) {
+      value = value.replace(/^(https?:)[\\/]*/i, "$1//");
+      const portVarMatch = SHELL_PORT_VAR_URL_RE.exec(value);
+      const portVarName = portVarMatch ? (portVarMatch[2] ?? portVarMatch[3] ?? portVarMatch[4] ?? "") : "";
+      if (portVarMatch && portVarName && !isSensitiveQueryName(portVarName)) value = `${portVarMatch[1]}:0${value.slice(portVarMatch[0].length)}`;
     }
-  } else if (/^file:/i.test(value)) {
     try {
       const url = new URL(value);
-      if (url.username || url.password) return { blocked: true, relative: undefined };
-      if ([...url.searchParams.keys()].some(isSensitiveQueryName)) return { blocked: true, relative: undefined };
-      value = decodeURIComponent(url.pathname);
+      if (url.username || url.password || [...url.searchParams.keys()].some(isSensitiveQueryName)) return { blocked: true, relative: undefined };
+      if (isHttp) {
+        try { value = decodeURIComponent(url.pathname); } catch { value = url.pathname; }
+      } else {
+        value = decodeURIComponent(url.pathname);
+      }
     } catch {
       return { blocked: true, relative: undefined };
     }
   }
   const norm = path.posix.normalize(value.replaceAll("\\", "/").toLowerCase());
-  if (
-    norm === "/etc/shadow" ||
-    norm === "/etc/passwd" ||
-    norm.includes("/appdata/local/microsoft/credentials") ||
-    norm.includes("/appdata/roaming/microsoft/credentials") ||
-    /\/proc\/[^/]+\/environ$/.test(norm)
-  ) {
-    return { blocked: true, relative: undefined };
-  }
+  if (norm === "/etc/shadow" || norm === "/etc/passwd" || norm.includes("/appdata/local/microsoft/credentials") || norm.includes("/appdata/roaming/microsoft/credentials") || /\/proc\/[^/]+\/environ$/.test(norm)) return { blocked: true, relative: undefined };
   return { blocked: false, relative: norm };
 }
 
