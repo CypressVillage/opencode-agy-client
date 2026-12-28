@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { extractReleaseNotes, validateReleaseNotes } from "./extract-release-notes.mjs";
 import { walkSrc } from "./lib/walk-src.mjs";
-import { gitCmd, runNpm } from "./lib/isolated-opencode.mjs";
+import { gitCmd, runNpm, runSync } from "./lib/isolated-opencode.mjs";
 
 const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -39,6 +39,10 @@ function warn(msg) {
 function fail(msg) {
   failCount += 1;
   console.log(`FAIL ${msg}`);
+}
+function expect(ok, passMsg, failMsg = passMsg) {
+  if (ok) pass(passMsg);
+  else fail(failMsg);
 }
 
 function summaryAndExit() {
@@ -74,15 +78,7 @@ const RUNE_MANIFEST_FILES = [
   "src/rune/icons/antigravity.svg",
 ];
 
-function run(cmd, cmdArgs) {
-  return spawnSync(cmd, cmdArgs, {
-    cwd: repoRoot,
-    encoding: "utf8",
-    shell: false,
-    windowsHide: true,
-    maxBuffer: 64 * 1024 * 1024,
-  });
-}
+const run = (cmd, cmdArgs) => runSync(cmd, cmdArgs, { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 });
 
 function summarizeFailureOutput(res) {
   const lines = `${res.stdout || ""}\n${res.stderr || ""}`
@@ -97,6 +93,15 @@ function summarizeFailureOutput(res) {
   return picked.join(" | ");
 }
 
+function reportCommand(label, res, { warnEnoent, lines, stderrOnly = false, summarize = false } = {}) {
+  if (warnEnoent && res.error?.code === "ENOENT") return warn(warnEnoent);
+  if (res.error) return fail(`${label} runs (${res.error.message})`);
+  if (res.status === 0) return pass(label);
+  const raw = stderrOnly ? `${res.stderr || ""}` : `${res.stdout || ""}\n${res.stderr || ""}`;
+  const out = summarize ? summarizeFailureOutput(res) : raw.trim().split("\n").slice(0, lines).join(" ");
+  fail(`${label} succeeds (exit ${res.status}${out ? `: ${out}` : ""})`);
+}
+
 // --- 1. package.json metadata -------------------------------------------------
 const packageJsonPath = join(repoRoot, "package.json");
 let pkg = null;
@@ -109,38 +114,13 @@ try {
   summaryAndExit();
 }
 
-if (typeof pkg.version === "string" && VERSION_RE.test(pkg.version) && !pkg.version.startsWith("v")) {
-  pass(`package.json version is plain semver (${pkg.version})`);
-  pkgVersion = pkg.version;
-} else {
-  fail(`package.json version is plain semver with no leading v (got ${JSON.stringify(pkg.version)})`);
-}
-
-if (pkg.private === true) {
-  fail('package.json "private" must not be true (private packages cannot be published)');
-} else {
-  pass('package.json "private" is not true');
-}
-
-if (Array.isArray(pkg.files) && pkg.files.includes("src")) {
-  pass('package.json files includes "src"');
-} else {
-  fail('package.json files includes "src"');
-}
-
-if (pkg.exports && pkg.exports["."] === "./src/index.ts") {
-  pass('package.json exports["."] === "./src/index.ts"');
-} else {
-  fail('package.json exports["."] === "./src/index.ts"');
-}
-
-if (pkg.exports && pkg.exports["./gui-experimental"] === "./src/rune/plugin.toml") {
-  pass('package.json exports["./gui-experimental"] === "./src/rune/plugin.toml"');
-} else {
-  fail(
-    `package.json exports["./gui-experimental"] === "./src/rune/plugin.toml" (got ${JSON.stringify(pkg.exports?.["./gui-experimental"])})`,
-  );
-}
+const versionOk = typeof pkg.version === "string" && VERSION_RE.test(pkg.version) && !pkg.version.startsWith("v");
+if (versionOk) pkgVersion = pkg.version;
+expect(versionOk, `package.json version is plain semver (${pkg.version})`, `package.json version is plain semver with no leading v (got ${JSON.stringify(pkg.version)})`);
+expect(pkg.private !== true, 'package.json "private" is not true', 'package.json "private" must not be true (private packages cannot be published)');
+expect(Array.isArray(pkg.files) && pkg.files.includes("src"), 'package.json files includes "src"');
+expect(pkg.exports && pkg.exports["."] === "./src/index.ts", 'package.json exports["."] === "./src/index.ts"');
+expect(pkg.exports && pkg.exports["./gui-experimental"] === "./src/rune/plugin.toml", 'package.json exports["./gui-experimental"] === "./src/rune/plugin.toml"', `package.json exports["./gui-experimental"] === "./src/rune/plugin.toml" (got ${JSON.stringify(pkg.exports?.["./gui-experimental"])})`);
 
 const exportEntries =
   pkg.exports && typeof pkg.exports === "object" && !Array.isArray(pkg.exports) ? Object.entries(pkg.exports) : [];
@@ -158,17 +138,8 @@ if (exportEntries.length === 0) {
     }
   }
 }
-if (exportProblems.length === 0) {
-  pass(`package.json exports targets are relative ./src/... paths that exist (${exportEntries.length} entries)`);
-} else {
-  fail(`package.json exports targets are relative ./src/... paths that exist (${exportProblems.join("; ")})`);
-}
-
-if (typeof pkg.license === "string" && pkg.license.trim() !== "") {
-  pass(`package.json license present (${pkg.license})`);
-} else {
-  fail("package.json license present");
-}
+expect(exportProblems.length === 0, `package.json exports targets are relative ./src/... paths that exist (${exportEntries.length} entries)`, `package.json exports targets are relative ./src/... paths that exist (${exportProblems.join("; ")})`);
+expect(typeof pkg.license === "string" && pkg.license.trim() !== "", `package.json license present (${pkg.license})`, "package.json license present");
 
 if (pkgVersion === null) {
   // Remaining version-dependent checks cannot run meaningfully.
@@ -217,101 +188,50 @@ for (const s of sites) {
   console.log(`  site ${s}`);
 }
 
-const readmePath = join(repoRoot, "README.md");
-if (!existsSync(readmePath)) {
-  fail("version sync: README.md exists for opencode-agy-client@/#x.y.z scan");
-} else {
-  const readmeText = readFileSync(readmePath, "utf8");
-  const readmeRe = new RegExp(`opencode-agy-client[@#](${VERSION_LITERAL})`, "g");
-  const readmeMatches = [...readmeText.matchAll(readmeRe)];
-  const readmeVersions = [...new Set(readmeMatches.map((m) => m[1]))].sort();
-  const mismatched = readmeVersions.filter((v) => v !== pkgVersion);
-  if (readmeMatches.length > 0 && mismatched.length === 0) {
-    pass(`version sync: README.md opencode-agy-client@/# literals are exactly {${pkgVersion}} (${readmeMatches.length} occurrence(s))`);
-  } else if (readmeMatches.length === 0) {
-    fail(`version sync: README.md opencode-agy-client@/# literals are exactly {${pkgVersion}} (found none)`);
+function checkVersionLiterals(file, regex, label, missingMessage) {
+  const filePath = join(repoRoot, file);
+  if (!existsSync(filePath)) {
+    fail(missingMessage);
+    return;
+  }
+  const matches = [...readFileSync(filePath, "utf8").matchAll(regex)];
+  const versions = [...new Set(matches.map((m) => m[1]))].sort();
+  const mismatched = versions.filter((v) => v !== pkgVersion);
+  const base = `version sync: ${file} ${label} are exactly {${pkgVersion}}`;
+  if (matches.length > 0 && mismatched.length === 0) {
+    pass(`${base} (${matches.length} occurrence(s))`);
+  } else if (matches.length === 0) {
+    fail(`${base} (found none)`);
   } else {
-    fail(`version sync: README.md opencode-agy-client@/# literals are exactly {${pkgVersion}} (found {${readmeVersions.join(", ")}})`);
+    fail(`${base} (found {${versions.join(", ")}})`);
   }
 }
-
-const bugReportPath = join(repoRoot, ".github", "ISSUE_TEMPLATE", "bug_report.yml");
-if (!existsSync(bugReportPath)) {
-  fail("version sync: .github/ISSUE_TEMPLATE/bug_report.yml exists for opencode-agy-client literals scan");
-} else {
-  const bugReportText = readFileSync(bugReportPath, "utf8");
-  const bugReportRe = new RegExp(`opencode-agy-client:[ \\t]+(${VERSION_LITERAL})`, "g");
-  const bugReportMatches = [...bugReportText.matchAll(bugReportRe)];
-  const bugReportVersions = [...new Set(bugReportMatches.map((m) => m[1]))].sort();
-  const mismatched = bugReportVersions.filter((v) => v !== pkgVersion);
-  if (bugReportMatches.length > 0 && mismatched.length === 0) {
-    pass(`version sync: .github/ISSUE_TEMPLATE/bug_report.yml opencode-agy-client literals are exactly {${pkgVersion}} (${bugReportMatches.length} occurrence(s))`);
-  } else if (bugReportMatches.length === 0) {
-    fail(`version sync: .github/ISSUE_TEMPLATE/bug_report.yml opencode-agy-client literals are exactly {${pkgVersion}} (found none)`);
-  } else {
-    fail(`version sync: .github/ISSUE_TEMPLATE/bug_report.yml opencode-agy-client literals are exactly {${pkgVersion}} (found {${bugReportVersions.join(", ")}})`);
-  }
-}
+checkVersionLiterals("README.md", new RegExp(`opencode-agy-client[@#](${VERSION_LITERAL})`, "g"), "opencode-agy-client@/# literals", "version sync: README.md exists for opencode-agy-client@/#x.y.z scan");
+checkVersionLiterals(".github/ISSUE_TEMPLATE/bug_report.yml", new RegExp(`opencode-agy-client:[ \\t]+(${VERSION_LITERAL})`, "g"), "opencode-agy-client literals", "version sync: .github/ISSUE_TEMPLATE/bug_report.yml exists for opencode-agy-client literals scan");
 
 // --- 2b. Rune plugin manifest and Psychoscript sources ------------------------------
 const runeDir = join(repoRoot, "src", "rune");
 const runeManifestPath = join(runeDir, "plugin.toml");
-if (!existsSync(runeManifestPath)) {
-  fail("src/rune/plugin.toml exists");
-} else {
-  pass("src/rune/plugin.toml exists");
+const manifestExists = existsSync(runeManifestPath);
+expect(manifestExists, "src/rune/plugin.toml exists");
+if (manifestExists) {
   const manifest = readFileSync(runeManifestPath, "utf8");
-
   const manifestId = readTomlString(manifest, "id");
-  if (manifestId === "opencode-agy-client") {
-    pass('Rune manifest id is "opencode-agy-client"');
-  } else {
-    fail(`Rune manifest id is "opencode-agy-client" (got ${JSON.stringify(manifestId)})`);
-  }
-
+  expect(manifestId === "opencode-agy-client", 'Rune manifest id is "opencode-agy-client"', `Rune manifest id is "opencode-agy-client" (got ${JSON.stringify(manifestId)})`);
   const manifestVersion = readTomlString(manifest, "version");
-  if (manifestVersion === pkgVersion) {
-    pass(`Rune manifest version matches package.json (${pkgVersion})`);
-  } else {
-    fail(`Rune manifest version matches package.json (${pkgVersion}) (got ${JSON.stringify(manifestVersion)})`);
-  }
-
+  expect(manifestVersion === pkgVersion, `Rune manifest version matches package.json (${pkgVersion})`, `Rune manifest version matches package.json (${pkgVersion}) (got ${JSON.stringify(manifestVersion)})`);
   const manifestContract = readTomlString(manifest, "contract");
-  if (typeof manifestContract === "string" && /^\d+\.\d+$/.test(manifestContract)) {
-    pass(`Rune manifest contract is MAJOR.MINOR (${manifestContract})`);
-  } else {
-    fail(`Rune manifest contract is MAJOR.MINOR (got ${JSON.stringify(manifestContract)})`);
-  }
-
+  const contractMatch = typeof manifestContract === "string" ? /^(\d+)\.(\d+)$/.exec(manifestContract) : null;
+  expect(contractMatch !== null, `Rune manifest contract is MAJOR.MINOR (${manifestContract})`, `Rune manifest contract is MAJOR.MINOR (got ${JSON.stringify(manifestContract)})`);
   const manifestEntry = readTomlString(manifest, "entry");
-  if (manifestEntry === "init.js") {
-    pass('Rune manifest entry is "init.js"');
-  } else {
-    fail(`Rune manifest entry is "init.js" (got ${JSON.stringify(manifestEntry)})`);
-  }
-
+  expect(manifestEntry === "init.js", 'Rune manifest entry is "init.js"', `Rune manifest entry is "init.js" (got ${JSON.stringify(manifestEntry)})`);
   const manifestSchemaLine = manifest.split(/\r?\n/, 1)[0] ?? "";
-  if (manifestSchemaLine.startsWith("#:schema") && manifestSchemaLine.includes("gui-experimental/plugin.schema.json")) {
-    pass('Rune manifest line 1 #:schema references gui-experimental/plugin.schema.json');
-  } else {
-    fail(`Rune manifest line 1 #:schema references gui-experimental/plugin.schema.json (got ${JSON.stringify(manifestSchemaLine)})`);
-  }
-
+  expect(manifestSchemaLine.startsWith("#:schema") && manifestSchemaLine.includes("gui-experimental/plugin.schema.json"), "Rune manifest line 1 #:schema references gui-experimental/plugin.schema.json", `Rune manifest line 1 #:schema references gui-experimental/plugin.schema.json (got ${JSON.stringify(manifestSchemaLine)})`);
   const manifestCapabilities = readTomlArray(manifest, "capabilities");
-  if (manifestCapabilities !== null && manifestCapabilities.includes("server-write")) {
-    pass('Rune manifest capabilities includes "server-write"');
-  } else {
-    fail(`Rune manifest capabilities includes "server-write" (got ${JSON.stringify(manifestCapabilities)})`);
-  }
-
+  expect(manifestCapabilities !== null && manifestCapabilities.includes("server-write"), 'Rune manifest capabilities includes "server-write"', `Rune manifest capabilities includes "server-write" (got ${JSON.stringify(manifestCapabilities)})`);
   if (manifestCapabilities !== null) {
-    const contractMatch = typeof manifestContract === "string" ? /^(\d+)\.(\d+)$/.exec(manifestContract) : null;
     const contractAtLeast120 = contractMatch !== null && (Number(contractMatch[1]) > 1 || (Number(contractMatch[1]) === 1 && Number(contractMatch[2]) >= 20));
-    if (contractAtLeast120) {
-      pass(`Rune manifest contract >= 1.20 when capabilities present (${manifestContract})`);
-    } else {
-      fail(`Rune manifest contract >= 1.20 when capabilities present (got ${JSON.stringify(manifestContract)})`);
-    }
+    expect(contractAtLeast120, `Rune manifest contract >= 1.20 when capabilities present (${manifestContract})`, `Rune manifest contract >= 1.20 when capabilities present (got ${JSON.stringify(manifestContract)})`);
   }
 
   const runeSources = walkSrc(runeDir).filter((file) => file.endsWith(".js"));
@@ -325,20 +245,8 @@ if (!existsSync(runeManifestPath)) {
     text.split("\n").forEach((line, idx) => {
       if (ESM_STATEMENT_RE.test(line)) esmSites.push(`${rel}:${idx + 1}`);
     });
-    if (esmSites.length === 0) {
-      pass(`Rune source ${rel} has no ESM import/export statements`);
-    } else {
-      fail(`Rune source ${rel} has no ESM import/export statements (${esmSites.slice(0, 5).join(", ")})`);
-    }
-    const check = run(process.execPath, ["--check", file]);
-    if (check.error) {
-      fail(`node --check ${rel} runs (${check.error.message})`);
-    } else if (check.status !== 0) {
-      const out = `${check.stderr || ""}`.trim().split("\n").slice(0, 3).join(" ");
-      fail(`node --check ${rel} succeeds (exit ${check.status}${out ? `: ${out}` : ""})`);
-    } else {
-      pass(`node --check ${rel}`);
-    }
+    expect(esmSites.length === 0, `Rune source ${rel} has no ESM import/export statements`, `Rune source ${rel} has no ESM import/export statements (${esmSites.slice(0, 5).join(", ")})`);
+    reportCommand(`node --check ${rel}`, run(process.execPath, ["--check", file]), { lines: 3, stderrOnly: true });
   }
 }
 
@@ -374,45 +282,17 @@ const tscPath = join(repoRoot, "node_modules", "typescript", "bin", "tsc");
 if (!existsSync(tscPath)) {
   warn("typecheck (tsc --noEmit) skipped (typescript is not installed)");
 } else {
-  const tc = run(process.execPath, [tscPath, "--noEmit"]);
-  if (tc.error) {
-    fail(`typecheck (tsc --noEmit) runs (${tc.error.message})`);
-  } else if (tc.status !== 0) {
-    const out = `${tc.stdout || ""}\n${tc.stderr || ""}`.trim().split("\n").slice(0, 5).join(" ");
-    fail(`typecheck (tsc --noEmit) succeeds (exit ${tc.status}${out ? `: ${out}` : ""})`);
-  } else {
-    pass("typecheck (tsc --noEmit)");
-  }
+  reportCommand("typecheck (tsc --noEmit)", run(process.execPath, [tscPath, "--noEmit"]), { lines: 5 });
 }
 
 // --- 3c. TUI bundle check -------------------------------------------------------
-const tuiCheck = run("bun", ["build", "src/tui.tsx", "--no-bundle", "--target=bun"]);
-if (tuiCheck.error && tuiCheck.error.code === "ENOENT") {
-  warn("TUI check (npm run check:tui) skipped (bun is not installed)");
-} else if (tuiCheck.error) {
-  fail(`TUI check (npm run check:tui) runs (${tuiCheck.error.message})`);
-} else if (tuiCheck.status !== 0) {
-  const out = `${tuiCheck.stdout || ""}\n${tuiCheck.stderr || ""}`.trim().split("\n").slice(0, 5).join(" ");
-  fail(`TUI check (npm run check:tui) succeeds (exit ${tuiCheck.status}${out ? `: ${out}` : ""})`);
-} else {
-  pass("TUI check (npm run check:tui)");
-}
+reportCommand("TUI check (npm run check:tui)", run("bun", ["build", "src/tui.tsx", "--no-bundle", "--target=bun"]), { lines: 5, warnEnoent: "TUI check (npm run check:tui) skipped (bun is not installed)" });
 
 // --- 3d. Unit tests (bun test) --------------------------------------------------
 if (skipTests) {
   console.log("SKIP unit tests (--skip-tests)");
 } else {
-  const unitCheck = run("bun", ["test"]);
-  if (unitCheck.error && unitCheck.error.code === "ENOENT") {
-    warn("unit tests (bun test) skipped (bun is not installed)");
-  } else if (unitCheck.error) {
-    fail(`unit tests (bun test) runs (${unitCheck.error.message})`);
-  } else if (unitCheck.status !== 0) {
-    const out = summarizeFailureOutput(unitCheck);
-    fail(`unit tests (bun test) succeeds (exit ${unitCheck.status}${out ? `: ${out}` : ""})`);
-  } else {
-    pass("unit tests (bun test)");
-  }
+  reportCommand("unit tests (bun test)", run("bun", ["test"]), { summarize: true, warnEnoent: "unit tests (bun test) skipped (bun is not installed)" });
 }
 
 // --- 3e. Tear model tests (tear test --runs 50) ---------------------------------
@@ -423,15 +303,7 @@ if (skipTests || skipTear) {
   if (!existsSync(tearPath)) {
     warn("tear model tests skipped (@anomaly/tear is not installed)");
   } else {
-    const tearCheck = run(process.execPath, [tearPath, "test", "--runs", "50"]);
-    if (tearCheck.error) {
-      fail(`tear model tests (tear test --runs 50) runs (${tearCheck.error.message})`);
-    } else if (tearCheck.status !== 0) {
-      const out = summarizeFailureOutput(tearCheck);
-      fail(`tear model tests (tear test --runs 50) succeeds (exit ${tearCheck.status}${out ? `: ${out}` : ""})`);
-    } else {
-      pass("tear model tests (tear test --runs 50)");
-    }
+    reportCommand("tear model tests (tear test --runs 50)", run(process.execPath, [tearPath, "test", "--runs", "50"]), { summarize: true });
   }
 }
 

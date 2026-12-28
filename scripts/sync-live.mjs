@@ -2,7 +2,6 @@
 // Syncs the sibling live OpenCode plugin worktree and restarts the OpenCode service.
 // Usage: node scripts/sync-live.mjs [--target <path>] [--working-tree] [--no-restart] [--dry-run]
 
-import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -14,7 +13,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { findOpenCodeExeOnWindows, gitCmd, runNpm, samePath } from "./lib/isolated-opencode.mjs";
+import { findOpenCodeExeOnWindows, gitCmd, runNpm, runSync, samePath } from "./lib/isolated-opencode.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -41,39 +40,14 @@ function canonical(p) {
   }
 }
 
-function runCapture(cmd, args, options = {}) {
-  return spawnSync(cmd, args, {
-    encoding: "utf8",
-    shell: false,
-    windowsHide: true,
-    ...options,
-  });
+function getRuntimeDependencyNames(text) {
+  const deps = JSON.parse(text)?.dependencies;
+  return deps && typeof deps === "object" ? Object.keys(deps).filter((name) => typeof name === "string" && name.length > 0) : [];
 }
-
-function runInherit(cmd, args, options = {}) {
-  return spawnSync(cmd, args, {
-    stdio: "inherit",
-    shell: false,
-    windowsHide: true,
-    ...options,
-  });
-}
-
-function getRuntimeDependencyNames(packageJsonText) {
-  const pkg = JSON.parse(packageJsonText);
-  if (!pkg?.dependencies || typeof pkg.dependencies !== "object") return [];
-  return Object.keys(pkg.dependencies).filter((name) => typeof name === "string" && name.length > 0);
-}
-
-function hasDependencies(packageJsonText) {
-  return getRuntimeDependencyNames(packageJsonText).length > 0;
-}
-
-function getDependenciesSignature(packageJsonText) {
-  if (!packageJsonText) return "";
-  const pkg = JSON.parse(packageJsonText);
-  const deps = pkg?.dependencies && typeof pkg.dependencies === "object" ? pkg.dependencies : {};
-  return JSON.stringify(Object.entries(deps).sort(([a], [b]) => a.localeCompare(b)));
+function getDependenciesSignature(text) {
+  if (!text) return "";
+  const deps = JSON.parse(text)?.dependencies;
+  return JSON.stringify(Object.entries(deps && typeof deps === "object" ? deps : {}).sort(([a], [b]) => a.localeCompare(b)));
 }
 
 function isSafeDependencyName(name) {
@@ -107,7 +81,7 @@ for (const dep of deps) {
 }
 process.stdout.write(JSON.stringify(failures));
 `;
-  const result = runCapture(process.execPath, ["--input-type=module", "-e", probeScript, JSON.stringify(depNames)], { cwd: targetDir });
+  const result = runSync(process.execPath, ["--input-type=module", "-e", probeScript, JSON.stringify(depNames)], { cwd: targetDir });
   if (result.error || result.status !== 0) {
     let errorText = result.error?.message ? String(result.error.message) : "";
     if (!errorText && result.stderr) errorText = String(result.stderr).trim().split(/\r?\n/).filter(Boolean)[0] ?? "";
@@ -134,80 +108,61 @@ function removeBrokenDependencies(targetDir, failures) {
   }
 }
 
+function formatFailures(failures) {
+  return failures.map((failure) => `${failure.dep}: ${failure.error}`).join("; ");
+}
+
 function ensureRuntimeDependenciesInstalled(targetDir, desiredPackageJsonText, options = {}) {
   const depNames = getRuntimeDependencyNames(desiredPackageJsonText);
   if (depNames.length === 0) return { installed: false, repaired: false };
   const targetPackageJson = path.join(targetDir, "package.json");
   const previousText = existsSync(targetPackageJson) ? readFileSync(targetPackageJson, "utf8") : undefined;
-  let previousSignature;
-  try {
-    previousSignature = getDependenciesSignature(previousText ?? "");
-  } catch {
-    previousSignature = "";
-  }
+  let previousSignature = "";
+  try { previousSignature = getDependenciesSignature(previousText ?? ""); } catch {}
   const depsChanged = previousSignature !== getDependenciesSignature(desiredPackageJsonText);
   const initialBroken = verifyRuntimeDependencies(targetDir, depNames);
   if (!depsChanged && initialBroken.length === 0) return { installed: false, repaired: false };
 
   const restorePackageJson = () => {
     if (!options.restorePackageJsonOnFailure) return;
-    try {
-      if (previousText !== undefined) writeFileWithRetry(targetPackageJson, previousText);
-      else rmSync(targetPackageJson, { force: true });
-    } catch {}
+    try { if (previousText !== undefined) writeFileWithRetry(targetPackageJson, previousText); else rmSync(targetPackageJson, { force: true }); } catch {}
   };
-
-  if (previousText !== desiredPackageJsonText) {
-    writeFileWithRetry(targetPackageJson, desiredPackageJsonText);
-  }
-
+  const failInstall = (message) => {
+    restorePackageJson();
+    throw new Error(message);
+  };
   const attemptInstall = () => {
     console.log(`Installing dependencies in ${targetDir}`);
     let result;
     try {
       result = options.installFn ? options.installFn(["install", "--no-package-lock"], { cwd: targetDir, stdio: "inherit" }) : runNpm(["install", "--no-package-lock"], { cwd: targetDir, stdio: "inherit" });
     } catch (err) {
-      restorePackageJson();
-      throw new Error(`npm install --no-package-lock failed in ${targetDir}: ${err instanceof Error ? err.message : String(err)}`);
+      failInstall(`npm install --no-package-lock failed in ${targetDir}: ${err instanceof Error ? err.message : String(err)}`);
     }
-    if (result?.error) {
-      restorePackageJson();
-      throw new Error(`npm install --no-package-lock failed to run in ${targetDir}: ${result.error.message}`);
-    }
-    if (typeof result?.status === "number" && result.status !== 0) {
-      restorePackageJson();
-      throw new Error(`npm install --no-package-lock exited with code ${result.status} in ${targetDir}`);
-    }
+    if (result?.error) failInstall(`npm install --no-package-lock failed to run in ${targetDir}: ${result.error.message}`);
+    if (typeof result?.status === "number" && result.status !== 0) failInstall(`npm install --no-package-lock exited with code ${result.status} in ${targetDir}`);
   };
 
+  if (previousText !== desiredPackageJsonText) writeFileWithRetry(targetPackageJson, desiredPackageJsonText);
+
   let repaired = initialBroken.length > 0;
-  if (initialBroken.length > 0) {
-    console.log(
-      `Runtime dependencies failed verification in ${targetDir}: ${initialBroken.map((failure) => `${failure.dep}: ${failure.error}`).join("; ")}. Removing broken packages before install.`,
-    );
+  if (repaired) {
+    console.log(`Runtime dependencies failed verification in ${targetDir}: ${formatFailures(initialBroken)}. Removing broken packages before install.`);
     removeBrokenDependencies(targetDir, initialBroken);
   }
 
   attemptInstall();
-
   let afterInstallBroken = verifyRuntimeDependencies(targetDir, depNames);
   if (afterInstallBroken.length > 0) {
-    console.log(
-      `Runtime dependencies still failed verification after install in ${targetDir}: ${afterInstallBroken.map((failure) => `${failure.dep}: ${failure.error}`).join("; ")}. Removing broken packages and retrying install.`,
-    );
+    console.log(`Runtime dependencies still failed verification after install in ${targetDir}: ${formatFailures(afterInstallBroken)}. Removing broken packages and retrying install.`);
     removeBrokenDependencies(targetDir, afterInstallBroken);
     attemptInstall();
     afterInstallBroken = verifyRuntimeDependencies(targetDir, depNames);
     if (afterInstallBroken.length === 0) repaired = true;
   }
-
   if (afterInstallBroken.length > 0) {
-    restorePackageJson();
-    throw new Error(
-      `runtime dependencies failed verification after install in ${targetDir}: ${afterInstallBroken.map((failure) => `${failure.dep}: ${failure.error}`).join("; ")}`,
-    );
+    failInstall(`runtime dependencies failed verification after install in ${targetDir}: ${formatFailures(afterInstallBroken)}`);
   }
-
   return { installed: true, repaired };
 }
 
@@ -328,7 +283,7 @@ for (let i = 0; i < argv.length; i += 1) {
   }
 }
 
-const worktreesResult = runCapture(gitCmd(), ["-C", repoRoot, "worktree", "list", "--porcelain"]);
+const worktreesResult = runSync(gitCmd(), ["-C", repoRoot, "worktree", "list", "--porcelain"]);
 checkResult(worktreesResult, "git worktree list");
 const registered = (worktreesResult.stdout || "")
   .split(/\r?\n/)
@@ -364,7 +319,7 @@ if (!registered.some((entry) => samePath(entry, canonicalTarget))) {
 // --- Plan sync actions -----------------------------------------------------------
 let headSha;
 if (!workingTree) {
-  const headResult = runCapture(gitCmd(), ["-C", repoRoot, "rev-parse", "HEAD"]);
+  const headResult = runSync(gitCmd(), ["-C", repoRoot, "rev-parse", "HEAD"]);
   checkResult(headResult, "git rev-parse HEAD");
   headSha = (headResult.stdout || "").trim();
   if (!headSha) fail("could not resolve HEAD");
@@ -379,13 +334,13 @@ let desiredPackageJsonText;
 if (workingTree) {
   desiredPackageJsonText = readFileSync(repoPackageJson, "utf8");
 } else {
-  const headPackageResult = runCapture(gitCmd(), ["-C", repoRoot, "show", `${headSha}:package.json`]);
+  const headPackageResult = runSync(gitCmd(), ["-C", repoRoot, "show", `${headSha}:package.json`]);
   checkResult(headPackageResult, `git -C ${repoRoot} show ${headSha}:package.json`);
   desiredPackageJsonText = headPackageResult.stdout || "";
 }
 
 if (dryRun) {
-  if (hasDependencies(desiredPackageJsonText)) {
+  if (getRuntimeDependencyNames(desiredPackageJsonText).length > 0) {
     console.log(`dry-run: verify runtime dependencies and run npm install --no-package-lock in ${target} if needed`);
   }
   if (workingTree) {
@@ -416,10 +371,10 @@ if (workingTree) {
 } else {
   console.log(`Checking out ${headSha} in ${target}`);
   checkResult(
-    runInherit(gitCmd(), ["-C", target, "checkout", "--detach", "--force", headSha]),
+    runSync(gitCmd(), ["-C", target, "checkout", "--detach", "--force", headSha], { stdio: "inherit" }),
     `git -C ${target} checkout --detach --force ${headSha}`,
   );
-  checkResult(runInherit(gitCmd(), ["-C", target, "clean", "-fd", "--", "src"]), `git -C ${target} clean -fd -- src`);
+  checkResult(runSync(gitCmd(), ["-C", target, "clean", "-fd", "--", "src"], { stdio: "inherit" }), `git -C ${target} clean -fd -- src`);
 }
 
 // --- Restart the OpenCode service --------------------------------------------------
@@ -428,18 +383,12 @@ if (noRestart) {
   process.exit(0);
 }
 
-let restartResult;
-if (process.platform === "win32") {
-  const exe = findOpenCodeExeOnWindows();
-  if (!exe) {
-    fail("opencode.exe was not found on PATH; cannot run opencode service restart");
-  }
-  console.log(`Running ${exe} service restart`);
-  restartResult = runInherit(exe, ["service", "restart"]);
-} else {
-  console.log("Running opencode service restart");
-  restartResult = runInherit("opencode", ["service", "restart"]);
+const exe = process.platform === "win32" ? findOpenCodeExeOnWindows() : "opencode";
+if (!exe) {
+  fail("opencode.exe was not found on PATH; cannot run opencode service restart");
 }
+console.log(`Running ${exe} service restart`);
+const restartResult = runSync(exe, ["service", "restart"], { stdio: "inherit" });
 if (restartResult.error) {
   fail(`opencode service restart failed to run (${restartResult.error.message})`);
 }
