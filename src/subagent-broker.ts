@@ -229,13 +229,8 @@ function parseShell(command: string): ShellSegment[] {
   const segments: ShellSegment[] = [];
   let words: ShellWord[] = [];
   let current: MutableShellWord | undefined;
-  const ensureCurrent = (): MutableShellWord => {
-    current ??= { raw: "", value: "", quoted: false, substitutions: [] };
-    return current;
-  };
-  const flushWord = () => {
-    if (current) { words.push(current); current = undefined; }
-  };
+  const ensureCurrent = (): MutableShellWord => (current ??= { raw: "", value: "", quoted: false, substitutions: [] });
+  const flushWord = () => { if (current) { words.push(current); current = undefined; } };
   const flushSegment = () => {
     flushWord();
     if (words.length > 0) { segments.push({ words }); words = []; }
@@ -246,8 +241,7 @@ function parseShell(command: string): ShellSegment[] {
       : command[index] === "`" ? readCommandSubstitutionBacktick(command, index) : undefined;
     if (!sub) return undefined;
     const slice = command.slice(index, sub.endIndex);
-    word.raw += slice;
-    word.value += slice;
+    word.raw += slice; word.value += slice;
     word.substitutions.push(sub.inner);
     return sub.endIndex;
   };
@@ -256,15 +250,14 @@ function parseShell(command: string): ShellSegment[] {
   while (i < length) {
     const ch = command[i]!;
     if (ch === "$" && command[i + 1] === '"') { ensureCurrent().raw += "$"; i += 1; continue; }
-    if (ch === "$" && command[i + 1] === "'") {
-      const word = ensureCurrent();
-      word.quoted = true;
-      word.quoteChar ??= "'";
-      word.raw += "$'";
-      i += 2;
+    if (ch === "'" || (ch === "$" && command[i + 1] === "'")) {
+      const ansiC = ch === "$", word = ensureCurrent();
+      word.quoted = true; word.quoteChar ??= "'";
+      word.raw += ansiC ? "$'" : "'";
+      i += ansiC ? 2 : 1;
       while (i < length && command[i] !== "'") {
         const c = command[i]!, next = command[i + 1];
-        if (c !== "\\" || next === undefined) { word.raw += c; word.value += c; i += 1; continue; }
+        if (!ansiC || c !== "\\" || next === undefined) { word.raw += c; word.value += c; i += 1; continue; }
         const hexMax = next === "x" ? 2 : next === "u" ? 4 : next === "U" ? 8 : 0;
         let end = i + 2;
         if (hexMax > 0) {
@@ -290,49 +283,21 @@ function parseShell(command: string): ShellSegment[] {
       if (i < length) { word.raw += command[i]!; i += 1; }
       continue;
     }
-    if (ch === "'") {
-      const word = ensureCurrent();
-      word.quoted = true;
-      word.quoteChar ??= "'";
-      word.raw += ch;
-      i += 1;
-      while (i < length && command[i] !== "'") {
-        const c = command[i]!;
-        word.raw += c;
-        word.value += c;
-        i += 1;
-      }
-      if (i < length) { word.raw += command[i]!; i += 1; }
-      continue;
-    }
     if (ch === '"') {
       const word = ensureCurrent();
-      word.quoted = true;
-      word.quoteChar ??= '"';
-      word.raw += ch;
-      i += 1;
+      word.quoted = true; word.quoteChar ??= '"'; word.raw += ch; i += 1;
       while (i < length && command[i] !== '"') {
         const c = command[i]!;
         if (c === "\\") {
           const nextCh = command[i + 1];
-          if (nextCh === '"' || nextCh === "\\") {
-            word.raw += c + nextCh;
-            word.value += nextCh;
-            i += 2;
-            continue;
-          }
-          word.raw += c;
-          word.value += c;
-          i += 1;
-          continue;
+          if (nextCh === '"' || nextCh === "\\") { word.raw += c + nextCh; word.value += nextCh; i += 2; continue; }
+          word.raw += c; word.value += c; i += 1; continue;
         }
         if (c === "$" || c === "`") {
           const next = appendSubstitution(word, i);
           if (next !== undefined) { i = next; continue; }
         }
-        word.raw += c;
-        word.value += c;
-        i += 1;
+        word.raw += c; word.value += c; i += 1;
       }
       if (i < length) { word.raw += command[i]!; i += 1; }
       continue;
@@ -341,35 +306,12 @@ function parseShell(command: string): ShellSegment[] {
       const next = appendSubstitution(ensureCurrent(), i);
       if (next !== undefined) { i = next; continue; }
     }
-    if (ch === " " || ch === "\t" || ch === "\r") {
-      flushWord();
-      i += 1;
-      continue;
-    }
-    if (ch === "\n" || ch === ";" || ch === "(" || ch === ")") {
-      flushSegment();
-      i += 1;
-      continue;
-    }
-    if (ch === "&") {
-      flushSegment();
-      i += command[i + 1] === "&" ? 2 : 1;
-      continue;
-    }
-    if (ch === "|") {
-      flushSegment();
-      i += command[i + 1] === "|" ? 2 : 1;
-      continue;
-    }
-    if (ch === "<" || ch === ">") {
-      flushWord();
-      i += 1;
-      continue;
-    }
+    if (ch === " " || ch === "\t" || ch === "\r") { flushWord(); i += 1; continue; }
+    if (ch === "\n" || ch === ";" || ch === "(" || ch === ")") { flushSegment(); i += 1; continue; }
+    if (ch === "&" || ch === "|") { flushSegment(); i += command[i + 1] === ch ? 2 : 1; continue; }
+    if (ch === "<" || ch === ">") { flushWord(); i += 1; continue; }
     const word = ensureCurrent();
-    word.raw += ch;
-    word.value += ch;
-    i += 1;
+    word.raw += ch; word.value += ch; i += 1;
   }
   flushSegment();
   return segments;
@@ -404,8 +346,7 @@ function scanShellWrappers(words: readonly ShellWord[]): ShellWrapperScan {
   const nestedCommands: string[] = [];
   while (i < words.length) {
     const word = words[i]!;
-    if (!word.quoted && word.value === "&") { i += 1; continue; }
-    if (!word.quoted && SHELL_ENV_ASSIGNMENT_TOKEN_RE.test(word.value)) { i += 1; continue; }
+    if (!word.quoted && (word.value === "&" || SHELL_ENV_ASSIGNMENT_TOKEN_RE.test(word.value))) { i += 1; continue; }
     const wrapper = word.value.toLowerCase();
     if (!SHELL_WRAPPER_KEYWORDS.has(wrapper)) return { index: i, startProcessAgy, nestedCommands };
     i += 1;
@@ -423,32 +364,21 @@ function scanShellWrappers(words: readonly ShellWord[]): ShellWrapperScan {
         const lower = value.toLowerCase();
         const envAttachedSplit = wrapper === "env" ? /^-S(.+)$/.exec(value)?.[1] : undefined;
         if (wrapper === "env" && (value === "-S" || lower === "--split-string" || lower.startsWith("--split-string=") || envAttachedSplit !== undefined)) {
-          if (lower.startsWith("--split-string=")) {
-            const cmd = value.slice("--split-string=".length);
-            if (cmd) nestedCommands.push(cmd);
-            i += 1;
-          } else if (envAttachedSplit !== undefined) {
-            nestedCommands.push(envAttachedSplit);
-            i += 1;
-          } else {
-            const next = words[i + 1];
-            if (next?.value) nestedCommands.push(next.value);
-            i += next ? 2 : 1;
-          }
+          const inlineSplit = lower.startsWith("--split-string=") ? value.slice("--split-string=".length) : envAttachedSplit;
+          const next = words[i + 1];
+          const split = inlineSplit ?? next?.value;
+          if (split) nestedCommands.push(split);
+          i += inlineSplit !== undefined || next === undefined ? 1 : 2;
           continue;
         }
         if (wrapper === "start-process") {
           const filePath = /^-filepath[:=](.+)$/i.exec(value);
           if (filePath && isAgyExecutableToken(filePath[1]!.replace(/^["']|["']$/g, ""))) startProcessAgy = true;
         }
-        i += 1;
-        if (SHELL_WRAPPER_VALUE_OPTIONS.has(lower)) i += 1;
+        i += SHELL_WRAPPER_VALUE_OPTIONS.has(lower) ? 2 : 1;
         continue;
       }
-      if (SHELL_WRAPPER_NUMBER_RE.test(value) || (!option.quoted && SHELL_ENV_ASSIGNMENT_TOKEN_RE.test(value))) {
-        i += 1;
-        continue;
-      }
+      if (SHELL_WRAPPER_NUMBER_RE.test(value) || (!option.quoted && SHELL_ENV_ASSIGNMENT_TOKEN_RE.test(value))) { i += 1; continue; }
       break;
     }
   }
@@ -459,29 +389,24 @@ function nestedShellCommandStrings(words: readonly ShellWord[], execIndex: numbe
   const base = executableBasename(words[execIndex]?.value ?? "");
   const after = words.slice(execIndex + 1);
   const joinRemaining = (tokens: readonly ShellWord[]): string | undefined => tokens.length === 0 ? undefined : joinShellWords(tokens);
+  const joinRaw = (first: string, rest: readonly ShellWord[]): string | undefined => [first, ...rest.map((token) => token.raw)].join(" ").trim() || undefined;
+  const asList = (command: string | undefined): string[] => command ? [command] : [];
   if (base === "cmd" || base === "cmd.exe") {
     const optionIndex = after.findIndex((word) => {
       const value = word.value.toLowerCase();
       return value === "/c" || value === "/k" || ((value.startsWith("/c") || value.startsWith("/k")) && word.value.length > 2);
     });
     if (optionIndex < 0) return [];
-    const optionWord = after[optionIndex]!;
-    const optionLower = optionWord.value.toLowerCase();
+    const optionWord = after[optionIndex]!, optionLower = optionWord.value.toLowerCase();
     const attached = (optionLower.startsWith("/c") || optionLower.startsWith("/k")) && optionWord.value.length > 2;
-    const command = attached
-      ? [optionWord.value.slice(2), ...after.slice(optionIndex + 1).map((token) => token.raw)].join(" ").trim()
-      : joinRemaining(after.slice(optionIndex + 1));
-    return command ? [command] : [];
+    return asList(attached ? joinRaw(optionWord.value.slice(2), after.slice(optionIndex + 1)) : joinRemaining(after.slice(optionIndex + 1)));
   }
   if (base === "pwsh" || base === "pwsh.exe" || base === "powershell" || base === "powershell.exe") {
     for (let i = 0; i < after.length; i += 1) {
       const value = after[i]!.value.toLowerCase();
       if (value === "-file") return [];
       if (!value.startsWith("-")) continue;
-      if (value === "-c" || (value.length >= 2 && "-command".startsWith(value))) {
-        const command = joinRemaining(after.slice(i + 1));
-        return command ? [command] : [];
-      }
+      if (value === "-c" || (value.length >= 2 && "-command".startsWith(value))) return asList(joinRemaining(after.slice(i + 1)));
       if (POWERSHELL_VALUE_OPTIONS.has(value)) i += 1;
     }
     return [];
@@ -492,14 +417,8 @@ function nestedShellCommandStrings(words: readonly ShellWord[], execIndex: numbe
       const value = after[i]!.value;
       if (value.startsWith("--")) continue;
       const attached = /^-[A-Za-z]*?c(.+)$/i.exec(value);
-      if (attached) {
-        const command = [attached[1], ...after.slice(i + 1).map((token) => token.raw)].join(" ").trim();
-        return command ? [command] : [];
-      }
-      if (/^-[A-Za-z]*c$/i.test(value)) {
-        const command = joinRemaining(after.slice(i + 1));
-        return command ? [command] : [];
-      }
+      if (attached) return asList(joinRaw(attached[1]!, after.slice(i + 1)));
+      if (/^-[A-Za-z]*c$/i.test(value)) return asList(joinRemaining(after.slice(i + 1)));
       if (value === "-o" || value === "+o" || value === "-O" || value === "+O") i += 1;
     }
     return [];
@@ -634,64 +553,41 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
     const value = words[i]!.value;
     if (!value) {
       if (isSearch && !explicitPatternOptionSeen && !firstPositionalConsumed) firstPositionalConsumed = true;
-      i += 1;
-      continue;
+      i += 1; continue;
     }
-    if (!optionsEnded && value === "--") {
-      optionsEnded = true;
-      i += 1;
-      continue;
-    }
+    if (!optionsEnded && value === "--") { optionsEnded = true; i += 1; continue; }
     if (!optionsEnded && value.startsWith("-") && value.length > 1) {
       const eqOption = splitOptionEquals(value);
       if (eqOption) {
         if (PATTERN_OPTION_NAMES.has(eqOption.lowerName) || (isSearch && eqOption.name === "-e")) {
-          exempt.add(i);
-          explicitPatternOptionSeen = true;
+          exempt.add(i); explicitPatternOptionSeen = true;
         } else if (isSearch && (SEARCH_LONG_VALUE_FLAGS.has(eqOption.lowerName) || SEARCH_SHORT_VALUE_FLAGS.has(eqOption.name))) {
           if (eqOption.lowerName === "--file" || eqOption.name === "-f") explicitPatternOptionSeen = true;
         }
-        i += 1;
-        continue;
+        i += 1; continue;
       }
       const colonOption = splitOptionColon(value);
       if (colonOption && PATTERN_OPTION_NAMES.has(colonOption.lowerName)) {
-        exempt.add(i);
-        explicitPatternOptionSeen = true;
-        i += 1;
-        continue;
+        exempt.add(i); explicitPatternOptionSeen = true; i += 1; continue;
       }
-      if (isSearch) {
-        const attached = attachedShortSearchOption(value);
-        if (attached?.flag === "e") {
-          exempt.add(i);
-          explicitPatternOptionSeen = true;
-          i += 1;
-          continue;
-        }
-        if (attached?.flag === "f") {
-          explicitPatternOptionSeen = true;
-          i += 1;
-          continue;
-        }
+      const attached = isSearch ? attachedShortSearchOption(value) : undefined;
+      if (attached && (attached.flag === "e" || attached.flag === "f")) {
+        if (attached.flag === "e") exempt.add(i);
+        explicitPatternOptionSeen = true; i += 1; continue;
       }
       if (isPatternOptionToken(value, isSearch)) {
         if (i + 1 < words.length) exempt.add(i + 1);
         if (isExplicitPatternFlag(value)) explicitPatternOptionSeen = true;
-        i += 2;
-        continue;
+        i += 2; continue;
       }
       if (isSearch && isSearchValueFlag(value)) {
         if (isExplicitPatternFlag(value)) explicitPatternOptionSeen = true;
-        i += 2;
-        continue;
+        i += 2; continue;
       }
-      i += 1;
-      continue;
+      i += 1; continue;
     }
     if (isSearch && !explicitPatternOptionSeen && !firstPositionalConsumed) {
-      exempt.add(i);
-      firstPositionalConsumed = true;
+      exempt.add(i); firstPositionalConsumed = true;
     }
     i += 1;
   }
@@ -723,22 +619,17 @@ function scanShellSegments(
 ): { readonly kind: "agy" | "sensitive" } | undefined {
   const checkAgy = target !== "sensitive";
   const checkSensitive = target !== "agy";
-  for (const segment of parseShell(command)) {
-    const words = segment.words;
+  for (const { words } of parseShell(command)) {
     if (depth < MAX_SHELL_RECURSION_DEPTH) {
-      for (const word of words) {
-        for (const substitution of word.substitutions) {
-          const hit = scanShellSegments(substitution, target, isAllowedPath, depth + 1);
-          if (hit) return hit;
-        }
+      for (const word of words) for (const substitution of word.substitutions) {
+        const hit = scanShellSegments(substitution, target, isAllowedPath, depth + 1);
+        if (hit) return hit;
       }
     }
     const wrapperScan = scanShellWrappers(words);
     const execIndex = wrapperScan.index;
-    if (checkAgy && (
-      wrapperScan.startProcessAgy
-      || (execIndex < words.length && (isAgyExecutableToken(words[execIndex]!.value) || words[execIndex]!.substitutions.some((sub) => isAgyResolverCommand(sub))))
-    )) {
+    if (checkAgy && (wrapperScan.startProcessAgy
+      || (execIndex < words.length && (isAgyExecutableToken(words[execIndex]!.value) || words[execIndex]!.substitutions.some((sub) => isAgyResolverCommand(sub)))))) {
       return { kind: "agy" };
     }
     if (checkSensitive) {
@@ -747,8 +638,7 @@ function scanShellSegments(
       for (let i = 0; i < words.length; i += 1) {
         if (exempt.has(i)) continue;
         const value = words[i]!.value;
-        if (!value) continue;
-        if (isAllowedPath?.(value)) continue;
+        if (!value || isAllowedPath?.(value)) continue;
         const effectiveValue = isAllowedPath ? redactAllowedStepOutputPaths(value, isAllowedPath) : value;
         if (isSensitiveShellToken(effectiveValue, isAllowedPath)) return { kind: "sensitive" };
         const eq = isAllowedPath ? effectiveValue.indexOf("=") : -1;
@@ -762,15 +652,10 @@ function scanShellSegments(
       }
     }
     if (depth < MAX_SHELL_RECURSION_DEPTH) {
-      for (const nested of wrapperScan.nestedCommands) {
-        const hit = scanShellSegments(nested, target, isAllowedPath, depth + 1);
+      const nested = [...wrapperScan.nestedCommands, ...(execIndex < words.length ? nestedShellCommandStrings(words, execIndex) : [])];
+      for (const nestedCommand of nested) {
+        const hit = scanShellSegments(nestedCommand, target, isAllowedPath, depth + 1);
         if (hit) return hit;
-      }
-      if (execIndex < words.length) {
-        for (const nested of nestedShellCommandStrings(words, execIndex)) {
-          const hit = scanShellSegments(nested, target, isAllowedPath, depth + 1);
-          if (hit) return hit;
-        }
       }
     }
   }
@@ -1054,6 +939,8 @@ const CHILD_CANCEL_EVENTS: Record<string, readonly [string, string, boolean]> = 
   "session.moved": ["CHILD_MOVED", "OpenCode subagent child session was moved", false],
 };
 
+type StoredInterruptedRuns = { readonly status: "ok"; readonly savedAt: number; readonly updatedAt?: number; readonly reason?: "reload" | "shutdown"; readonly runs: unknown[] } | { readonly status: "missing" | "invalid" | "error" };
+
 export class SubagentBroker {
   private readonly workspaceRoot: string;
   private readonly mcpServer: LoopbackMcpHttpServer<Capability>;
@@ -1232,10 +1119,7 @@ export class SubagentBroker {
     return Boolean(dir && normalizePathKey(canonicalizePath(dir)) === normalizePathKey(this.workspaceRoot));
   };
 
-  private async readStoredInterruptedRuns(storageKey: string): Promise<
-    | { readonly status: "ok"; readonly savedAt: number; readonly updatedAt?: number; readonly reason?: "reload" | "shutdown"; readonly runs: unknown[] }
-    | { readonly status: "missing" | "invalid" | "error" }
-  > {
+  private async readStoredInterruptedRuns(storageKey: string): Promise<StoredInterruptedRuns> {
     if (!this.ctx.storage) return { status: "missing" };
     let raw: unknown;
     try { raw = await this.ctx.storage.get(storageKey); } catch { return { status: "error" }; }
@@ -1261,17 +1145,14 @@ export class SubagentBroker {
     if (this.hydrationPromise) return this.hydrationPromise;
     const task = this.hydrateReloadCancelledChildrenInternal().catch(() => {});
     this.hydrationPromise = task;
-    void task.finally(() => {
-      if (this.hydrationPromise === task) this.hydrationPromise = undefined;
-    });
+    void task.finally(() => { if (this.hydrationPromise === task) this.hydrationPromise = undefined; });
     return task;
   }
 
   private async hydrateReloadCancelledChildrenInternal(): Promise<void> {
-    type InterruptedRunsRec = Awaited<ReturnType<SubagentBroker["readStoredInterruptedRuns"]>>;
     let reloadCancelledRaw: unknown;
-    let workspaceRec: InterruptedRunsRec | undefined;
-    let legacyRec: InterruptedRunsRec | undefined;
+    let workspaceRec: StoredInterruptedRuns | undefined;
+    let legacyRec: StoredInterruptedRuns | undefined;
     const canRead = Boolean(this.ctx.storage) && !this.disposed;
     if (this.ctx.storage && !this.disposed) {
       try {
@@ -1291,7 +1172,7 @@ export class SubagentBroker {
         if (existing === undefined || entry[1] > existing) this.reloadCancelledChildren.set(entry[0], entry[1]);
       }
     }
-    const applyInterruptedRuns = (rec: InterruptedRunsRec | undefined, wsOnly: boolean): void => {
+    const applyInterruptedRuns = (rec: StoredInterruptedRuns | undefined, wsOnly: boolean): void => {
       if (!rec || rec.status !== "ok") return;
       this.pruneMapByAge(this.reloadCancelledChildren, SHUTDOWN_RESUME_TTL_MS);
       this.pruneMapByAge(this.pendingReloadRuns, SHUTDOWN_RESUME_TTL_MS, (r) => r.savedAt);
@@ -1420,10 +1301,7 @@ export class SubagentBroker {
           const resolvedProv = this.resolveSessionProviderID ? await this.resolveSessionProviderID(parentSessionID).catch(() => undefined) : undefined;
           const parentInfo = await this.withTimeout(Promise.resolve(this.ctx.session.get({ sessionID: parentSessionID })), 2_000).catch(() => undefined);
           const parentCwd = nonEmpty(parentInfo?.location?.directory) || this.workspaceRoot;
-          return this.revalidateParent(
-            { parentSessionID, parentCwd },
-            { resolvedProviderID: resolvedProv, revokeOnFailure: false, prefetchedInfo: parentInfo ?? null },
-          ).catch(() => undefined);
+          return this.revalidateParent({ parentSessionID, parentCwd }, { resolvedProviderID: resolvedProv, revokeOnFailure: false, prefetchedInfo: parentInfo ?? null }).catch(() => undefined);
         })();
         const parentResult = await parentResultPromise;
         if (this.disposed) return { listed: sessions, listAttempted: true };
