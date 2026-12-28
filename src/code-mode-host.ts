@@ -11,7 +11,7 @@ import {
   CODE_MODE_BACKGROUND_TIMEOUT_MS, CODE_MODE_CANCEL_TOOL_NAME, CODE_MODE_MAX_FILE_BYTES, CODE_MODE_MAX_FOREGROUND_TIMEOUT_MS,
   CODE_MODE_MAX_OUTPUT_BYTES, CODE_MODE_PLUGIN_TOOL_TARGET, CODE_MODE_SERVER_NAME,
   CODE_MODE_TIMEOUT_MS, CODE_MODE_TOOL_NAME, getRootMcpNamespace, getSafeRootMcpNamespace, isReservedOrBuiltinMcpName, isSafeMcpIdentifier, normalizeCodeModeOptions, normalizeMcpNamespace, parseClampedTimeoutMs,
-  RESERVED_MCP_NAMES, resolveCodeModeMcpTargets, resolveNodeBinaryAsync, resolveValidatedProxiedMcpCwd,
+  resolveCodeModeMcpTargets, resolveNodeBinaryAsync, resolveValidatedProxiedMcpCwd,
   type AcpHttpMcpServer, type CodeModeOptions, type CodeModeProxiedMcpTarget, type CodeModeStdioMcpTarget, type NormalizedCodeModeOptions,
 } from "./code-mode-config.js";
 import {
@@ -86,7 +86,7 @@ function isBlockedBarePluginToolName(name: string): boolean {
   const lower = name.trim().toLowerCase();
   if (!lower) return true;
   const root = getRootMcpNamespace(lower);
-  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some((candidate) => isReservedOrBuiltinMcpName(candidate) || RESERVED_MCP_NAMES.has(candidate));
+  return [lower, root, lower.replace(/_/g, "-"), root.replace(/_/g, "-")].some(isReservedOrBuiltinMcpName);
 }
 function extractRegisteredNamespaces(tools: readonly RegisteredOpenCodeTool[]): string[] {
   const seen = new Set<string>();
@@ -2745,14 +2745,9 @@ export class CodeModeHost {
           }
         }
         if (job.backgrounded) {
-          const jobWaiters: JobWaiter[] = [];
-          let sessionWideWaiter: JobWaiter | undefined;
-          for (const w of this.jobWaiters) {
-            if (w.sessionID !== cap.sessionID) continue;
-            if (w.jobId === jobId) jobWaiters.push(w);
-            else if (w.jobId === undefined && sessionWideWaiter === undefined) sessionWideWaiter = w;
-          }
-          const claimed = jobWaiters.length > 0 ? jobWaiters : sessionWideWaiter ? [sessionWideWaiter] : [];
+          const matched = [...this.jobWaiters].filter((w) => w.sessionID === cap.sessionID);
+          const jobWaiters = matched.filter((w) => w.jobId === jobId), sessionWide = matched.find((w) => w.jobId === undefined);
+          const claimed = jobWaiters.length > 0 ? jobWaiters : sessionWide ? [sessionWide] : [];
           if (claimed.length > 0) {
             for (const waiter of claimed) {
               this.jobWaiters.delete(waiter); waiter.cleanup();

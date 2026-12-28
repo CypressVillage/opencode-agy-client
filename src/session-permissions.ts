@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { scrubSecrets } from "./binary.js";
-import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveRelativePath, isSensitiveResource, matchesSensitiveGlobToken } from "./security.mjs";
 import { WORKTREE_TOOL_CREATE, WORKTREE_TOOL_LIST, WORKTREE_TOOL_REMOVE, WORKTREE_TOOL_SESSION_MOVE } from "./worktree-bridge.js";
 
 const PLUGIN_MCP_HASH_SUFFIX_RE =
@@ -98,33 +98,7 @@ export function isUnsafeWorkspacePath(rawPath: string, resolvedSessionCwd: strin
 
 const SENSITIVE_GLOB_TARGETS = ".env .env.production .envrc .git .git-credentials .htpasswd .my.cnf .netrc .npmrc .pgpass .pypirc .vault-token .agy .antigravity .aws .azure .docker .gemini .gnupg .kube .secrets .ssh credentials credential secrets gcloud application_default_credentials.json auth.json credentials.json id_dsa id_ecdsa id_ed25519 id_rsa known_hosts ntuser.dat oauth_creds.json secrets.json service-account.json service_account.json token.json terraform.tfstate a.jks a.kdbx a.key a.keystore a.mobileconfig a.ovpn a.p12 a.p8 a.pem a.pfx a.ppk a.tfvars".split(" ");
 
-function globSegmentRegExp(segment: string): RegExp {
-  let pattern = "";
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i];
-    if (ch === "*") pattern += ".*";
-    else if (ch === "?") pattern += ".";
-    else if (ch === "[") {
-      const end = segment.indexOf("]", i + 1);
-      if (end > i + 1) {
-        const body = segment.slice(i + 1, end);
-        pattern += `[${body.startsWith("!") ? `^${body.slice(1)}` : body}]`;
-        i = end;
-      } else pattern += "\\[";
-    } else pattern += ch.replace(/[.+^${}()|\\]/g, "\\$&");
-  }
-  return new RegExp(`^${pattern}$`, "i");
-}
-
-function tokenHasSensitiveGlob(raw: string): boolean {
-  if (!/[*?[\]]/.test(raw)) return false;
-  for (const segment of raw.replaceAll("\\", "/").split("/")) {
-    if (!/[*?[\]]/.test(segment)) continue;
-    const re = globSegmentRegExp(segment);
-    if (SENSITIVE_GLOB_TARGETS.some((target) => re.test(target))) return true;
-  }
-  return false;
-}
+const tokenHasSensitiveGlob = (raw: string): boolean => matchesSensitiveGlobToken(raw, { targets: SENSITIVE_GLOB_TARGETS });
 
 function isExternalOrUnsafeShellPathToken(raw: string, cwd?: string): boolean {
   const cleaned = raw.replace(/^["']+|[",;']+$/g, "");
@@ -210,7 +184,7 @@ function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: stri
         if (SEARCH_SAVE_PATTERN_OPTIONS.has(lowerName)) {
           exempt.add(i);
           explicitPatternOptionSeen = true;
-        } else if (lowerName === "--file" || name === "-f") {
+        } else if (lowerName === "--file") {
           explicitPatternOptionSeen = true;
         }
         i += 1;
@@ -225,10 +199,6 @@ function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: stri
       if (SEARCH_SAVE_SHORT_VALUE_FLAGS.has(value) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(lower)) {
         if (value === "-f" || lower === "--file") explicitPatternOptionSeen = true;
         i += 2;
-        continue;
-      }
-      if (!value.startsWith("--") && [...SEARCH_SAVE_SHORT_VALUE_FLAGS].some((flag) => value.length > flag.length && value.startsWith(flag))) {
-        i += 1;
         continue;
       }
       i += 1;

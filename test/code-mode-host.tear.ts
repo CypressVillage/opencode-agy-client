@@ -5,7 +5,7 @@ import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { CodeModeHost } from "../src/code-mode-host.js";
 import { CODE_MODE_PLUGIN_TOOL_TARGET } from "../src/code-mode-config.js";
 import { normalizePathKey } from "../src/mcp-http.js";
-import { sleep } from "./helpers/mcp-harness.js";
+import { makeGate, sleep } from "./helpers/mcp-harness.js";
 
 let fsProbeChain: Promise<unknown> = Promise.resolve();
 function runFsProbeExclusive<T>(fn: () => Promise<T>): Promise<T> {
@@ -570,19 +570,15 @@ const cmHost = host<App, Act, Reply, Snap>({
         app.concurrentWaitViolations += 1;
         return { op: "backgroundConcurrentWaiters", ok: false, error: started.error ?? "no-job", notices: 0 };
       }
-      const wait1 = callToolParsed(target, "wait", { jobId, timeoutMs: 3_000 });
-      const wait2 = callToolParsed(target, "wait", { jobId, timeoutMs: 3_000 });
+      const wait1 = callToolParsed(target, "wait", { jobId, timeoutMs: 3_000 }), wait2 = callToolParsed(target, "wait", { jobId, timeoutMs: 3_000 });
       const twoWaiters = await waitForWaiters(h, 2, 2_000);
       const settled = await settleRace(Promise.all([wait1, wait2]), 4_000);
       if (settled !== "settled") {
         app.concurrentWaitViolations += 1;
-        if (sessionInterfered(h, target)) return { op: "backgroundConcurrentWaiters", ok: false, error: "no-server", notices: noticesForJob(app, jobId) };
-        return { op: "backgroundConcurrentWaiters", ok: false, error: "wait-did-not-settle", notices: noticesForJob(app, jobId) };
+        return { op: "backgroundConcurrentWaiters", ok: false, error: sessionInterfered(h, target) ? "no-server" : "wait-did-not-settle", notices: noticesForJob(app, jobId) };
       }
       const results = await Promise.all([wait1, wait2]);
-      if (results.some((r) => !r.ok && (interferenceError(r.error) || sessionInterfered(h, target)))) {
-        return { op: "backgroundConcurrentWaiters", ok: false, error: "no-server", notices: noticesForJob(app, jobId) };
-      }
+      if (results.some((r) => !r.ok && (interferenceError(r.error) || sessionInterfered(h, target)))) return { op: "backgroundConcurrentWaiters", ok: false, error: "no-server", notices: noticesForJob(app, jobId) };
       const bothCompleted = results.every((r) => r.ok && r.result?.status === "completed" && r.result?.jobId === jobId && r.result?.output?.result?.ok === true);
       await sleep(40);
       const notices = noticesForJob(app, jobId);
@@ -601,62 +597,49 @@ const cmHost = host<App, Act, Reply, Snap>({
       const tempHost = new CodeModeHost(app.cwd, { enabled: true, mcpAllow: ["fake"] }, () => [["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]], undefined, () => "build");
       // SAFETY: tear scenario probes private CodeModeHost lifecycle state.
       const th = tempHost as any;
+      const withWorkerHost = async (ctx: any, run: (host: any) => Promise<void>) => {
+        // SAFETY: tear scenarios probe private CodeModeHost worker lifecycle state.
+        const host = new CodeModeHost(app.cwd, { enabled: true }, () => [], ctx, () => "build") as any;
+        host.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd: app.cwd });
+        try { await run(host); } finally { await host.dispose().catch(() => {}); }
+      };
       try {
         const target = th.resolveMcpTargets().find((t: any) => t.name === "fake");
-        let closeStarted!: () => void, releaseClose!: () => void;
-        const closeStartedP = new Promise<void>((resolve) => { closeStarted = resolve; });
-        const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+        const closeGate = makeGate("close");
         let oldClosed = 0;
-        th.proxiedClients.set("fake", { target: { ...target, args: ["old"] }, close: () => { oldClosed += 1; closeStarted(); return closeGate; }, tools: [], invalidateTools: () => {} });
+        th.proxiedClients.set("fake", { target: { ...target, args: ["old"] }, close: () => { oldClosed += 1; closeGate.markEntered(); return closeGate.releasePromise; }, tools: [], invalidateTools: () => {} });
         const firstP = th.getOrConnectProxiedClient(target);
-        await closeStartedP;
+        await closeGate.enteredPromise;
         const second = await th.getOrConnectProxiedClient(target);
-        releaseClose();
+        closeGate.release();
         const first = await firstP;
         if (oldClosed !== 1 || first !== second || th.proxiedClients.get("fake") !== second) throw new Error("reconnect-race-leaked-or-replaced");
-        await second.close();
-        th.proxiedClients.delete("fake");
+        await second.close(); th.proxiedClients.delete("fake");
         let supersededClosed = 0;
         const pending = th.getOrConnectProxiedClient(target);
         th.proxiedClients.set("fake", { target: { ...target, args: ["superseded"] }, close: async () => { supersededClosed += 1; }, tools: [], invalidateTools: () => {} });
         const installed = await pending;
         if (supersededClosed !== 1 || th.proxiedClients.get("fake") !== installed) throw new Error("supersede-client-not-closed");
-        await installed.close();
-        th.proxiedClients.delete("fake");
-        th.proxiedConnectLocks.clear();
+        await installed.close(); th.proxiedClients.delete("fake"); th.proxiedConnectLocks.clear();
 
-        // SAFETY: minimal OpenCode context exercises tool.list rejection in runInWorker setup.
-        const listFailureHost = new CodeModeHost(app.cwd, { enabled: true }, () => [], { tool: { list: async () => { throw new Error("tool list boom"); } } } as any, () => "build");
-        try {
-          // SAFETY: tear scenario inspects private execution slot counters.
-          const lh = listFailureHost as any;
+        await withWorkerHost({ tool: { list: async () => { throw new Error("tool list boom"); } } }, async (lh) => {
           lh.lastRegisteredNamespaces = [CODE_MODE_PLUGIN_TOOL_TARGET];
-          lh.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd: app.cwd });
-          const cap = lh.server.capabilities.get("s1");
           let rejected = false;
-          try { await lh.runInWorker(cap, "return 1;", new AbortController().signal); } catch { rejected = true; }
+          try { await lh.runInWorker(lh.server.capabilities.get("s1"), "return 1;", new AbortController().signal); } catch { rejected = true; }
           if (!rejected || lh.activeExecutions !== 0 || lh.activeWorkers.size !== 0) throw new Error("setup-failure-leaked-slot");
-        } finally { await listFailureHost.dispose().catch(() => {}); }
-        // SAFETY: minimal OpenCode context supplies a bare plugin tool for sentinel lookup.
-        const abortHost = new CodeModeHost(app.cwd, { enabled: true }, () => [], { tool: { list: async () => [{ name: "bare_read", description: "bare", options: { codemode: true, annotations: { readOnlyHint: true } }, input: { type: "object", properties: {} }, execute: async () => ({ output: {} }) }] } } as any, () => "build");
-        try {
-          // SAFETY: tear scenario stalls private sentinel lookup to exercise post-await abort handling.
-          const ah = abortHost as any;
-          let entered!: () => void, release!: () => void;
-          const enteredP = new Promise<void>((resolve) => { entered = resolve; });
-          const gate = new Promise<void>((resolve) => { release = resolve; });
-          ah.getRegisteredMcpToolsForTarget = async () => { entered(); await gate; return undefined; };
-          ah.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd: app.cwd });
-          const cap = ah.server.capabilities.get("s1");
+        });
+        await withWorkerHost({ tool: { list: async () => [{ name: "bare_read", description: "bare", options: { codemode: true, annotations: { readOnlyHint: true } }, input: { type: "object", properties: {} }, execute: async () => ({ output: {} }) }] } }, async (ah) => {
+          const gate = makeGate("sentinel");
+          ah.getRegisteredMcpToolsForTarget = async () => { gate.markEntered(); await gate.releasePromise; return undefined; };
           const ac = new AbortController();
-          const runP = ah.runInWorker(cap, "return 1;", ac.signal);
-          await enteredP;
+          const runP = ah.runInWorker(ah.server.capabilities.get("s1"), "return 1;", ac.signal);
+          await gate.enteredPromise;
           ac.abort();
-          release();
+          gate.release();
           let rejected = false;
           try { await runP; } catch { rejected = true; }
           if (!rejected || ah.activeExecutions !== 0 || ah.activeWorkers.size !== 0 || ah.warmWorkers.size !== 0) throw new Error("post-await-abort-not-handled");
-        } finally { await abortHost.dispose().catch(() => {}); }
+        });
 
         const deadline = Date.now() + 10_000;
         if (!(await th.ensureStdioToolAnnotations(target, deadline))) throw new Error("annotation-probe-failed");

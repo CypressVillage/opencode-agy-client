@@ -1,6 +1,6 @@
 import { assert, choice, host, test, type Choice } from "@anomaly/tear/mbt";
 import { SubagentBroker, type SubagentCapability } from "../src/subagent-broker.js";
-import { callSubagentTool, errorCodeOf, flushWaiters, makeSubagentRunRecord, yieldTick } from "./helpers/mcp-harness.js";
+import { callSubagentTool, errorCodeOf, flushWaiters, makeGate, makeSubagentChildState, makeSubagentRunRecord, yieldTick } from "./helpers/mcp-harness.js";
 
 type BrokerContext = ConstructorParameters<typeof SubagentBroker>[0];
 
@@ -788,41 +788,23 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
       const local = createBrokerApp();
       const childID = "busy-restore-c1";
       const busyTs = Date.now();
-      const child: ChildState = {
+      const child = makeSubagentChildState({
         id: childID,
-        parentID: "p1",
-        agent: "explore",
         title: "busy restored task",
-        model: { providerID: "openai", id: "gpt-5.4" },
-        location: { directory: process.cwd() },
-        metadata: {
-          opencodeAgyClientSubagent: {
-            parentSessionID: "p1",
-            agent: "explore",
-            runID: "restore-busy-run",
-            model: "openai/gpt-5.4",
-            description: "busy restored task",
-          },
-        },
-        permissions: [],
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "restore-busy-run", model: "openai/gpt-5.4", description: "busy restored task" } },
         time: { busy: busyTs, idle: busyTs - 10 },
         inFlightPrompts: 1,
-        messages: [],
-        waiters: [],
-      };
+      }) as ChildState;
       const broker: any = local.broker;
       const ctx: any = broker.ctx;
       const originalGet = ctx.session.get.bind(ctx.session);
       let holdRestore = false;
-      let releaseRestore = () => {};
-      const restoreGate = new Promise<void>((resolve) => { releaseRestore = resolve; });
-      let markRestoreGet = () => {};
-      const restoreGetStarted = new Promise<void>((resolve) => { markRestoreGet = resolve; });
+      const restoreGate = makeGate("restore");
       ctx.session.get = async (input: any) => {
         if (holdRestore && input.sessionID === childID) {
           holdRestore = false;
-          markRestoreGet();
-          await restoreGate;
+          restoreGate.markEntered();
+          await restoreGate.releasePromise;
         }
         return originalGet(input);
       };
@@ -843,7 +825,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         const pending = broker.pendingReloadRuns.has(childID) as boolean;
         holdRestore = true;
         restoreP = local.broker.restoreInterruptedRuns();
-        await restoreGetStarted;
+        await restoreGate.enteredPromise;
         const evaluate = local.hookRefs.evaluate;
         const prepare = local.hookRefs.context;
         const beforeTool = local.hookRefs.beforeTool;
@@ -869,7 +851,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
             try { await beforeTool({ sessionID: childID, tool: "shell", args: { command: "cat .env" } }); } catch { sensitiveBlocked = true; }
           }
         } catch {}
-        releaseRestore();
+        restoreGate.release();
         await restoreP;
         const prompted = local.promptedSeededChildIDs.has(childID) || (local.childPromptCounts.get(childID) ?? 0) > 0;
         const attached = broker.childRuns.has(childID);
@@ -882,7 +864,7 @@ const brokerHost = host<BrokerApp, Action, Reply, BrokerSnapshot>({
         return { op: "restoreBusyChildNoDuplicateResume", ok: true };
       } finally {
         holdRestore = false;
-        releaseRestore();
+        restoreGate.release();
         await (restoreP ?? Promise.resolve()).catch(() => undefined);
         child.inFlightPrompts = 0;
         flushWaiters(child);

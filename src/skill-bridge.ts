@@ -738,9 +738,7 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
           setBoundedMapEntry(skillDirCache, skill.path, { ...dc, size: fileStat.size, realpathKey }, MAX_SKILL_DIR_CACHE);
         }
       }
-    } else {
-      try { realpathKey = normalizePathKey(await fs.promises.realpath(skill.path)); } catch {}
-    }
+    } else realpathKey = await tryRealpathKeyAsync(skill.path);
     if (realpathKey !== undefined && isSensitiveExternalPath(realpathKey)) return sensitiveError;
     if (cacheableFile && realpathKey !== undefined) {
       const cached = skillBodyCache.get(realpathKey);
@@ -858,7 +856,7 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
       if (typeof this.permission?.assert !== "function") return { error: `OpenCode skill "${candidate.id}" cannot be loaded because OpenCode skill permission verification is unavailable in this host.` };
       const agent = this.getSessionAgent?.(cap.sessionID);
       const versioned = candidate.version ? `${candidate.id}@${candidate.version}` : undefined;
-      const save = /[*?[\]]/.test(candidate.id) || (candidate.version !== undefined && /[*?[\]]/.test(candidate.version)) ? undefined : [versioned ?? candidate.id];
+      const save = /[*?[\]]/.test(versioned ?? candidate.id) ? undefined : [versioned ?? candidate.id];
       const approval = { resources: versioned ? [candidate.id, versioned] : [candidate.id] };
       try {
         await this.permission.assert({ sessionID: cap.sessionID, ...(agent !== undefined ? { agent } : {}), action: "skill", resources: approval.resources, ...(save ? { save } : {}), metadata: { tool: SKILL_TOOL_LOAD, autoinvoke: false } });

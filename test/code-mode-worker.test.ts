@@ -5507,6 +5507,11 @@ describe("namespace-less bare MCP plugin tools", () => {
 });
 
 describe("Code Mode PEM redaction across read windows and grep paths", () => {
+  const runToolScript = (ws: string, code: string) => executeCodeModeScript(
+    { code, workspaceRoot: ws, timeoutMs: 5_000, maxOutputBytes: 65_536, maxFileBytes: 512 * 1024 },
+    { search: async () => [], call: async () => null },
+  );
+
   test("read redacts PEM blocks crossing the windowed line-slice boundary", async () => {
     await withTempDir("cm-read-windowed-pem-", async (ws) => {
       const pemLines = [
@@ -5516,15 +5521,9 @@ describe("Code Mode PEM redaction across read windows and grep paths", () => {
       ];
       const visible = Array.from({ length: 300 }, (_, i) => `visible-${i}`);
       fs.writeFileSync(path.join(ws, "windowed-pem.txt"), [...pemLines, ...visible].join("\n"), "utf8");
-      const res = await executeCodeModeScript(
-        {
-          code: 'return { mid: await tools.read({ path: "windowed-pem.txt", offset: 120, limit: 10, lineNumbers: true }), tail: await tools.read({ path: "windowed-pem.txt", offset: 210, limit: 25, lineNumbers: true }) };',
-          workspaceRoot: ws,
-          timeoutMs: 5_000,
-          maxOutputBytes: 65_536,
-          maxFileBytes: 512 * 1024,
-        },
-        { search: async () => [], call: async () => null },
+      const res = await runToolScript(
+        ws,
+        'return { mid: await tools.read({ path: "windowed-pem.txt", offset: 120, limit: 10, lineNumbers: true }), tail: await tools.read({ path: "windowed-pem.txt", offset: 210, limit: 25, lineNumbers: true }) };',
       );
       const { mid, tail } = res.output.result;
       expect(mid.content).not.toContain("windowsecret");
@@ -5551,19 +5550,10 @@ describe("Code Mode PEM redaction across read windows and grep paths", () => {
       ];
       fs.writeFileSync(path.join(ws, "small-pem.txt"), ["visible before", ...pem, "visible after"].join("\n"), "utf8");
       fs.writeFileSync(path.join(ws, "large-pem.txt"), ["x".repeat(70_000), ...pem, "visible after"].join("\n"), "utf8");
-      const res = await executeCodeModeScript(
-        {
-          code: [
-            'const pattern = "visible|BEGIN|PRIVATE|MIIE|END";',
-            'return { small: await tools.grep({ pattern, path: "small-pem.txt" }), large: await tools.grep({ pattern, path: "large-pem.txt" }) };',
-          ].join("\n"),
-          workspaceRoot: ws,
-          timeoutMs: 5_000,
-          maxOutputBytes: 65_536,
-          maxFileBytes: 512 * 1024,
-        },
-        { search: async () => [], call: async () => null },
-      );
+      const res = await runToolScript(ws, [
+        'const pattern = "visible|BEGIN|PRIVATE|MIIE|END";',
+        'return { small: await tools.grep({ pattern, path: "small-pem.txt" }), large: await tools.grep({ pattern, path: "large-pem.txt" }) };',
+      ].join("\n"));
       const { small, large } = res.output.result;
       expect(small.matches.map((m: { line: number }) => m.line)).toEqual([1, 6]);
       expect(small.matches.map((m: { text: string }) => m.text)).toEqual(["visible before", "visible after"]);

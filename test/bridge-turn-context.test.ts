@@ -35,7 +35,7 @@ import {
   makeFakeAcpProc,
   makeTestActiveTurn,
 } from "./helpers/bridge-harness.js";
-import { withTempDir } from "./helpers/mcp-harness.js";
+import { makeGate, withTempDir } from "./helpers/mcp-harness.js";
 
 const createStorage = createReloadTestStorage;
 
@@ -11029,8 +11029,8 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
           prompt: [{ role: "user", content: [{ type: "text", text: restartText }] }],
           headers: primaryHeaders(sid, "build"),
         } as unknown as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
-        const chunks = await drainStream(stream);
-        expect(chunks.find((chunk) => chunk.type === "finish")?.finishReason?.raw).toBe("subagent_restart_waiting");
+        const summary = await drainStreamSummary(stream);
+        expect(summary.rawFinish).toBe("subagent_restart_waiting");
         const internal = bridge as unknown as {
           readonly sessions: Map<string, Record<string, any>>;
           getOrCreateSession: (id: string) => Record<string, any>;
@@ -11069,10 +11069,7 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
     for (const mode of ["abort", "dispose"] as const) {
       await withTempDir(`agy-revive-${mode}-`, async (directory) => {
         const harness = createLifecycleHarness(directory);
-        let markEntered!: () => void;
-        const entered = new Promise<void>((resolve) => {
-          markEntered = resolve;
-        });
+        const gate = makeGate("revive");
         let procCount = 0;
         const bridge = harness.makeBridge({
           createProc: (procOptions: {
@@ -11082,7 +11079,7 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
             const proc: Record<string, any> = makeFakeAcpProc({
               initialize: async () => {
                 if (index === 2) {
-                  markEntered();
+                  gate.markEntered();
                   return await new Promise<never>(() => {});
                 }
                 return { agentInfo: { version: "1.6.0" } };
@@ -11112,8 +11109,8 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
             headers: primaryHeaders(`ses_revive_${mode}`, "build"),
             ...(mode === "abort" ? { abortSignal: abortController.signal } : {}),
           } as unknown as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
-          const draining = drainStream(stream);
-          await entered;
+          const draining = drainStreamSummary(stream);
+          await gate.enteredPromise;
           if (mode === "abort") {
             abortController.abort();
           } else {
@@ -11121,11 +11118,9 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
             internal.disposed = true;
             internal.disposeAbort.abort(new Error("opencode-agy-client plugin was disposed"));
           }
-          const chunks = await draining;
-          expect(chunks.find((chunk) => chunk.type === "error")).toBeUndefined();
-          expect(chunks.find((chunk) => chunk.type === "finish")?.finishReason?.raw).toBe(
-            mode === "abort" ? "cancelled" : "plugin_disposed",
-          );
+          const summary = await draining;
+          expect(summary.error).toBeUndefined();
+          expect(summary.rawFinish).toBe(mode === "abort" ? "cancelled" : "plugin_disposed");
         } finally {
           await bridge.disposeAll({ allowHandover: false }).catch(() => {});
         }
@@ -11152,8 +11147,8 @@ describe("session bridge regression fixes (#5 #20 #21)", () => {
           prompt: [{ role: "user", content: [{ type: "text", text: "[opencode-agy-client:batch-flush]" }] }],
           headers: primaryHeaders(sid, "build"),
         } as unknown as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
-        const chunks = await drainStream(stream);
-        expect(chunks.find((chunk) => chunk.type === "finish")?.finishReason?.raw).toBe("end_turn");
+        const summary = await drainStreamSummary(stream);
+        expect(summary.rawFinish).toBe("end_turn");
         expect(promptText(promptCalls)).toContain("buffered-child-result");
         expect(session.bufferedBackgroundResults).toBeUndefined();
       } finally {

@@ -24,7 +24,7 @@ import {
 } from "../src/code-mode-config.js";
 import { buildCodeModeInstructionBlock, deriveCodeModeSummary, formatCodeModeToolOutput, normalizeToolInput } from "../src/session-tools.js";
 import { LoopbackMcpHttpServer, isAllowedLoopbackOrigin, isLoopbackHostHeader, normalizePathKey, sha256, verifyBearerAuthorization, type McpSessionCapability } from "../src/mcp-http.js";
-import { callCodeModeRpc, withCodeModeHostSession, withTempDir, sleep } from "./helpers/mcp-harness.js";
+import { callCodeModeRpc, makeGate, withCodeModeHostSession, withTempDir, sleep } from "./helpers/mcp-harness.js";
 
 const UNSAFE_MCP_TOOL_NAMES = ["zebra_read", "../secret", "alpha_read", "dir/tool", "bad\ntool", "get_thing"] as const;
 const SAFE_MCP_TOOL_NAMES_SORTED = ["alpha_read", "get_thing", "zebra_read"] as const;
@@ -8142,33 +8142,24 @@ describe("namespace-less OpenCode plugin tools", () => {
   });
 
   test("Bug 8: getOrConnectProxiedClient rejoins or closes raced clients without leaking orphans", async () => {
-    const cwd = process.cwd();
-    const host = new CodeModeHost(
-      cwd,
-      { enabled: true, mcpAllow: ["fake"] },
-      () => [["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]],
-      undefined,
-      () => "build",
-    );
+    const s = makeScenarioHost();
     // SAFETY: test probes private CodeModeHost proxied-client race state.
-    const hostAny = host as any;
+    const hostAny = s.host as any;
     try {
       const target = hostAny.resolveMcpTargets().find((t: any) => t.name === "fake");
       expect(target).toBeDefined();
-      let closeStarted!: () => void, releaseClose!: () => void;
-      const closeStartedP = new Promise<void>((resolve) => { closeStarted = resolve; });
-      const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+      const closeGate = makeGate("close");
       let closed = 0;
       hostAny.proxiedClients.set("fake", {
         target: { ...target, args: ["old"] },
-        close: () => { closed += 1; closeStarted(); return closeGate; },
+        close: () => { closed += 1; closeGate.markEntered(); return closeGate.releasePromise; },
         tools: [],
         invalidateTools: () => {},
       });
       const firstP = hostAny.getOrConnectProxiedClient(target);
-      await closeStartedP;
+      await closeGate.enteredPromise;
       const second = await hostAny.getOrConnectProxiedClient(target);
-      releaseClose();
+      closeGate.release();
       const first = await firstP;
       expect(closed).toBe(1);
       expect(first === second).toBe(true);
@@ -8189,7 +8180,7 @@ describe("namespace-less OpenCode plugin tools", () => {
       expect(supersededClosed).toBe(1);
       expect(hostAny.proxiedClients.get("fake") === installed).toBe(true);
     } finally {
-      await host.dispose().catch(() => {});
+      await s.host.dispose().catch(() => {});
     }
   }, 15_000);
 
@@ -8234,17 +8225,15 @@ describe("namespace-less OpenCode plugin tools", () => {
     try {
       // SAFETY: test stalls private sentinel lookup to exercise post-await abort handling.
       const hostAny = slow as any;
-      let entered!: () => void, release!: () => void;
-      const enteredP = new Promise<void>((resolve) => { entered = resolve; });
-      const gate = new Promise<void>((resolve) => { release = resolve; });
-      hostAny.getRegisteredMcpToolsForTarget = async () => { entered(); await gate; return undefined; };
+      const gate = makeGate("sentinel");
+      hostAny.getRegisteredMcpToolsForTarget = async () => { gate.markEntered(); await gate.releasePromise; return undefined; };
       hostAny.server.capabilities.set("s1", { sessionID: "s1", token: "tok", tokenHash: Buffer.from("tok"), cwd });
       const cap = hostAny.server.capabilities.get("s1");
       const ac = new AbortController();
       const runP = hostAny.runInWorker(cap, "return 1;", ac.signal);
-      await enteredP;
+      await gate.enteredPromise;
       ac.abort();
-      release();
+      gate.release();
       await expect(runP).rejects.toThrow("cancelled");
       expect(hostAny.activeExecutions).toBe(0);
       expect(hostAny.activeWorkers.size).toBe(0);
@@ -8255,12 +8244,8 @@ describe("namespace-less OpenCode plugin tools", () => {
   }, 15_000);
 
   test("Bug 10: stdio annotation cache entries expire and invalidate with stale probes", async () => {
-    const cwd = process.cwd();
-    const entries: Array<readonly [string, any]> = [
-      ["fake", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }],
-      ["fakealt", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "alt" } }],
-    ];
-    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["fake", "fakealt"] }, () => entries, undefined, () => "build");
+    const { host, state } = makeScenarioHost();
+    const entries = state.servers;
     // SAFETY: test inspects private annotation cache and probe lock maps.
     const hostAny = host as any;
     try {
@@ -8363,41 +8348,41 @@ describe("Round 2b regressions: runtime probe cache, dotted bare names, proxied 
       const candidate = nodeNames.map((name) => path.join(dir, name)).find((p) => fs.existsSync(p));
       if (candidate) { nodeBin = candidate; break; }
     }
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-runtime-probe-cache-"));
     const prevNodeOptions = process.env.NODE_OPTIONS;
     const setNodeOptions = (value: string | undefined) => {
       if (value === undefined) delete process.env.NODE_OPTIONS;
       else process.env.NODE_OPTIONS = value;
     };
-    const makeEnv = (label: string): NodeJS.ProcessEnv => {
-      const home = path.join(root, label);
-      fs.mkdirSync(home, { recursive: true });
-      return { PATH: "", HOME: home, USERPROFILE: home, ProgramFiles: home, LOCALAPPDATA: home, OPENCODE_AGY_CLIENT_NODE_BIN: nodeBin };
-    };
-    try {
-      for (const mode of ["sync", "async"] as const) {
+    await withTempDir("agy-runtime-probe-cache-", async (root) => {
+      const makeEnv = (label: string): NodeJS.ProcessEnv => {
+        const home = path.join(root, label);
+        fs.mkdirSync(home, { recursive: true });
+        return { PATH: "", HOME: home, USERPROFILE: home, ProgramFiles: home, LOCALAPPDATA: home, OPENCODE_AGY_CLIENT_NODE_BIN: nodeBin };
+      };
+      try {
+        for (const mode of ["sync", "async"] as const) {
+          clearCodeModeRuntimeCache();
+          const resolveDiagnostic = (label: string) => {
+            const env = makeEnv(`${mode}-${label}`);
+            return mode === "sync" ? resolveCodeModeRuntimeDiagnostic(env, process.platform) : resolveCodeModeRuntimeDiagnosticAsync(env, process.platform);
+          };
+          setNodeOptions("--no-such-flag-xyz");
+          const failed = await resolveDiagnostic("fail");
+          expect(failed.path).toBeNull();
+          expect(failed.error).toContain("Could not verify");
+          setNodeOptions(undefined);
+          const recovered = await resolveDiagnostic("recover");
+          expect(recovered.path).toBe(path.resolve(nodeBin));
+          expect(recovered.error).toBeUndefined();
+          setNodeOptions("--no-such-flag-xyz");
+          const cached = await resolveDiagnostic("cached");
+          expect(cached.path).toBe(path.resolve(nodeBin));
+        }
+      } finally {
+        setNodeOptions(prevNodeOptions);
         clearCodeModeRuntimeCache();
-        const resolveDiagnostic = (label: string) => {
-          const env = makeEnv(`${mode}-${label}`);
-          return mode === "sync" ? resolveCodeModeRuntimeDiagnostic(env, process.platform) : resolveCodeModeRuntimeDiagnosticAsync(env, process.platform);
-        };
-        setNodeOptions("--no-such-flag-xyz");
-        const failed = await resolveDiagnostic("fail");
-        expect(failed.path).toBeNull();
-        expect(failed.error).toContain("Could not verify");
-        setNodeOptions(undefined);
-        const recovered = await resolveDiagnostic("recover");
-        expect(recovered.path).toBe(path.resolve(nodeBin));
-        expect(recovered.error).toBeUndefined();
-        setNodeOptions("--no-such-flag-xyz");
-        const cached = await resolveDiagnostic("cached");
-        expect(cached.path).toBe(path.resolve(nodeBin));
       }
-    } finally {
-      setNodeOptions(prevNodeOptions);
-      clearCodeModeRuntimeCache();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    });
   });
 
   test("blocks dotted and flattened reserved bare plugin tool names", async () => {

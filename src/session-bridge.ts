@@ -3052,19 +3052,13 @@ export class AgySessionBridge {
         return { attached: false };
       } catch (err) { setW(scrubSecrets(err instanceof Error ? err.message : String(err))); await host.revokeSession(sessionID).catch(() => {}); return { attached: false }; }
     };
+    const attachHost = (host: { readonly revokeSession: (id: string) => Promise<void> } | undefined, include: boolean, build: () => Promise<AcpMcpServer | undefined>, setW: (w: string | undefined) => void): Promise<AttachResult> =>
+      host ? attach(host, include, build, setW) : Promise.resolve<AttachResult>({ attached: false });
     const [codeRes, skillRes, worktreeRes, subagentRes] = await Promise.all([
-      this.codeModeHost
-        ? attach(this.codeModeHost, this.codeModeEnabled, () => this.codeModeHost!.buildMcpServer(sessionID, cwd), (w) => { this.codeModeWarning = w; })
-        : Promise.resolve<AttachResult>({ attached: false }),
-      this.skillBridgeHost
-        ? attach(this.skillBridgeHost, this.skillsEnabled && includeSkills, () => this.skillBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.skillBridgeWarning = w; })
-        : Promise.resolve<AttachResult>({ attached: false }),
-      this.worktreeBridgeHost
-        ? attach(this.worktreeBridgeHost, this.worktreesEnabled && includeWorktrees, () => this.worktreeBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.worktreeBridgeWarning = w; })
-        : Promise.resolve<AttachResult>({ attached: false }),
-      this.bridgeOptions.subagentBroker
-        ? attach(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent), (w) => { subagentWarning = w; })
-        : Promise.resolve<AttachResult>({ attached: false }),
+      attachHost(this.codeModeHost, this.codeModeEnabled, () => this.codeModeHost!.buildMcpServer(sessionID, cwd), (w) => { this.codeModeWarning = w; }),
+      attachHost(this.skillBridgeHost, this.skillsEnabled && includeSkills, () => this.skillBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.skillBridgeWarning = w; }),
+      attachHost(this.worktreeBridgeHost, this.worktreesEnabled && includeWorktrees, () => this.worktreeBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.worktreeBridgeWarning = w; }),
+      attachHost(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent), (w) => { subagentWarning = w; }),
     ]);
     for (const res of [codeRes, skillRes, worktreeRes, subagentRes]) {
       if (res.srv) { servers.push(res.srv); eagerServerNames.push(res.srv.name); hasPluginHostedMcp = true; }
@@ -3789,31 +3783,14 @@ export class AgySessionBridge {
               }
             }
             const remaining: Array<Promise<void>> = [];
-            if (s.injectedAgentInstructions === undefined) {
-              if (prefetchedAgent) s.injectedAgentInstructions = prefetchedAgent;
-              else if (!prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.agent).then((v) => { if (v) s.injectedAgentInstructions = v; }));
-            }
-            if (s.injectedAgentInstructionsHash === undefined) {
-              if (prefetchedAgentHash) s.injectedAgentInstructionsHash = prefetchedAgentHash;
-              else if (!prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.agentHash).then((v) => { if (v) s.injectedAgentInstructionsHash = v; }));
-            }
-            if (s.lastOpenCodeDate === undefined) {
-              if (prefetchedDate) s.lastOpenCodeDate = prefetchedDate;
-              else if (!prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.date).then((v) => { if (v) s.lastOpenCodeDate = v; }));
-            }
+            if (s.injectedAgentInstructions === undefined) { if (prefetchedAgent) s.injectedAgentInstructions = prefetchedAgent; else if (!prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.agent).then((v) => { if (v) s.injectedAgentInstructions = v; })); }
+            if (s.injectedAgentInstructionsHash === undefined) { if (prefetchedAgentHash) s.injectedAgentInstructionsHash = prefetchedAgentHash; else if (!prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.agentHash).then((v) => { if (v) s.injectedAgentInstructionsHash = v; })); }
+            if (s.lastOpenCodeDate === undefined) { if (prefetchedDate) s.lastOpenCodeDate = prefetchedDate; else if (!prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.date).then((v) => { if (v) s.lastOpenCodeDate = v; })); }
             if (!reusedOwnHashes) {
-              if (s.injectedOpenCodeInstructionsHash === undefined) {
-                remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.instructions).then((v) => { if (v) s.injectedOpenCodeInstructionsHash = v; }));
-              }
-              if (s.injectedBaseInstructionsHash === undefined) {
-                remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.instructionsBase).then((v) => { if (v) s.injectedBaseInstructionsHash = v; }));
-              }
-              if (s.injectedBridgeInstructionsHash === undefined) {
-                remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.instructionsBridge).then((v) => { if (v) s.injectedBridgeInstructionsHash = v; }));
-              }
-              if (s.injectedBaseChunkHashes === undefined) {
-                remaining.push(this.resolveStoredBaseChunkHashes(s.sessionID).then((chunks) => { if (chunks?.length) s.injectedBaseChunkHashes = chunks; }));
-              }
+              if (s.injectedOpenCodeInstructionsHash === undefined) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.instructions).then((v) => { if (v) s.injectedOpenCodeInstructionsHash = v; }));
+              if (s.injectedBaseInstructionsHash === undefined) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.instructionsBase).then((v) => { if (v) s.injectedBaseInstructionsHash = v; }));
+              if (s.injectedBridgeInstructionsHash === undefined) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.instructionsBridge).then((v) => { if (v) s.injectedBridgeInstructionsHash = v; }));
+              if (s.injectedBaseChunkHashes === undefined) remaining.push(this.resolveStoredBaseChunkHashes(s.sessionID).then((chunks) => { if (chunks?.length) s.injectedBaseChunkHashes = chunks; }));
             }
             if (remaining.length > 0) await Promise.all(remaining);
             if (forkedFromParentId) await this.inheritForkedSessionState(s.sessionID, forkedFromParentId, s);
@@ -4151,6 +4128,11 @@ export class AgySessionBridge {
     }
   }
 
+  private setInboxDelivery(s: BridgeSession, inboxID: string, delivery: string | undefined): void {
+    if (delivery === "steer") { (s.pendingSteerInboxIds ??= new Set()).add(inboxID); s.queuedPromptInboxIds?.delete(inboxID); }
+    else if (delivery === "queue") { (s.queuedPromptInboxIds ??= new Set()).add(inboxID); s.pendingSteerInboxIds?.delete(inboxID); }
+  }
+
   handlePromptAdmitted(input: { readonly sessionID?: string; readonly messageID?: string; readonly delivery?: string }): void {
     if (!input.sessionID || !input.messageID || !this.hasSession(input.sessionID)) return;
     const s = this.sessions.get(input.sessionID);
@@ -4161,13 +4143,8 @@ export class AgySessionBridge {
       this.rememberIgnoredInboxId(s, input.messageID);
       return;
     }
-    if (input.delivery === "steer") {
-      (s.pendingSteerInboxIds ??= new Set()).add(input.messageID);
-      s.queuedPromptInboxIds?.delete(input.messageID);
-      s.ignoredInboxIds?.delete(input.messageID);
-    } else if (input.delivery === "queue") {
-      (s.queuedPromptInboxIds ??= new Set()).add(input.messageID);
-      s.pendingSteerInboxIds?.delete(input.messageID);
+    if (input.delivery === "steer" || input.delivery === "queue") {
+      this.setInboxDelivery(s, input.messageID, input.delivery);
       s.ignoredInboxIds?.delete(input.messageID);
     }
   }
@@ -4182,25 +4159,16 @@ export class AgySessionBridge {
       const itemType = evt?.data?.item?.type;
       if (!inboxID || (itemType !== "user" && itemType !== "prompt")) return;
       if (s.ignoredInboxIds?.has(inboxID)) return;
-      const delivery = evt?.data?.item?.delivery;
-      if (delivery === "steer") {
-        (s.pendingSteerInboxIds ??= new Set()).add(inboxID);
-        s.queuedPromptInboxIds?.delete(inboxID);
-      } else if (delivery === "queue") {
-        (s.queuedPromptInboxIds ??= new Set()).add(inboxID);
-        s.pendingSteerInboxIds?.delete(inboxID);
-      }
+      this.setInboxDelivery(s, inboxID, evt?.data?.item?.delivery);
       return;
     }
     if (evt.type === "session.inbox.delivery.changed") {
       if (!inboxID) return;
       const delivery = evt?.data?.delivery;
       if (delivery === "steer" && (s.queuedPromptInboxIds?.has(inboxID) || s.pendingSteerInboxIds?.has(inboxID))) {
-        (s.pendingSteerInboxIds ??= new Set()).add(inboxID);
-        s.queuedPromptInboxIds?.delete(inboxID);
+        this.setInboxDelivery(s, inboxID, delivery);
       } else if (delivery === "queue" && s.pendingSteerInboxIds?.has(inboxID)) {
-        (s.queuedPromptInboxIds ??= new Set()).add(inboxID);
-        s.pendingSteerInboxIds?.delete(inboxID);
+        this.setInboxDelivery(s, inboxID, delivery);
         if ((s.pendingSteerInboxIds?.size ?? 0) === 0 && s.activeTurn) s.activeTurn.steerPivotPendingAfterGate = false;
       }
       return;
@@ -5085,25 +5053,18 @@ export class AgySessionBridge {
             let settled = false;
             let timer: ReturnType<typeof setTimeout> | undefined;
             turn.deferredShutdownCloser = true;
+            const settle = (after: () => void): void => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              set?.delete(entry);
+              if (set && set.size === 0) deferredShutdownClosers.delete(this.locationKey);
+              turn.deferredShutdownCloser = false;
+              after();
+            };
             const entry: DeferredShutdownCloser = {
-              close: () => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(timer);
-                set?.delete(entry);
-                if (set && set.size === 0) deferredShutdownClosers.delete(this.locationKey);
-                turn.deferredShutdownCloser = false;
-                this.emitFinishTurn(s, turn, "plugin_unloaded", "stop", true, notice);
-              },
-              cancel: () => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(timer);
-                set?.delete(entry);
-                if (set && set.size === 0) deferredShutdownClosers.delete(this.locationKey);
-                turn.deferredShutdownCloser = false;
-                this.abortTurnController(turn, "Step interrupted");
-              },
+              close: () => settle(() => { this.emitFinishTurn(s, turn, "plugin_unloaded", "stop", true, notice); }),
+              cancel: () => settle(() => { this.abortTurnController(turn, "Step interrupted"); }),
             };
             set.add(entry);
             timer = setTimeout(entry.close, Math.max(0, this.bridgeOptions.deferredShutdownCloseMs ?? DEFERRED_SHUTDOWN_CLOSE_MS));

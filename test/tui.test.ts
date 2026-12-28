@@ -1922,117 +1922,103 @@ describe("src/tui.tsx", () => {
     }
   });
 
-  test("expired cooldown banner and home alert clear on poll wakeup before next RPC completes", async () => {
-    const h = createHarness({ type: "session", sessionID: "sess-1" });
-    let quotaMemory: any;
-    h.context.storage.memory = (_key: string, { initial }: any) => {
-      quotaMemory = initial;
-      return [initial, (mutate: (d: any) => void) => { mutate(initial); }];
-    };
-    const realDateNow = Date.now;
-    let fakeNow = realDateNow();
-    Date.now = () => fakeNow;
-    const cooldownBlock = { kind: "cooldown" as const, untilMs: fakeNow + 60_000, message: "Rate limited; retry later." };
-    h.rpc.status = async () => ({ ...baseStatus, block: cooldownBlock });
-    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
-    const realSetTimeout = globalThis.setTimeout;
-    const realClearTimeout = globalThis.clearTimeout;
-    const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
-    globalThis.setTimeout = ((fn: any, delay?: number) => {
-      const timer = { fn: () => fn(), delay: delay ?? 0, cleared: false };
-      const innerFn = timer.fn;
-      timer.fn = () => { timer.cleared = true; innerFn(); };
-      timers.push(timer);
-      return timer as any;
-    }) as typeof setTimeout;
-    globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
-    const cleanup = await plugin.setup(h.context);
-    try {
-      await flushMicrotasks(25);
-      expect(quotaMemory.block).toEqual(cooldownBlock);
-      const homeSlot = h.slots.find((s) => s.append === "home.footer.status")!;
-      const bannerSlot = h.slots.find((s) => s.append === "session.composer.top")!;
-      expect(homeSlot.render({}).props.when).toBeDefined();
-      expect(bannerSlot.render({}).props.when).toMatchObject({ kind: "blocked" });
-      const pending = deferred<any>();
-      let quotaCalls = 0;
-      h.rpc.quota = () => { quotaCalls += 1; return pending.promise; };
-      const wake = timers.filter((t) => !t.cleared && t.delay > 0 && t.delay <= 60_000).at(-1);
-      expect(wake).toBeDefined();
-      fakeNow = cooldownBlock.untilMs;
-      wake!.fn();
-      await flushMicrotasks(5);
-      expect(quotaCalls).toBe(1);
-      expect(quotaMemory.block).toBeUndefined();
-      expect(quotaMemory.alert).toBeUndefined();
-      expect(homeSlot.render({}).props.when).toBeUndefined();
-      expect(bannerSlot.render({}).props.when).toBeFalsy();
-      pending.resolve({ text: "", entries: [] });
-      await flushMicrotasks(10);
-    } finally {
-      cleanup();
-      Date.now = realDateNow;
-      globalThis.setTimeout = realSetTimeout;
-      globalThis.clearTimeout = realClearTimeout;
-      await flushMicrotasks(10);
-    }
-  });
-
-  test("expired cooldown clears home alert and composer banner on inactive surfaces without quota RPC", async () => {
-    const h = createHarness({ type: "session", sessionID: "sess-1" });
-    let quotaMemory: any;
-    h.context.storage.memory = (_key: string, { initial }: any) => {
-      quotaMemory = initial;
-      return [initial, (mutate: (d: any) => void) => { mutate(initial); }];
-    };
+  const installFakeClock = () => {
     const realDateNow = Date.now;
     const realSetTimeout = globalThis.setTimeout;
     const realClearTimeout = globalThis.clearTimeout;
-    let fakeNow = realDateNow();
-    Date.now = () => fakeNow;
-    const cooldownBlock = { kind: "cooldown" as const, untilMs: fakeNow + 60_000, message: "Rate limited; retry later." };
-    h.rpc.status = async () => ({ ...baseStatus, block: cooldownBlock, tui: { ...baseStatus.tui, quotaIndicator: false, sidebar: false } });
-    h.rpc.getSettings = async () => ({
-      ...baseSettings,
-      effective: { ...baseSettings.effective, tui: { quotaIndicator: false, sidebar: false, commands: true } },
-    });
-    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
-    let quotaCalls = 0;
-    h.rpc.quota = async () => { quotaCalls += 1; return { text: "", entries: [] }; };
+    const realSetInterval = globalThis.setInterval;
+    const realClearInterval = globalThis.clearInterval;
+    let now = realDateNow();
+    Date.now = () => now;
     const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
-    globalThis.setTimeout = ((fn: any, delay?: number) => {
+    const intervals: Array<{ fn: () => void; delay: number; cleared: boolean; unrefCalls: number }> = [];
+    globalThis.setTimeout = ((fn: () => void, delay?: number) => {
       const timer = { fn: () => fn(), delay: delay ?? 0, cleared: false };
       const innerFn = timer.fn;
       timer.fn = () => { timer.cleared = true; innerFn(); };
       timers.push(timer);
       return timer as unknown as ReturnType<typeof setTimeout>;
-    }) as typeof setTimeout;
-    globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
-    const cleanup = await plugin.setup(h.context);
-    try {
-      await flushMicrotasks(25);
-      expect(quotaCalls).toBe(0);
-      expect(quotaMemory.block).toEqual(cooldownBlock);
-      const homeSlot = h.slots.find((s) => s.append === "home.footer.status")!;
-      const bannerSlot = h.slots.find((s) => s.append === "session.composer.top")!;
-      expect(homeSlot.render({}).props.when).toBeDefined();
-      expect(bannerSlot.render({}).props.when).toMatchObject({ kind: "blocked" });
-      const wake = timers.filter((t) => !t.cleared && t.delay > 0 && t.delay <= 60_000).at(-1);
-      expect(wake).toBeDefined();
-      fakeNow = cooldownBlock.untilMs;
-      wake!.fn();
-      await flushMicrotasks(10);
-      expect(quotaCalls).toBe(0);
-      expect(quotaMemory.block).toBeUndefined();
-      expect(quotaMemory.alert).toBeUndefined();
-      expect(homeSlot.render({}).props.when).toBeUndefined();
-      expect(bannerSlot.render({}).props.when).toBeFalsy();
-    } finally {
-      cleanup();
-      Date.now = realDateNow;
-      globalThis.setTimeout = realSetTimeout;
-      globalThis.clearTimeout = realClearTimeout;
-      await flushMicrotasks(10);
+    }) as unknown as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: unknown) => {
+      if (handle && typeof handle === "object") (handle as { cleared: boolean }).cleared = true;
+    }) as unknown as typeof clearTimeout;
+    globalThis.setInterval = ((fn: () => void, delay?: number) => {
+      const handle = { fn: () => fn(), delay: delay ?? 0, cleared: false, unrefCalls: 0, unref() { handle.unrefCalls += 1; } };
+      intervals.push(handle);
+      return handle as unknown as ReturnType<typeof setInterval>;
+    }) as unknown as typeof setInterval;
+    globalThis.clearInterval = ((handle: unknown) => {
+      if (handle && typeof handle === "object") (handle as { cleared: boolean }).cleared = true;
+    }) as unknown as typeof clearInterval;
+    return {
+      now: () => now,
+      setNow: (value: number) => { now = value; },
+      timers,
+      intervals,
+      restore: () => {
+        Date.now = realDateNow;
+        globalThis.setTimeout = realSetTimeout;
+        globalThis.clearTimeout = realClearTimeout;
+        globalThis.setInterval = realSetInterval;
+        globalThis.clearInterval = realClearInterval;
+      },
+    };
+  };
+
+  test("expired cooldown clears home alert and composer banner on poll wakeup across active and inactive surfaces", async () => {
+    for (const inactive of [false, true]) {
+      const h = createHarness({ type: "session", sessionID: "sess-1" });
+      let quotaMemory: any;
+      h.context.storage.memory = (_key: string, { initial }: any) => {
+        quotaMemory = initial;
+        return [initial, (mutate: (d: any) => void) => { mutate(initial); }];
+      };
+      const clock = installFakeClock();
+      const cooldownBlock = { kind: "cooldown" as const, untilMs: clock.now() + 60_000, message: "Rate limited; retry later." };
+      h.rpc.status = async () => ({
+        ...baseStatus,
+        block: cooldownBlock,
+        ...(inactive ? { tui: { ...baseStatus.tui, quotaIndicator: false, sidebar: false } } : {}),
+      });
+      if (inactive) {
+        h.rpc.getSettings = async () => ({
+          ...baseSettings,
+          effective: { ...baseSettings.effective, tui: { quotaIndicator: false, sidebar: false, commands: true } },
+        });
+      }
+      h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+      const pending = deferred<any>();
+      let quotaCalls = 0;
+      if (inactive) h.rpc.quota = async () => { quotaCalls += 1; return { text: "", entries: [] }; };
+      const cleanup = await plugin.setup(h.context);
+      try {
+        await flushMicrotasks(25);
+        if (inactive) expect(quotaCalls).toBe(0);
+        expect(quotaMemory.block).toEqual(cooldownBlock);
+        const homeSlot = h.slots.find((s) => s.append === "home.footer.status")!;
+        const bannerSlot = h.slots.find((s) => s.append === "session.composer.top")!;
+        expect(homeSlot.render({}).props.when).toBeDefined();
+        expect(bannerSlot.render({}).props.when).toMatchObject({ kind: "blocked" });
+        if (!inactive) h.rpc.quota = () => { quotaCalls += 1; return pending.promise; };
+        const wake = clock.timers.filter((t) => !t.cleared && t.delay > 0 && t.delay <= 60_000).at(-1);
+        expect(wake).toBeDefined();
+        clock.setNow(cooldownBlock.untilMs);
+        wake!.fn();
+        await flushMicrotasks(inactive ? 10 : 5);
+        expect(quotaCalls).toBe(inactive ? 0 : 1);
+        expect(quotaMemory.block).toBeUndefined();
+        expect(quotaMemory.alert).toBeUndefined();
+        expect(homeSlot.render({}).props.when).toBeUndefined();
+        expect(bannerSlot.render({}).props.when).toBeFalsy();
+        if (!inactive) {
+          pending.resolve({ text: "", entries: [] });
+          await flushMicrotasks(10);
+        }
+      } finally {
+        cleanup();
+        clock.restore();
+        await flushMicrotasks(10);
+      }
     }
   });
 
@@ -2044,27 +2030,16 @@ describe("src/tui.tsx", () => {
       effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true, sidebar: true } },
     });
     h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
-    const realDateNow = Date.now;
-    const realSetInterval = globalThis.setInterval;
-    const realClearInterval = globalThis.clearInterval;
-    let fakeNow = realDateNow();
-    Date.now = () => fakeNow;
-    const intervals: Array<{ fn: () => void; delay: number; cleared: boolean; unrefCalls: number }> = [];
-    globalThis.setInterval = ((fn: any, delay?: number) => {
-      const handle = { fn: () => fn(), delay: delay ?? 0, cleared: false, unrefCalls: 0, unref() { handle.unrefCalls += 1; } };
-      intervals.push(handle);
-      return handle as unknown as ReturnType<typeof setInterval>;
-    }) as typeof setInterval;
-    globalThis.clearInterval = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearInterval;
+    const clock = installFakeClock();
     let cleanup: (() => void) | undefined;
     try {
       cleanup = await plugin.setup(h.context);
       await flushMicrotasks(25);
-      const activeIntervals = () => intervals.filter((item) => !item.cleared);
+      const activeIntervals = () => clock.intervals.filter((item) => !item.cleared);
       expect(activeIntervals()).toHaveLength(0);
-      const resetTimeIso = new Date(fakeNow + 2 * 3_600_000 + 30 * 60_000).toISOString();
+      const resetTimeIso = new Date(clock.now() + 2 * 3_600_000 + 30 * 60_000).toISOString();
       h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
-        data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso }], updatedAt: fakeNow },
+        data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso }], updatedAt: clock.now() },
       });
       expect(activeIntervals()).toHaveLength(1);
       expect(activeIntervals()[0]!.delay).toBe(60_000);
@@ -2075,28 +2050,26 @@ describe("src/tui.tsx", () => {
       const badgeReset = () => badgeClaim.render({ mode: "normal", showDetails: true }).props.when.resetText;
       expect(sidebarReset()).toBe("in 2h 30m");
       expect(badgeReset()).toBe(" · 2h30m");
-      fakeNow += 3_600_000;
+      clock.setNow(clock.now() + 3_600_000);
       expect(sidebarReset()).toBe("in 2h 30m");
       expect(badgeReset()).toBe(" · 2h30m");
       activeIntervals()[0]!.fn();
       expect(sidebarReset()).toBe("in 1h 30m");
       expect(badgeReset()).toBe(" · 1h30m");
       h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
-        data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 40 }], updatedAt: fakeNow },
+        data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 40 }], updatedAt: clock.now() },
       });
       expect(activeIntervals()).toHaveLength(0);
-      expect(intervals).toHaveLength(1);
-      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "cooldown", untilMs: fakeNow + 60_000, message: "Rate limited; retry later." } });
+      expect(clock.intervals).toHaveLength(1);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "cooldown", untilMs: clock.now() + 60_000, message: "Rate limited; retry later." } });
       expect(activeIntervals()).toHaveLength(1);
-      expect(intervals).toHaveLength(2);
+      expect(clock.intervals).toHaveLength(2);
       expect(activeIntervals()[0]!.unrefCalls).toBe(1);
       cleanup?.();
       expect(activeIntervals()).toHaveLength(0);
     } finally {
       cleanup?.();
-      Date.now = realDateNow;
-      globalThis.setInterval = realSetInterval;
-      globalThis.clearInterval = realClearInterval;
+      clock.restore();
       await flushMicrotasks(10);
     }
   });
@@ -2104,22 +2077,9 @@ describe("src/tui.tsx", () => {
   test("cooldown wake-up refreshes immediately after a pre-cooldown success and a mid-cooldown fetch error", async () => {
     const h = createHarness({ type: "session", sessionID: "sess-1" });
     h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
-    const realDateNow = Date.now;
-    const startNow = realDateNow();
-    let fakeNow = startNow;
-    Date.now = () => fakeNow;
+    const clock = installFakeClock();
+    const startNow = clock.now();
     const cooldownBlock = { kind: "cooldown" as const, untilMs: startNow + 60_000, message: "Rate limited; retry later." };
-    const realSetTimeout = globalThis.setTimeout;
-    const realClearTimeout = globalThis.clearTimeout;
-    const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
-    globalThis.setTimeout = ((fn: any, delay?: number) => {
-      const timer = { fn: () => fn(), delay: delay ?? 0, cleared: false };
-      const innerFn = timer.fn;
-      timer.fn = () => { timer.cleared = true; innerFn(); };
-      timers.push(timer);
-      return timer as any;
-    }) as typeof setTimeout;
-    globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
     let quotaCalls = 0;
     h.rpc.quota = async () => {
       quotaCalls += 1;
@@ -2132,22 +2092,20 @@ describe("src/tui.tsx", () => {
       expect(quotaCalls).toBe(1);
       h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "cooldown", ...cooldownBlock } });
       await flushMicrotasks(10);
-      fakeNow = startNow + 55_000;
+      clock.setNow(startNow + 55_000);
       await globalCommand(h, "agy-client.quota").run();
       await flushMicrotasks(10);
       expect(quotaCalls).toBe(2);
       const callsBeforeWake = quotaCalls;
-      const wake = timers.filter((t) => !t.cleared && t.delay > 0 && t.delay <= 60_000).at(-1);
+      const wake = clock.timers.filter((t) => !t.cleared && t.delay > 0 && t.delay <= 60_000).at(-1);
       expect(wake).toBeDefined();
-      fakeNow = cooldownBlock.untilMs;
+      clock.setNow(cooldownBlock.untilMs);
       wake!.fn();
       await flushMicrotasks(15);
       expect(quotaCalls).toBe(callsBeforeWake + 1);
     } finally {
       cleanup();
-      Date.now = realDateNow;
-      globalThis.setTimeout = realSetTimeout;
-      globalThis.clearTimeout = realClearTimeout;
+      clock.restore();
       await flushMicrotasks(10);
     }
   });

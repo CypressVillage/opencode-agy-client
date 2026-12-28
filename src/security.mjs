@@ -500,6 +500,41 @@ export function isSensitiveRelativePath(relativePath, options = {}) {
   return false;
 }
 
+function globSegmentRegExp(segment, checkRelativePath) {
+  const star = checkRelativePath ? "[^/]*" : ".*", single = checkRelativePath ? "[^/]" : ".";
+  let pattern = "";
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (ch === "*") pattern += star;
+    else if (ch === "?") pattern += single;
+    else if (ch === "[") {
+      const end = segment.indexOf("]", i + 1);
+      if (end > i + 1) {
+        let body = segment.slice(i + 1, end);
+        if (body.startsWith("!") || body.startsWith("^")) body = `^${body.slice(1)}`;
+        pattern += `[${body.replaceAll("\\", "\\\\")}]`;
+        i = end;
+      } else pattern += "\\[";
+    } else pattern += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${pattern}$`, "i");
+}
+
+/**
+ * Returns true when a glob token has a segment matching any sensitive target.
+ * @param {string} raw
+ * @param {{ targets: readonly string[]; skipDoubleStar?: boolean; checkRelativePath?: boolean }} options
+ */
+export function matchesSensitiveGlobToken(raw, { targets, skipDoubleStar = false, checkRelativePath = false }) {
+  if (!/[*?[\]]/.test(raw)) return false;
+  for (const segment of raw.replaceAll("\\", "/").split("/")) {
+    if (!/[*?[\]]/.test(segment) || (skipDoubleStar && segment === "**")) continue;
+    const re = globSegmentRegExp(segment, checkRelativePath);
+    if (targets.some((target) => re.test(target))) return true;
+  }
+  return false;
+}
+
 const RESOURCE_RELATIVE_OPTIONS = Object.freeze({ blockGitDir: true, allowDrivePrefix: true });
 const EXTERNAL_SENSITIVE_OPTIONS = Object.freeze({ allowDrivePrefix: true, blockGitDir: true, blockColonSegments: true });
 
@@ -531,7 +566,7 @@ function inspectSensitiveResource(resource) {
       return { blocked: true, relative: undefined };
     }
   }
-  const norm = path.posix.normalize(value.replaceAll("\\", "/").toLowerCase().replace(/\/+/g, "/"));
+  const norm = path.posix.normalize(value.replaceAll("\\", "/").toLowerCase());
   if (
     norm === "/etc/shadow" ||
     norm === "/etc/passwd" ||

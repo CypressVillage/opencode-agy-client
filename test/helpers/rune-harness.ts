@@ -543,10 +543,8 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
         const cacheKey = String(key(item, index));
         const nextVersion = version(item, index);
         const cached = eachCache.get(cacheKey);
-        if (cached && cached.version === nextVersion) return cached.node;
-        const node = render(item, index);
-        eachCache.set(cacheKey, { version: nextVersion, node });
-        return node;
+        if (!cached || cached.version !== nextVersion) eachCache.set(cacheKey, { version: nextVersion, node: render(item, index) });
+        return eachCache.get(cacheKey)!.node;
       }),
   };
 

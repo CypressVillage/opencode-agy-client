@@ -242,6 +242,10 @@ function validateDiagnosticStat(cache: Map<string, CachedCodeModeRuntimeDiagnost
 const statOrUndefinedSync = (p: string): fs.Stats | undefined => { try { return fs.statSync(p); } catch { return undefined; } };
 const statOrUndefinedAsync = async (p: string): Promise<fs.Stats | undefined> => { try { return await fs.promises.stat(p); } catch { return undefined; } };
 
+function finishRuntimeDiagnostic(probeFn: object, key: string, diagnostic: CodeModeRuntimeDiagnostic, stat?: fs.Stats): CodeModeRuntimeDiagnostic {
+  rememberRuntimeDiagnostic(probeFn, key, diagnostic, stat?.mtimeMs, stat?.size); return diagnostic;
+}
+
 function rememberRuntimeDiagnostic(probeFn: object, key: string, diagnostic: CodeModeRuntimeDiagnostic, mtimeMs?: number, size?: number): void {
   let cache = diagnosticCacheByProbe.get(probeFn);
   if (!cache) {
@@ -365,13 +369,8 @@ export function resolveCodeModeRuntimeDiagnostic(
     diagnostic ??= firstFailure ? firstFailureDiagnostic(firstFailure) : { ...NO_RUNTIME_DIAGNOSTIC };
   }
 
-  if (!diagnostic.path) {
-    rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic);
-    return diagnostic;
-  }
-  const stat = statOrUndefinedSync(diagnostic.path);
-  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, stat?.mtimeMs, stat?.size);
-  return diagnostic;
+  if (!diagnostic.path) return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic);
+  return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic, statOrUndefinedSync(diagnostic.path));
 }
 
 /** Asynchronously resolves a compatible Node.js 24+ or Bun 1.4+ executable with diagnostic details. */
@@ -412,13 +411,8 @@ export async function resolveCodeModeRuntimeDiagnosticAsync(
     diagnostic ??= firstFailure ? firstFailureDiagnostic(firstFailure) : { ...NO_RUNTIME_DIAGNOSTIC };
   }
 
-  if (!diagnostic.path) {
-    rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic);
-    return diagnostic;
-  }
-  const stat = await statOrUndefinedAsync(diagnostic.path);
-  rememberRuntimeDiagnostic(probeFn, cacheKey, diagnostic, stat?.mtimeMs, stat?.size);
-  return diagnostic;
+  if (!diagnostic.path) return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic);
+  return finishRuntimeDiagnostic(probeFn, cacheKey, diagnostic, await statOrUndefinedAsync(diagnostic.path));
 }
 
 /** Asynchronously resolves a compatible Node.js 24+ or Bun 1.4+ executable, without blocking the event loop on version probes. */

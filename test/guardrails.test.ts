@@ -13734,6 +13734,26 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
   type BridgeOpts = NonNullable<ConstructorParameters<typeof AgySessionBridge>[2]>;
   type StreamOptions = Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0];
   type Loose = Record<string, any>;
+  const makeRegressionBridge = (directory: string, contextOverrides: Loose = {}, optionOverrides: Loose = {}) =>
+    new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_session_fixes" } },
+        storage: createReloadTestStorage(),
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: { get: async () => ({}) },
+        ...contextOverrides,
+      } as unknown as BridgeCtx,
+      directory,
+      {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        resolveBinaryDiagnostic: () => ({ path: null, error: null }),
+        ...optionOverrides,
+      } as unknown as BridgeOpts,
+    );
   const makeBtwBridge = (
     directory: string,
     options: {
@@ -13745,21 +13765,10 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
     },
   ) => {
     let sessionSeq = 0;
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_session_fixes" } },
-        storage: createReloadTestStorage(),
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
-        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }) },
-      } as unknown as BridgeCtx,
+    const bridge = makeRegressionBridge(
       directory,
+      { session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }) } },
       {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        resolveBinaryDiagnostic: () => ({ path: null, error: null }),
         createProc: (procOptions: any): any => {
           const handlers: any = { onUpdate: procOptions.onUpdate };
           const proc: any = makeFakeAcpProc({
@@ -13778,7 +13787,7 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
           });
           return proc;
         },
-      } as unknown as BridgeOpts,
+      },
     );
     const b = bridge as unknown as Loose;
     const identity = options.identity ?? "btw-fix-id";
@@ -13804,22 +13813,15 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
 
   test("#3 disabling settings updates codeModeHost options and revokes stale host capabilities", async () => {
     await withTempDir("agy-fix3-runtime-", async (root) => {
-      const bridge = new AgySessionBridge(
-        {
-          location: { directory: root, project: { id: "proj_fix3_runtime" } },
-          storage: createReloadTestStorage(),
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async () => ({}) },
-        } as unknown as BridgeCtx,
+      const bridge = makeRegressionBridge(
         root,
+        { location: { directory: root, project: { id: "proj_fix3_runtime" } } },
         {
-          disableHandover: true,
           codeMode: { enabled: true },
           skills: true,
           worktrees: true,
           resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
-        } as unknown as BridgeOpts,
+        },
       );
       try {
         const b = bridge as unknown as Loose;
@@ -13862,17 +13864,13 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
       for (const tc of cases) {
         let spawnCount = 0;
         const mcpSets: string[][] = [];
-        const bridge = new AgySessionBridge(
-          {
-            location: { directory: root, project: { id: `proj_fix3_live_${tc.name}` } },
-            storage: createReloadTestStorage(),
-            permission: { assert: async () => {} },
-            provider: { reload: async () => {} },
-            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory: root } }) },
-          } as unknown as BridgeCtx,
+        const bridge = makeRegressionBridge(
           root,
           {
-            disableHandover: true,
+            location: { directory: root, project: { id: `proj_fix3_live_${tc.name}` } },
+            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory: root } }) },
+          },
+          {
             ...tc.initial,
             resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
             createProc: (): any => {
@@ -13885,7 +13883,7 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
               });
               return proc;
             },
-          } as unknown as BridgeOpts,
+          },
         );
         try {
           const b = bridge as unknown as Loose;
@@ -14019,11 +14017,11 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         gemini: { until: Date.now() + 120_000, reason: "RESOURCE_EXHAUSTED test" },
       });
       let connId = "acct-b";
-      const bridge = new AgySessionBridge(
+      const bridge = makeRegressionBridge(
+        root,
         {
           location: { directory: root, project: { id: "proj_fix19" } },
           storage,
-          provider: { reload: async () => {} },
           integration: {
             connection: {
               active: async () => ({ id: connId, label: connId }),
@@ -14031,17 +14029,11 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
               status: async () => {},
             },
           },
-          session: { get: async () => ({}) },
-        } as unknown as BridgeCtx,
-        root,
+        },
         {
-          disableHandover: true,
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
           resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
           probeRunner: async () => undefined,
-        } as unknown as BridgeOpts,
+        },
       );
       try {
         const b = bridge as unknown as Loose;

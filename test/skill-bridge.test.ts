@@ -18,7 +18,7 @@ import {
   resolveOpenCodeSkills,
   skillBridgeCacheSizesForTests,
 } from "../src/skill-bridge.js";
-import { callMcpRpc, withTempDir } from "./helpers/mcp-harness.js";
+import { callMcpRpc, makeGate, withTempDir } from "./helpers/mcp-harness.js";
 import { makeTestActiveTurn } from "./helpers/bridge-harness.js";
 
 describe("opencode-skill resolution and instructions", () => {
@@ -2420,6 +2420,12 @@ describe("skill bridge perf caches and async companion walk", () => {
     });
   });
 
+  const openSkillServer = async (host: SkillBridgeHost, sessionKey: string, root: string) => {
+    const server = await host.buildMcpServer(sessionKey, root);
+    const token = server!.headers[0]!.value.replace(/^Bearer /, "");
+    return (name: string, args: Record<string, unknown> = {}) => callMcpRpc(server!.url, token, "tools/call", { name, arguments: args });
+  };
+
   test("sensitive skill directories and skill paths are refused for list, body, and companion reads", async () => {
     await withTempDir("agy-skill-sensitive-", async (root) => {
       clearNativeSkillCaches();
@@ -2444,10 +2450,8 @@ describe("skill bridge perf caches and async companion walk", () => {
         { id: "normal-skill", description: "Normal", path: normalMd },
       ]);
       try {
-        const server = await host.buildMcpServer("ses_sensitive", root);
-        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
-        const call = (args: Record<string, unknown>) => callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: args });
-        const list = await callMcpRpc(server!.url, token, "tools/call", { name: "list", arguments: {} });
+        const call = await openSkillServer(host, "ses_sensitive", root);
+        const list = await call("list");
         const payload = JSON.parse(list.body.result.content[0].text);
         expect(payload.skills.map((s: { id?: string; hasDirectory?: boolean }) => [s.id, s.hasDirectory])).toEqual([
           ["sensitive-skill", false],
@@ -2455,15 +2459,15 @@ describe("skill bridge perf caches and async companion walk", () => {
           ["normal-skill", true],
         ]);
         for (const id of linked ? ["sensitive-skill", "linked-sensitive"] : ["sensitive-skill"]) {
-          const body = await call({ id });
+          const body = await call("load", { id });
           expect(body.body.result.isError).toBe(true);
           expect(body.body.result.content[0].text).toMatch(/sensitive/i);
           expect(JSON.stringify(body.body)).not.toContain("SENSITIVE_SKILL_BODY");
-          const companion = await call({ id, file: "config" });
+          const companion = await call("load", { id, file: "config" });
           expect(companion.body.result.isError).toBe(true);
           expect(JSON.stringify(companion.body)).not.toContain("SENSITIVE_SSH_CONFIG");
         }
-        const normal = await call({ id: "normal-skill" });
+        const normal = await call("load", { id: "normal-skill" });
         expect(normal.body.result.isError).toBeUndefined();
         expect(normal.body.result.content[0].text).toContain("NORMAL_BODY");
       } finally {
@@ -2490,13 +2494,12 @@ describe("skill bridge perf caches and async companion walk", () => {
         },
       });
       try {
-        const server = await host.buildMcpServer("ses_wild_save", root);
-        const token = server!.headers[0]!.value.replace(/^Bearer /, "");
+        const call = await openSkillServer(host, "ses_wild_save", root);
         for (const [id, expectedResources] of [
           ["wild*id", ["wild*id"]],
           ["wild-ver", ["wild-ver", "wild-ver@1.*"]],
         ] as const) {
-          const res = await callMcpRpc(server!.url, token, "tools/call", { name: "load", arguments: { id } });
+          const res = await call("load", { id });
           expect(res.body.result.isError).toBeUndefined();
           const request = requests.at(-1)!;
           expect(request.resources).toEqual([...expectedResources]);
@@ -2521,38 +2524,29 @@ describe("skill bridge perf caches and async companion walk", () => {
         fs.writeFileSync(guideMd, `SECRET_COMPANION_${scenario}\n`, "utf8");
         const method = scenario === "list" ? "stat" : scenario === "companion" ? "realpath" : scenario === "body" ? "readFile" : "stat";
         const watchPath = scenario === "list" ? skillMd : scenario === "companion" ? guideMd : scenario === "body" ? skillMd : skillDir;
-        let release!: () => void;
-        let markEntered!: () => void;
-        const releasePromise = new Promise<void>((resolve) => { release = resolve; });
-        const enteredPromise = new Promise<void>((resolve) => { markEntered = resolve; });
+        const gate = makeGate("fs");
         const promiseFs = fs.promises as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
         const original = promiseFs[method];
         const spy = spyOn(fs.promises, method as keyof typeof fs.promises).mockImplementation((async (...args: unknown[]) => {
           if (path.resolve(String(args[0])) === path.resolve(watchPath)) {
-            markEntered();
-            await releasePromise;
+            gate.markEntered();
+            await gate.releasePromise;
           }
           return original.apply(fs.promises, args);
         }) as never);
         const host = new SkillBridgeHost(() => [{ id: `skill-${scenario}`, description: "Skill", path: skillMd }]);
         try {
-          const server = await host.buildMcpServer(`ses_revoke_${scenario}`, root);
-          const token = server!.headers[0]!.value.replace(/^Bearer /, "");
-          const action = scenario === "list"
-            ? { name: "list", arguments: {} }
-            : scenario === "companion"
-              ? { name: "load", arguments: { id: `skill-${scenario}`, file: "references/guide.md" } }
-              : { name: "load", arguments: { id: `skill-${scenario}` } };
-          const pending = callMcpRpc(server!.url, token, "tools/call", action);
-          await enteredPromise;
+          const call = await openSkillServer(host, `ses_revoke_${scenario}`, root);
+          const pending = call(scenario === "list" ? "list" : "load", scenario === "list" ? {} : scenario === "companion" ? { id: `skill-${scenario}`, file: "references/guide.md" } : { id: `skill-${scenario}` });
+          await gate.enteredPromise;
           await host.revokeSession(`ses_revoke_${scenario}`);
-          release();
+          gate.release();
           const res = await pending;
           expect(res.body.result).toBeUndefined();
           expect(String(res.body.error?.message ?? "")).toContain("revoked");
           expect(JSON.stringify(res.body)).not.toContain("SECRET_");
         } finally {
-          release();
+          gate.release();
           spy.mockRestore();
           await host.dispose();
         }

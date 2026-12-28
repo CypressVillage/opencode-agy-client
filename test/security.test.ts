@@ -7,6 +7,14 @@ import { editDistance, formatError, hasNonDriveColon, isPathInsideRoot, isSensit
 import { deriveSafeShellSavePattern, isUnsafeWorkspacePath } from "../src/session-permissions.js";
 import { requestPinnedTarget } from "../src/code-mode-mcp.mjs";
 
+const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
+const refIsSensitiveQueryName = (name: string) =>
+  name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => REF_SENSITIVE_QUERY_WORDS.has(w));
+const refDecodeQueryName = (name: string) => {
+  if (!name.includes("%")) return name;
+  try { return decodeURIComponent(name); } catch { return name; }
+};
+
 const lowerAlnum = (minLength: number, maxLength: number) =>
   gen.string({ charset: "alphanumeric", minLength, maxLength }).map((value) => value.toLowerCase());
 
@@ -483,14 +491,6 @@ describe("isSensitiveResource URL handling", () => {
 });
 
 describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
-  const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
-  const refIsSensitiveQueryName = (name: string) =>
-    name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => REF_SENSITIVE_QUERY_WORDS.has(w));
-  const refDecodeQueryName = (name: string) => {
-    if (!name.includes("%")) return name;
-    try { return decodeURIComponent(name); } catch { return name; }
-  };
-
   function unguardedScrubSecrets(text: string, secrets?: readonly string[]): string {
     if (!text) return text;
     let scrubbed: string = text;
@@ -1249,14 +1249,6 @@ describe("scrubSecrets URL precheck and SECRET_PREFIX_RE gate equivalence", () =
 });
 
 describe("scrubSecrets query parameter scanner parity", () => {
-  const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
-  const refIsSensitiveQueryName = (name: string) =>
-    name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => REF_SENSITIVE_QUERY_WORDS.has(w));
-  const refDecodeQueryName = (name: string) => {
-    if (!name.includes("%")) return name;
-    try { return decodeURIComponent(name); } catch { return name; }
-  };
-
   function referenceScrubSecrets(text: string, secrets?: readonly string[]): string {
     if (!text) return text;
     let scrubbed: string = text;
@@ -1550,7 +1542,7 @@ describe("scoped permission save patterns", () => {
     }
   });
 
-  test("deriveSafeShellSavePattern handles attached search options and rejects attached file paths", () => {
+  test("deriveSafeShellSavePattern handles attached search options, rejects unsafe interpreters and globs, and allows safe workspace globs", () => {
     const cwd = process.cwd();
     for (const [command, expected] of [
       ["grep -efoo src/index.ts", "grep *"],
@@ -1567,34 +1559,22 @@ describe("scoped permission save patterns", () => {
       ["grep -f../outside foo", undefined],
       ["rg -g*.ts foo .env", undefined],
       ["rg -tjs foo .env", undefined],
-    ] as const) {
-      expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
-    }
-  });
-
-  test("deriveSafeShellSavePattern rejects unsafe interpreters, caret escapes, and sensitive-matching globs while allowing safe workspace globs", () => {
-    const cwd = process.cwd();
-    for (const unsafe of [
-      "pythonw script.py",
-      "nodejs script.js",
-      "cscript script.vbs",
-      "wscript script.vbs",
-      "mshta https://example.com",
-      "git status ^../outside",
-      "cat ^.env",
-      "cat .e*",
-      "cat .g*",
-      "cat *env*",
-      "cat ?env",
-      "cat [.]env",
-      "cat .*",
-      "cat *credentials*",
-      "cat *.pem",
-      "cat src/*",
-    ]) {
-      expect(deriveSafeShellSavePattern(unsafe, cwd)).toBeUndefined();
-    }
-    for (const [command, expected] of [
+      ["pythonw script.py", undefined],
+      ["nodejs script.js", undefined],
+      ["cscript script.vbs", undefined],
+      ["wscript script.vbs", undefined],
+      ["mshta https://example.com", undefined],
+      ["git status ^../outside", undefined],
+      ["cat ^.env", undefined],
+      ["cat .e*", undefined],
+      ["cat .g*", undefined],
+      ["cat *env*", undefined],
+      ["cat ?env", undefined],
+      ["cat [.]env", undefined],
+      ["cat .*", undefined],
+      ["cat *credentials*", undefined],
+      ["cat *.pem", undefined],
+      ["cat src/*", undefined],
       ['rg "foo" src/*.ts', "rg *"],
       ["git log -- *.ts", "git log *"],
       ["cat src/*.ts", "cat *"],

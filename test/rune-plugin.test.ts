@@ -646,6 +646,18 @@ async function bootWithSettings(settings: Record<string, any> = {}) {
   return harness;
 }
 
+function mcpServer(name: string) {
+  return {
+    name,
+    type: "local",
+    status: "connected",
+    codeModeEligible: true,
+    forwardEligible: true,
+    disabled: false,
+    codemode: true,
+  };
+}
+
 function lastInput(harness: RuneHarness, method: string) {
   return harness.rpcCalls.filter((call) => call.method === method).at(-1)?.input;
 }
@@ -692,15 +704,7 @@ describe("Rune host runtime", () => {
   });
 
   test("settings MCP rows render through ui.each for both scopes", async () => {
-    const fsServer = {
-      name: "fs",
-      type: "local",
-      status: "connected",
-      codeModeEligible: true,
-      forwardEligible: true,
-      disabled: false,
-      codemode: true,
-    };
+    const fsServer = mcpServer("fs");
     const harness = await bootWithSettings({ availableMcpServers: [fsServer] });
     harness.rpcHandlers.set("updateSettings", async () => rpcOutput(settingsPayload({ availableMcpServers: [fsServer] })));
     const page = harness.settingsPages[0];
@@ -731,24 +735,8 @@ describe("Rune host runtime", () => {
   });
 
   test("settings MCP row memoization never applies stale allow/deny lists", async () => {
-    const fsServer = {
-      name: "fs",
-      type: "local",
-      status: "connected",
-      codeModeEligible: true,
-      forwardEligible: true,
-      disabled: false,
-      codemode: true,
-    };
-    const ghServer = {
-      name: "gh",
-      type: "local",
-      status: "connected",
-      codeModeEligible: true,
-      forwardEligible: true,
-      disabled: false,
-      codemode: true,
-    };
+    const fsServer = mcpServer("fs");
+    const ghServer = mcpServer("gh");
     const harness = await bootWithSettings({ availableMcpServers: [fsServer, ghServer] });
     let codeMode = { mcpAllow: [] as string[], mcpDeny: [] as string[] };
     harness.rpcHandlers.set("updateSettings", async (input: any) => {
@@ -775,15 +763,7 @@ describe("Rune host runtime", () => {
   });
 
   test("settings MCP switches remove stale servers, show the custom-list banner, and allow all servers", async () => {
-    const fsServer = {
-      name: "fs",
-      type: "local",
-      status: "connected",
-      codeModeEligible: true,
-      forwardEligible: true,
-      disabled: false,
-      codemode: true,
-    };
+    const fsServer = mcpServer("fs");
     const custom = {
       availableMcpServers: [fsServer],
       effective: { codeMode: { enabled: true, mcpAllow: ["fs", "ghost"], mcpDeny: ["blocked-ghost"] } },
