@@ -51,11 +51,14 @@ export function findNpmCli() {
   return candidates.find((candidate) => existsSync(candidate));
 }
 
+export function runSync(cmd, args, options = {}) {
+  return spawnSync(cmd, args, { encoding: "utf8", shell: false, windowsHide: true, ...options });
+}
+
 // Run npm-cli.js through node directly so shell stays false (Windows .cmd EINVAL guard).
 export function runNpm(npmArgs, options = {}) {
-  const opts = { encoding: "utf8", ...options, shell: false, windowsHide: true };
   const npmCli = findNpmCli();
-  if (npmCli) return spawnSync(process.execPath, [npmCli, ...npmArgs], opts);
+  if (npmCli) return runSync(process.execPath, [npmCli, ...npmArgs], options);
   if (process.platform === "win32") {
     return {
       status: null,
@@ -64,7 +67,7 @@ export function runNpm(npmArgs, options = {}) {
       stderr: "",
     };
   }
-  return spawnSync("npm", npmArgs, opts);
+  return runSync("npm", npmArgs, options);
 }
 
 function isInsideDir(root, target) {
@@ -505,23 +508,11 @@ export function createIsolatedHarness(options = {}) {
 
   const isolatedEnv = { ...process.env };
   deleteEnvKeys(isolatedEnv, [
-    "OPENCODE_CONFIG",
-    "OPENCODE_CONFIG_DIR",
-    "OPENCODE_CONFIG_CONTENT",
-    "OPENCODE_DB",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "OPENCODE_AGY_QUOTA_BRIDGE_PORT",
-    "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
+    "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT", "OPENCODE_DB",
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+    "OPENCODE_AGY_QUOTA_BRIDGE_PORT", "OPENCODE_AGY_QUOTA_BRIDGE_TOKEN",
   ]);
-  deleteEnvKeys(isolatedEnv, [
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_STATE_HOME",
-    "OPENCODE_PASSWORD",
-  ]);
+  deleteEnvKeys(isolatedEnv, ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_PASSWORD"]);
   isolatedEnv.XDG_CONFIG_HOME = path.join(probeRoot, "config");
   isolatedEnv.XDG_DATA_HOME = path.join(probeRoot, "data");
   isolatedEnv.XDG_CACHE_HOME = path.join(probeRoot, "cache");
@@ -629,27 +620,11 @@ export function createIsolatedHarness(options = {}) {
   };
 
   const verifyIsolation = () => {
-    const debugResult = spawnSync(opencodeExe, ["debug", "paths"], {
-      env: isolatedEnv,
-      encoding: "utf8",
-      shell: false,
-      windowsHide: true,
-    });
-    if (debugResult.error) {
-      return {
-        verified: false,
-        probeRoot,
-        debugPaths: null,
-        error: `opencode debug paths failed to run: ${debugResult.error.message}`,
-      };
-    }
+    const debugResult = runSync(opencodeExe, ["debug", "paths"], { env: isolatedEnv });
+    const fail = (error, debugPaths = null) => ({ verified: false, probeRoot, debugPaths, error });
+    if (debugResult.error) return fail(`opencode debug paths failed to run: ${debugResult.error.message}`);
     if (debugResult.status !== 0) {
-      return {
-        verified: false,
-        probeRoot,
-        debugPaths: null,
-        error: `opencode debug paths exited with code ${debugResult.status}: ${truncate(debugResult.stderr || debugResult.stdout || "", 400)}`,
-      };
+      return fail(`opencode debug paths exited with code ${debugResult.status}: ${truncate(debugResult.stderr || debugResult.stdout || "", 400)}`);
     }
     const parsed = {};
     for (const line of (debugResult.stdout || "").split(/\r?\n/)) {
@@ -657,10 +632,8 @@ export function createIsolatedHarness(options = {}) {
       if (match) parsed[match[1].toLowerCase()] = match[2];
     }
     const debugPaths = {};
-    const requiredKeys = ["data", "cache", "config", "state"];
-    const checkedKeys = requiredKeys.concat(parsed.db !== undefined ? ["db"] : []);
     const escaping = [];
-    for (const key of checkedKeys) {
+    for (const key of [...["data", "cache", "config", "state"], ...(parsed.db !== undefined ? ["db"] : [])]) {
       const value = parsed[key];
       if (!value) {
         escaping.push(`${key} (missing)`);
@@ -669,14 +642,7 @@ export function createIsolatedHarness(options = {}) {
       debugPaths[key] = value;
       if (!isInsideDir(probeRoot, value)) escaping.push(`${key} (${value})`);
     }
-    if (escaping.length > 0) {
-      return {
-        verified: false,
-        probeRoot,
-        debugPaths,
-        error: `isolation check failed; debug paths escape ${probeRoot}: ${escaping.join(", ")}`,
-      };
-    }
+    if (escaping.length > 0) return fail(`isolation check failed; debug paths escape ${probeRoot}: ${escaping.join(", ")}`, debugPaths);
     return { verified: true, probeRoot, debugPaths, error: null };
   };
 
@@ -716,6 +682,16 @@ export function createIsolatedHarness(options = {}) {
       return { status: 0, ok: false, data: undefined, text: errorMessage(error) };
     }
   };
+
+  const httpFailure = (label, res, maxLength = 500) => `${label} failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, maxLength)}` : ""}`;
+  const require2xx = (label, res, maxLength = 500) => { if (!is2xx(res.status)) throw new Error(httpFailure(label, res, maxLength)); return res; };
+  const sessionPost = (sessionID, suffix, body) => api("POST", `/api/session/${encodeURIComponent(sessionID)}/${suffix}`, body);
+  const sessionIdFrom = (res, label) => {
+    const id = res.data?.data?.id ?? res.data?.id;
+    if (typeof id !== "string" || !id) throw new Error(`${label} response did not include a session id`);
+    return id;
+  };
+  const trackSession = (sessionID, directory) => { createdSessionIDs.add(sessionID); pendingSessionIDs.add(sessionID); sessionLocations.set(sessionID, directory); };
 
   const rpc = async (method, input = {}, requestTimeoutMs = 20000) => {
     const res = await api("POST", `/api/rpc/agy-client/${encodeURIComponent(method)}?${defaultLocationQuery}`, { input }, requestTimeoutMs);
@@ -776,9 +752,7 @@ export function createIsolatedHarness(options = {}) {
       await sleep(500);
       modelFetch = await fetchModels();
     }
-    if (!modelFetch.res.ok) {
-      throw new Error(`GET /api/model failed: HTTP ${modelFetch.res.status}${modelFetch.res.text ? `: ${truncate(modelFetch.res.text, 400)}` : ""}`);
-    }
+    if (!modelFetch.res.ok) throw new Error(httpFailure("GET /api/model", modelFetch.res, 400));
     if (modelFetch.ids.length === 0) throw new Error("GET /api/model returned 0 agy-client models");
     return { ...modelFetch, retried };
   };
@@ -793,17 +767,9 @@ export function createIsolatedHarness(options = {}) {
       ...(agent !== undefined ? { agent } : {}),
       ...(Array.isArray(permissions) && permissions.length > 0 ? { permissions } : {}),
     };
-    const res = await api("POST", "/api/session", payload);
-    if (!res.ok) {
-      throw new Error(`POST /api/session failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
-    }
-    const sessionID = res.data?.data?.id ?? res.data?.id;
-    if (typeof sessionID !== "string" || !sessionID) {
-      throw new Error("POST /api/session response did not include a session id");
-    }
-    createdSessionIDs.add(sessionID);
-    pendingSessionIDs.add(sessionID);
-    sessionLocations.set(sessionID, directory);
+    const res = require2xx("POST /api/session", await api("POST", "/api/session", payload));
+    const sessionID = sessionIdFrom(res, "POST /api/session");
+    trackSession(sessionID, directory);
     return sessionID;
   };
 
@@ -817,58 +783,28 @@ export function createIsolatedHarness(options = {}) {
 
   const listSessions = async (query = {}) => {
     const qs = buildQueryString(query);
-    const res = await api("GET", `/api/session${qs ? `?${qs}` : ""}`);
-    if (!res.ok) {
-      throw new Error(`GET /api/session failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
-    }
+    const res = require2xx("GET /api/session", await api("GET", `/api/session${qs ? `?${qs}` : ""}`));
     return { res, sessions: extractList(res.data, ["data", "sessions", "items"]) };
   };
 
-  const switchModel = async (sessionID, modelRef) => {
-    const res = await api("POST", `/api/session/${encodeURIComponent(sessionID)}/model`, { model: modelRef });
-    if (!is2xx(res.status)) {
-      throw new Error(`POST /api/session/:id/model failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
-    }
-    return res;
-  };
+  const switchModel = async (sessionID, modelRef) =>
+    require2xx("POST /api/session/:id/model", await sessionPost(sessionID, "model", { model: modelRef }));
 
   const sendPrompt = async (sessionID, payload) => {
     const body = typeof payload === "string" ? { text: payload } : (payload ?? {});
-    const res = await api("POST", `/api/session/${encodeURIComponent(sessionID)}/prompt`, body);
-    if (!is2xx(res.status)) {
-      throw new Error(`POST /api/session/:id/prompt failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
-    }
-    return res;
+    return require2xx("POST /api/session/:id/prompt", await sessionPost(sessionID, "prompt", body));
   };
 
-  const sendCommand = async (sessionID, name, text = "") => {
-    const res = await api("POST", `/api/session/${encodeURIComponent(sessionID)}/command`, { name, text });
-    if (!is2xx(res.status)) {
-      throw new Error(`POST /api/session/:id/command failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
-    }
-    return res;
-  };
+  const sendCommand = async (sessionID, name, text = "") =>
+    require2xx("POST /api/session/:id/command", await sessionPost(sessionID, "command", { name, text }));
 
-  const compactSession = async (sessionID) => {
-    const res = await api("POST", `/api/session/${encodeURIComponent(sessionID)}/compact`, {});
-    if (!is2xx(res.status)) {
-      throw new Error(`POST /api/session/:id/compact failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
-    }
-    return res;
-  };
+  const compactSession = async (sessionID) =>
+    require2xx("POST /api/session/:id/compact", await sessionPost(sessionID, "compact", {}));
 
   const forkSession = async (sessionID) => {
-    const res = await api("POST", `/api/session/${encodeURIComponent(sessionID)}/fork`, {});
-    if (!is2xx(res.status)) {
-      throw new Error(`POST /api/session/:id/fork failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
-    }
-    const forkedID = res.data?.data?.id ?? res.data?.id;
-    if (typeof forkedID !== "string" || !forkedID) {
-      throw new Error("POST /api/session/:id/fork response did not include a session id");
-    }
-    createdSessionIDs.add(forkedID);
-    pendingSessionIDs.add(forkedID);
-    sessionLocations.set(forkedID, sessionLocations.get(sessionID) ?? wsDirPosix);
+    const res = require2xx("POST /api/session/:id/fork", await sessionPost(sessionID, "fork", {}));
+    const forkedID = sessionIdFrom(res, "POST /api/session/:id/fork");
+    trackSession(forkedID, sessionLocations.get(sessionID) ?? wsDirPosix);
     return forkedID;
   };
 
@@ -876,67 +812,49 @@ export function createIsolatedHarness(options = {}) {
     markLocationVisited(sessionLocations.get(sessionID));
     const waitRes = await api("POST", `/api/experimental/session/${encodeURIComponent(sessionID)}/wait`, undefined, waitTimeoutMs);
     if (!is2xx(waitRes.status)) {
-      const detail =
-        waitRes.status === 0
-          ? `request failed or timed out after ${waitTimeoutMs} ms: ${truncate(waitRes.text, 400)}`
-          : `HTTP ${waitRes.status}${waitRes.text ? `: ${truncate(waitRes.text, 500)}` : ""}`;
-      throw new Error(`POST /api/experimental/session/:id/wait failed: ${detail}`);
+      const label = "POST /api/experimental/session/:id/wait";
+      if (waitRes.status === 0) {
+        throw new Error(`${label} failed: request failed or timed out after ${waitTimeoutMs} ms: ${truncate(waitRes.text, 400)}`);
+      }
+      throw new Error(httpFailure(label, waitRes));
     }
     return waitRes;
   };
 
   const getMessages = async (sessionID, limit = 20) => {
-    const res = await api("GET", `/api/session/${encodeURIComponent(sessionID)}/message?limit=${encodeURIComponent(String(limit))}&order=desc`);
-    if (!res.ok) {
-      throw new Error(`GET /api/session/:id/message failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
-    }
+    const res = require2xx(
+      "GET /api/session/:id/message",
+      await api("GET", `/api/session/${encodeURIComponent(sessionID)}/message?limit=${encodeURIComponent(String(limit))}&order=desc`),
+    );
     return extractList(res.data, ["data", "items"]);
   };
 
-  const listPermissions = async (sessionID) => {
-    const res = await api("GET", `/api/session/${encodeURIComponent(sessionID)}/permission`);
-    if (res.ok) return extractList(res.data, ["data", "permissions", "requests", "items"]);
-    if (res.status === 404 || res.status === 405) {
-      const fallbackRes = await api("GET", `/api/permission/request?${sessionLocationQuery(sessionID)}`);
-      if (fallbackRes.ok) {
-        return filterSessionEntries(extractList(fallbackRes.data, ["data", "permissions", "requests", "items"]), sessionID);
-      }
-      if (fallbackRes.status === 404 || fallbackRes.status === 405) return [];
-      throw new Error(`GET /api/permission/request failed: HTTP ${fallbackRes.status}${fallbackRes.text ? `: ${truncate(fallbackRes.text, 500)}` : ""}`);
-    }
-    throw new Error(`GET /api/session/:id/permission failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
+  const listSessionOrGlobal = async (sessionID, kind, plural) => {
+    const res = await api("GET", `/api/session/${encodeURIComponent(sessionID)}/${kind}`);
+    if (res.ok) return extractList(res.data, ["data", plural, "requests", "items"]);
+    if (res.status !== 404 && res.status !== 405) throw new Error(httpFailure(`GET /api/session/:id/${kind}`, res));
+    const globalPath = kind === "permission" ? "/api/permission/request" : "/api/form";
+    const fallbackRes = await api("GET", `${globalPath}?${sessionLocationQuery(sessionID)}`);
+    if (fallbackRes.ok) return filterSessionEntries(extractList(fallbackRes.data, ["data", plural, "requests", "items"]), sessionID);
+    if (fallbackRes.status === 404 || fallbackRes.status === 405) return [];
+    throw new Error(httpFailure(`GET ${globalPath}`, fallbackRes));
   };
+  const listPermissions = (sessionID) => listSessionOrGlobal(sessionID, "permission", "permissions");
+  const listForms = (sessionID) => listSessionOrGlobal(sessionID, "form", "forms");
 
   const replyPermission = async (sessionID, requestID, decision = "once", message) => {
     const body = { decision, ...(message ? { message } : {}) };
-    const res = await api("POST", `/api/session/${encodeURIComponent(sessionID)}/permission/${encodeURIComponent(requestID)}/reply`, body);
-    if (!is2xx(res.status)) {
-      throw new Error(`POST /api/session/:id/permission/:requestID/reply failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
-    }
-    return res;
+    return require2xx(
+      "POST /api/session/:id/permission/:requestID/reply",
+      await sessionPost(sessionID, `permission/${encodeURIComponent(requestID)}/reply`, body),
+    );
   };
 
-  const listForms = async (sessionID) => {
-    const res = await api("GET", `/api/session/${encodeURIComponent(sessionID)}/form`);
-    if (res.ok) return extractList(res.data, ["data", "forms", "requests", "items"]);
-    if (res.status === 404 || res.status === 405) {
-      const fallbackRes = await api("GET", `/api/form?${sessionLocationQuery(sessionID)}`);
-      if (fallbackRes.ok) {
-        return filterSessionEntries(extractList(fallbackRes.data, ["data", "forms", "requests", "items"]), sessionID);
-      }
-      if (fallbackRes.status === 404 || fallbackRes.status === 405) return [];
-      throw new Error(`GET /api/form failed: HTTP ${fallbackRes.status}${fallbackRes.text ? `: ${truncate(fallbackRes.text, 500)}` : ""}`);
-    }
-    throw new Error(`GET /api/session/:id/form failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
-  };
-
-  const replyForm = async (sessionID, formID, answer) => {
-    const res = await api("POST", `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}/reply`, { answer });
-    if (!is2xx(res.status)) {
-      throw new Error(`POST /api/session/:id/form/:formID/reply failed: HTTP ${res.status}${res.text ? `: ${truncate(res.text, 500)}` : ""}`);
-    }
-    return res;
-  };
+  const replyForm = async (sessionID, formID, answer) =>
+    require2xx(
+      "POST /api/session/:id/form/:formID/reply",
+      await sessionPost(sessionID, `form/${encodeURIComponent(formID)}/reply`, { answer }),
+    );
 
   const startInteractiveWatcher = ({ sessionID, onPermission, onForm, pollIntervalMs = 300 }) => {
     const permissionsObserved = [];
@@ -959,105 +877,74 @@ export function createIsolatedHarness(options = {}) {
         };
       });
 
-    const handlePermission = async (request) => {
+    const makeHandler = ({ seen, observed, initial, field, defaultValue, callback, respond, context, autoReply }) => async (request) => {
       const id = entityId(request);
-      if (!id || seenPermissions.has(id)) return;
-      seenPermissions.add(id);
-      const record = {
-        ...(request && typeof request === "object" && !Array.isArray(request) ? request : {}),
-        id,
-        request,
-        decision: null,
-        replied: false,
-      };
-      permissionsObserved.push(record);
-      if (typeof onPermission !== "function") return;
-      const reply = async (decision = "once", message) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      const record = { ...(request && typeof request === "object" && !Array.isArray(request) ? request : {}), id, request, ...initial, replied: false };
+      observed.push(record);
+      if (typeof callback !== "function") return;
+      const send = async (value = defaultValue, extra) => {
         if (record.replied) return record.replyResult;
-        const res = await replyPermission(sessionID, id, decision, message);
+        const res = await respond(id, value, extra);
         record.replied = true;
-        record.decision = decision;
+        record[field] = value;
         record.replyStatus = res.status;
         record.replyResult = res;
         return res;
       };
       try {
-        const result = await onPermission(request, {
-          harness,
-          sessionID,
-          id,
-          reply,
-          replyPermission: (decision, message) => reply(decision, message),
-        });
-        if (!record.replied) {
-          const normalized = normalizePermissionReply(result);
-          if (normalized) await reply(normalized.decision, normalized.message);
-        }
+        const result = await callback(request, context(id, send));
+        if (!record.replied) await autoReply(result, send);
       } catch (error) {
         record.error = errorMessage(error);
       }
     };
 
-    const handleForm = async (request) => {
-      const id = entityId(request);
-      if (!id || seenForms.has(id)) return;
-      seenForms.add(id);
-      const record = {
-        ...(request && typeof request === "object" && !Array.isArray(request) ? request : {}),
-        id,
-        request,
-        answer: undefined,
-        replied: false,
-      };
-      formsObserved.push(record);
-      if (typeof onForm !== "function") return;
-      const submit = async (answer) => {
-        if (record.replied) return record.replyResult;
-        const res = await replyForm(sessionID, id, answer);
-        record.replied = true;
-        record.answer = answer;
-        record.replyStatus = res.status;
-        record.replyResult = res;
-        return res;
-      };
-      try {
-        const result = await onForm(request, {
-          harness,
-          sessionID,
-          id,
-          answer: submit,
-          reply: submit,
-          replyForm: (answer) => submit(answer),
-        });
-        if (!record.replied && result !== undefined) {
-          const answer =
-            result && typeof result === "object" && !Array.isArray(result) && Object.prototype.hasOwnProperty.call(result, "answer")
-              ? result.answer
-              : result;
-          await submit(answer);
-        }
-      } catch (error) {
-        record.error = errorMessage(error);
-      }
-    };
+    const handlePermission = makeHandler({
+      seen: seenPermissions,
+      observed: permissionsObserved,
+      initial: { decision: null },
+      field: "decision",
+      defaultValue: "once",
+      callback: onPermission,
+      respond: (id, decision, message) => replyPermission(sessionID, id, decision, message),
+      context: (id, send) => ({ harness, sessionID, id, reply: send, replyPermission: (decision, message) => send(decision, message) }),
+      autoReply: async (result, send) => {
+        const normalized = normalizePermissionReply(result);
+        if (normalized) await send(normalized.decision, normalized.message);
+      },
+    });
+
+    const handleForm = makeHandler({
+      seen: seenForms,
+      observed: formsObserved,
+      initial: { answer: undefined },
+      field: "answer",
+      callback: onForm,
+      respond: (id, answer) => replyForm(sessionID, id, answer),
+      context: (id, send) => ({ harness, sessionID, id, answer: send, reply: send, replyForm: (answer) => send(answer) }),
+      autoReply: async (result, send) => {
+        if (result === undefined) return;
+        const answer =
+          result && typeof result === "object" && !Array.isArray(result) && Object.prototype.hasOwnProperty.call(result, "answer")
+            ? result.answer
+            : result;
+        await send(answer);
+      },
+    });
 
     const loop = (async () => {
       while (active) {
-        try {
-          const permissions = await listPermissions(sessionID);
-          for (const request of permissions) {
-            if (!active) break;
-            await handlePermission(request);
-          }
-        } catch {}
-        if (!active) break;
-        try {
-          const forms = await listForms(sessionID);
-          for (const form of forms) {
-            if (!active) break;
-            await handleForm(form);
-          }
-        } catch {}
+        for (const [list, handle] of [[listPermissions, handlePermission], [listForms, handleForm]]) {
+          try {
+            for (const request of await list(sessionID)) {
+              if (!active) break;
+              await handle(request);
+            }
+          } catch {}
+          if (!active) break;
+        }
         if (!active) break;
         await waitForNextPoll(pollIntervalMs);
       }
@@ -1157,14 +1044,10 @@ export function createIsolatedHarness(options = {}) {
     serverState = state;
     anyServerStarted = true;
     lastServerPid = proc.pid ?? null;
-    const stdoutDecoder = new StringDecoder("utf8");
-    const stderrDecoder = new StringDecoder("utf8");
-    proc.stdout.on("data", (chunk) => {
-      state.stdoutTail = appendTail(state.stdoutTail, stdoutDecoder.write(chunk));
-    });
-    proc.stderr.on("data", (chunk) => {
-      state.stderrTail = appendTail(state.stderrTail, stderrDecoder.write(chunk));
-    });
+    for (const [stream, key] of [[proc.stdout, "stdoutTail"], [proc.stderr, "stderrTail"]]) {
+      const decoder = new StringDecoder("utf8");
+      stream.on("data", (chunk) => { state[key] = appendTail(state[key], decoder.write(chunk)); });
+    }
     proc.on("error", (error) => {
       state.spawnError = error;
       state.exited = true;
@@ -1183,9 +1066,7 @@ export function createIsolatedHarness(options = {}) {
     const pid = state.proc.pid;
     if (!state.exited) {
       if (process.platform === "win32") {
-        if (pid) {
-          spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { encoding: "utf8", shell: false, windowsHide: true });
-        }
+        if (pid) runSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"]);
       } else if (pid) {
         try {
           state.proc.kill("SIGTERM");
@@ -1211,19 +1092,15 @@ export function createIsolatedHarness(options = {}) {
 
   const restartServer = async () => {
     const stopResult = await stopServer();
-    if (!stopResult.stopped) {
-      throw new Error(`cannot restart isolated server: ${stopResult.error ?? "stop failed"}`);
-    }
+    if (!stopResult.stopped) throw new Error(`cannot restart isolated server: ${stopResult.error ?? "stop failed"}`);
     await startServer();
     return await waitForPlugin();
   };
 
   const getServerLogTail = () => {
     if (!serverState) return "";
-    const parts = [];
-    if (serverState.stdoutTail) parts.push(`[stdout]\n${serverState.stdoutTail}`);
-    if (serverState.stderrTail) parts.push(`[stderr]\n${serverState.stderrTail}`);
-    return redact(parts.join("\n"));
+    const parts = [serverState.stdoutTail && `[stdout]\n${serverState.stdoutTail}`, serverState.stderrTail && `[stderr]\n${serverState.stderrTail}`];
+    return redact(parts.filter(Boolean).join("\n"));
   };
 
   const runCleanup = async () => {
@@ -1235,13 +1112,10 @@ export function createIsolatedHarness(options = {}) {
       if (pendingSessionIDs.size > 0) {
         if (serverState && serverState.port !== undefined) {
           for (const sid of [...pendingSessionIDs]) {
-            const deleteRes = await api("DELETE", `/api/session/${encodeURIComponent(sid)}`, undefined, 20000);
-            lastSessionDeleteStatus = deleteRes.status;
-            if (is2xx(deleteRes.status) || deleteRes.status === 404) {
-              pendingSessionIDs.delete(sid);
-            } else {
+            const deleteRes = await deleteSession(sid);
+            if (!deleteRes.deleted) {
               sessionDeleted = false;
-              pushCleanupError(`DELETE session failed: HTTP ${deleteRes.status}${deleteRes.text ? `: ${truncate(deleteRes.text, 300)}` : ""}`);
+              pushCleanupError(httpFailure("DELETE session", deleteRes, 300));
             }
           }
           if (pendingSessionIDs.size > 0) sessionDeleted = false;
@@ -1260,7 +1134,7 @@ export function createIsolatedHarness(options = {}) {
             if (is2xx(evictRes.status)) {
               evictedLocations.add(directory);
             } else {
-              pushCleanupError(`DELETE location failed: HTTP ${evictRes.status}${evictRes.text ? `: ${truncate(evictRes.text, 300)}` : ""}`);
+              pushCleanupError(httpFailure("DELETE location", evictRes, 300));
             }
           }
           locationEvicted = [...visitedLocations].every((directory) => evictedLocations.has(directory));
@@ -1270,9 +1144,7 @@ export function createIsolatedHarness(options = {}) {
         }
       }
 
-      const stopResult = await stopServer();
-      serverStopped = stopResult.stopped;
-
+      serverStopped = (await stopServer()).stopped;
       releaseLock();
 
       for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -1282,12 +1154,8 @@ export function createIsolatedHarness(options = {}) {
         if (!existsSync(probeRoot)) break;
         if (attempt < 7) await sleep(500);
       }
-      if (existsSync(probeRoot)) {
-        probeRootRemoved = false;
-        pushCleanupError(`probe root still exists after cleanup: ${probeRoot}`);
-      } else {
-        probeRootRemoved = true;
-      }
+      probeRootRemoved = !existsSync(probeRoot);
+      if (!probeRootRemoved) pushCleanupError(`probe root still exists after cleanup: ${probeRoot}`);
     } catch (error) {
       pushCleanupError(errorMessage(error));
     } finally {
