@@ -103,7 +103,7 @@ const tokenHasSensitiveGlob = (raw: string): boolean => matchesSensitiveGlobToke
 function isExternalOrUnsafeShellPathToken(raw: string, cwd?: string): boolean {
   const cleaned = raw.replace(/^["']+|[",;']+$/g, "");
   if (!cleaned) return false;
-  if (PARENT_TRAVERSAL_RE.test(cleaned) || cleaned === "~" || cleaned.startsWith("~/") || cleaned.startsWith("~\\") || /^\\\\/.test(cleaned) || tokenHasSensitiveGlob(cleaned)) return true;
+  if (PARENT_TRAVERSAL_RE.test(cleaned) || cleaned === "~" || cleaned.startsWith("~/") || cleaned.startsWith("~\\") || cleaned.startsWith("\\") || /^[A-Za-z]:(?![\\/])/.test(cleaned) || tokenHasSensitiveGlob(cleaned)) return true;
   const isWinDrive = /^[A-Za-z]:[\\/]/.test(cleaned);
   const isPosixAbs = cleaned.startsWith("/") && (process.platform !== "win32" || cleaned.indexOf("/", 1) !== -1 || UNIX_ABS_ROOT_RE.test(cleaned));
   if (isWinDrive || isPosixAbs) {
@@ -138,7 +138,7 @@ function tokenizeCleanShellCommand(trimmed: string): string[] | undefined {
 const SEARCH_SAVE_EXECUTABLES = new Set(["rg", "grep", "egrep", "fgrep", "findstr", "select-string"]);
 const SEARCH_SAVE_PATTERN_OPTIONS = new Set(["--match", "--regexp", "--pattern", "-pattern"]);
 const SEARCH_SAVE_SHORT_VALUE_FLAGS = new Set(["-g", "-t", "-T", "-A", "-B", "-C", "-m", "-f", "-d"]);
-const SEARCH_SAVE_LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--type-not", "--max-count", "--include", "--exclude", "--exclude-dir", "--directories", "--file"]);
+const SEARCH_SAVE_LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--type-not", "--max-count", "--include", "--exclude", "--exclude-dir", "--directories", "--file", "-path", "-literalpath", "-include", "-exclude"]);
 
 function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: string, cwd?: string): Set<number> | undefined {
   const exempt = new Set<number>();
@@ -165,30 +165,33 @@ function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: stri
     if (!optionsEnded && value.startsWith("-") && value.length > 1) {
       const lower = value.toLowerCase();
       const eq = value.indexOf("=");
-      const name = eq > 1 ? value.slice(0, eq) : value;
-      const lowerName = name.toLowerCase();
-      if (!value.startsWith("--") && value.length > 2 && value[1] === "e") {
-        exempt.add(i);
-        explicitPatternOptionSeen = true;
-        i += 1;
-        continue;
-      }
-      if (!value.startsWith("--") && value.length > 2 && value[1] === "f") {
-        explicitPatternOptionSeen = true;
-        const attached = value.slice(2).replace(/^=/, "");
-        if (isExternalOrUnsafeShellPathToken(attached, cwd)) return undefined;
-        i += 1;
-        continue;
-      }
-      if (eq > 1) {
-        if (SEARCH_SAVE_PATTERN_OPTIONS.has(lowerName)) {
-          exempt.add(i);
-          explicitPatternOptionSeen = true;
-        } else if (lowerName === "--file") {
-          explicitPatternOptionSeen = true;
+      let sep = eq > 1 ? eq : -1;
+      if (!value.startsWith("--")) {
+        const colon = value.indexOf(":");
+        if (colon > 2) {
+          const colonName = value.slice(0, colon).toLowerCase();
+          if (SEARCH_SAVE_PATTERN_OPTIONS.has(colonName) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(colonName)) {
+            sep = sep > 1 && sep < colon ? sep : colon;
+          }
         }
-        i += 1;
-        continue;
+      }
+      if (sep > 1) {
+        const name = value.slice(0, sep);
+        const lowerName = name.toLowerCase();
+        const isPatternOption = lowerName === "-e" || SEARCH_SAVE_PATTERN_OPTIONS.has(lowerName);
+        const isValueOption = SEARCH_SAVE_SHORT_VALUE_FLAGS.has(name) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(lowerName);
+        if (isPatternOption || isValueOption) {
+          if (isPatternOption) {
+            exempt.add(i);
+            explicitPatternOptionSeen = true;
+          } else {
+            if (name === "-f" || lowerName === "--file") explicitPatternOptionSeen = true;
+            const attached = value.slice(sep + 1).replace(/^=/, "");
+            if (isExternalOrUnsafeShellPathToken(attached, cwd)) return undefined;
+          }
+          i += 1;
+          continue;
+        }
       }
       if (lower === "-e" || SEARCH_SAVE_PATTERN_OPTIONS.has(lower)) {
         if (i + 1 < tokens.length) exempt.add(i + 1);
@@ -200,6 +203,38 @@ function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: stri
         if (value === "-f" || lower === "--file") explicitPatternOptionSeen = true;
         i += 2;
         continue;
+      }
+      if (!value.startsWith("--") && value.length > 2) {
+        let handled = false;
+        for (let j = 1; j < value.length; j += 1) {
+          const ch = value[j];
+          if (ch === "e") {
+            explicitPatternOptionSeen = true;
+            if (value.slice(j + 1)) {
+              exempt.add(i);
+              i += 1;
+            } else {
+              if (i + 1 < tokens.length) exempt.add(i + 1);
+              i += 2;
+            }
+            handled = true;
+            break;
+          }
+          const shortFlag = `-${ch}`;
+          if (ch === "f" || SEARCH_SAVE_SHORT_VALUE_FLAGS.has(shortFlag)) {
+            if (ch === "f") explicitPatternOptionSeen = true;
+            const attached = value.slice(j + 1).replace(/^=/, "");
+            if (attached) {
+              if (isExternalOrUnsafeShellPathToken(attached, cwd)) return undefined;
+              i += 1;
+            } else {
+              i += 2;
+            }
+            handled = true;
+            break;
+          }
+        }
+        if (handled) continue;
       }
       i += 1;
       continue;

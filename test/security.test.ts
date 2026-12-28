@@ -1785,4 +1785,41 @@ describe("security regression fixes", () => {
     const targets = resolveCodeModeMcpTargets([[name, config]], { enabled: true, mcpAllow: [name] });
     expect(targets.map((target) => target.name)).toEqual([expected]);
   });
+
+  const powershellSearchSaveCases: Array<[string, string | undefined]> = [
+    ["Select-String -Path .env foo", undefined],
+    ["Select-String -LiteralPath .env foo", undefined],
+    ["Select-String -Pattern:secret .env", undefined],
+    ["Select-String -Path:.env foo", undefined],
+    ["Select-String -Path src/a.ts secret", "Select-String *"],
+  ];
+  test.each(powershellSearchSaveCases)("deriveSafeShellSavePattern handles PowerShell Select-String options in %s", (command, expected) => {
+    expect(deriveSafeShellSavePattern(command, process.cwd())).toBe(expected);
+  });
+
+  const clusteredSearchFlagCases: Array<[string, string | undefined]> = [
+    ["grep -if .env", undefined],
+    ["rg -if.env foo", undefined],
+    ["rg -g*.env foo src", undefined],
+    ["rg -ig*.env foo src", undefined],
+    ["grep -iefoo .env", undefined],
+    ["grep -if patterns.txt src/a.ts", "grep *"],
+    ["rg -g*.ts foo src", "rg *"],
+    ["rg -ig*.ts foo src", "rg *"],
+    ["grep -iefoo src/a.ts", "grep *"],
+  ];
+  test.each(clusteredSearchFlagCases)("deriveSafeShellSavePattern handles clustered search flags in %s", (command, expected) => {
+    expect(deriveSafeShellSavePattern(command, process.cwd())).toBe(expected);
+  });
+
+  const windowsRootPathCases: Array<[string, string | undefined]> = [
+    ["cat C:..\\secret.txt", undefined],
+    ["cat C:secret.txt", undefined],
+    ["cat \\secret.txt", undefined],
+    ["cat \\Windows\\win.ini", undefined],
+    ["cat src\\index.ts", "cat *"],
+  ];
+  test.each(windowsRootPathCases)("deriveSafeShellSavePattern handles Windows root and drive-relative paths in %s", (command, expected) => {
+    expect(deriveSafeShellSavePattern(command, process.cwd())).toBe(expected);
+  });
 });
