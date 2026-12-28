@@ -7235,4 +7235,176 @@ describe("SubagentBroker B33-B35 regressions", () => {
       expect(harness.activeHooks).toBe(0);
     }
   });
+
+  test("B36 concurrent DISPOSED cancel preserves reload-detached child from CANCELLED cancel", async () => {
+    const harness = createHarness();
+    const broker: any = harness.broker;
+    const ctx: any = internalBroker(harness).ctx;
+    const childID = "b36-preserve-child";
+    const gate = makeGate("b36-dispose");
+    let disposedP: Promise<void> | undefined;
+    let cancelledP: Promise<void> | undefined;
+    try {
+      await harness.broker.start();
+      harness.sessions.set(childID, makeSubagentChildState({
+        id: childID,
+        parentID: "p1",
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "b36-run", model: "openai/gpt-5.4" } },
+      }));
+      ctx.session.wait = async () => {
+        throw new Error("unsettled child");
+      };
+      const run = broker.beginRun(
+        { parentSessionID: "p1", parentAgent: "build", cwd: process.cwd() },
+        "reload-detached task",
+        { id: "explore", model: { providerID: "openai", id: "gpt-5.4" }, readOnly: true, description: "" },
+        { childSessionID: childID, continueSessionID: childID, detached: true },
+      );
+      run.promptDispatched = true;
+      const originalList = ctx.permission.list.bind(ctx.permission);
+      let listCalls = 0;
+      ctx.permission.list = async (input: any) => {
+        listCalls += 1;
+        if (listCalls === 1) {
+          gate.markEntered();
+          await gate.releasePromise;
+        }
+        return originalList(input);
+      };
+      disposedP = broker.cancelRun(run, "DISPOSED", "Subagent broker has been shut down", { removeIfUnsettled: false });
+      await gate.enteredPromise;
+      cancelledP = broker.cancelRun(run, "CANCELLED", "SubagentRun cancelled by request");
+      await cancelledP;
+      gate.release();
+      await disposedP;
+      expect(harness.removedChildIDs.has(childID)).toBe(false);
+      expect(harness.sessions.has(childID)).toBe(true);
+      expect(run.abortCode).toBe("DISPOSED");
+    } finally {
+      gate.release();
+      await (cancelledP ?? Promise.resolve()).catch(() => undefined);
+      await (disposedP ?? Promise.resolve()).catch(() => undefined);
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("B37a reconcileActiveRuns rejects Orchestrator parents", async () => {
+    const harness = createHarness();
+    const ctx: any = internalBroker(harness).ctx;
+    const now = Date.now();
+    const orchChildID = "b37a-orch-child";
+    const orchChild = {
+      ...makeSubagentChildState({
+        id: orchChildID,
+        parentID: "p-orch",
+        agent: "explore",
+        title: "Orchestrator task",
+        model: { providerID: "openai", id: "gpt-5.4" },
+        metadata: { opencodeAgyClientSubagent: { runID: "b37a-orch-run", parentSessionID: "p-orch", agent: "explore", description: "Orchestrator task", model: "openai/gpt-5.4" } },
+        time: { busy: now - 1_000 },
+        inFlightPrompts: 1,
+      }),
+      messages: [],
+      waiters: [],
+    };
+    harness.sessions.set("p-orch", {
+      id: "p-orch",
+      agent: "build",
+      model: { providerID: "agy-client", id: "gemini-4-orchestrator" },
+      location: { directory: process.cwd() },
+      permissions: [],
+    });
+    harness.sessions.set(orchChildID, orchChild);
+    ctx.session.list = async () => ({ data: [orchChild] });
+    try {
+      await harness.broker.start();
+      await harness.broker.reconcileActiveRuns("p-orch");
+      expect(harness.broker.listActiveRuns("p-orch")).toEqual([]);
+      expect(harness.broker.isChildSession(orchChildID)).toBe(false);
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("B37a reconcileActiveRuns rejects model-drifted children", async () => {
+    const harness = createHarness();
+    const ctx: any = internalBroker(harness).ctx;
+    const now = Date.now();
+    const makeChild = (id: string, model: { providerID: string; id: string }) => ({
+      ...makeSubagentChildState({
+        id,
+        parentID: "p1",
+        agent: "explore",
+        title: `Task ${id}`,
+        model,
+        metadata: { opencodeAgyClientSubagent: { runID: `${id}-run`, parentSessionID: "p1", agent: "explore", description: `Task ${id}`, model: "openai/gpt-5.4" } },
+        time: { busy: now - 1_000 },
+        inFlightPrompts: 1,
+      }),
+      messages: [],
+      waiters: [],
+    });
+    const driftedChildID = "b37a-drifted-child";
+    const validChildID = "b37a-valid-child";
+    const driftedChild = makeChild(driftedChildID, { providerID: "openai", id: "gpt-5.5" });
+    const validChild = makeChild(validChildID, { providerID: "openai", id: "gpt-5.4" });
+    harness.sessions.set(driftedChildID, driftedChild);
+    harness.sessions.set(validChildID, validChild);
+    ctx.session.list = async () => ({ data: [driftedChild, validChild] });
+    try {
+      await harness.broker.start();
+      await harness.broker.reconcileActiveRuns("p1");
+      expect(harness.broker.listActiveRuns("p1")).toEqual([
+        { sessionID: validChildID, agent: "explore", description: `Task ${validChildID}` },
+      ]);
+      expect(harness.broker.isChildSession(driftedChildID)).toBe(false);
+      validChild.messages.push({ type: "assistant", finish: "stop", content: [{ type: "text", text: "done" }] });
+      validChild.inFlightPrompts = 0;
+      flushWaiters(validChild);
+      const deadline = Date.now() + 2_000;
+      while (harness.broker.hasActiveRuns("p1") && Date.now() < deadline) await yieldTick();
+    } finally {
+      await harness.broker.dispose();
+      expect(harness.activeHooks).toBe(0);
+    }
+  });
+
+  test("B37b restoreInterruptedRuns drops child outside parent directory inside workspace", async () => {
+    await withTempDir("agy-subagent-b37b-", async (root) => {
+      const parentDir = path.join(root, "parent");
+      const siblingDir = path.join(root, "sibling");
+      fs.mkdirSync(parentDir, { recursive: true });
+      fs.mkdirSync(siblingDir, { recursive: true });
+      const harness = createHarness(root);
+      const childID = "b37b-sibling-child";
+      const now = Date.now();
+      const storageKey = internalBroker(harness).interruptedRunsStorageKey();
+      harness.sessions.get("p1").location = { directory: parentDir };
+      harness.sessions.set(childID, makeSubagentChildState({
+        id: childID,
+        parentID: "p1",
+        location: { directory: siblingDir },
+        metadata: { opencodeAgyClientSubagent: { parentSessionID: "p1", agent: "explore", runID: "b37b-run", model: "openai/gpt-5.4" } },
+        time: { idle: now - 5_000, updated: now - 2_000 },
+      }));
+      harness.seededResumeChildIDs.add(childID);
+      harness.store.set(storageKey, {
+        savedAt: now - 1_000,
+        runs: [makeSubagentRunRecord({ runID: "b37b-run", childSessionID: childID, parentCwd: parentDir, description: "sibling task" })],
+      });
+      try {
+        await harness.broker.start();
+        await harness.broker.restoreInterruptedRuns();
+        expect(harness.promptedSeededChildIDs.has(childID)).toBe(false);
+        expect(internalBroker(harness).childRuns.has(childID)).toBe(false);
+        expect(harness.broker.hasActiveRuns("p1")).toBe(false);
+        expect(harness.store.has(storageKey)).toBe(false);
+      } finally {
+        await harness.broker.dispose();
+        expect(harness.activeHooks).toBe(0);
+      }
+    });
+  });
 });

@@ -53,7 +53,7 @@ interface SubagentRun {
   awaitingBackground: boolean; restoredAwaitingBackground?: boolean; askedUserForApproval?: boolean; idleHasBackground?: boolean; wakeBackgroundWait?: () => void; wokenByJobEnd?: boolean;
   readonly persistedSavedAt?: number;
   lastAssistantCount?: number; childSessionID?: string; promptDispatched?: boolean; detached: boolean; succeeded: boolean; childSettled: boolean;
-  abortCode?: string; abortMessage?: string; settlePromise?: Promise<void>; completionPromise?: Promise<void>;
+  abortCode?: string; abortMessage?: string; preserveUnsettled?: boolean; settlePromise?: Promise<void>; completionPromise?: Promise<void>;
 }
 type ChildGuardRun = Readonly<Pick<SubagentRun, "parentSessionID" | "parentCwd" | "readOnly" | "childSessionID">> & { readonly model: { readonly providerID: string } };
 type ValidatedSubagentInput =
@@ -1405,21 +1405,39 @@ export class SubagentBroker {
       const listed = await this.withTimeout(Promise.resolve(sessionApi.list({ parentID: parentSessionID, archived: false, limit: 50 })), 2_000).catch(() => undefined);
       const sessions = Array.isArray(listed) ? listed : Array.isArray((listed as any)?.data) ? (listed as any).data : [];
       const candidates = await this.filterWorkspaceChildCandidates(sessions, parentSessionID, (child) => isChildSessionBusy(child) && !this.childRuns.has(child.id));
-      let parentInfoPromise: Promise<unknown> | undefined;
+      let parentResultPromise: Promise<{ readonly info: SessionInfo; readonly canonicalDir: string } | undefined> | undefined;
       for (const { child, subMeta } of candidates) {
         const agent = nonEmpty(subMeta.agent) || nonEmpty(child.agent);
         const model = tryParseSubagentModel(subMeta.model) ?? parseModelObject(child.model);
         const description = nonEmpty(subMeta.description) || nonEmpty(child.title) || "Resumed subagent task";
         const promptHash = nonEmpty(subMeta.promptHash) || undefined;
         if (!agent || !model || !isAllowedSubagentModel(model)) continue;
+        if (this.detectChildDrift({ agent, model }, child)) continue;
         await this.start();
         if (this.disposed) return { listed: sessions, listAttempted: true };
         if (this.childRuns.has(child.id)) continue;
-        parentInfoPromise ??= this.withTimeout(Promise.resolve(this.ctx.session.get({ sessionID: parentSessionID })), 2_000).catch(() => undefined);
-        const parentInfo = await parentInfoPromise;
-        const parentAgent = nonEmpty((parentInfo as any)?.agent) || "build";
-        const parentCwd = nonEmpty((parentInfo as any)?.location?.directory) || this.workspaceRoot;
-        if (this.disposed || this.childRuns.has(child.id)) continue;
+        parentResultPromise ??= (async () => {
+          const resolvedProv = this.resolveSessionProviderID ? await this.resolveSessionProviderID(parentSessionID).catch(() => undefined) : undefined;
+          const parentInfo = await this.withTimeout(Promise.resolve(this.ctx.session.get({ sessionID: parentSessionID })), 2_000).catch(() => undefined);
+          const parentCwd = nonEmpty(parentInfo?.location?.directory) || this.workspaceRoot;
+          return this.revalidateParent(
+            { parentSessionID, parentCwd },
+            { resolvedProviderID: resolvedProv, revokeOnFailure: false, prefetchedInfo: parentInfo ?? null },
+          ).catch(() => undefined);
+        })();
+        const parentResult = await parentResultPromise;
+        if (this.disposed) return { listed: sessions, listAttempted: true };
+        if (!parentResult) return { listed: sessions, listAttempted: true };
+        const childDir = child.location?.directory;
+        if (typeof childDir === "string" && childDir.trim()) {
+          const canonicalChildDir = await canonicalizePathAsync(childDir);
+          if (this.disposed) return { listed: sessions, listAttempted: true };
+          if (!isPathInsideRoot(this.workspaceRoot, canonicalChildDir) || !isPathInsideRoot(parentResult.canonicalDir, canonicalChildDir)) continue;
+        }
+        if (this.childRuns.has(child.id)) continue;
+        const parentInfo = parentResult.info;
+        const parentAgent = nonEmpty(parentInfo.agent) || "build";
+        const parentCwd = nonEmpty(parentInfo.location?.directory) || this.workspaceRoot;
         const run = this.beginRun({ parentSessionID, parentAgent, cwd: parentCwd }, description, { id: agent, model, readOnly: isReadOnlySubagent(subMeta.readOnly, agent), description: "" }, { runID: nonEmpty(subMeta.runID) || undefined, continueSessionID: child.id, childSessionID: child.id, detached: true, promptHash });
         run.promptDispatched = true;
         this.pendingReloadRuns.delete(child.id);
@@ -2013,7 +2031,8 @@ export class SubagentBroker {
           const parent = parentResult?.info;
           const child = parent ? await this.ctx.session.get({ sessionID: childSessionID }).catch(() => undefined) : undefined;
           const childDir = child?.location?.directory;
-          const childInWorkspace = typeof childDir === "string" && isPathInsideRoot(this.workspaceRoot, await canonicalizePathAsync(childDir));
+          const canonicalChildDir = typeof childDir === "string" && childDir.trim() ? await canonicalizePathAsync(childDir) : "";
+          const childInWorkspace = parentResult !== undefined && canonicalChildDir !== "" && isPathInsideRoot(this.workspaceRoot, canonicalChildDir) && isPathInsideRoot(parentResult.canonicalDir, canonicalChildDir);
           const recordedAgent = nonEmpty(isRecord(child?.metadata?.opencodeAgyClientSubagent) ? child.metadata.opencodeAgyClientSubagent.agent : undefined);
           if (this.disposed) return;
           if (this.settledChildren.has(childSessionID)) { dropItem(item); continue; }
@@ -2413,10 +2432,10 @@ export class SubagentBroker {
 
   private async revalidateParent(
     ref: { readonly parentSessionID: string; readonly parentCwd: string },
-    options?: { readonly resolvedProviderID?: string; readonly revokeOnFailure?: boolean; readonly parentCwdCanonical?: boolean },
+    options?: { readonly resolvedProviderID?: string; readonly revokeOnFailure?: boolean; readonly parentCwdCanonical?: boolean; readonly prefetchedInfo?: SessionInfo | null },
   ): Promise<{ readonly info: SessionInfo; readonly canonicalDir: string }> {
     try {
-      const info = await this.ctx.session.get({ sessionID: ref.parentSessionID }).catch(() => undefined);
+      const info = options?.prefetchedInfo !== undefined ? options.prefetchedInfo : await this.ctx.session.get({ sessionID: ref.parentSessionID }).catch(() => undefined);
       if (!info || info.id !== ref.parentSessionID) throw new SubagentFailure("INVALID_PARENT", "Parent session was not found");
       if (info.parentID || (isRecord(info.metadata) && Object.prototype.hasOwnProperty.call(info.metadata, "opencodeAgyClientSubagent"))) {
         throw new SubagentFailure("DEPTH_LIMIT", info.parentID ? "SubagentRun is allowed only from a root session" : "SubagentRun is not allowed from a derived subagent session");
@@ -2855,10 +2874,11 @@ export class SubagentBroker {
   private async cancelRun(run: SubagentRun, code: string, message: string, options?: { readonly removeIfUnsettled?: boolean }): Promise<void> {
     if (run.succeeded) return;
     if (!run.abortCode) { run.abortCode = code; run.abortMessage = message; }
+    if (options?.removeIfUnsettled === false || (run.abortCode === "DISPOSED" && run.promptDispatched === true)) run.preserveUnsettled = true;
     if (!run.controller.signal.aborted) run.controller.abort();
     await this.rejectPendingPermissions(run.parentSessionID, message, run.runID, 500);
     if (run.childSessionID && !run.childSettled && code !== "CHILD_INTERRUPTED" && code !== "CHILD_DELETED") {
-      await this.settleChild(run, { removeIfUnsettled: options?.removeIfUnsettled ?? (code !== "DISPOSED" || run.promptDispatched !== true) });
+      await this.settleChild(run, { removeIfUnsettled: run.preserveUnsettled ? false : (options?.removeIfUnsettled ?? (run.abortCode !== "DISPOSED" || run.promptDispatched !== true)) });
     }
     this.finishRun(run);
   }
@@ -2867,8 +2887,9 @@ export class SubagentBroker {
     const childID = run.childSessionID;
     if (!childID || run.childSettled) return;
     if (run.settlePromise) return run.settlePromise;
+    if (options?.removeIfUnsettled === false || (run.abortCode === "DISPOSED" && run.promptDispatched === true)) run.preserveUnsettled = true;
     run.settlePromise = (async () => {
-      const removeIfUnsettled = options?.removeIfUnsettled ?? (run.abortCode !== "DISPOSED" || run.promptDispatched !== true);
+      const removeIfUnsettled = run.preserveUnsettled ? false : (options?.removeIfUnsettled ?? (run.abortCode !== "DISPOSED" || run.promptDispatched !== true));
       await this.rejectPendingPermissions(childID, "Parent subagent run cancelled", undefined, 500);
       await this.withTimeout(Promise.resolve(this.ctx.session.interrupt({ sessionID: childID })), CHILD_INTERRUPT_MS).catch(() => {});
       const waitOutcome = await this.withTimeout(Promise.resolve(this.ctx.session.wait({ sessionID: childID })).then(() => true, () => false), CHILD_SETTLE_MS);
