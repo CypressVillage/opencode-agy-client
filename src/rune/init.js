@@ -31,6 +31,8 @@ const tryService = (fn) => { try { return fn(); } catch { return null; } };
 
 /** @param {any[]} handles */
 const disconnectAll = (handles) => { for (const h of handles) if (h && typeof h.Disconnect === "function") h.Disconnect(); };
+/** @param {any} h */
+const cancelHandle = (h) => { if (h && typeof h.cancel === "function") { try { h.cancel(); } catch {} } };
 
 /** @param {any} block @param {number} nowMs @returns {number} */
 const cooldownBucket = (block, nowMs) => {
@@ -151,9 +153,7 @@ module.exports = plugin.defineWindow((ctx) => {
         retryHandles[kind] = null;
     };
     const clearQuotaRefreshed = () => {
-        if (quotaRefreshedHandle && typeof quotaRefreshedHandle.cancel === "function") {
-            try { quotaRefreshedHandle.cancel(); } catch {}
-        }
+        cancelHandle(quotaRefreshedHandle);
         quotaRefreshedHandle = null;
         state.quotaRefreshed = false;
     };
@@ -194,9 +194,11 @@ module.exports = plugin.defineWindow((ctx) => {
     const isQuotaPillEnabled = () => { settingsChanged.Version(); return getQuotaPillMode() !== "off"; };
     function publishModelBadges() {
         if (disposed || isOriginServerInactive() || !Models || typeof Models.SetBadges !== "function" || typeof Models.List !== "function") return;
+        const off = getQuotaPillMode() === "off";
+        if (off && badgesPublished && lastBadgesInputKey === "disabled") return;
         let badges = /** @type {any[]} */ ([]);
         let inputKey = "disabled";
-        if (getQuotaPillMode() !== "off") {
+        if (!off) {
             const serverKeyNow = currentServerKey();
             const serverMatches = state.quotaServerKey === "" || serverKeyNow === "" || state.quotaServerKey === serverKeyNow;
             const block = serverMatches ? state.block : { kind: "none" };
@@ -204,17 +206,12 @@ module.exports = plugin.defineWindow((ctx) => {
             const isBlocked = helpers.isBlockActive(block, now);
             const cBucket = isBlocked ? cooldownBucket(block, now) : 0;
             const mBucket = !isBlocked && state.quotaEntries.length > 0 ? Math.floor(now / 60_000) : 0;
-            const cachedInputKey = [serverMatches ? 1 : 0, quotaStateVersion, isBlocked ? 1 : 0, cBucket, mBucket, cachedCatalogKey].join("|");
-            if (badgesPublished && hasCachedModels && cachedModelsGeneration === modelsChangedGeneration && cachedInputKey === lastBadgesInputKey) return;
-            let models;
-            if (hasCachedModels && cachedModelsGeneration === modelsChangedGeneration) {
-                models = cachedModels;
-            } else {
-                try {
-                    models = Models.List();
-                } catch {
-                    return;
-                }
+            const inputKeyOf = () => [serverMatches ? 1 : 0, quotaStateVersion, isBlocked ? 1 : 0, cBucket, mBucket, cachedCatalogKey].join("|");
+            const freshModels = hasCachedModels && cachedModelsGeneration === modelsChangedGeneration;
+            if (badgesPublished && freshModels && inputKeyOf() === lastBadgesInputKey) return;
+            let models = cachedModels;
+            if (!freshModels) {
+                try { models = Models.List(); } catch { return; }
                 cachedModels = models;
                 hasCachedModels = true;
                 cachedCatalogKey = Array.isArray(models)
@@ -222,37 +219,16 @@ module.exports = plugin.defineWindow((ctx) => {
                     : "";
                 cachedModelsGeneration = modelsChangedGeneration;
             }
-            inputKey = [serverMatches ? 1 : 0, quotaStateVersion, isBlocked ? 1 : 0, cBucket, mBucket, cachedCatalogKey].join("|");
+            inputKey = inputKeyOf();
             if (badgesPublished && inputKey === lastBadgesInputKey) return;
             try {
-                badges = helpers.buildModelQuotaBadges(
-                    models,
-                    serverMatches ? state.quotaEntries : [],
-                    block,
-                    now,
-                    serverMatches ? state.alert : "",
-                ) || [];
-            } catch {
-                return;
-            }
-        } else if (badgesPublished && inputKey === lastBadgesInputKey) {
-            return;
+                badges = helpers.buildModelQuotaBadges(models, serverMatches ? state.quotaEntries : [], block, now, serverMatches ? state.alert : "") || [];
+            } catch { return; }
         }
         const signature = badges.map((b) => `${b.modelId}:${b.label}:${b.critical ? 1 : 0}`).join("|");
-        if (badgesPublished && signature === badgesSignature) {
-            lastBadgesInputKey = inputKey;
-            return;
-        }
-        if (!badgesPublished && badges.length === 0) {
-            badgesSignature = signature;
-            lastBadgesInputKey = inputKey;
-            return;
-        }
-        try {
-            Models.SetBadges(badges);
-        } catch {
-            return;
-        }
+        if (badgesPublished && signature === badgesSignature) { lastBadgesInputKey = inputKey; return; }
+        if (!badgesPublished && badges.length === 0) { badgesSignature = signature; lastBadgesInputKey = inputKey; return; }
+        try { Models.SetBadges(badges); } catch { return; }
         badgesPublished = true;
         badgesSignature = signature;
         lastBadgesInputKey = inputKey;
@@ -439,41 +415,28 @@ module.exports = plugin.defineWindow((ctx) => {
         settingsLoadingSeq = requestSeq;
         state.loading = true;
         if (!state.snapshot) fireSettings();
+        const finishLoading = () => { if (settingsLoadingSeq === requestSeq) settingsLoadingSeq = 0; state.loading = false; fireSettings(); };
+        const isStaleLoad = () => {
+            if (disposed || isStaleServerKey(requestServerKey)) return true;
+            if (requestSeq === settingsSeq) return false;
+            finishLoading();
+            return true;
+        };
         try {
             const snapshot = helpers.parseSettingsSnapshot(await callAgyRpc("getSettings", {}, undefined));
-            if (disposed || isStaleServerKey(requestServerKey)) return;
-            if (requestSeq !== settingsSeq) {
-                if (settingsLoadingSeq === requestSeq) {
-                    settingsLoadingSeq = 0;
-                    state.loading = false;
-                    fireSettings();
-                }
-                return;
-            }
+            if (isStaleLoad()) return;
             if (snapshot) { state.settingsError = ""; commitSnapshot(snapshot); }
             else state.settingsError = "Could not read Antigravity settings.";
         } catch (err) {
-            if (disposed || isStaleServerKey(requestServerKey)) return;
-            if (requestSeq !== settingsSeq) {
-                if (settingsLoadingSeq === requestSeq) {
-                    settingsLoadingSeq = 0;
-                    state.loading = false;
-                    fireSettings();
-                }
-                return;
-            }
+            if (isStaleLoad()) return;
             if (isTransientRpcUnavailable(err) && retryAttempt < RPC_RETRY_MAX_ATTEMPTS) {
                 scheduleRetry("settings", retryAttempt, loadSettings);
-                if (settingsLoadingSeq === requestSeq) settingsLoadingSeq = 0;
-                state.loading = false;
-                fireSettings();
+                finishLoading();
                 return;
             }
             state.settingsError = helpers.formatSettingsError(err);
         }
-        if (settingsLoadingSeq === requestSeq) settingsLoadingSeq = 0;
-        state.loading = false;
-        fireSettings();
+        finishLoading();
     }
 
     /** @param {string} method @param {any} input @param {any} [successMessage] @returns {Promise<boolean>} */
@@ -508,16 +471,12 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @param {string} kind @returns {Promise<void>} */
     async function saveQuotaBridgeField(kind) {
+        const check = kind === "port" ? helpers.validateQuotaBridgePortInput(portEditor.Text()) : helpers.validateQuotaBridgeTokenInput(tokenEditor.Text());
+        if (!check.ok) { getToast().Error("Antigravity", check.message); return; }
         if (kind === "port") {
-            const check = helpers.validateQuotaBridgePortInput(portEditor.Text());
-            if (!check.ok) { getToast().Error("Antigravity", check.message); return; }
             if (check.port === null && !canClearQuotaBridgePort(state.snapshot)) return;
             await mutateSettings({ quotaBridge: { port: check.port } }, check.port === null ? "Quota bridge port set to automatic." : "Quota bridge port saved.");
-        } else {
-            const check = helpers.validateQuotaBridgeTokenInput(tokenEditor.Text());
-            if (!check.ok) { getToast().Error("Antigravity", check.message); return; }
-            if (await mutateSettings({ quotaBridge: { token: check.token } }, "Quota bridge token saved.")) tokenEditor.SetText("");
-        }
+        } else if (await mutateSettings({ quotaBridge: { token: check.token } }, "Quota bridge token saved.")) tokenEditor.SetText("");
     }
 
     async function clearQuotaBridgeToken() {
@@ -541,9 +500,7 @@ module.exports = plugin.defineWindow((ctx) => {
     async function runStatus(verbose) {
         const session = routedSession();
         const requestServerKey = currentServerKey();
-        const input = {};
-        if (session) input.sessionID = session.id;
-        if (verbose) input.verbose = true;
+        const input = { ...(session ? { sessionID: session.id } : {}), ...(verbose ? { verbose: true } : {}) };
         const title = verbose ? "Antigravity Status (Verbose)" : "Antigravity Status";
         try {
             const result = helpers.parseStatusResponse(await callAgyRpc("status", input, sessionDirectory(session)));
@@ -557,57 +514,46 @@ module.exports = plugin.defineWindow((ctx) => {
 
     /** @param {any} opts @returns {Promise<any>} */
     function joinOrStartQuotaFlight(opts) {
-        const session = opts.session;
-        const requestServerKey = opts.requestServerKey;
-        const isManual = opts.manual === true;
-        const isDialog = opts.dialog === true;
-        const showErrors = opts.showErrors === true;
-        const retryAttempt = typeof opts.attempt === "number" ? opts.attempt : 0;
+        const { session, requestServerKey, manual = false, dialog = false, showErrors = false, attempt = 0 } = opts;
+        const isManual = manual === true;
+        const isDialog = dialog === true;
+        const wantErrors = showErrors === true;
+        const retryAttempt = typeof attempt === "number" ? attempt : 0;
         const key = requestServerKey || "";
         const existing = quotaRefreshFlight;
+        /** @param {any} target */
+        const bindSession = (target) => {
+            state.quotaSessionId = session.id;
+            state.quotaServerKey = requestServerKey;
+            if (target) target.sessionId = session.id;
+        };
         if (existing && existing.key === key) {
             if (isManual) {
                 existing.manualSeq = ++manualRefreshSeq;
                 existing.showErrors = true;
                 clearQuotaRefreshed();
                 state.quotaLoading = true;
-                if (session) {
-                    state.quotaSessionId = session.id;
-                    state.quotaServerKey = requestServerKey;
-                    existing.sessionId = session.id;
-                }
+                if (session) bindSession(existing);
                 fireQuota();
-            } else if (showErrors || isDialog) {
+            } else if (wantErrors || isDialog) {
                 existing.showErrors = true;
                 if (isDialog) existing.dialog = true;
-                if (session && session.providerId === PROVIDER_ID) {
-                    state.quotaSessionId = session.id;
-                    state.quotaServerKey = requestServerKey;
-                    existing.sessionId = session.id;
-                }
-                if (isDialog) {
-                    state.quotaLoading = true;
-                    fireQuota();
-                }
+                if (session && session.providerId === PROVIDER_ID) bindSession(existing);
+                if (isDialog) { state.quotaLoading = true; fireQuota(); }
             } else if (session && session.providerId === PROVIDER_ID && state.quotaSessionId !== session.id) {
-                state.quotaSessionId = session.id;
-                state.quotaServerKey = requestServerKey;
-                existing.sessionId = session.id;
+                bindSession(existing);
             }
             return existing.promise;
         }
         cancelRetry("quota");
         const manualSeq = isManual ? ++manualRefreshSeq : 0;
         if (isManual) clearQuotaRefreshed();
-        const showLoading = isManual || showErrors || isDialog || state.quotaEntries.length === 0;
+        const showLoading = isManual || wantErrors || isDialog || state.quotaEntries.length === 0;
         state.quotaLoading = showLoading;
-        if (session) {
-            state.quotaSessionId = session.id;
-            state.quotaServerKey = requestServerKey;
-        }
+        if (session) bindSession(null);
         if (showLoading) fireQuota();
         const seq = quotaSeq.next();
-        const flight = /** @type {any} */ ({ key, seq, sessionId: session && typeof session.id === "string" ? session.id : "", manualSeq, showErrors: showErrors || isManual, dialog: isDialog, pushInvalidated: false, promise: null });
+        const flight = /** @type {any} */ ({ key, seq, sessionId: session && typeof session.id === "string" ? session.id : "", manualSeq, showErrors: wantErrors || isManual, dialog: isDialog, pushInvalidated: false, promise: null });
         const run = (async () => {
             try {
                 const res = helpers.parseQuotaResponse(await callAgyRpc("quota", {}, sessionDirectory(session)));
@@ -617,9 +563,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     const active = routedSession();
                     const sid = active && active.providerId === PROVIDER_ID ? active.id : session ? session.id : "";
                     applyQuota(sid, res.entries, System.Now());
-                    return { status: "success", res, seq };
-                }
-                if (flight.manualSeq && flight.manualSeq === manualRefreshSeq) {
+                } else if (flight.manualSeq && flight.manualSeq === manualRefreshSeq) {
                     markQuotaRefreshed();
                     fireQuota();
                 }
@@ -631,33 +575,25 @@ module.exports = plugin.defineWindow((ctx) => {
                     scheduleRetry("quota", retryAttempt, (n) => {
                         if (!helpers.isBlockActive(state.block, System.Now())) return refreshQuota(false, n);
                     });
-                    const wasLoading = state.quotaLoading;
-                    state.quotaLoading = false;
-                    if (wasLoading) fireQuota();
+                    if (state.quotaLoading) { state.quotaLoading = false; fireQuota(); }
                     return { status: "retry", err, seq };
                 }
                 const block = helpers.extractRpcError(err);
-                let toasted = false;
-                if (block.kind !== "none") applyBlock(block);
-                else if (flight.dialog && !flight.manualSeq) applyBlock(block);
+                if (block.kind !== "none" || (flight.dialog && !flight.manualSeq)) applyBlock(block);
                 else {
                     state.alert = helpers.formatRpcError(err);
                     quotaStateVersion += 1;
                     state.quotaLoading = false;
                     fireQuota();
                 }
-                if (flight.showErrors) {
-                    getToast().Error("Antigravity Quota", helpers.formatRpcError(err));
-                    toasted = true;
-                }
+                const toasted = flight.showErrors;
+                if (toasted) getToast().Error("Antigravity Quota", helpers.formatRpcError(err));
                 return { status: "error", err, toasted, seq };
             }
         })();
         flight.promise = run;
         quotaRefreshFlight = flight;
-        void run.finally(() => {
-            if (quotaRefreshFlight === flight) quotaRefreshFlight = null;
-        });
+        void run.finally(() => { if (quotaRefreshFlight === flight) quotaRefreshFlight = null; });
         return run;
     }
 
@@ -670,9 +606,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const outcome = await joinOrStartQuotaFlight({ session: session || undefined, requestServerKey, showErrors: true, manual: false, attempt: 0, dialog: true });
         if (!outcome || outcome.status === "skipped" || disposed || isStaleServerKey(requestServerKey)) return;
         if (outcome.status === "success") {
-            if (typeof outcome.seq === "number" && !quotaSeq.isLatest(outcome.seq)) return;
-            const now = System.Now();
-            getDialog().Open("quota", { text: helpers.formatQuotaDialogMessage(outcome.res.entries, outcome.res.text, now) });
+            if (typeof outcome.seq !== "number" || quotaSeq.isLatest(outcome.seq)) getDialog().Open("quota", { text: helpers.formatQuotaDialogMessage(outcome.res.entries, outcome.res.text, System.Now()) });
             return;
         }
         if (outcome.status === "error" && !outcome.toasted) getToast().Error("Antigravity Quota", helpers.formatRpcError(outcome.err));
@@ -687,10 +621,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const session = routedSession();
         if (!session || (!showErrors && session.providerId !== PROVIDER_ID && mode !== "always")) return;
         if (isBackground && (state.snapshot === undefined || !isServerLive() || mode === "off")) return;
-        if (helpers.isBlockActive(state.block, System.Now())) {
-            if (isManual) toastActiveBlock();
-            return;
-        }
+        if (helpers.isBlockActive(state.block, System.Now())) { if (isManual) toastActiveBlock(); return; }
         const requestServerKey = currentServerKey();
         return joinOrStartQuotaFlight({ session, requestServerKey, showErrors: showErrors === true, manual: isManual, attempt: retryAttempt, dialog: false });
     }
@@ -830,37 +761,28 @@ module.exports = plugin.defineWindow((ctx) => {
         const lists = opts.lists(snap.effective);
         const serverRows = helpers.buildMcpServerRows(snap.availableMcpServers, lists.allow, lists.deny, opts.scope);
         const rows = opts.leadingRows(serverRows);
+        const keyFor = (/** @type {any} */ row) => "agy-mcp-" + opts.scope + "-" + row.name;
         if (serverRows.length === 0) {
             if (opts.emptyRow) rows.push(opts.emptyRow());
         } else {
             const scopeLabel = opts.scope === "codeMode" ? "Code Mode" : "MCP forwarding";
-            rows.push(
-                ...ui.each(
-                    serverRows,
-                    (row) => "agy-mcp-" + opts.scope + "-" + row.name,
-                    (row) => [row.name, String(row.enabled), row.description, String(row.available), String(row.eligible), String(state.saving), lists.allow.join(","), lists.deny.join(",")].join("|"),
-                    (row) => {
-                        const rowKey = "agy-mcp-" + opts.scope + "-" + row.name;
-                        const liveLists = () => opts.lists(state.snapshot.effective);
-                        return ui.settingsRow(
-                            { id: rowKey, key: rowKey, title: row.name, description: row.description },
-                            !row.available
-                                ? ui.button({ key: rowKey + "-remove", text: "Remove", icon: "trash", variant: "ghost", size: "small", disabled: state.saving, onPress: () => { const live = liveLists(); void mutateSettings(opts.patch(helpers.removeMcpServerFromLists(live.allow, live.deny, row.name))); } })
-                                : ui.switch({
-                                    key: rowKey + "-switch",
-                                    label: row.name + " (" + scopeLabel + ")",
-                                    checked: row.enabled === true,
-                                    disabled: state.saving || !row.eligible,
-                                    onChange: (e) => {
-                                        const live = liveLists();
-                                        const next = e.checked === true;
-                                        void mutateSettings(opts.patch(helpers.toggleMcpServerAccess(live.allow, live.deny, row.name, next, opts.scope)));
-                                    },
-                                }),
-                        );
-                    },
-                ),
-            );
+            const liveLists = () => opts.lists(state.snapshot.effective);
+            const removeRow = (/** @type {any} */ row) => { const live = liveLists(); void mutateSettings(opts.patch(helpers.removeMcpServerFromLists(live.allow, live.deny, row.name))); };
+            const toggleRow = (/** @type {any} */ row, /** @type {boolean} */ next) => { const live = liveLists(); void mutateSettings(opts.patch(helpers.toggleMcpServerAccess(live.allow, live.deny, row.name, next, opts.scope))); };
+            rows.push(...ui.each(
+                serverRows,
+                keyFor,
+                (row) => [row.name, String(row.enabled), row.description, String(row.available), String(row.eligible), String(state.saving), lists.allow.join(","), lists.deny.join(",")].join("|"),
+                (row) => {
+                    const rowKey = keyFor(row);
+                    return ui.settingsRow(
+                        { id: rowKey, key: rowKey, title: row.name, description: row.description },
+                        !row.available
+                            ? ui.button({ key: rowKey + "-remove", text: "Remove", icon: "trash", variant: "ghost", size: "small", disabled: state.saving, onPress: () => removeRow(row) })
+                            : ui.switch({ key: rowKey + "-switch", label: row.name + " (" + scopeLabel + ")", checked: row.enabled === true, disabled: state.saving || !row.eligible, onChange: (e) => toggleRow(row, e.checked === true) }),
+                    );
+                },
+            ));
         }
         return renderSection(opts.key, opts.title, rows, opts.footer);
     }
@@ -937,12 +859,10 @@ module.exports = plugin.defineWindow((ctx) => {
             if (snap.legacyOptionsNotice) noticeRows.push(ui.settingsRow({ id: "agy-notice-legacy", key: "agy-notice-legacy", title: "Legacy opencode.json(c) options", description: snap.legacyOptionsNotice }));
             if (snap.duplicateConnectionsNotice) noticeRows.push(ui.settingsRow({ id: "agy-notice-duplicate-connections", key: "agy-notice-duplicate-connections", title: "Duplicate Antigravity accounts", description: snap.duplicateConnectionsNotice }));
             if (state.settingsError) noticeRows.push(ui.settingsRow({ id: "agy-notice-error", key: "agy-notice-error", title: "Settings error", description: state.settingsError }));
-            if (state.needsRefresh) {
-                noticeRows.push(ui.settingsRow(
-                    { id: "agy-notice-refresh", key: "agy-notice-refresh", title: "Active sessions need refresh", description: "New sessions use the updated settings automatically. Refresh active sessions to apply them now." },
-                    routedSession() ? ui.button({ key: "agy-notice-refresh-button", text: "Refresh active session", icon: "refresh", variant: "contrast", size: "small", onPress: () => { void runRefresh(); } }) : undefined,
-                ));
-            }
+            if (state.needsRefresh) noticeRows.push(ui.settingsRow(
+                { id: "agy-notice-refresh", key: "agy-notice-refresh", title: "Active sessions need refresh", description: "New sessions use the updated settings automatically. Refresh active sessions to apply them now." },
+                routedSession() ? ui.button({ key: "agy-notice-refresh-button", text: "Refresh active session", icon: "refresh", variant: "contrast", size: "small", onPress: () => { void runRefresh(); } }) : undefined,
+            ));
             return noticeRows.length > 0 ? renderSection("agy-notice", "Notice", noticeRows) : null;
         });
         const desktopSection = view.Memo("agy-settings-desktop-tui-section", sectionKeys["desktop-tui"], () =>
@@ -960,35 +880,27 @@ module.exports = plugin.defineWindow((ctx) => {
         const bridgesSection = view.Memo("agy-settings-bridges-section", sectionKeys.bridges, () =>
             renderSection("agy-section-bridges", "Integrations & Sign-in", renderControlRows("bridges", effective), "Changes apply to new sessions. Refresh active sessions to apply them now."),
         );
-        const codeModeSection = view.Memo("agy-settings-code-mode-section", sectionKeys["code-mode"], () =>
-            renderMcpSection({
-                key: "agy-section-code-mode", title: "Code Mode", footer: CODE_MODE_FOOTER, scope: "codeMode",
-                /** @param {any} e @returns {any} */
-                lists: (e) => ({ allow: e.codeMode.mcpAllow, deny: e.codeMode.mcpDeny }),
-                /** @param {any} u @returns {any} */
-                patch: (u) => ({ codeMode: { mcpAllow: u.allow, mcpDeny: u.deny } }),
-                /** @returns {any} */
-                leadingRows: () => {
-                    const rows = [...renderControlRows("code-mode", effective)];
-                    if (effective.codeMode.mcpAllow.length > 0) {
-                        rows.push(ui.settingsRow({ id: "agy-codemode-allowlist", key: "agy-codemode-allowlist", title: "Custom server list active", description: "Only selected servers are turned on. New servers start off until you turn them on." }, ui.button({ key: "agy-codemode-allow-all", text: "Allow all servers", variant: "neutral", size: "small", disabled: state.saving, onPress: () => { void mutateSettings({ codeMode: { mcpAllow: [] } }, "Code Mode now follows all connected MCP servers."); } })));
-                    }
-                    return rows;
-                },
-                emptyRow: () => ui.settingsRow({ id: "agy-codemode-mcp-empty", key: "agy-codemode-mcp-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage them here." }),
-            }),
-        );
-        const forwardSection = view.Memo("agy-settings-forward-section", sectionKeys["mcp-forward"], () =>
-            renderMcpSection({
-                key: "agy-section-forward", title: "MCP Forwarding", footer: FORWARD_FOOTER, scope: "mcpForward",
-                /** @param {any} e @returns {any} */
-                lists: (e) => ({ allow: e.mcpForward.allow, deny: e.mcpForward.deny }),
-                /** @param {any} u @returns {any} */
-                patch: (u) => ({ mcpForward: { allow: u.allow, deny: u.deny } }),
-                leadingRows: () => renderControlRows("mcp-forward", effective),
-                emptyRow: () => ui.settingsRow({ id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage forwarding here." }),
-            }),
-        );
+        /** @param {any} spec @returns {any} */
+        const mcpSection = (spec) => view.Memo(spec.memoKey, sectionKeys[spec.sectionKey], () => renderMcpSection({
+            key: spec.key, title: spec.title, footer: spec.footer, scope: spec.scope, lists: spec.lists, patch: spec.patch,
+            leadingRows: () => spec.leadingRows(), emptyRow: () => ui.settingsRow(spec.empty),
+        }));
+        const codeModeSection = mcpSection({
+            memoKey: "agy-settings-code-mode-section", sectionKey: "code-mode", key: "agy-section-code-mode", title: "Code Mode", footer: CODE_MODE_FOOTER, scope: "codeMode",
+            lists: (/** @type {any} */ e) => ({ allow: e.codeMode.mcpAllow, deny: e.codeMode.mcpDeny }), patch: (/** @type {any} */ u) => ({ codeMode: { mcpAllow: u.allow, mcpDeny: u.deny } }),
+            leadingRows: () => {
+                const rows = [...renderControlRows("code-mode", effective)];
+                if (effective.codeMode.mcpAllow.length > 0) rows.push(ui.settingsRow({ id: "agy-codemode-allowlist", key: "agy-codemode-allowlist", title: "Custom server list active", description: "Only selected servers are turned on. New servers start off until you turn them on." }, ui.button({ key: "agy-codemode-allow-all", text: "Allow all servers", variant: "neutral", size: "small", disabled: state.saving, onPress: () => { void mutateSettings({ codeMode: { mcpAllow: [] } }, "Code Mode now follows all connected MCP servers."); } })));
+                return rows;
+            },
+            empty: { id: "agy-codemode-mcp-empty", key: "agy-codemode-mcp-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage them here." },
+        });
+        const forwardSection = mcpSection({
+            memoKey: "agy-settings-forward-section", sectionKey: "mcp-forward", key: "agy-section-forward", title: "MCP Forwarding", footer: FORWARD_FOOTER, scope: "mcpForward",
+            lists: (/** @type {any} */ e) => ({ allow: e.mcpForward.allow, deny: e.mcpForward.deny }), patch: (/** @type {any} */ u) => ({ mcpForward: { allow: u.allow, deny: u.deny } }),
+            leadingRows: () => renderControlRows("mcp-forward", effective),
+            empty: { id: "agy-mcp-forward-empty", key: "agy-mcp-forward-empty", title: "No MCP servers found", description: "Add MCP servers in opencode.json(c) to manage forwarding here." },
+        });
         const quotaBridgeSection = view.Memo("agy-settings-quota-bridge-section", [sectionKeys["quota-bridge-base"], String(portEditor.Version()), String(tokenEditor.Version())].join("|"), () => {
             const canClearPort = canClearQuotaBridgePort(snap);
             const canClearToken = (overrides.quotaBridge && overrides.quotaBridge.hasTokenOverride === true) || tokenInfo.source === "storage";
@@ -1089,12 +1001,9 @@ module.exports = plugin.defineWindow((ctx) => {
         if (cachedPillFormatters) return cachedPillFormatters;
         const I18n = getI18n();
         const formatters = /** @type {any} */ ({});
-        if (I18n && typeof I18n.Date === "function") {
-            formatters.formatDate = (/** @type {number} */ ms, /** @type {any} */ style) => { try { const value = I18n.Date(ms, style); return typeof value === "string" && value.trim() !== "" ? value : undefined; } catch { return undefined; } };
-        }
-        if (I18n && typeof I18n.Number === "function") {
-            formatters.formatPercent = (/** @type {number} */ pct) => { try { const value = I18n.Number(pct / 100, { style: "percent", maxFraction: 0 }); return typeof value === "string" && value.trim() !== "" ? value : undefined; } catch { return undefined; } };
-        }
+        const safeFormat = (/** @type {() => any} */ fn) => { try { const value = fn(); return typeof value === "string" && value.trim() !== "" ? value : undefined; } catch { return undefined; } };
+        if (I18n && typeof I18n.Date === "function") formatters.formatDate = (/** @type {number} */ ms, /** @type {any} */ style) => safeFormat(() => I18n.Date(ms, style));
+        if (I18n && typeof I18n.Number === "function") formatters.formatPercent = (/** @type {number} */ pct) => safeFormat(() => I18n.Number(pct / 100, { style: "percent", maxFraction: 0 }));
         if (I18n) cachedPillFormatters = formatters;
         return formatters;
     };
@@ -1536,9 +1445,7 @@ module.exports = plugin.defineWindow((ctx) => {
         autoUpdatePending = false;
         stopRpcEvents();
         disconnectAll([stopRpcEventConn, stopServerConnected, stopRoutedChanged, stopSessionChanged, stopServersChanged, stopModelsChanged, stopVisibilityChanged, stopPickerChanged]);
-        for (const t of tasks) {
-            if (t && typeof t.cancel === "function") { try { t.cancel(); } catch {} }
-        }
+        for (const t of tasks) cancelHandle(t);
         tasks.length = 0;
     });
 });
