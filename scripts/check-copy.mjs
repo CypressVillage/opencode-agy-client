@@ -11,22 +11,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
-const PRIMARY_COPY_FILES = [
-  "src/tui-helpers.ts",
-  "src/gui-helpers.ts",
-  "src/rune-helpers-entry.ts",
-  "src/tui.tsx",
-  "src/rune/init.js",
-  "src/rune/plugin.toml",
-];
-
-const SECONDARY_COPY_FILES = [
-  "src/index.ts",
-  "src/session-status.ts",
-  "src/binary.ts",
-  "src/session-bridge.ts",
-  "src/settings-store.ts",
-];
+const PRIMARY_COPY_FILES = ["src/tui-helpers.ts", "src/gui-helpers.ts", "src/rune-helpers-entry.ts", "src/tui.tsx", "src/rune/init.js", "src/rune/plugin.toml"];
+const SECONDARY_COPY_FILES = ["src/index.ts", "src/session-status.ts", "src/binary.ts", "src/session-bridge.ts", "src/settings-store.ts"];
 
 const ALL_COPY_FILES = [...PRIMARY_COPY_FILES, ...SECONDARY_COPY_FILES];
 const EXCLUDED_FILES = new Set(["src/rune/helpers.js"]);
@@ -42,100 +28,11 @@ const DRIFT_FLAG_THRESHOLD = 0.5;
 const CONFIDENCE_MIN_THRESHOLD = 0.7;
 const MIN_GEMINI_API_VERSION = [0, 8, 0];
 
-const UI_PROP_KEYS = new Set([
-  "title",
-  "label",
-  "tuiLabel",
-  "description",
-  "searchDesc",
-  "message",
-  "placeholder",
-  "help",
-  "footer",
-  "notice",
-  "legacyOptionsNotice",
-  "duplicateConnectionsNotice",
-  "tooltip",
-  "summary",
-  "warning",
-  "detail",
-]);
+const keySet = (tokens) => new Set(tokens.trim().split(/\s+/));
 
-const SKIP_PROP_KEYS = new Set([
-  "keywords",
-  "id",
-  "key",
-  "keyPrefix",
-  "rowId",
-  "section",
-  "group",
-  "icon",
-  "idleIcon",
-  "tone",
-  "color",
-  "track",
-  "progress",
-  "hover",
-  "cursor",
-  "path",
-  "type",
-  "method",
-  "header",
-  "url",
-  "model",
-  "providerID",
-  "modelID",
-  "storageKey",
-  "envVar",
-  "command",
-  "cmd",
-  "kind",
-  "scope",
-  "page",
-  "mode",
-  "code",
-  "status",
-  "role",
-  "format",
-  "style",
-  "theme",
-  "alignment",
-  "align",
-  "justify",
-  "direction",
-  "flexDirection",
-  "position",
-  "width",
-  "height",
-  "size",
-  "source",
-  "event",
-  "pattern",
-  "mimeType",
-  "mime_type",
-]);
-
-const SKIP_JSX_ATTRS = new Set([
-  "key",
-  "id",
-  "className",
-  "color",
-  "fg",
-  "bg",
-  "borderColor",
-  "align",
-  "justify",
-  "direction",
-  "flexDirection",
-  "position",
-  "width",
-  "height",
-  "padding",
-  "margin",
-  "gap",
-  "wrap",
-  "style",
-]);
+const UI_PROP_KEYS = keySet("title label tuiLabel description searchDesc message placeholder help footer notice legacyOptionsNotice duplicateConnectionsNotice tooltip summary warning detail");
+const SKIP_PROP_KEYS = keySet("keywords id key keyPrefix rowId section group icon idleIcon tone color track progress hover cursor path type method header url model providerID modelID storageKey envVar command cmd kind scope page mode code status role format style theme alignment align justify direction flexDirection position width height size source event pattern mimeType mime_type");
+const SKIP_JSX_ATTRS = keySet("key id className color fg bg borderColor align justify direction flexDirection position width height padding margin gap wrap style");
 
 function normalizeRelPath(filePath) {
   return String(filePath).replaceAll("\\", "/").replace(/^\.\//, "");
@@ -687,6 +584,22 @@ function makeCopyQuestions(batchSize) {
   return questions;
 }
 
+function packDecideBatches(entries, batchSize, templateQuestions, keyName, formatSlot) {
+  const batches = [];
+  for (let start = 0; start < entries.length; start += batchSize) {
+    const slice = entries.slice(start, start + batchSize);
+    const lines = Array.from({ length: batchSize }, (_, slot) => `${slot + 1}. ${formatSlot(slice[slot])}`);
+    batches.push({
+      batchIndex: batches.length,
+      [keyName]: slice,
+      slots: batchSize,
+      stdinText: lines.join("\n") + "\n",
+      body: { model: "gemini-decision-2", questions: templateQuestions },
+    });
+  }
+  return batches;
+}
+
 /**
  * Packs extracted UI strings into fixed-size numbered batches for `gemini-api decide`.
  */
@@ -695,29 +608,9 @@ export function packCopyBatches(items, batchSize = COPY_BATCH_SIZE) {
     throw new Error(`Batch size must be an integer from ${MIN_COPY_BATCH_SIZE} to ${MAX_COPY_BATCH_SIZE} (got ${batchSize}).`);
   }
   if (items.length === 0) return [];
-
-  const templateQuestions = makeCopyQuestions(batchSize);
-  const batches = [];
-  for (let start = 0; start < items.length; start += batchSize) {
-    const slice = items.slice(start, start + batchSize);
-    const lines = [];
-    for (let slot = 0; slot < batchSize; slot += 1) {
-      const entry = slice[slot];
-      const text = entry ? entry.text.replace(/[\r\n]+/g, " ").trim() : "[unused slot]";
-      lines.push(`${slot + 1}. ${text}`);
-    }
-    batches.push({
-      batchIndex: batches.length,
-      items: slice,
-      slots: batchSize,
-      stdinText: lines.join("\n") + "\n",
-      body: {
-        model: "gemini-decision-2",
-        questions: templateQuestions,
-      },
-    });
-  }
-  return batches;
+  return packDecideBatches(items, batchSize, makeCopyQuestions(batchSize), "items", (entry) =>
+    entry ? entry.text.replace(/[\r\n]+/g, " ").trim() : "[unused slot]",
+  );
 }
 
 function makeDriftQuestions(batchSize) {
@@ -742,70 +635,45 @@ function makeDriftQuestions(batchSize) {
 export function packDriftBatches(pairs, batchSize = DRIFT_BATCH_SIZE) {
   const matched = pairs.filter((pair) => !pair.missingInToml);
   if (matched.length === 0) return [];
-  const templateQuestions = makeDriftQuestions(batchSize);
-  const batches = [];
-  for (let start = 0; start < matched.length; start += batchSize) {
-    const slice = matched.slice(start, start + batchSize);
-    const lines = [];
-    for (let slot = 0; slot < batchSize; slot += 1) {
-      const pair = slice[slot];
-      if (pair) {
-        lines.push(
-          `${slot + 1}. ID=${pair.id} | TUI="${pair.tuiTitle}: ${pair.tuiDescription}" | RUNE="${pair.tomlTitle}: ${pair.tomlDescription}"`,
-        );
-      } else {
-        lines.push(`${slot + 1}. ID=unused | TUI="Unused: Unused." | RUNE="Unused: Unused"`);
-      }
-    }
-    batches.push({
-      batchIndex: batches.length,
-      pairs: slice,
-      slots: batchSize,
-      stdinText: lines.join("\n") + "\n",
-      body: {
-        model: "gemini-decision-2",
-        questions: templateQuestions,
-      },
-    });
-  }
-  return batches;
+  return packDecideBatches(matched, batchSize, makeDriftQuestions(batchSize), "pairs", (pair) =>
+    pair
+      ? `ID=${pair.id} | TUI="${pair.tuiTitle}: ${pair.tuiDescription}" | RUNE="${pair.tomlTitle}: ${pair.tomlDescription}"`
+      : `ID=unused | TUI="Unused: Unused." | RUNE="Unused: Unused"`,
+  );
+}
+
+function readGateAnswer(answer, field) {
+  const value = typeof answer?.[field] === "number" ? answer[field] : null;
+  const confidence = typeof answer?.confidence === "number" ? answer.confidence : 0;
+  return { value, confidence };
+}
+
+function evaluateAnswerGate(value, confidence, flagTest) {
+  const missing = value === null;
+  const flag = !missing && flagTest(value);
+  const uncertain = missing || confidence < CONFIDENCE_MIN_THRESHOLD;
+  return { missing, flag, uncertain, failed: missing || (flag && !uncertain), shouldPrint: missing || flag || uncertain };
 }
 
 /**
  * Evaluates a single copy item's `jargon` (`noul`) and `clarity` (`score`) answers.
  */
 export function evaluateCopyItem(item, jargonAnswer, clarityAnswer) {
-  const jargon = typeof jargonAnswer?.noul === "number" ? jargonAnswer.noul : null;
-  const jargonConf = typeof jargonAnswer?.confidence === "number" ? jargonAnswer.confidence : 0;
-  const clarity = typeof clarityAnswer?.score === "number" ? clarityAnswer.score : null;
-  const clarityConf = typeof clarityAnswer?.confidence === "number" ? clarityAnswer.confidence : 0;
-
-  const missingAnswer = jargon === null || clarity === null;
-  const jargonFlag = jargon !== null && jargon >= JARGON_FLAG_THRESHOLD;
-  const clarityFlag = clarity !== null && clarity < CLARITY_FLAG_THRESHOLD;
-  const jargonUncertain = jargon === null || jargonConf < CONFIDENCE_MIN_THRESHOLD;
-  const clarityUncertain = clarity === null || clarityConf < CONFIDENCE_MIN_THRESHOLD;
-
-  const uncertain = jargonUncertain || clarityUncertain;
-  const failed =
-    missingAnswer ||
-    (jargonFlag && !jargonUncertain) ||
-    (clarityFlag && !clarityUncertain);
-  const shouldPrint = missingAnswer || jargonFlag || clarityFlag || uncertain;
+  const jargonRaw = readGateAnswer(jargonAnswer, "noul");
+  const clarityRaw = readGateAnswer(clarityAnswer, "score");
+  const jargonGate = evaluateAnswerGate(jargonRaw.value, jargonRaw.confidence, (v) => v >= JARGON_FLAG_THRESHOLD);
+  const clarityGate = evaluateAnswerGate(clarityRaw.value, clarityRaw.confidence, (v) => v < CLARITY_FLAG_THRESHOLD);
+  const missingAnswer = jargonGate.missing || clarityGate.missing;
+  const uncertain = jargonGate.uncertain || clarityGate.uncertain;
 
   return {
-    item,
-    jargon,
-    jargonConf,
-    clarity,
-    clarityConf,
-    jargonFlag,
-    clarityFlag,
-    jargonUncertain,
-    clarityUncertain,
+    item, jargon: jargonRaw.value, jargonConf: jargonRaw.confidence,
+    clarity: clarityRaw.value, clarityConf: clarityRaw.confidence,
+    jargonFlag: jargonGate.flag, clarityFlag: clarityGate.flag,
+    jargonUncertain: jargonGate.uncertain, clarityUncertain: clarityGate.uncertain,
     uncertain,
-    failed,
-    shouldPrint,
+    failed: missingAnswer || (jargonGate.flag && !jargonGate.uncertain) || (clarityGate.flag && !clarityGate.uncertain),
+    shouldPrint: missingAnswer || jargonGate.flag || clarityGate.flag || uncertain,
   };
 }
 
@@ -814,34 +682,13 @@ export function evaluateCopyItem(item, jargonAnswer, clarityAnswer) {
  */
 export function evaluateDriftPair(pair, driftAnswer) {
   if (pair.missingInToml) {
-    return {
-      pair,
-      drift: 1,
-      confidence: 1,
-      missingInToml: true,
-      driftFlag: true,
-      uncertain: false,
-      failed: true,
-      shouldPrint: true,
-    };
+    return { pair, drift: 1, confidence: 1, missingInToml: true, driftFlag: true, uncertain: false, failed: true, shouldPrint: true };
   }
-  const drift = typeof driftAnswer?.noul === "number" ? driftAnswer.noul : null;
-  const confidence = typeof driftAnswer?.confidence === "number" ? driftAnswer.confidence : 0;
-  const missingAnswer = drift === null;
-  const driftFlag = drift !== null && drift >= DRIFT_FLAG_THRESHOLD;
-  const uncertain = drift === null || confidence < CONFIDENCE_MIN_THRESHOLD;
-  const failed = missingAnswer || (driftFlag && !uncertain);
-  const shouldPrint = missingAnswer || driftFlag || uncertain;
-
+  const driftRaw = readGateAnswer(driftAnswer, "noul");
+  const driftGate = evaluateAnswerGate(driftRaw.value, driftRaw.confidence, (v) => v >= DRIFT_FLAG_THRESHOLD);
   return {
-    pair,
-    drift,
-    confidence,
-    missingInToml: false,
-    driftFlag,
-    uncertain,
-    failed,
-    shouldPrint,
+    pair, drift: driftRaw.value, confidence: driftRaw.confidence, missingInToml: false,
+    driftFlag: driftGate.flag, uncertain: driftGate.uncertain, failed: driftGate.failed, shouldPrint: driftGate.shouldPrint,
   };
 }
 

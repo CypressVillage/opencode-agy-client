@@ -27,6 +27,27 @@ const SURFACE_REQUIRED_QUESTIONS = {
   ],
 };
 
+const BOOLEAN_FLAGS = new Map([
+  ["h", "help"], ["help", "help"], ["dryrun", "dryRun"], ["dry-run", "dryRun"],
+  ["realtime", "realtime"], ["skipservicestatus", "skipServiceStatus"], ["skip-service-status", "skipServiceStatus"],
+]);
+
+const VALUE_FLAGS = new Map([
+  ["serverurl", "serverUrl"], ["server-url", "serverUrl"],
+  ["scene", "scene"], ["at", "at"],
+  ["script", "scriptPath"], ["scriptpath", "scriptPath"], ["script-path", "scriptPath"],
+  ["surface", "surface"],
+  ["screenshotpath", "screenshotPath"], ["screenshot-path", "screenshotPath"],
+  ["plugindir", "pluginDir"], ["plugin-dir", "pluginDir"],
+  ["verifyscriptpath", "verifyScriptPath"], ["verify-script", "verifyScriptPath"], ["verify-script-path", "verifyScriptPath"],
+  ["size", "size"], ["theme", "theme"],
+]);
+
+const VISUAL_QUESTION_RULES = {
+  noul: { field: "noul", threshold: VISUAL_NOUL_PASS_THRESHOLD },
+  score: { field: "score", threshold: VISUAL_SCORE_PASS_THRESHOLD },
+};
+
 function takeFlagValue(argv, idx, inlineVal) {
   if (inlineVal !== undefined) return { value: inlineVal, nextIdx: idx };
   if (idx + 1 >= argv.length) {
@@ -42,15 +63,7 @@ export function parseVisualArgs(argv, env = process.env, repoRoot = process.cwd(
   const userProfile = env.USERPROFILE || os.homedir();
   const tempRoot = env.TEMP || env.TMP || os.tmpdir();
   const opts = {
-    verifyScriptPath: path.join(
-      userProfile,
-      ".config",
-      "opencode",
-      "skills",
-      "opencode-desktop",
-      "scripts",
-      "verify-rune-gui.ps1",
-    ),
+    verifyScriptPath: path.join(userProfile, ".config", "opencode", "skills", "opencode-desktop", "scripts", "verify-rune-gui.ps1"),
     pluginDir: path.join(repoRoot, "src", "rune"),
     screenshotPath: path.join(tempRoot, "opencode", "agy-rune-visual.png"),
     specPath: path.join(repoRoot, "scripts", "rune-visual-checks.json"),
@@ -74,53 +87,13 @@ export function parseVisualArgs(argv, env = process.env, repoRoot = process.cwd(
     const inlineVal = eqIdx >= 0 ? raw.slice(eqIdx + 1) : undefined;
     const key = flagPart.replace(/^-+/, "").toLowerCase();
 
-    if (key === "h" || key === "help") {
-      opts.help = true;
-    } else if (key === "dryrun" || key === "dry-run") {
-      opts.dryRun = true;
-    } else if (key === "realtime") {
-      opts.realtime = true;
-    } else if (key === "skipservicestatus" || key === "skip-service-status") {
-      opts.skipServiceStatus = true;
-    } else if (key === "serverurl" || key === "server-url") {
+    const boolKey = BOOLEAN_FLAGS.get(key);
+    const valueKey = VALUE_FLAGS.get(key);
+    if (boolKey) {
+      opts[boolKey] = true;
+    } else if (valueKey) {
       const taken = takeFlagValue(argv, i, inlineVal);
-      opts.serverUrl = taken.value;
-      i = taken.nextIdx;
-    } else if (key === "scene") {
-      const taken = takeFlagValue(argv, i, inlineVal);
-      opts.scene = taken.value;
-      i = taken.nextIdx;
-    } else if (key === "at") {
-      const taken = takeFlagValue(argv, i, inlineVal);
-      opts.at = taken.value;
-      i = taken.nextIdx;
-    } else if (key === "script" || key === "scriptpath" || key === "script-path") {
-      const taken = takeFlagValue(argv, i, inlineVal);
-      opts.scriptPath = taken.value;
-      i = taken.nextIdx;
-    } else if (key === "surface") {
-      const taken = takeFlagValue(argv, i, inlineVal);
-      opts.surface = taken.value.toLowerCase();
-      i = taken.nextIdx;
-    } else if (key === "screenshotpath" || key === "screenshot-path") {
-      const taken = takeFlagValue(argv, i, inlineVal);
-      opts.screenshotPath = taken.value;
-      i = taken.nextIdx;
-    } else if (key === "plugindir" || key === "plugin-dir") {
-      const taken = takeFlagValue(argv, i, inlineVal);
-      opts.pluginDir = taken.value;
-      i = taken.nextIdx;
-    } else if (key === "verifyscriptpath" || key === "verify-script" || key === "verify-script-path") {
-      const taken = takeFlagValue(argv, i, inlineVal);
-      opts.verifyScriptPath = taken.value;
-      i = taken.nextIdx;
-    } else if (key === "size") {
-      const taken = takeFlagValue(argv, i, inlineVal);
-      opts.size = taken.value;
-      i = taken.nextIdx;
-    } else if (key === "theme") {
-      const taken = takeFlagValue(argv, i, inlineVal);
-      opts.theme = taken.value;
+      opts[valueKey] = valueKey === "surface" ? taken.value.toLowerCase() : taken.value;
       i = taken.nextIdx;
     } else {
       throw new Error(`Unknown argument: ${raw}`);
@@ -141,25 +114,17 @@ export function buildVerifyRuneArgs(opts, { useLegacyPowerShell = false } = {}) 
     ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", opts.verifyScriptPath]
     : ["-NoProfile", "-File", opts.verifyScriptPath];
 
-  args.push(
-    "-PluginDir",
-    opts.pluginDir,
-    "-IncludePluginIndex",
-    "-ExpectPlugin",
-    "opencode-agy-client",
-    "-ScreenshotPath",
-    opts.screenshotPath,
-  );
-
-  if (opts.serverUrl) args.push("-ServerUrl", opts.serverUrl);
-  if (opts.scene) args.push("-Scene", opts.scene);
-  if (opts.realtime) args.push("-Realtime");
-  if (opts.at) args.push("-At", opts.at);
-  if (opts.scriptPath) args.push("-ScriptPath", opts.scriptPath);
-  if (opts.size) args.push("-Size", opts.size);
-  if (opts.theme) args.push("-Theme", opts.theme);
-  if (opts.skipServiceStatus) args.push("-SkipServiceStatus");
-
+  args.push("-PluginDir", opts.pluginDir, "-IncludePluginIndex", "-ExpectPlugin", "opencode-agy-client", "-ScreenshotPath", opts.screenshotPath);
+  const optionalFlags = [
+    ["-ServerUrl", opts.serverUrl], ["-Scene", opts.scene], ["-Realtime", opts.realtime, true],
+    ["-At", opts.at], ["-ScriptPath", opts.scriptPath], ["-Size", opts.size],
+    ["-Theme", opts.theme], ["-SkipServiceStatus", opts.skipServiceStatus, true],
+  ];
+  for (const [flag, value, isBoolean] of optionalFlags) {
+    if (!value) continue;
+    args.push(flag);
+    if (!isBoolean) args.push(value);
+  }
   return args;
 }
 
@@ -167,29 +132,19 @@ export function buildVerifyRuneArgs(opts, { useLegacyPowerShell = false } = {}) 
  * Validates `verify-rune-gui.ps1` exit code and parsed JSON payload (`ok` and `screenshot.ok`).
  */
 export function parseVerifyRuneOutput(stdout, exitCode = 0) {
-  let parsed = null;
+  let parsed;
   try {
     parsed = JSON.parse(String(stdout || "").trim());
   } catch (err) {
-    return {
-      ok: false,
-      exitCode,
-      data: null,
-      reason: `verify-rune-gui.ps1 output is not valid JSON (exit ${exitCode}): ${err.message}`,
-    };
+    return { ok: false, exitCode, data: null, reason: `verify-rune-gui.ps1 output is not valid JSON (exit ${exitCode}): ${err.message}` };
   }
-  if (exitCode !== 0 || parsed?.ok !== true || parsed?.screenshot?.ok !== true) {
-    const failures = Array.isArray(parsed?.failures) && parsed.failures.length > 0
-      ? parsed.failures.join("; ")
-      : `ok=${String(parsed?.ok)}, screenshot.ok=${String(parsed?.screenshot?.ok)}`;
-    return {
-      ok: false,
-      exitCode,
-      data: parsed,
-      reason: `verify-rune-gui.ps1 gate failed (exit ${exitCode}): ${failures}`,
-    };
+  if (exitCode === 0 && parsed?.ok === true && parsed?.screenshot?.ok === true) {
+    return { ok: true, exitCode, data: parsed, reason: "" };
   }
-  return { ok: true, exitCode, data: parsed, reason: "" };
+  const failures = Array.isArray(parsed?.failures) && parsed.failures.length > 0
+    ? parsed.failures.join("; ")
+    : `ok=${String(parsed?.ok)}, screenshot.ok=${String(parsed?.screenshot?.ok)}`;
+  return { ok: false, exitCode, data: parsed, reason: `verify-rune-gui.ps1 gate failed (exit ${exitCode}): ${failures}` };
 }
 
 /**
@@ -198,12 +153,11 @@ export function parseVerifyRuneOutput(stdout, exitCode = 0) {
 export function evaluateVisualDecision(answers, spec, surface = "default") {
   const requiredKeys = new Set(SURFACE_REQUIRED_QUESTIONS[surface] || SURFACE_REQUIRED_QUESTIONS.default);
   const questions = spec?.questions || {};
-  const questionEntries = Object.entries(questions);
   const results = [];
   const failures = [];
   const lowConfidence = [];
 
-  for (const [key, q] of questionEntries) {
+  for (const [key, q] of Object.entries(questions)) {
     const ans = answers?.[key];
     const required = requiredKeys.has(key);
     if (!ans || typeof ans !== "object") {
@@ -211,58 +165,27 @@ export function evaluateVisualDecision(answers, spec, surface = "default") {
       results.push({ key, type: q.type, required, value: null, confidence: 0, passed: false, uncertain: true });
       continue;
     }
-
     const confidence = typeof ans.confidence === "number" ? ans.confidence : 0;
     const uncertain = confidence < VISUAL_CONFIDENCE_MIN_THRESHOLD;
     if (uncertain) {
       lowConfidence.push(`${key}: confidence=${confidence.toFixed(2)} (< ${VISUAL_CONFIDENCE_MIN_THRESHOLD})`);
     }
-
-    let value = null;
-    let passed = true;
-    if (q.type === "noul") {
-      value = typeof ans.noul === "number" ? ans.noul : null;
-      if (required && (value === null || value < VISUAL_NOUL_PASS_THRESHOLD)) {
-        passed = false;
-        failures.push(
-          `${key}: noul=${value === null ? "n/a" : value.toFixed(2)} (< ${VISUAL_NOUL_PASS_THRESHOLD}, conf=${confidence.toFixed(2)})`,
-        );
-      }
-    } else if (q.type === "score") {
-      value = typeof ans.score === "number" ? ans.score : null;
-      if (required && (value === null || value < VISUAL_SCORE_PASS_THRESHOLD)) {
-        passed = false;
-        failures.push(
-          `${key}: score=${value === null ? "n/a" : value.toFixed(2)} (< ${VISUAL_SCORE_PASS_THRESHOLD}, conf=${confidence.toFixed(2)})`,
-        );
-      }
+    const rule = VISUAL_QUESTION_RULES[q.type];
+    const value = rule && typeof ans[rule.field] === "number" ? ans[rule.field] : null;
+    const belowThreshold = rule !== undefined && required && (value === null || value < rule.threshold);
+    if (belowThreshold) {
+      failures.push(`${key}: ${rule.field}=${value === null ? "n/a" : value.toFixed(2)} (< ${rule.threshold}, conf=${confidence.toFixed(2)})`);
     }
-
-    results.push({ key, type: q.type, required, value, confidence, passed: passed && !uncertain, uncertain });
+    results.push({ key, type: q.type, required, value, confidence, passed: !belowThreshold && !uncertain, uncertain });
   }
 
   for (const key of requiredKeys) {
-    if (!Object.prototype.hasOwnProperty.call(questions, key)) {
-      failures.push(`${key}: required question missing from spec`);
-      results.push({
-        key,
-        type: "unknown",
-        required: true,
-        value: null,
-        confidence: 0,
-        passed: false,
-        uncertain: true,
-      });
-    }
+    if (Object.prototype.hasOwnProperty.call(questions, key)) continue;
+    failures.push(`${key}: required question missing from spec`);
+    results.push({ key, type: "unknown", required: true, value: null, confidence: 0, passed: false, uncertain: true });
   }
 
-  return {
-    ok: failures.length === 0 && lowConfidence.length === 0,
-    surface,
-    results,
-    failures,
-    lowConfidence,
-  };
+  return { ok: failures.length === 0 && lowConfidence.length === 0, surface, results, failures, lowConfidence };
 }
 
 function defaultSpawnPowerShell(opts) {
