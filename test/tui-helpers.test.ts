@@ -75,14 +75,14 @@ import {
   type QuotaUpdatedEventPayload,
 } from "../src/tui-helpers.js";
 
-function createRpcEventSource() {
-  const handlersByType = new Map<string, Set<(event: any) => void>>();
+function createEventBusStub() {
+  const handlersByType = new Map<string, Set<(event?: any) => void>>();
   let unsubCount = 0;
   return {
     handlersByType,
     getUnsubCount: () => unsubCount,
     data: {
-      on(type: string, handler: (event: any) => void) {
+      on(type: string, handler: (event?: any) => void) {
         let set = handlersByType.get(type);
         if (!set) {
           set = new Set();
@@ -98,43 +98,31 @@ function createRpcEventSource() {
   };
 }
 
+function makeQuotaEntry(label: string, pct: number, resetMs?: number, name = "gemini"): QuotaEntryLike {
+  return {
+    name,
+    label,
+    percentRemaining: pct,
+    ...(resetMs !== undefined ? { resetTimeIso: new Date(resetMs).toISOString() } : {}),
+  };
+}
+
 describe("subscribeServerReconnect", () => {
   test("subscribes to server.connected, triggers callback on reconnect, and cleans up idempotently", () => {
-    const handlers = new Map<string, Set<() => void>>();
-    let unsubCalls = 0;
-
-    const data = {
-      on(type: "server.connected", handler: () => void) {
-        let set = handlers.get(type);
-        if (!set) {
-          set = new Set();
-          handlers.set(type, set);
-        }
-        set.add(handler);
-        return () => {
-          unsubCalls += 1;
-          set?.delete(handler);
-        };
-      },
-    };
-
+    const { data, handlersByType, getUnsubCount } = createEventBusStub();
     let reconnects = 0;
     const cleanup = subscribeServerReconnect(data, () => {
       reconnects += 1;
     });
-
-    const registered = [...(handlers.get("server.connected") ?? [])];
+    const registered = [...(handlersByType.get("server.connected") ?? [])];
     expect(registered).toHaveLength(1);
-
     registered[0]!();
     registered[0]!();
     expect(reconnects).toBe(2);
-
     cleanup();
     cleanup();
-    expect(unsubCalls).toBe(1);
-    expect(handlers.get("server.connected")?.size ?? 0).toBe(0);
-
+    expect(getUnsubCount()).toBe(1);
+    expect(handlersByType.get("server.connected")?.size ?? 0).toBe(0);
     // Even if a misbehaving host invokes a cached reference after unsubscribe, it must not fire.
     registered[0]!();
     expect(reconnects).toBe(2);
@@ -145,17 +133,9 @@ describe("subscribeServerReconnect", () => {
     const cleanupUndefined = subscribeServerReconnect(undefined, () => {
       calls += 1;
     });
-    const cleanupVoidUnsub = subscribeServerReconnect(
-      {
-        on(_type, handler) {
-          handler();
-        },
-      },
-      () => {
-        calls += 1;
-      },
-    );
-
+    const cleanupVoidUnsub = subscribeServerReconnect({ on(_type, handler) { handler(); } }, () => {
+      calls += 1;
+    });
     expect(calls).toBe(1);
     expect(() => cleanupUndefined()).not.toThrow();
     expect(() => cleanupVoidUnsub()).not.toThrow();
@@ -164,34 +144,19 @@ describe("subscribeServerReconnect", () => {
 
 describe("subscribePluginUpdated", () => {
   test("subscribes to plugin.updated, triggers callback, and cleans up idempotently", () => {
-    const handlers = new Map<string, Set<(event: any) => void>>();
-    let unsubCalls = 0;
-    const data = {
-      on(type: "plugin.updated", handler: (event: any) => void) {
-        let set = handlers.get(type);
-        if (!set) {
-          set = new Set();
-          handlers.set(type, set);
-        }
-        set.add(handler);
-        return () => {
-          unsubCalls += 1;
-          set?.delete(handler);
-        };
-      },
-    };
+    const { data, handlersByType, getUnsubCount } = createEventBusStub();
     let updates = 0;
     const cleanup = subscribePluginUpdated(data, () => {
       updates += 1;
     });
-    const registered = [...(handlers.get("plugin.updated") ?? [])];
+    const registered = [...(handlersByType.get("plugin.updated") ?? [])];
     expect(registered).toHaveLength(1);
     registered[0]!({});
     expect(updates).toBe(1);
     cleanup();
     cleanup();
-    expect(unsubCalls).toBe(1);
-    expect(handlers.get("plugin.updated")?.size ?? 0).toBe(0);
+    expect(getUnsubCount()).toBe(1);
+    expect(handlersByType.get("plugin.updated")?.size ?? 0).toBe(0);
     registered[0]!({});
     expect(updates).toBe(1);
   });
@@ -241,74 +206,19 @@ describe("structured RPC events and block state helpers", () => {
     expect(formatCompactCooldown(now + 3_900_000, now)).toBe(" · 1h5m");
     expect(formatCompactCooldown(now - 10, now)).toBe("");
 
-    expect(
-      extractBlockStateFromRpcError({
-        type: "quota_failed",
-        message: "Antigravity global cooldown active",
-        data: { kind: "cooldown", untilMs: now + 60_000, message: "Antigravity global cooldown active" },
-      }),
-    ).toEqual({
-      kind: "cooldown",
-      untilMs: now + 60_000,
-      message: "Antigravity global cooldown active",
-    });
-
-    expect(
-      extractBlockStateFromRpcError({
-        type: "quota_failed",
-        message: "ToS disabled",
-        data: { kind: "tos_disabled", message: "ToS disabled" },
-      }),
-    ).toEqual({
-      kind: "tos_disabled",
-      message: "ToS disabled",
-    });
-
-    // Legacy server fallback without structured data.kind
-    expect(extractBlockStateFromRpcError(new Error("Account disabled for violation of Terms of Service"))).toEqual({
-      kind: "tos_disabled",
-      message: "Account disabled for violation of Terms of Service",
-    });
-    expect(extractBlockStateFromRpcError(new Error("429 cooldown active"))).toEqual({
-      kind: "cooldown",
-      message: "429 cooldown active",
-    });
-    expect(extractBlockStateFromRpcError(new Error("agy binary not found"))).toEqual({
-      kind: "none",
-      message: "agy binary not found",
-    });
-
-    // A structured `kind: "none"` payload must still let the message fall back to ToS/cooldown classification.
-    expect(
-      extractBlockStateFromRpcError({
-        type: "quota_failed",
-        message: "Account disabled for violation of Terms of Service",
-        data: { kind: "none", message: "quota request failed" },
-      }),
-    ).toEqual({
-      kind: "tos_disabled",
-      message: "Account disabled for violation of Terms of Service",
-    });
-    expect(
-      extractBlockStateFromRpcError({
-        type: "quota_failed",
-        message: "Antigravity global cooldown active (55s remaining)",
-        data: { kind: "none", message: "Antigravity global cooldown active (55s remaining)" },
-      }),
-    ).toEqual({
-      kind: "cooldown",
-      message: "Antigravity global cooldown active (55s remaining)",
-    });
-    expect(
-      extractBlockStateFromRpcError({
-        type: "quota_failed",
-        message: "agy usage timed out",
-        data: { kind: "none", message: "agy usage timed out" },
-      }),
-    ).toEqual({
-      kind: "none",
-      message: "agy usage timed out",
-    });
+    const errorCases: Array<[unknown, AgyBlockState]> = [
+      [{ type: "quota_failed", message: "Antigravity global cooldown active", data: { kind: "cooldown", untilMs: now + 60_000, message: "Antigravity global cooldown active" } }, { kind: "cooldown", untilMs: now + 60_000, message: "Antigravity global cooldown active" }],
+      [{ type: "quota_failed", message: "ToS disabled", data: { kind: "tos_disabled", message: "ToS disabled" } }, { kind: "tos_disabled", message: "ToS disabled" }],
+      // Legacy server fallback without structured data.kind
+      [new Error("Account disabled for violation of Terms of Service"), { kind: "tos_disabled", message: "Account disabled for violation of Terms of Service" }],
+      [new Error("429 cooldown active"), { kind: "cooldown", message: "429 cooldown active" }],
+      [new Error("agy binary not found"), { kind: "none", message: "agy binary not found" }],
+      // A structured `kind: "none"` payload must still let the message fall back to ToS/cooldown classification.
+      [{ type: "quota_failed", message: "Account disabled for violation of Terms of Service", data: { kind: "none", message: "quota request failed" } }, { kind: "tos_disabled", message: "Account disabled for violation of Terms of Service" }],
+      [{ type: "quota_failed", message: "Antigravity global cooldown active (55s remaining)", data: { kind: "none", message: "Antigravity global cooldown active (55s remaining)" } }, { kind: "cooldown", message: "Antigravity global cooldown active (55s remaining)" }],
+      [{ type: "quota_failed", message: "agy usage timed out", data: { kind: "none", message: "agy usage timed out" } }, { kind: "none", message: "agy usage timed out" }],
+    ];
+    for (const [input, expected] of errorCases) expect(extractBlockStateFromRpcError(input)).toEqual(expected);
   });
 
   test("formatQuotaBadge gives cooldown/ToS alerts priority over stale cached quota and hides expired cooldowns", () => {
@@ -324,29 +234,13 @@ describe("structured RPC events and block state helpers", () => {
       block: { kind: "cooldown", untilMs: now + 120_000, message: "Antigravity global cooldown active" },
       alert: "Antigravity global cooldown active",
     });
-    expect(cooldown).toEqual({
-      prefix: "AGY",
-      filled: "",
-      empty: "",
-      pctText: " paused",
-      resetText: " · 2m",
-      level: "warn",
-      isAlert: true,
-    });
+    expect(cooldown).toEqual({ prefix: "AGY", filled: "", empty: "", pctText: " paused", resetText: " · 2m", level: "warn", isAlert: true });
 
     const tos = formatQuotaBadge(cached, "gemini-3-pro", now, {
       block: { kind: "tos_disabled", message: "Account disabled" },
       alert: "Account disabled",
     });
-    expect(tos).toEqual({
-      prefix: "AGY",
-      filled: "",
-      empty: "",
-      pctText: " disabled",
-      resetText: "",
-      level: "low",
-      isAlert: true,
-    });
+    expect(tos).toEqual({ prefix: "AGY", filled: "", empty: "", pctText: " disabled", resetText: "", level: "low", isAlert: true });
 
     // Works even when no cached entries exist yet
     const tosEmpty = formatQuotaBadge([], "gemini-3-pro", now, {
@@ -410,28 +304,20 @@ describe("structured RPC events and block state helpers", () => {
     const H = 60 * 60 * 1000;
     const D = 24 * H;
     const now = Date.UTC(2026, 0, 1);
-    const entry = (label: string, pct: number, resetMs?: number): QuotaEntryLike => ({
-      name: "gemini",
-      label,
-      percentRemaining: pct,
-      ...(resetMs !== undefined ? { resetTimeIso: new Date(resetMs).toISOString() } : {}),
-    });
-
-    expect(quotaLevel(12, entry("Gemini 5h", 12, now + 15 * 60 * 1000), now)).toBe("ok");
-    expect(quotaLevel(50, entry("Weekly", 50, now + 5 * D), now)).toBe("warn");
-    expect(quotaLevel(40, entry("Weekly", 40, now + 6 * D), now)).toBe("low");
-    expect(quotaLevel(88, entry("Weekly", 88, now + 6.9 * D), now)).toBe("ok");
-    expect(quotaLevel(0, entry("Gemini 5h", 0, now + H), now)).toBe("low");
-    expect(quotaLevel(80, entry("Gemini 5h", 80, now - 1000), now)).toBe("ok");
-    expect(quotaLevel(80, entry("Gemini 5h", 80, now), now)).toBe("ok");
-
-    expect(quotaLevel(15, entry("Weekly", 15), now)).toBe("low");
-    expect(quotaLevel(16, entry("Weekly", 16), now)).toBe("warn");
-    expect(quotaLevel(35, entry("Weekly", 35), now)).toBe("warn");
-    expect(quotaLevel(36, entry("Weekly", 36), now)).toBe("ok");
-    expect(quotaLevel(10, entry("Gemini 2.5 Pro", 10, now + 2 * H), now)).toBe("low");
-    expect(quotaLevel(25, entry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toBe("warn");
-    expect(quotaLevel(50, entry("Gemini 2.5 Pro", 50, now + 2 * H), now)).toBe("ok");
+    expect(quotaLevel(12, makeQuotaEntry("Gemini 5h", 12, now + 15 * 60 * 1000), now)).toBe("ok");
+    expect(quotaLevel(50, makeQuotaEntry("Weekly", 50, now + 5 * D), now)).toBe("warn");
+    expect(quotaLevel(40, makeQuotaEntry("Weekly", 40, now + 6 * D), now)).toBe("low");
+    expect(quotaLevel(88, makeQuotaEntry("Weekly", 88, now + 6.9 * D), now)).toBe("ok");
+    expect(quotaLevel(0, makeQuotaEntry("Gemini 5h", 0, now + H), now)).toBe("low");
+    expect(quotaLevel(80, makeQuotaEntry("Gemini 5h", 80, now - 1000), now)).toBe("ok");
+    expect(quotaLevel(80, makeQuotaEntry("Gemini 5h", 80, now), now)).toBe("ok");
+    expect(quotaLevel(15, makeQuotaEntry("Weekly", 15), now)).toBe("low");
+    expect(quotaLevel(16, makeQuotaEntry("Weekly", 16), now)).toBe("warn");
+    expect(quotaLevel(35, makeQuotaEntry("Weekly", 35), now)).toBe("warn");
+    expect(quotaLevel(36, makeQuotaEntry("Weekly", 36), now)).toBe("ok");
+    expect(quotaLevel(10, makeQuotaEntry("Gemini 2.5 Pro", 10, now + 2 * H), now)).toBe("low");
+    expect(quotaLevel(25, makeQuotaEntry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toBe("warn");
+    expect(quotaLevel(50, makeQuotaEntry("Gemini 2.5 Pro", 50, now + 2 * H), now)).toBe("ok");
     expect(quotaLevel(50, undefined, now)).toBe("ok");
   });
 
@@ -439,117 +325,65 @@ describe("structured RPC events and block state helpers", () => {
     const H = 60 * 60 * 1000;
     const D = 24 * H;
     const now = Date.UTC(2026, 0, 1);
-    const entry = (label: string, pct: number, resetMs?: number): QuotaEntryLike => ({
-      name: "gemini",
-      label,
-      percentRemaining: pct,
-      ...(resetMs !== undefined ? { resetTimeIso: new Date(resetMs).toISOString() } : {}),
-    });
-
-    expect(describeQuotaPace(90, entry("Gemini 5h", 90, now + 2.5 * H), now)).toEqual({
-      level: "ok",
-      mode: "pace",
-      expectedPct: 50,
-      delta: 40,
-      summary: "normal pace (enough until reset)",
+    expect(describeQuotaPace(90, makeQuotaEntry("Gemini 5h", 90, now + 2.5 * H), now)).toEqual({
+      level: "ok", mode: "pace", expectedPct: 50, delta: 40, summary: "normal pace (enough until reset)",
       tooltip: "Gemini 5h: 90% left, resets in 2h 30m (normal pace, enough until reset).",
     });
-    const runway = describeQuotaPace(45, entry("Gemini 5h", 45, now + 2.5 * H), now);
+    const runway = describeQuotaPace(45, makeQuotaEntry("Gemini 5h", 45, now + 2.5 * H), now);
     expect(runway.level).toBe("ok");
     expect(runway.mode).toBe("pace");
     expect(runway.expectedPct).toBe(50);
     expect(runway.delta).toBe(-5);
     expect(runway.summary).toBe("normal pace (~2h 3m left)");
     expect(runway.tooltip).toBe("Gemini 5h: 45% left, resets in 2h 30m (normal pace, ~2h 3m left).");
-    const behind = describeQuotaPace(50, entry("Weekly", 50, now + 5 * D), now);
+    const behind = describeQuotaPace(50, makeQuotaEntry("Weekly", 50, now + 5 * D), now);
     expect(behind.level).toBe("warn");
     expect(behind.mode).toBe("pace");
     expect(behind.summary).toBe("fast pace (~2d 0h left)");
     expect(behind.tooltip).toBe("Weekly: 50% left, resets in 5d 0h (fast pace, ~2d 0h left).");
-    const critical = describeQuotaPace(40, entry("Weekly", 40, now + 6 * D), now);
+    const critical = describeQuotaPace(40, makeQuotaEntry("Weekly", 40, now + 6 * D), now);
     expect(critical.level).toBe("low");
     expect(critical.mode).toBe("pace");
     expect(critical.summary).toBe("very fast pace (~16h 0m left)");
     expect(critical.tooltip).toBe("Weekly: 40% left, resets in 6d 0h (very fast pace, ~16h 0m left).");
-    const early = describeQuotaPace(80, entry("Gemini 5h", 80, now + 5 * H), now);
+    const early = describeQuotaPace(80, makeQuotaEntry("Gemini 5h", 80, now + 5 * H), now);
     expect(early.level).toBe("warn");
     expect(early.mode).toBe("pace");
     expect(early.expectedPct).toBe(100);
     expect(early.delta).toBe(-20);
     expect(early.summary).toBe("fast pace (20% used early)");
     expect(early.tooltip).toBe("Gemini 5h: 80% left, resets in 5h 0m (fast pace, 20% used early).");
-    expect(describeQuotaPace(100, entry("Gemini 5h", 100, now + 2.5 * H), now)).toEqual({
-      level: "ok",
-      mode: "pace",
-      expectedPct: 50,
-      delta: 50,
-      summary: "",
-      tooltip: "Gemini 5h: 100% left.",
+    expect(describeQuotaPace(100, makeQuotaEntry("Gemini 5h", 100, now + 2.5 * H), now)).toEqual({
+      level: "ok", mode: "pace", expectedPct: 50, delta: 50, summary: "", tooltip: "Gemini 5h: 100% left.",
     });
-    expect(describeQuotaPace(0, entry("Gemini 5h", 0, now + 2.5 * H), now)).toEqual({
-      level: "low",
-      mode: "pace",
-      expectedPct: 50,
-      delta: -50,
-      summary: "empty",
-      tooltip: "Gemini 5h: 0% left, resets in 2h 30m.",
+    expect(describeQuotaPace(0, makeQuotaEntry("Gemini 5h", 0, now + 2.5 * H), now)).toEqual({
+      level: "low", mode: "pace", expectedPct: 50, delta: -50, summary: "empty", tooltip: "Gemini 5h: 0% left, resets in 2h 30m.",
     });
-    expect(describeQuotaPace(80, entry("Gemini 5h", 80, now - 1000), now)).toEqual({
-      level: "ok",
-      mode: "pace",
-      expectedPct: 0,
-      delta: 80,
-      summary: "resetting",
-      tooltip: "Gemini 5h: 80% left, resetting now.",
+    expect(describeQuotaPace(80, makeQuotaEntry("Gemini 5h", 80, now - 1000), now)).toEqual({
+      level: "ok", mode: "pace", expectedPct: 0, delta: 80, summary: "resetting", tooltip: "Gemini 5h: 80% left, resetting now.",
     });
-    expect(describeQuotaPace(25, entry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toEqual({
-      level: "warn",
-      mode: "static",
-      summary: "low",
-      tooltip: "Gemini 2.5 Pro: 25% left (low).",
+    expect(describeQuotaPace(25, makeQuotaEntry("Gemini 2.5 Pro", 25, now + 2 * H), now)).toEqual({
+      level: "warn", mode: "static", summary: "low", tooltip: "Gemini 2.5 Pro: 25% left (low).",
     });
-    expect(describeQuotaPace(15, entry("Gemini 2.5 Pro", 15), now)).toEqual({
-      level: "low",
-      mode: "static",
-      summary: "very low",
-      tooltip: "Gemini 2.5 Pro: 15% left (very low).",
+    expect(describeQuotaPace(15, makeQuotaEntry("Gemini 2.5 Pro", 15), now)).toEqual({
+      level: "low", mode: "static", summary: "very low", tooltip: "Gemini 2.5 Pro: 15% left (very low).",
     });
-    expect(describeQuotaPace(50, undefined, now)).toEqual({
-      level: "ok",
-      mode: "static",
-      summary: "good",
-      tooltip: "Quota: 50% left (good).",
+    expect(describeQuotaPace(50, undefined, now)).toEqual({ level: "ok", mode: "static", summary: "good", tooltip: "Quota: 50% left (good)." });
+    expect(describeQuotaPace(100, makeQuotaEntry("Gemini 2.5 Pro", 100), now)).toEqual({
+      level: "ok", mode: "static", summary: "", tooltip: "Gemini 2.5 Pro: 100% left.",
     });
-    expect(describeQuotaPace(100, entry("Gemini 2.5 Pro", 100), now)).toEqual({
-      level: "ok",
-      mode: "static",
-      summary: "",
-      tooltip: "Gemini 2.5 Pro: 100% left.",
-    });
-    expect(describeQuotaPace(0, entry("Gemini 2.5 Pro", 0), now)).toEqual({
-      level: "low",
-      mode: "static",
-      summary: "empty",
-      tooltip: "Gemini 2.5 Pro: 0% left.",
+    expect(describeQuotaPace(0, makeQuotaEntry("Gemini 2.5 Pro", 0), now)).toEqual({
+      level: "low", mode: "static", summary: "empty", tooltip: "Gemini 2.5 Pro: 0% left.",
     });
   });
 
   test("formatQuotaDialogMessage renders per-bucket pace summaries without the color legend", () => {
     const H = 60 * 60 * 1000;
     const now = Date.UTC(2026, 0, 1);
-    const message = formatQuotaDialogMessage(
-      [
-        {
-          name: "gemini",
-          label: "Gemini 5h",
-          percentRemaining: 90,
-          resetTimeIso: new Date(now + 2.5 * H).toISOString(),
-        },
-        { name: "claude", label: "Claude", percentRemaining: 30 },
-      ],
-      "fallback",
-      now,
-    );
+    const message = formatQuotaDialogMessage([
+      { name: "gemini", label: "Gemini 5h", percentRemaining: 90, resetTimeIso: new Date(now + 2.5 * H).toISOString() },
+      { name: "claude", label: "Claude", percentRemaining: 30 },
+    ], "fallback", now);
     expect(message.split("\n")).toEqual([
       "Gemini 5h  █████████░   90%  resets in 2h 30m  ·  normal pace (enough until reset)",
       "Claude     ███░░░░░░░   30%  ·  low",
@@ -557,30 +391,11 @@ describe("structured RPC events and block state helpers", () => {
     expect(message).not.toContain("\n\n");
     expect(message).not.toContain("Colors shift automatically");
 
-    const edgeMessage = formatQuotaDialogMessage(
-      [
-        {
-          name: "gemini",
-          label: "Ready 5h",
-          percentRemaining: 100,
-          resetTimeIso: new Date(now + 2.5 * H).toISOString(),
-        },
-        {
-          name: "gemini",
-          label: "Empty 5h",
-          percentRemaining: 0,
-          resetTimeIso: new Date(now + 2.5 * H).toISOString(),
-        },
-        {
-          name: "gemini",
-          label: "Resetting 5h",
-          percentRemaining: 80,
-          resetTimeIso: new Date(now - 1000).toISOString(),
-        },
-      ],
-      "fallback",
-      now,
-    );
+    const edgeMessage = formatQuotaDialogMessage([
+      { name: "gemini", label: "Ready 5h", percentRemaining: 100, resetTimeIso: new Date(now + 2.5 * H).toISOString() },
+      { name: "gemini", label: "Empty 5h", percentRemaining: 0, resetTimeIso: new Date(now + 2.5 * H).toISOString() },
+      { name: "gemini", label: "Resetting 5h", percentRemaining: 80, resetTimeIso: new Date(now - 1000).toISOString() },
+    ], "fallback", now);
     expect(edgeMessage.split("\n")).toEqual([
       "Ready 5h      ██████████  100%  resets in 2h 30m",
       "Empty 5h      ░░░░░░░░░░    0%  resets in 2h 30m  ·  empty",
@@ -616,64 +431,30 @@ describe("structured RPC events and block state helpers", () => {
     expect(nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "quota_updated" }, now)).toEqual(
       expect.objectContaining({ block: { kind: "none" }, alert: "", wasBlocked: true, resumed: true }),
     );
-
-    const clearedCooldown = nextBlockAlertState(
-      { block: cooldown, alert: "cooldown" },
-      { kind: "state_changed", block: { kind: "none" } },
-      now,
-    );
+    const clearedCooldown = nextBlockAlertState({ block: cooldown, alert: "cooldown" }, { kind: "state_changed", block: { kind: "none" } }, now);
     expect(clearedCooldown.resumed).toBe(true);
     expect(clearedCooldown.notice?.transition).toBe("unblocked");
-
-    const cleared = nextBlockAlertState(
-      { block: tos, alert: tos.message },
-      { kind: "state_changed", block: { kind: "none" } },
-      now,
-    );
-    expect(cleared).toEqual(
-      expect.objectContaining({
-        block: { kind: "none" },
-        alert: "",
-        wasBlocked: true,
-        isBlocked: false,
-        resumed: true,
-        notice: {
-          transition: "unblocked",
-          title: "Antigravity resumed",
-          message: "Antigravity quota checks are active again.",
-        },
-      }),
-    );
+    const cleared = nextBlockAlertState({ block: tos, alert: tos.message }, { kind: "state_changed", block: { kind: "none" } }, now);
+    expect(cleared).toEqual(expect.objectContaining({
+      block: { kind: "none" }, alert: "", wasBlocked: true, isBlocked: false, resumed: true,
+      notice: { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." },
+    }));
   });
 
   test("formatBlockTransitionNotice reports one notice per block transition and none when nothing changed", () => {
     const now = 1_700_000_000_000;
     const cooldown: AgyBlockState = { kind: "cooldown", untilMs: now + 60_000, message: "cooldown active" };
     const tos: AgyBlockState = { kind: "tos_disabled", message: "disabled for ToS" };
-
+    const blockedCooldown = { transition: "blocked", title: "Antigravity paused", message: "Antigravity quota is paused during cooldown." };
+    const blockedTos = { transition: "blocked", title: "Antigravity paused", message: "Google disabled Antigravity on this account for a Terms of Service violation." };
+    const unblocked = { transition: "unblocked", title: "Antigravity resumed", message: "Antigravity quota checks are active again." };
     expect(formatBlockTransitionNotice(undefined, { kind: "none" }, now)).toBeUndefined();
-    expect(formatBlockTransitionNotice(undefined, cooldown, now)).toEqual({
-      transition: "blocked",
-      title: "Antigravity paused",
-      message: "Antigravity quota is paused during cooldown.",
-    });
-    expect(formatBlockTransitionNotice(undefined, tos, now)).toEqual({
-      transition: "blocked",
-      title: "Antigravity paused",
-      message: "Google disabled Antigravity on this account for a Terms of Service violation.",
-    });
+    expect(formatBlockTransitionNotice(undefined, cooldown, now)).toEqual(blockedCooldown);
+    expect(formatBlockTransitionNotice(undefined, tos, now)).toEqual(blockedTos);
     expect(formatBlockTransitionNotice(cooldown, cooldown, now)).toBeUndefined();
     expect(formatBlockTransitionNotice(tos, { kind: "cooldown", untilMs: now + 5_000 }, now)).toBeUndefined();
-    expect(formatBlockTransitionNotice(cooldown, { kind: "none" }, now)).toEqual({
-      transition: "unblocked",
-      title: "Antigravity resumed",
-      message: "Antigravity quota checks are active again.",
-    });
-    expect(formatBlockTransitionNotice(tos, undefined, now)).toEqual({
-      transition: "unblocked",
-      title: "Antigravity resumed",
-      message: "Antigravity quota checks are active again.",
-    });
+    expect(formatBlockTransitionNotice(cooldown, { kind: "none" }, now)).toEqual(unblocked);
+    expect(formatBlockTransitionNotice(tos, undefined, now)).toEqual(unblocked);
     // An expired cooldown already counts as unblocked, so clearing it emits nothing.
     expect(formatBlockTransitionNotice(cooldown, { kind: "none" }, now + 120_000)).toBeUndefined();
   });
@@ -687,7 +468,7 @@ describe("structured RPC events and block state helpers", () => {
     expect(parseSessionResetEvent(undefined)).toBeUndefined();
     expect(parseSessionResetEvent("ses_3")).toBeUndefined();
 
-    const { data, handlersByType } = createRpcEventSource();
+    const { data, handlersByType } = createEventBusStub();
     const resets: Array<{ sessionID?: string }> = [];
     const disposeOn = subscribeAgyRpcEvents(data, { onSessionReset: (payload) => resets.push(payload) });
 
@@ -700,7 +481,7 @@ describe("structured RPC events and block state helpers", () => {
   });
 
   test("subscribeAgyRpcEvents routes quota_updated and state_changed over shared data.on", () => {
-    const { data: dataOn, handlersByType, getUnsubCount } = createRpcEventSource();
+    const { data: dataOn, handlersByType, getUnsubCount } = createEventBusStub();
 
     const quotaUpdates: QuotaUpdatedEventPayload[] = [];
     const stateUpdates: AgyBlockState[] = [];
@@ -777,128 +558,30 @@ describe("structured RPC events and block state helpers", () => {
 
 describe("plugin update helpers", () => {
   test("hasOpencodeQuotaPlugin reads typed plugin ids, package targets, and failed state", () => {
-    expect(
-      hasOpencodeQuotaPlugin({
-        data: [
-          { id: "opencode-quota", source: { type: "builtin" }, features: {}, state: { status: "active" } },
-        ],
-      }),
-    ).toBe(true);
-    expect(
-      hasOpencodeQuotaPlugin([
-        {
-          id: "other",
-          source: { type: "package", target: "opencode-quota@1.0.0" },
-          features: {},
-          state: { status: "active" },
-        },
-      ]),
-    ).toBe(true);
-    expect(
-      hasOpencodeQuotaPlugin({
-        data: [
-          {
-            id: "opencode-quota",
-            source: { type: "package", target: "opencode-quota@1.0.0" },
-            features: {},
-            state: { status: "failed", error: "boom" },
-          },
-        ],
-      }),
-    ).toBe(false);
-    // `enabled` is not a PluginInfo field; the source is authoritative.
-    expect(
-      hasOpencodeQuotaPlugin([
-        {
-          id: "other",
-          source: { type: "package", target: "opencode-quota@1.0.0" },
-          enabled: false,
-          features: {},
-          state: { status: "active" },
-        },
-      ]),
-    ).toBe(true);
-    expect(hasOpencodeQuotaPlugin([{ id: "x", name: "opencode-quota", package: "opencode-quota" }])).toBe(false);
+    const cases: Array<[unknown, boolean]> = [
+      [{ data: [{ id: "opencode-quota", source: { type: "builtin" }, features: {}, state: { status: "active" } }] }, true],
+      [[{ id: "other", source: { type: "package", target: "opencode-quota@1.0.0" }, features: {}, state: { status: "active" } }], true],
+      [{ data: [{ id: "opencode-quota", source: { type: "package", target: "opencode-quota@1.0.0" }, features: {}, state: { status: "failed", error: "boom" } }] }, false],
+      // `enabled` is not a PluginInfo field; the source is authoritative.
+      [[{ id: "other", source: { type: "package", target: "opencode-quota@1.0.0" }, enabled: false, features: {}, state: { status: "active" } }], true],
+      [[{ id: "x", name: "opencode-quota", package: "opencode-quota" }], false],
+    ];
+    for (const [input, expected] of cases) expect(hasOpencodeQuotaPlugin(input)).toBe(expected);
   });
 
   test("findAgyPluginInstall detects package, local, other, and missing entries across { data } or arrays", () => {
-    expect(
-      findAgyPluginInstall({
-        data: [
-          { id: "other", source: { type: "package", target: "other@1.0.0" } },
-          {
-            id: "opencode-agy-client",
-            source: {
-              type: "package",
-              target: "opencode-agy-client@latest",
-              version: "0.7.1",
-              outdated: true,
-              updating: false,
-            },
-          },
-        ],
-      }),
-    ).toEqual({
-      kind: "package",
-      target: "opencode-agy-client@latest",
-      version: "0.7.1",
-      outdated: true,
-      updating: false,
-    });
-
-    expect(
-      findAgyPluginInstall([
-        {
-          source: { type: "package", target: "opencode-agy-client" },
-        },
-      ]),
-    ).toEqual({
-      kind: "package",
-      target: "opencode-agy-client",
-      outdated: false,
-      updating: false,
-    });
-
-    expect(
-      findAgyPluginInstall({
-        data: [
-          {
-            id: "opencode-agy-client",
-            source: { type: "local", path: "D:\\work\\opencode-agy-client" },
-          },
-        ],
-      }),
-    ).toEqual({
-      kind: "local",
-      path: "D:\\work\\opencode-agy-client",
-    });
-
-    expect(
-      findAgyPluginInstall([
-        {
-          source: { type: "local", path: "/tmp/opencode-agy-client/" },
-        },
-      ]),
-    ).toEqual({
-      kind: "local",
-      path: "/tmp/opencode-agy-client/",
-    });
-
-    expect(
-      findAgyPluginInstall({
-        data: [{ id: "opencode-agy-client", source: { type: "builtin" } }],
-      }),
-    ).toEqual({
-      kind: "other",
-      sourceType: "builtin",
-    });
-
-    expect(findAgyPluginInstall({ data: [] })).toEqual({ kind: "not_found" });
-    expect(findAgyPluginInstall(undefined)).toEqual({ kind: "not_found" });
-    // Removed pre-type name/package fallbacks no longer match.
-    expect(
-      findAgyPluginInstall([{ id: "x", name: "opencode-agy-client", package: "opencode-agy-client" }]),
-    ).toEqual({ kind: "not_found" });
+    const cases: Array<[unknown, ReturnType<typeof findAgyPluginInstall>]> = [
+      [{ data: [{ id: "other", source: { type: "package", target: "other@1.0.0" } }, { id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client@latest", version: "0.7.1", outdated: true, updating: false } }] }, { kind: "package", target: "opencode-agy-client@latest", version: "0.7.1", outdated: true, updating: false }],
+      [[{ source: { type: "package", target: "opencode-agy-client" } }], { kind: "package", target: "opencode-agy-client", outdated: false, updating: false }],
+      [{ data: [{ id: "opencode-agy-client", source: { type: "local", path: "D:\\work\\opencode-agy-client" } }] }, { kind: "local", path: "D:\\work\\opencode-agy-client" }],
+      [[{ source: { type: "local", path: "/tmp/opencode-agy-client/" } }], { kind: "local", path: "/tmp/opencode-agy-client/" }],
+      [{ data: [{ id: "opencode-agy-client", source: { type: "builtin" } }] }, { kind: "other", sourceType: "builtin" }],
+      [{ data: [] }, { kind: "not_found" }],
+      [undefined, { kind: "not_found" }],
+      // Removed pre-type name/package fallbacks no longer match.
+      [[{ id: "x", name: "opencode-agy-client", package: "opencode-agy-client" }], { kind: "not_found" }],
+    ];
+    for (const [input, expected] of cases) expect(findAgyPluginInstall(input)).toEqual(expected);
   });
 
   test("shouldRunAutoUpdateCheck respects toggle and 24-hour interval", () => {
@@ -906,9 +589,7 @@ describe("plugin update helpers", () => {
     expect(shouldRunAutoUpdateCheck(undefined, now)).toBe(true);
     expect(shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: 0 }, now)).toBe(true);
     expect(shouldRunAutoUpdateCheck({ autoCheck: false, lastCheckedAt: 0 }, now)).toBe(false);
-    expect(shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: now - UPDATE_CHECK_INTERVAL_MS + 1 }, now)).toBe(
-      false,
-    );
+    expect(shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: now - UPDATE_CHECK_INTERVAL_MS + 1 }, now)).toBe(false);
     expect(shouldRunAutoUpdateCheck({ autoCheck: true, lastCheckedAt: now - UPDATE_CHECK_INTERVAL_MS }, now)).toBe(true);
   });
 
@@ -1201,29 +882,11 @@ describe("TUI settings helpers", () => {
   });
 
   test("parseSettingsSnapshot defaults mcpForward.enabled to the built-in default when the section is absent", () => {
-    const raw = {
-      effective: {
-        tui: { quotaIndicator: "auto", sidebar: true, commands: true },
-        gui: { quotaPill: "auto", commands: true },
-        updates: { autoCheck: true },
-        codeMode: { enabled: true, mcpAllow: [], mcpDeny: [] },
-        skills: true,
-        worktrees: true,
-        quotaBridge: { enabled: true, port: 0 },
-        authMethod: "",
-      },
-      overrides: {},
-      quotaBridgeToken: { configured: false, source: "none", readOnly: false },
-      quotaBridgePort: { port: 0, source: "default", readOnly: false },
-      availableMcpServers: [],
-      updatedAt: 1,
-    };
-
+    const base = makeSettingsSnapshot();
+    const { mcpForward: _mcpForward, ...effectiveWithoutForward } = base.effective;
+    const raw = { ...base, effective: effectiveWithoutForward, availableMcpServers: [], updatedAt: 1 };
     expect(parseSettingsSnapshot(raw)?.effective.mcpForward.enabled).toBe(true);
-    expect(
-      parseSettingsSnapshot({ ...raw, effective: { ...raw.effective, mcpForward: { enabled: false } } })?.effective
-        .mcpForward.enabled,
-    ).toBe(false);
+    expect(parseSettingsSnapshot({ ...raw, effective: { ...raw.effective, mcpForward: { enabled: false } } })?.effective.mcpForward.enabled).toBe(false);
   });
 
   test("parseSettingsSnapshot filters non-string array elements, falls back on invalid enums, and validates MCP server entries", () => {
@@ -1333,7 +996,7 @@ describe("TUI settings helpers", () => {
     expect(withoutToken?.legacyOptionsNotice).toBeUndefined();
 
     // Subscribe via data.on
-    const { data, handlersByType } = createRpcEventSource();
+    const { data, handlersByType } = createEventBusStub();
     const receivedOn: AgySettingsChangedEvent[] = [];
     const disposeOn = subscribeAgyRpcEvents(data, { onSettingsChanged: (event) => receivedOn.push(event) });
 
@@ -1385,40 +1048,16 @@ describe("TUI settings helpers", () => {
     expect(hasAnySettingsOverride(snapWithoutOverride.overrides)).toBe(false);
     const rows = buildSettingsMenuRows(snapWithoutOverride);
     const rowIds = rows.filter((item) => item.kind === "row").map((item) => item.id);
-
     expect(rowIds).toEqual([
-      "tui.quotaIndicator",
-      "tui.sidebar",
-      "tui.commands",
-      "gui.quotaPill",
-      "gui.commands",
-      "updates.autoCheck",
-      "updates.checkNow",
-      "skills",
-      "worktrees",
-      "authMethod",
-      "quotaBridge.enabled",
-      "quotaBridge.port",
-      "quotaBridge.token",
-      "codeMode.enabled",
-      "codeMode.mcpServers",
-      "mcpForward.enabled",
-      "mcpForward.servers",
+      "tui.quotaIndicator", "tui.sidebar", "tui.commands", "gui.quotaPill", "gui.commands", "updates.autoCheck",
+      "updates.checkNow", "skills", "worktrees", "authMethod", "quotaBridge.enabled", "quotaBridge.port",
+      "quotaBridge.token", "codeMode.enabled", "codeMode.mcpServers", "mcpForward.enabled", "mcpForward.servers",
     ]);
     expect(rowIds).not.toContain("reset.all");
-
     const rowFor = (id: string, snap: AgySettingsSnapshot = snapWithoutOverride) =>
       buildSettingsMenuRows(snap).find((item) => item.kind === "row" && item.id === id);
     expect(rowFor("codeMode.mcpServers")).toMatchObject({ label: "Code Mode MCP servers" });
     expect(rowFor("mcpForward.servers")).toMatchObject({ label: "MCP forwarding servers" });
-    // Select rows carry the dynamic description for the effective value.
-    expect(rowFor("gui.quotaPill")).toMatchObject({ description: "Show the quota pill only when using an Antigravity model." });
-    expect(rowFor("tui.quotaIndicator")).toMatchObject({
-      description: "Show the quota badge in the footer, and hide it when opencode-quota is active.",
-    });
-    expect(rowFor("authMethod")).toMatchObject({
-      description: "Use your saved Antigravity sign-in automatically when no account is connected in OpenCode.",
-    });
     const changedSnap = makeSettingsSnapshot({
       effective: {
         ...snapWithoutOverride.effective,
@@ -1427,45 +1066,35 @@ describe("TUI settings helpers", () => {
         authMethod: "gemini-api-key",
       },
     });
-    expect(rowFor("gui.quotaPill", changedSnap)).toMatchObject({ description: "Show the quota pill for all models." });
-    expect(rowFor("tui.quotaIndicator", changedSnap)).toMatchObject({
-      description: "Show the quota badge in the footer even when opencode-quota is active.",
-    });
-    expect(rowFor("authMethod", changedSnap)).toMatchObject({
-      description: "Sign in with a Gemini API key when no account is connected in OpenCode.",
-    });
-
+    // Select rows carry the dynamic description for the effective value.
+    const descriptions: Array<[string, AgySettingsSnapshot, string]> = [
+      ["gui.quotaPill", snapWithoutOverride, "Show the quota pill only when using an Antigravity model."],
+      ["tui.quotaIndicator", snapWithoutOverride, "Show the quota badge in the footer, and hide it when opencode-quota is active."],
+      ["authMethod", snapWithoutOverride, "Use your saved Antigravity sign-in automatically when no account is connected in OpenCode."],
+      ["gui.quotaPill", changedSnap, "Show the quota pill for all models."],
+      ["tui.quotaIndicator", changedSnap, "Show the quota badge in the footer even when opencode-quota is active."],
+      ["authMethod", changedSnap, "Sign in with a Gemini API key when no account is connected in OpenCode."],
+    ];
+    for (const [id, snap, description] of descriptions) expect(rowFor(id, snap)).toMatchObject({ description });
     // When a stored token override exists, clear row is shown and overrides flag is true
     const snapWithTokenOverride = makeSettingsSnapshot({
       overrides: { quotaBridge: { hasTokenOverride: true } },
-      quotaBridgeToken: {
-        configured: true,
-        source: "storage",
-        readOnly: false,
-        masked: "••••••••5678",
-      },
+      quotaBridgeToken: { configured: true, source: "storage", readOnly: false, masked: "••••••••5678" },
     });
     expect(hasAnySettingsOverride(snapWithTokenOverride.overrides)).toBe(true);
     const overrideRows = buildSettingsMenuRows(snapWithTokenOverride);
     expect(overrideRows.some((item) => item.kind === "row" && item.id === "quotaBridge.token.clear")).toBe(true);
-
     // A stored port override renders editable and counts as an override
     const snapWithPortOverride = makeSettingsSnapshot({
       overrides: { quotaBridge: { port: 47921 } },
       quotaBridgePort: { port: 47921, source: "storage", readOnly: false },
     });
     expect(hasAnySettingsOverride(snapWithPortOverride.overrides)).toBe(true);
-    const portRow = buildSettingsMenuRows(snapWithPortOverride).find(
-      (item) => item.kind === "row" && item.id === "quotaBridge.port",
-    );
+    const portRow = buildSettingsMenuRows(snapWithPortOverride).find((item) => item.kind === "row" && item.id === "quotaBridge.port");
     expect(portRow).toMatchObject({ value: "47921 (saved)", overridden: true });
-
     // An env-locked port renders read-only
-    const envPortRow = buildSettingsMenuRows(
-      makeSettingsSnapshot({
-        quotaBridgePort: { port: 47922, source: "env", readOnly: true },
-      }),
-    ).find((item) => item.kind === "row" && item.id === "quotaBridge.port");
+    const envPortRow = buildSettingsMenuRows(makeSettingsSnapshot({ quotaBridgePort: { port: 47922, source: "env", readOnly: true } }))
+      .find((item) => item.kind === "row" && item.id === "quotaBridge.port");
     expect(envPortRow).toMatchObject({ value: "47922 (read-only)" });
   });
 
@@ -1473,74 +1102,37 @@ describe("TUI settings helpers", () => {
     let status: PluginUpdateStatus = "idle";
     let aborted = false;
     let dismissed = 0;
+    let listedCalls = 0;
     const errors: string[] = [];
     const statuses: PluginUpdateStatus[] = [];
+    const makeCtx = (overrides: { listPlugins?: () => Promise<any>; updatePlugin?: () => Promise<void>; confirmInstall?: () => Promise<boolean>; showUpdating?: () => () => void } = {}) => ({
+      isAborted: () => aborted,
+      getStatus: () => status,
+      setStatus: (next: PluginUpdateStatus) => { status = next; statuses.push(next); },
+      listPlugins: overrides.listPlugins ?? (async () => [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client@latest", version: "1.0.0", outdated: false } }]),
+      checkPlugin: async () => [{ id: "opencode-agy-client", source: { type: "package", target: "opencode-agy-client@latest", version: "1.0.0", outdated: true } }],
+      updatePlugin: overrides.updatePlugin ?? (async () => { throw new Error("network boom"); }),
+      recordLastCheckedAt: () => {},
+      showInfo: () => {},
+      showAutoUpdateAvailable: () => {},
+      confirmInstall: overrides.confirmInstall ?? (async () => true),
+      showUpdating: overrides.showUpdating ?? (() => () => { dismissed += 1; }),
+      showUpdated: () => {},
+      showError: (msg: string) => errors.push(msg),
+    });
 
-    await runAgyUpdateFlow(
-      {
-        isAborted: () => aborted,
-        getStatus: () => status,
-        setStatus: (next) => {
-          status = next;
-          statuses.push(next);
-        },
-        listPlugins: async () => [
-          {
-            id: "opencode-agy-client",
-            source: { type: "package", target: "opencode-agy-client@latest", version: "1.0.0", outdated: false },
-          },
-        ],
-        checkPlugin: async () => [
-          {
-            id: "opencode-agy-client",
-            source: { type: "package", target: "opencode-agy-client@latest", version: "1.0.0", outdated: true },
-          },
-        ],
-        updatePlugin: async () => {
-          throw new Error("network boom");
-        },
-        recordLastCheckedAt: () => {},
-        showInfo: () => {},
-        showAutoUpdateAvailable: () => {},
-        confirmInstall: async () => true,
-        showUpdating: () => () => {
-          dismissed += 1;
-        },
-        showUpdated: () => {},
-        showError: (msg) => errors.push(msg),
-      },
-      { manual: true },
-    );
-
+    await runAgyUpdateFlow(makeCtx(), { manual: true });
     expect(dismissed).toBe(1);
     expect(errors).toEqual(["network boom"]);
     expect(statuses).toEqual(["checking", "updating", "idle"]);
 
     // Abort guard skips work immediately
     aborted = true;
-    let listedCalls = 0;
-    await runAgyUpdateFlow(
-      {
-        isAborted: () => aborted,
-        getStatus: () => status,
-        setStatus: (next) => {
-          status = next;
-        },
-        listPlugins: async () => {
-          listedCalls += 1;
-          return [];
-        },
-        checkPlugin: async () => [],
-        updatePlugin: async () => {},
-        recordLastCheckedAt: () => {},
-        showInfo: () => {},
-        showAutoUpdateAvailable: () => {},
-        confirmInstall: async () => false,
-        showUpdated: () => {},
-        showError: () => {},
-      },
-      { manual: true },
-    );
+    await runAgyUpdateFlow(makeCtx({
+      listPlugins: async () => { listedCalls += 1; return []; },
+      updatePlugin: async () => {},
+      confirmInstall: async () => false,
+    }), { manual: true });
     expect(listedCalls).toBe(0);
   });
 });
@@ -1595,37 +1187,15 @@ propTest(
 
 // --- Slice D #16: resolveTuiOptions and quota bar formatters PBT ---
 
+const DEFAULT_TUI_OPTIONS = { enabled: true, commands: true, quotaIndicator: "auto", sidebar: true };
+const DISABLED_TUI_OPTIONS = { enabled: false, commands: false, quotaIndicator: false, sidebar: false };
+
 test("resolveTuiOptions normalizes raw tui options and the enabled-off cascade", () => {
-  expect(resolveTuiOptions(undefined)).toEqual({
-    enabled: true,
-    commands: true,
-    quotaIndicator: "auto",
-    sidebar: true,
-  });
-  expect(resolveTuiOptions({ tui: false })).toEqual({
-    enabled: false,
-    commands: false,
-    quotaIndicator: false,
-    sidebar: false,
-  });
-  expect(resolveTuiOptions({ tui: { enabled: false, commands: true, quotaIndicator: true, sidebar: true } })).toEqual({
-    enabled: false,
-    commands: false,
-    quotaIndicator: false,
-    sidebar: false,
-  });
-  expect(resolveTuiOptions({ tui: { sidebar: false } })).toEqual({
-    enabled: true,
-    commands: true,
-    quotaIndicator: "auto",
-    sidebar: false,
-  });
-  expect(resolveTuiOptions({ tui: { quotaIndicator: "invalid" } })).toEqual({
-    enabled: true,
-    commands: true,
-    quotaIndicator: "auto",
-    sidebar: true,
-  });
+  expect(resolveTuiOptions(undefined)).toEqual(DEFAULT_TUI_OPTIONS);
+  expect(resolveTuiOptions({ tui: false })).toEqual(DISABLED_TUI_OPTIONS);
+  expect(resolveTuiOptions({ tui: { enabled: false, commands: true, quotaIndicator: true, sidebar: true } })).toEqual(DISABLED_TUI_OPTIONS);
+  expect(resolveTuiOptions({ tui: { sidebar: false } })).toEqual({ ...DEFAULT_TUI_OPTIONS, sidebar: false });
+  expect(resolveTuiOptions({ tui: { quotaIndicator: "invalid" } })).toEqual(DEFAULT_TUI_OPTIONS);
 });
 
 const BASE_NOW_MS = 1_700_000_000_000;
@@ -1946,6 +1516,8 @@ describe("filterSelectOptions", () => {
   });
 
   test("getAgyControlByRowId resolves known controls lazily and returns undefined for unknown rows", () => {
+    const snap = makeSettingsSnapshot();
+    const guiEffective = (quotaPill: "auto" | "always" | "off") => ({ ...snap.effective, gui: { quotaPill, commands: true } });
     expect(getAgyControlByRowId("gui.quotaPill")?.id).toBe("agy-gui-quota-pill");
     expect(getAgyControlByRowId("gui.quotaPill")?.kind).toBe("select");
     expect(getAgyControlByRowId("gui.quotaPill")?.options).toEqual([
@@ -1953,18 +1525,8 @@ describe("filterSelectOptions", () => {
       { value: "always", label: "Always", description: "Show the quota pill for all models." },
       { value: "off", label: "Off", description: "Hide the quota pill." },
     ]);
-    expect(getAgyControlByRowId("gui.quotaPill")?.formatTuiValue?.({
-      ...makeSettingsSnapshot().effective,
-      gui: { quotaPill: "always", commands: true },
-    })).toBe("Always");
-    expect(getAgyControlByRowId("gui.quotaPill")?.formatTuiValue?.({
-      ...makeSettingsSnapshot().effective,
-      gui: { quotaPill: "off", commands: true },
-    })).toBe("Off");
-    expect(getAgyControlByRowId("gui.quotaPill")?.formatTuiValue?.({
-      ...makeSettingsSnapshot().effective,
-      gui: { quotaPill: "auto", commands: true },
-    })).toBe("Auto");
+    const values: Array<["auto" | "always" | "off", string]> = [["always", "Always"], ["off", "Off"], ["auto", "Auto"]];
+    for (const [quotaPill, label] of values) expect(getAgyControlByRowId("gui.quotaPill")?.formatTuiValue?.(guiEffective(quotaPill))).toBe(label);
     expect(getAgyControlByRowId("tui.quotaIndicator")?.kind).toBe("select");
     expect(getAgyControlByRowId("reset.all" as never)).toBeUndefined();
   });
@@ -1973,38 +1535,20 @@ describe("filterSelectOptions", () => {
     const base = makeSettingsSnapshot().effective;
     const describe = (rowId: Parameters<typeof getAgyControlByRowId>[0], effective: typeof base) =>
       describeAgyControlValue(getAgyControlByRowId(rowId)!, effective);
-
-    expect(describe("gui.quotaPill", { ...base, gui: { quotaPill: "auto", commands: true } })).toBe(
-      "Show the quota pill only when using an Antigravity model.",
-    );
-    expect(describe("gui.quotaPill", { ...base, gui: { quotaPill: "always", commands: true } })).toBe("Show the quota pill for all models.");
-    expect(describe("gui.quotaPill", { ...base, gui: { quotaPill: "off", commands: true } })).toBe("Hide the quota pill.");
-
-    expect(describe("tui.quotaIndicator", { ...base, tui: { quotaIndicator: "auto", sidebar: true, commands: true } })).toBe(
-      "Show the quota badge in the footer, and hide it when opencode-quota is active.",
-    );
-    expect(describe("tui.quotaIndicator", { ...base, tui: { quotaIndicator: true, sidebar: true, commands: true } })).toBe(
-      "Show the quota badge in the footer even when opencode-quota is active.",
-    );
-    expect(describe("tui.quotaIndicator", { ...base, tui: { quotaIndicator: false, sidebar: true, commands: true } })).toBe(
-      "Hide the quota badge in the footer.",
-    );
-
-    expect(describe("authMethod", { ...base, authMethod: "" })).toBe(
-      "Use your saved Antigravity sign-in automatically when no account is connected in OpenCode.",
-    );
-    expect(describe("authMethod", { ...base, authMethod: "oauth-personal" })).toBe(
-      "Sign in with a personal, Work, or Enterprise Google account when no account is connected in OpenCode.",
-    );
-    expect(describe("authMethod", { ...base, authMethod: "oauth-business" as any })).toBe(
-      "Choose how Antigravity signs in when no account is connected in OpenCode.",
-    );
-    expect(describe("authMethod", { ...base, authMethod: "gemini-api-key" })).toBe(
-      "Sign in with a Gemini API key when no account is connected in OpenCode.",
-    );
-    expect(describe("authMethod", { ...base, authMethod: "agent-platform" })).toBe(
-      "Sign in with Google Cloud Vertex AI / Agent Platform when no account is connected in OpenCode.",
-    );
+    const descriptions: Array<[Parameters<typeof getAgyControlByRowId>[0], typeof base, string]> = [
+      ["gui.quotaPill", { ...base, gui: { quotaPill: "auto", commands: true } }, "Show the quota pill only when using an Antigravity model."],
+      ["gui.quotaPill", { ...base, gui: { quotaPill: "always", commands: true } }, "Show the quota pill for all models."],
+      ["gui.quotaPill", { ...base, gui: { quotaPill: "off", commands: true } }, "Hide the quota pill."],
+      ["tui.quotaIndicator", { ...base, tui: { quotaIndicator: "auto", sidebar: true, commands: true } }, "Show the quota badge in the footer, and hide it when opencode-quota is active."],
+      ["tui.quotaIndicator", { ...base, tui: { quotaIndicator: true, sidebar: true, commands: true } }, "Show the quota badge in the footer even when opencode-quota is active."],
+      ["tui.quotaIndicator", { ...base, tui: { quotaIndicator: false, sidebar: true, commands: true } }, "Hide the quota badge in the footer."],
+      ["authMethod", { ...base, authMethod: "" }, "Use your saved Antigravity sign-in automatically when no account is connected in OpenCode."],
+      ["authMethod", { ...base, authMethod: "oauth-personal" }, "Sign in with a personal, Work, or Enterprise Google account when no account is connected in OpenCode."],
+      ["authMethod", { ...base, authMethod: "oauth-business" as never }, "Choose how Antigravity signs in when no account is connected in OpenCode."],
+      ["authMethod", { ...base, authMethod: "gemini-api-key" }, "Sign in with a Gemini API key when no account is connected in OpenCode."],
+      ["authMethod", { ...base, authMethod: "agent-platform" }, "Sign in with Google Cloud Vertex AI / Agent Platform when no account is connected in OpenCode."],
+    ];
+    for (const [rowId, effective, expected] of descriptions) expect(describe(rowId, effective)).toBe(expected);
 
     for (const rowId of ["gui.quotaPill", "tui.quotaIndicator", "authMethod"] as const) {
       const options = getAgyControlByRowId(rowId)?.options ?? [];
@@ -2030,36 +1574,11 @@ describe("filterSelectOptions", () => {
 
 describe("TUI options and sidebar formatting", () => {
   test("resolveTuiOptions defaults sidebar to true when enabled and honors tui.sidebar: false", () => {
-    expect(resolveTuiOptions(undefined)).toEqual({
-      enabled: true,
-      commands: true,
-      quotaIndicator: "auto",
-      sidebar: true,
-    });
-    expect(resolveTuiOptions({ tui: false })).toEqual({
-      enabled: false,
-      commands: false,
-      quotaIndicator: false,
-      sidebar: false,
-    });
-    expect(resolveTuiOptions({ tui: { enabled: false, sidebar: true } })).toEqual({
-      enabled: false,
-      commands: false,
-      quotaIndicator: false,
-      sidebar: false,
-    });
-    expect(resolveTuiOptions({ tui: { sidebar: false } })).toEqual({
-      enabled: true,
-      commands: true,
-      quotaIndicator: "auto",
-      sidebar: false,
-    });
-    expect(resolveTuiOptions({ tui: { quotaIndicator: false } })).toEqual({
-      enabled: true,
-      commands: true,
-      quotaIndicator: false,
-      sidebar: true,
-    });
+    expect(resolveTuiOptions(undefined)).toEqual(DEFAULT_TUI_OPTIONS);
+    expect(resolveTuiOptions({ tui: false })).toEqual(DISABLED_TUI_OPTIONS);
+    expect(resolveTuiOptions({ tui: { enabled: false, sidebar: true } })).toEqual(DISABLED_TUI_OPTIONS);
+    expect(resolveTuiOptions({ tui: { sidebar: false } })).toEqual({ ...DEFAULT_TUI_OPTIONS, sidebar: false });
+    expect(resolveTuiOptions({ tui: { quotaIndicator: false } })).toEqual({ ...DEFAULT_TUI_OPTIONS, quotaIndicator: false });
     expect(shouldShowQuotaIndicator("auto", true)).toBe(false);
     expect(shouldShowQuotaIndicator("auto", false)).toBe(true);
   });
@@ -2096,40 +1615,10 @@ describe("TUI options and sidebar formatting", () => {
     expect(view?.title).toBe("Antigravity Quota");
     expect(view?.alert).toBeUndefined();
     expect(view?.rows).toHaveLength(4);
-    expect(view?.rows[0]).toMatchObject({
-      label: "Gemini 5h",
-      filled: "████████████████████████",
-      empty: "",
-      pct: 100,
-      pctText: "100%",
-      resetText: "full",
-      level: "ok",
-    });
-    expect(view?.rows[1]).toMatchObject({
-      label: "Gemini Weekly",
-      filled: "████████",
-      empty: "░░░░░░░░░░░░░░░░",
-      pct: 35,
-      pctText: "35%",
-      resetText: "in 2d 2h",
-      level: "ok",
-    });
-    expect(view?.rows[2]).toMatchObject({
-      label: "Claude/GPT 5h",
-      filled: "████",
-      empty: "░░░░░░░░░░░░░░░░░░░░",
-      pct: 15,
-      pctText: "15%",
-      resetText: "in 3h 15m",
-      level: "low",
-    });
-    expect(view?.rows[3]).toMatchObject({
-      label: "Past Reset",
-      pct: 36,
-      pctText: "36%",
-      resetText: "resetting",
-      level: "ok",
-    });
+    expect(view?.rows[0]).toMatchObject({ label: "Gemini 5h", filled: "████████████████████████", empty: "", pct: 100, pctText: "100%", resetText: "full", level: "ok" });
+    expect(view?.rows[1]).toMatchObject({ label: "Gemini Weekly", filled: "████████", empty: "░░░░░░░░░░░░░░░░", pct: 35, pctText: "35%", resetText: "in 2d 2h", level: "ok" });
+    expect(view?.rows[2]).toMatchObject({ label: "Claude/GPT 5h", filled: "████", empty: "░░░░░░░░░░░░░░░░░░░░", pct: 15, pctText: "15%", resetText: "in 3h 15m", level: "low" });
+    expect(view?.rows[3]).toMatchObject({ label: "Past Reset", pct: 36, pctText: "36%", resetText: "resetting", level: "ok" });
   });
 
   test("formatQuotaSidebar returns undefined when empty and supports alert-only and combined views", () => {
