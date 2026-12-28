@@ -300,6 +300,8 @@ function expandSimpleGlobBraces(pattern) {
   return expanded;
 }
 
+const collapseRedundantGlobstarSegments = (pattern) => pattern.replace(/(^|\/)\*\*(?:\/\*\*)+(?=\/|$)/g, "$1**");
+
 function globPatternToRegExpSource(pattern) {
   if (!pattern || pattern.includes("//") || pattern.endsWith("/") || pattern.includes("\\") || pattern.includes("***")) return null;
   let source = "^";
@@ -352,7 +354,7 @@ function compileGlobMatcher(pattern) {
   const regexes = [];
   const insensitiveRegexes = [];
   for (const item of expanded) {
-    const source = globPatternToRegExpSource(item);
+    const source = globPatternToRegExpSource(collapseRedundantGlobstarSegments(item));
     if (source === null) return null;
     try {
       regexes.push(new RegExp(source));
@@ -896,7 +898,8 @@ async function grepTool(input, root, limits, checkExternalPath) {
       if (stat.size <= GREP_IN_MEMORY_LIMIT) {
         const buffer = await handle.readFile();
         if (buffer.subarray(0, 8_192).includes(0)) return { ok: false };
-        const text = buffer.toString("utf8");
+        const rawText = buffer.toString("utf8");
+        const text = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
         const scanner = createLineScanner(rel);
         if (text.length > 0) {
           const lines = text.split(/\r?\n/);
@@ -1297,21 +1300,40 @@ const firstHeaderValue = (v) => (Array.isArray(v) ? (typeof v[0] === "string" ? 
 const PINNED_AGENT_MAX_ENTRIES = 16;
 const pinnedAgents = new Map();
 
+function destroyPinnedAgentEntry(entry) {
+  if (entry.destroyed) return;
+  entry.destroyed = true;
+  entry.agent.destroy();
+}
+
+function releasePinnedAgent(entry) {
+  entry.active -= 1;
+  if (entry.evicted && entry.active === 0) destroyPinnedAgentEntry(entry);
+}
+
 function getPinnedAgent(isHttps, key) {
   const existing = pinnedAgents.get(key);
   if (existing) { pinnedAgents.delete(key); pinnedAgents.set(key, existing); return existing; }
-  const agent = new (isHttps ? https.Agent : http.Agent)({ keepAlive: true, maxSockets: 4 });
-  pinnedAgents.set(key, agent);
-  if (pinnedAgents.size > PINNED_AGENT_MAX_ENTRIES) {
+  const entry = {
+    agent: new (isHttps ? https.Agent : http.Agent)({ keepAlive: true, maxSockets: 4 }),
+    active: 0,
+    evicted: false,
+    destroyed: false,
+  };
+  pinnedAgents.set(key, entry);
+  while (pinnedAgents.size > PINNED_AGENT_MAX_ENTRIES) {
     const oldestKey = pinnedAgents.keys().next().value;
-    pinnedAgents.get(oldestKey)?.destroy();
+    const oldest = pinnedAgents.get(oldestKey);
     pinnedAgents.delete(oldestKey);
+    if (!oldest || oldest.destroyed) continue;
+    if (oldest.active === 0) destroyPinnedAgentEntry(oldest);
+    else oldest.evicted = true;
   }
-  return agent;
+  return entry;
 }
 
 function destroyPinnedAgents() {
-  for (const agent of pinnedAgents.values()) agent.destroy();
+  for (const entry of pinnedAgents.values()) destroyPinnedAgentEntry(entry);
   pinnedAgents.clear();
 }
 
@@ -1322,16 +1344,38 @@ export function requestPinnedTarget(target, headers, signal, method = "GET") {
   const port = target.port ?? (target.url.port ? Number(target.url.port) : isHttps ? 443 : 80);
   const servername = target.servername ?? (isHttps && net.isIP(target.hostname) === 0 ? target.hostname : undefined);
   const agentKey = `${target.url.protocol}:${target.address}:${port}:${servername ?? ""}`;
+  const agentEntry = getPinnedAgent(isHttps, agentKey);
+  agentEntry.active += 1;
   const options = {
-    method, agent: getPinnedAgent(isHttps, agentKey), host: target.address, family: target.family,
+    method, agent: agentEntry.agent, host: target.address, family: target.family,
     port,
     path: `${target.url.pathname}${target.url.search}`,
     headers: { ...headers, Host: target.url.host }, signal,
     ...(servername !== undefined ? { servername } : {}),
   };
   return new Promise((resolve, reject) => {
-    const req = (isHttps ? https : http).request(options, resolve);
-    req.on("error", reject);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      releasePinnedAgent(agentEntry);
+    };
+    let req;
+    try {
+      req = (isHttps ? https : http).request(options, (response) => {
+        response.once("end", release);
+        response.once("close", release);
+        resolve(response);
+      });
+    } catch (err) {
+      release();
+      reject(err);
+      return;
+    }
+    req.on("error", (err) => {
+      release();
+      reject(err);
+    });
     req.end();
   });
 }
@@ -1416,7 +1460,15 @@ export async function webfetchTool(input, limits, signal) {
   const contentType = firstHeaderValue(responseHeaders["content-type"]) ?? "";
   if (format === "json") {
     if (initialTruncated) throw new Error(`webfetch JSON response exceeded ${limits.maxFileBytes}-byte read limit`);
-    return { url: target.url.href, status, contentType, json: scrubJsonValue(body), truncated: false };
+    const scrubbed = scrubJsonValue(body);
+    const serialized = JSON.stringify(scrubbed) ?? "";
+    if (maxChars !== undefined && serialized.length > maxChars) {
+      throw new Error(`webfetch JSON response exceeded ${maxChars}-char maxChars limit`);
+    }
+    if (Buffer.byteLength(serialized, "utf8") > limits.maxOutputBytes) {
+      throw new Error(`webfetch JSON response exceeded ${limits.maxOutputBytes}-byte output limit`);
+    }
+    return { url: target.url.href, status, contentType, json: scrubbed, truncated: false };
   }
   let content = body, truncated = initialTruncated;
   if (format === "markdown" || format === "text") {
@@ -1424,7 +1476,15 @@ export async function webfetchTool(input, limits, signal) {
     if (/json/i.test(contentType) && !truncated) { try { content = JSON.stringify(JSON.parse(content)); } catch {} }
   }
   content = scrubSecrets(content);
-  if (maxChars !== undefined && content.length > maxChars) { content = content.slice(0, maxChars); truncated = true; }
+  if (maxChars !== undefined && content.length > maxChars) {
+    let end = maxChars;
+    if (end > 0) {
+      const last = content.charCodeAt(end - 1), next = content.charCodeAt(end);
+      if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
+    }
+    content = content.slice(0, end);
+    truncated = true;
+  }
   const contentBuf = Buffer.from(content, "utf8");
   if (contentBuf.byteLength > limits.maxOutputBytes) {
     content = contentBuf.subarray(0, utf8SafePrefixEnd(contentBuf, limits.maxOutputBytes)).toString("utf8");
@@ -1486,12 +1546,12 @@ function mergeAbortSignals(first, second) {
   return { signal: controller.signal, dispose: () => cleanups.forEach((fn) => fn()) };
 }
 
-export async function fetchTool(rawUrl, init, limits) {
+export async function fetchTool(rawUrl, init, limits, callSignal) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) throw new TypeError("fetch url must be a non-empty string");
   if (init !== undefined && !isPlainRecord(init)) throw new TypeError("fetch init must be a plain object");
   const options = init ?? {};
-  const signal = options.signal === undefined || options.signal === null ? undefined : options.signal;
-  if (signal !== undefined && !(signal instanceof AbortSignal) && !isAbortSignalLike(signal)) {
+  const userSignal = options.signal === undefined || options.signal === null ? undefined : options.signal;
+  if (userSignal !== undefined && !(userSignal instanceof AbortSignal) && !isAbortSignalLike(userSignal)) {
     throw new TypeError("fetch signal must be an AbortSignal");
   }
   const rawMethod = options.method === undefined ? "GET" : options.method;
@@ -1499,16 +1559,23 @@ export async function fetchTool(rawUrl, init, limits) {
   const method = rawMethod.toUpperCase();
   if (method !== "GET" && method !== "HEAD") throw new TypeError("fetch only supports GET and HEAD methods");
   if (options.body !== undefined && options.body !== null) throw new TypeError("fetch does not support a request body");
-  const timeoutMs = signal !== undefined && options.timeoutMs === undefined
+  const timeoutMs = userSignal !== undefined && options.timeoutMs === undefined
     ? boundedNumber(limits.timeoutMs, 120_000, 1_000, 120_000)
     : boundedNumber(options.timeoutMs, 30_000, 1_000, 120_000);
   const redirect = options.redirect === undefined ? "follow" : options.redirect;
   if (redirect !== "follow" && redirect !== "manual" && redirect !== "error") throw new TypeError("fetch redirect must be 'follow', 'manual', or 'error'");
   const headers = sanitizeFetchHeaders(options.headers);
-  const { target, status, statusText, redirectCount, responseHeaders, bytes, truncated } = await fetchPinnedResponse({
-    url: rawUrl.trim(), method, headers, timeoutMs, signal, redirect, maxFileBytes: limits.maxFileBytes, errorPrefix: "fetch",
-    readBody: method === "HEAD" ? undefined : readLimitedResponseBytes,
-  });
+  const mergedSignal = mergeAbortSignals(userSignal, callSignal);
+  let responseData;
+  try {
+    responseData = await fetchPinnedResponse({
+      url: rawUrl.trim(), method, headers, timeoutMs, signal: mergedSignal.signal, redirect, maxFileBytes: limits.maxFileBytes, errorPrefix: "fetch",
+      readBody: method === "HEAD" ? undefined : readLimitedResponseBytes,
+    });
+  } finally {
+    mergedSignal.dispose();
+  }
+  const { target, status, statusText, redirectCount, responseHeaders, bytes, truncated } = responseData;
   const rawBytes = method === "HEAD" || !bytes ? Buffer.alloc(0) : Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
   const scrubbedHeaders = {};
   for (const [name, value] of Object.entries(responseHeaders)) {
@@ -1683,16 +1750,11 @@ async function runCodeMode(options, hostBridge, onToolEvent) {
     const methodForSummary = isPlainRecord(init) && typeof init.method === "string" ? init.method.toUpperCase() : undefined;
     const tracked = beginCall("fetch", compactSummary({ url: summaryString(rawUrl), method: methodForSummary }));
     if (limits.maxToolCalls !== undefined && ++toolCalls > limits.maxToolCalls) return failResult(tracked, "ToolCallLimitExceeded", "Tool call limit exceeded (" + limits.maxToolCalls + ")");
-    const rawInitSignal = isPlainRecord(init) ? init.signal : undefined;
-    const canMerge = rawInitSignal === undefined || rawInitSignal === null || isAbortSignalLike(rawInitSignal);
-    const merged = canMerge ? mergeAbortSignals(rawInitSignal, callSignal) : { signal: undefined, dispose: () => {} };
-    const nextInit = canMerge && merged.signal !== undefined ? { ...init, signal: merged.signal } : init;
     try {
-      const value = await fetchTool(rawUrl, nextInit, limits);
+      const value = await fetchTool(rawUrl, init, limits, callSignal);
       endCall(tracked, "completed");
       return { ok: true, value };
     } catch (e) { return failResult(tracked, e instanceof TypeError ? "InvalidToolInput" : "ToolFailure", formatError(e)); }
-    finally { merged.dispose(); }
   };
   const fetchGlobal = Host.fn(async ([rawUrl, init], call) => {
     const result = await invokeFetch(rawUrl, init, call?.signal);

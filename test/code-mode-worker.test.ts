@@ -5613,3 +5613,233 @@ describe("Bugs 44-45: PEM redaction and HTML placeholder nesting", () => {
     expect(entity).toContain("```\nBIG\n```");
   });
 });
+
+describe("Bugs 46-48: code-mode fetch, webfetch, cache, BOM, globstar, and surrogate limits", () => {
+  test("Bugs 46(a): webfetch JSON enforces maxChars and maxOutputBytes", async () => {
+    const body = JSON.stringify({ data: "a".repeat(200) });
+    await withWebfetchFixture(body, "application/json", async (url, limits) => {
+      await expect(webfetchTool({ url, format: "json", maxChars: 100 }, limits)).rejects.toThrow(
+        "webfetch JSON response exceeded 100-char maxChars limit",
+      );
+      await expect(webfetchTool({ url, format: "json" }, { ...limits, maxOutputBytes: 120 })).rejects.toThrow(
+        "webfetch JSON response exceeded 120-byte output limit",
+      );
+    });
+  });
+
+  test("Bugs 46(b): script fetch rejects non-plain init values with zero requests", async () => {
+    await withTempDir("cm-bug46-init-", async (ws) => {
+      await withCountingFetchFixture(
+        (_req, res) => {
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("hello");
+        },
+        async (url, _limits, hits) => {
+          for (const literal of ["123", "[]", "null", "\"str\""]) {
+            const rejection = await executeCodeModeScript(
+              {
+                code: `await fetch(${JSON.stringify(url)}, ${literal}); return 1;`,
+                workspaceRoot: ws,
+                timeoutMs: 5_000,
+                maxOutputBytes: 65_536,
+                maxFileBytes: 512 * 1024,
+              },
+              { search: async () => [], call: async () => null },
+            ).then(
+              () => null,
+              (err: unknown) => err,
+            );
+            expect(rejection).toBeInstanceOf(DiagnosticError);
+            if (!(rejection instanceof DiagnosticError)) throw new Error("expected DiagnosticError");
+            expect(rejection.diagnostic.kind).toBe("InvalidToolInput");
+            expect(String(rejection.diagnostic.message)).toContain("fetch init must be a plain object");
+          }
+          expect(hits()).toBe(0);
+        },
+      );
+    });
+  });
+
+  test("Bugs 47(a): pinned agent LRU eviction keeps in-flight requests alive", async () => {
+    const pendingResponses: http.ServerResponse[] = [];
+    let arrived = 0;
+    let resolveFirst: (() => void) | undefined;
+    let resolveAllArrived: (() => void) | undefined;
+    const firstArrived = new Promise<void>((resolve) => { resolveFirst = resolve; });
+    const allArrived = new Promise<void>((resolve) => { resolveAllArrived = resolve; });
+    const server = http.createServer((_req, res) => {
+      pendingResponses.push(res);
+      arrived += 1;
+      if (arrived === 1) resolveFirst?.();
+      if (arrived === 17) resolveAllArrived?.();
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("expected TCP server address");
+    const origLookup = dns.lookup;
+    const origRequest = http.request;
+    const lookupStub = async () => [{ address: "93.184.216.34", family: 4 }];
+    dns.lookup = lookupStub as unknown as typeof dns.lookup;
+    const requestStub = (options: Record<string, unknown>, callback?: (...args: unknown[]) => void) =>
+      origRequest.call(http, { ...options, host: "127.0.0.1", port: address.port, family: 4 }, callback);
+    http.request = requestStub as unknown as typeof http.request;
+    try {
+      const limits = { maxFileBytes: 4096, maxOutputBytes: 4096, maxToolCalls: 100, timeoutMs: 5_000 };
+      const track = (pending: Promise<any>) => pending.then(
+        (value) => ({ fulfilled: true as const, value }),
+        (error) => ({ fulfilled: false as const, error }),
+      );
+      const first = track(fetchTool("http://origin-0.test:4000/first", undefined, limits));
+      await firstArrived;
+      const rest = Array.from(
+        { length: 16 },
+        (_, i) => track(fetchTool(`http://origin-${i + 1}.test:${4001 + i}/item`, undefined, limits)),
+      );
+      await allArrived;
+      for (const res of pendingResponses) {
+        if (res.destroyed || res.writableEnded) continue;
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("ok");
+      }
+      const settled = await Promise.all([first, ...rest]);
+      expect(settled.map((item) => item.fulfilled)).toEqual(Array(17).fill(true));
+      const results = settled.map((item) => {
+        if (!item.fulfilled) throw item.error;
+        return item.value;
+      });
+      expect(results.map((r) => r.status)).toEqual(Array(17).fill(200));
+      expect(results.map((r) => r.ok)).toEqual(Array(17).fill(true));
+    } finally {
+      dns.lookup = origLookup;
+      http.request = origRequest;
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("Bugs 47(b): script fetch keeps 30s default timeout when init.signal is omitted", async () => {
+    await withTempDir("cm-bug47-timeout-", async (ws) => {
+      await withWebfetchFixture("hello", "text/plain", async (url) => {
+        const originalSetTimeout = globalThis.setTimeout;
+        const delays: number[] = [];
+        const timerGlobal = globalThis as unknown as { setTimeout: typeof setTimeout };
+        timerGlobal.setTimeout = ((handler: TimerHandler, delay?: number, ...args: unknown[]) => {
+          delays.push(Number(delay));
+          return originalSetTimeout(handler, delay, ...args);
+        }) as typeof setTimeout;
+        try {
+          const res = await executeCodeModeScript(
+            {
+              code: `const r = await fetch(${JSON.stringify(url)}); return await r.text();`,
+              workspaceRoot: ws,
+              timeoutMs: 55_000,
+              maxOutputBytes: 65_536,
+              maxFileBytes: 512 * 1024,
+            },
+            { search: async () => [], call: async () => null },
+          );
+          expect(res.output.result).toBe("hello");
+        } finally {
+          globalThis.setTimeout = originalSetTimeout;
+        }
+        expect(delays.filter((delay) => delay === 30_000).length).toBe(1);
+      });
+    });
+  });
+
+  test("Bugs 47(b): fetchTool aborts on callSignal and composes it with a user signal", async () => {
+    await withCountingFetchFixture(
+      () => {
+        // Held response: only an abort can settle the request before its timeout.
+      },
+      async (url, limits, hits) => {
+        const raceError = async (pending: Promise<unknown>) => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const deadline = new Promise<"pending">((resolve) => {
+            timer = setTimeout(() => resolve("pending"), 300);
+          });
+          try {
+            const outcome = await Promise.race([
+              pending.then(() => "resolved", (err: unknown) => err),
+              deadline,
+            ]);
+            expect(outcome).not.toBe("pending");
+            expect(outcome).not.toBe("resolved");
+            return outcome as Error;
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        };
+
+        const callController = new AbortController();
+        const callPending = fetchTool(url, { timeoutMs: 1_000 }, limits, callController.signal);
+        for (let i = 0; i < 200 && hits() < 1; i += 1) await new Promise((r) => setTimeout(r, 10));
+        expect(hits()).toBe(1);
+        callController.abort();
+        const callError = await raceError(callPending);
+        expect(["AbortError", "Error"]).toContain(callError.name);
+
+        const userController = new AbortController();
+        const bothPending = fetchTool(url, { signal: userController.signal, timeoutMs: 1_000 }, limits, new AbortController().signal);
+        for (let i = 0; i < 200 && hits() < 2; i += 1) await new Promise((r) => setTimeout(r, 10));
+        expect(hits()).toBe(2);
+        userController.abort();
+        const userError = await raceError(bothPending);
+        expect(["AbortError", "Error"]).toContain(userError.name);
+      },
+    );
+  });
+
+  test("Bugs 48(a): small-file grep strips a leading UTF-8 BOM for anchored patterns", async () => {
+    await withTempDir("cm-bug48-bom-", async (ws) => {
+      fs.writeFileSync(path.join(ws, "bom.txt"), "\uFEFFneedle\nsecond\n", "utf8");
+      const res = await executeCodeModeScript(
+        {
+          code: 'return await tools.grep({ pattern: "^needle", path: "bom.txt" });',
+          workspaceRoot: ws,
+          timeoutMs: 5_000,
+          maxOutputBytes: 65_536,
+          maxFileBytes: 512 * 1024,
+        },
+        { search: async () => [], call: async () => null },
+      );
+      const matches = res.output.result.matches as Array<{ line: number; text: string }>;
+      expect(matches.map((m) => [m.line, m.text])).toEqual([[1, "needle"]]);
+    });
+  });
+
+  test("Bugs 48(b): glob collapses redundant consecutive globstar segments", async () => {
+    await withTempDir("cm-bug48-glob-", async (ws) => {
+      fs.mkdirSync(path.join(ws, "sub"), { recursive: true });
+      fs.mkdirSync(path.join(ws, "a", "x"), { recursive: true });
+      for (const file of ["a.ts", path.join("sub", "a.ts"), path.join("a", "b"), path.join("a", "x", "b")]) {
+        fs.writeFileSync(path.join(ws, file), "x", "utf8");
+      }
+      const res = await executeCodeModeScript(
+        {
+          code: 'return { ts: await tools.glob({ pattern: "**/**/*.ts" }), nested: await tools.glob({ pattern: "a/**/**/b" }) };',
+          workspaceRoot: ws,
+          timeoutMs: 5_000,
+          maxOutputBytes: 65_536,
+          maxFileBytes: 512 * 1024,
+        },
+        { search: async () => [], call: async () => null },
+      );
+      expect(res.output.result.ts).toEqual({ files: ["a.ts", "sub/a.ts"], truncated: false });
+      expect(res.output.result.nested).toEqual({ files: ["a/b", "a/x/b"], truncated: false });
+    });
+  });
+
+  test("Bugs 48(c): webfetch maxChars slicing does not split a surrogate pair", async () => {
+    const body = "a".repeat(99) + "😀";
+    await withWebfetchFixture(body, "text/plain", async (url, limits) => {
+      const result = await webfetchTool({ url, format: "raw", maxChars: 100 }, limits);
+      expect(result.truncated).toBe(true);
+      expect(result.content).toBe("a".repeat(99));
+      expect(result.content.charCodeAt(result.content.length - 1)).toBe(97);
+    });
+  });
+});
