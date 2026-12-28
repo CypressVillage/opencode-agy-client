@@ -297,20 +297,15 @@ async function waitForPlugin(ctx) {
 
 function extractVariantIds(variants) {
   if (!Array.isArray(variants)) return [];
-  const out = [];
-  for (const variant of variants) {
-    const id = typeof variant === "string"
-      ? variant
-      : typeof variant?.id === "string"
-        ? variant.id
-        : typeof variant?.value === "string"
-          ? variant.value
-          : typeof variant?.name === "string"
-            ? variant.name
-            : "";
-    if (id.trim()) out.push(id.trim());
-  }
-  return out;
+  return variants
+    .map((variant) => (typeof variant === "string" ? variant : [variant?.id, variant?.value, variant?.name].find((value) => typeof value === "string") ?? ""))
+    .map((id) => id.trim())
+    .filter(Boolean);
+}
+
+function splitHash(value) {
+  const hash = value.indexOf("#");
+  return hash < 0 ? [value, undefined] : [value.slice(0, hash), value.slice(hash + 1)];
 }
 
 function normalizeModels(raw) {
@@ -332,18 +327,13 @@ function normalizeModels(raw) {
       let text = entry.trim();
       if (!text) return;
       let provider = inheritedProvider;
-      if (text.includes("/")) {
-        const slash = text.indexOf("/");
+      const slash = text.indexOf("/");
+      if (slash >= 0) {
         provider = text.slice(0, slash);
         text = text.slice(slash + 1);
       }
-      let variant;
-      if (text.includes("#")) {
-        const hash = text.indexOf("#");
-        variant = text.slice(hash + 1);
-        text = text.slice(0, hash);
-      }
-      add(provider ?? "agy-client", text, variant ? [variant] : []);
+      const [id, variant] = splitHash(text);
+      add(provider ?? "agy-client", id, variant ? [variant] : []);
       return;
     }
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
@@ -352,61 +342,43 @@ function normalizeModels(raw) {
     if (typeof id !== "string" || !id.trim()) return;
     id = id.trim();
     if (typeof providerID !== "string" || !providerID.trim()) {
-      if (id.includes("/")) {
-        const slash = id.indexOf("/");
+      const slash = id.indexOf("/");
+      if (slash >= 0) {
         providerID = id.slice(0, slash);
         id = id.slice(slash + 1);
       } else {
         providerID = "agy-client";
       }
     }
-    let variantFromId;
-    if (id.includes("#")) {
-      const hash = id.indexOf("#");
-      variantFromId = id.slice(hash + 1);
-      id = id.slice(0, hash);
-    }
+    const [baseId, variantFromId] = splitHash(id);
     const variants = extractVariantIds(entry.variants ?? entry.variantIds ?? entry.supportedVariants);
     if (variantFromId) variants.push(variantFromId);
     if (typeof entry.variant === "string" && entry.variant.trim()) variants.push(entry.variant.trim());
-    add(providerID, id, variants);
+    add(providerID, baseId, variants);
+  };
+  const addChildren = (parent, models) => {
+    const pid = parent.providerID ?? parent.id ?? parent.name;
+    for (const model of Array.isArray(models) ? models : []) addEntry(model, typeof pid === "string" ? pid : undefined);
   };
   const list = pickArray(raw, ["models", "items", "list", "data"]);
   for (const entry of list) addEntry(entry);
   for (const entry of list) {
-    if (entry && typeof entry === "object" && Array.isArray(entry.models)) {
-      const pid = entry.providerID ?? entry.id ?? entry.name;
-      for (const model of entry.models) addEntry(model, typeof pid === "string" ? pid : undefined);
-    }
+    if (entry && typeof entry === "object" && Array.isArray(entry.models)) addChildren(entry, entry.models);
   }
   const providers = [];
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     if (Array.isArray(raw.providers)) providers.push(...raw.providers);
-    if (raw.data && typeof raw.data === "object" && Array.isArray(raw.data.providers)) providers.push(...raw.data.providers);
+    if (Array.isArray(raw.data?.providers)) providers.push(...raw.data.providers);
   }
   for (const provider of providers) {
     if (!provider || typeof provider !== "object") continue;
-    const pid = provider.providerID ?? provider.id ?? provider.name;
-    for (const model of Array.isArray(provider.models) ? provider.models : []) addEntry(model, typeof pid === "string" ? pid : undefined);
+    addChildren(provider, provider.models);
   }
   return [...map.values()].map((entry) => ({ providerID: entry.providerID, id: entry.id, variants: [...entry.variants] }));
 }
 
 function mergeModels(primary, secondary) {
-  const map = new Map();
-  const add = (model) => {
-    if (!model?.providerID || !model?.id) return;
-    const key = `${model.providerID}/${model.id}`;
-    const existing = map.get(key);
-    if (existing) {
-      for (const variant of model.variants ?? []) if (!existing.variants.includes(variant)) existing.variants.push(variant);
-    } else {
-      map.set(key, { providerID: model.providerID, id: model.id, variants: [...(model.variants ?? [])] });
-    }
-  };
-  for (const model of primary) add(model);
-  for (const model of secondary) add(model);
-  return [...map.values()];
+  return normalizeModels([...primary, ...secondary]);
 }
 
 function pickPreferredVariant(variants, preferred) {
@@ -445,13 +417,7 @@ async function populateModelState(ctx) {
   if (models.length === 0) throw new Error("GET /api/model returned 0 models");
 
   const requestedRaw = typeof ctx.options?.model === "string" ? ctx.options.model.trim() : "";
-  let requestedModel = requestedRaw;
-  let requestedVariant;
-  if (requestedRaw.includes("#")) {
-    const hash = requestedRaw.indexOf("#");
-    requestedModel = requestedRaw.slice(0, hash);
-    requestedVariant = requestedRaw.slice(hash + 1);
-  }
+  let [requestedModel, requestedVariant] = splitHash(requestedRaw);
   if (requestedModel.startsWith("agy-client/")) requestedModel = requestedModel.slice("agy-client/".length);
 
   const agyModels = models.filter((entry) => entry.providerID === "agy-client" && !/orchestrator/i.test(entry.id));
@@ -644,22 +610,9 @@ async function getMessages(ctx, sessionID) {
   return extractMessageArray(raw);
 }
 
-async function listPermissionsFor(ctx, sessionID) {
-  const raw = await ctx.harness.listPermissions(sessionID);
-  return pickArray(raw, ["permissions", "requests", "items", "data"]);
-}
-
-async function replyPermission(ctx, sid, permissionID, decision) {
-  await ctx.harness.replyPermission(sid, permissionID, decision);
-}
-
 async function listFormsFor(ctx, sessionID) {
   const raw = await ctx.harness.listForms(sessionID);
   return pickArray(raw, ["forms", "requests", "items", "data"]).map((entry) => entry?.form ?? entry);
-}
-
-async function replyForm(ctx, sid, formID, answer) {
-  await ctx.harness.replyForm(sid, formID, answer);
 }
 
 function permissionInfo(permission) {
@@ -681,10 +634,6 @@ function permissionInfo(permission) {
     model: typeof metadata.model === "string" ? metadata.model : "",
     raw,
   };
-}
-
-function permissionId(permission) {
-  return permission?.id ?? permission?.requestID ?? permission?.permissionID ?? null;
 }
 
 function formId(form) {
@@ -712,12 +661,58 @@ function isFixtureReadPermission(info) {
   return flat.includes("fixture_read") || (flat.includes("fixture-mcp") && flat.includes("read"));
 }
 
+const INTERACTION_HANDLERS = [
+  {
+    kind: "permission", askKey: "onPermission", fallback: "once",
+    list: async (ctx, sid) => pickArray(await ctx.harness.listPermissions(sid), ["permissions", "requests", "items", "data"]),
+    listName: "listPermissions", replyName: "replyPermission",
+    idOf: (permission) => permission?.id ?? permission?.requestID ?? permission?.permissionID ?? null,
+    valueOf: (decision) => (typeof decision === "string" ? decision : decision?.decision ?? "once"),
+    record: (observed, item, value, id, sid) => { observed.permissions.push(item); observed.replies.push({ kind: "permission", id, decision: value, sessionID: sid }); },
+  },
+  {
+    kind: "form", askKey: "onForm", fallback: null,
+    list: listFormsFor,
+    listName: "listForms", replyName: "replyForm",
+    idOf: formId,
+    record: (observed, item, value, id, sid) => { observed.forms.push({ form: item, answer: value, sessionID: sid }); observed.replies.push({ kind: "form", id, sessionID: sid }); },
+  },
+];
+
+async function pollHandler(ctx, sid, handler, ask, replied, observed) {
+  let items = [];
+  try {
+    items = await handler.list(ctx, sid);
+  } catch (error) {
+    observed.errors.push(new Error(`${handler.listName}(${sid}) failed: ${toError(error).message}`));
+  }
+  for (const item of items) {
+    const id = handler.idOf(item);
+    if (!id || replied.has(id)) continue;
+    let decision;
+    try {
+      decision = await ask(item, sid);
+    } catch (error) {
+      observed.errors.push(toError(error));
+      decision = handler.fallback;
+    }
+    if (!decision) continue;
+    const value = handler.valueOf ? handler.valueOf(decision) : decision;
+    replied.add(id);
+    try {
+      await ctx.harness[handler.replyName](sid, id, value);
+      handler.record(observed, item, value, id, sid);
+    } catch (error) {
+      observed.errors.push(new Error(`${handler.replyName}(${id}) failed: ${toError(error).message}`));
+    }
+  }
+}
+
 function startInteractionWatcher(ctx, options) {
-  const { sessionID, extraSessionIds, onPermission, onForm, pollMs = 120 } = options;
+  const { sessionID, extraSessionIds, pollMs = 120 } = options;
   let stopped = false;
   const observed = { permissions: [], forms: [], replies: [], errors: [] };
-  const repliedPermissions = new Set();
-  const repliedForms = new Set();
+  const replied = { permission: new Set(), form: new Set() };
 
   async function tick() {
     let ids = [sessionID];
@@ -730,62 +725,10 @@ function startInteractionWatcher(ctx, options) {
     }
     ids = [...new Set(ids.filter(Boolean))];
     for (const sid of ids) {
-      if (typeof onPermission === "function") {
-        let permissions = [];
-        try {
-          permissions = await listPermissionsFor(ctx, sid);
-        } catch (error) {
-          observed.errors.push(new Error(`listPermissions(${sid}) failed: ${toError(error).message}`));
-        }
-        for (const permission of permissions) {
-          const id = permissionId(permission);
-          if (!id || repliedPermissions.has(id)) continue;
-          let decision;
-          try {
-            decision = await onPermission(permission, sid);
-          } catch (error) {
-            observed.errors.push(toError(error));
-            decision = "once";
-          }
-          if (!decision) continue;
-          const replyValue = typeof decision === "string" ? decision : decision?.decision ?? "once";
-          repliedPermissions.add(id);
-          try {
-            await replyPermission(ctx, sid, id, replyValue);
-            observed.permissions.push(permission);
-            observed.replies.push({ kind: "permission", id, decision: replyValue, sessionID: sid });
-          } catch (error) {
-            observed.errors.push(new Error(`replyPermission(${id}) failed: ${toError(error).message}`));
-          }
-        }
-      }
-      if (typeof onForm === "function") {
-        let forms = [];
-        try {
-          forms = await listFormsFor(ctx, sid);
-        } catch (error) {
-          observed.errors.push(new Error(`listForms(${sid}) failed: ${toError(error).message}`));
-        }
-        for (const form of forms) {
-          const id = formId(form);
-          if (!id || repliedForms.has(id)) continue;
-          let answer;
-          try {
-            answer = await onForm(form, sid);
-          } catch (error) {
-            observed.errors.push(toError(error));
-            answer = null;
-          }
-          if (!answer) continue;
-          repliedForms.add(id);
-          try {
-            await replyForm(ctx, sid, id, answer);
-            observed.forms.push({ form, answer, sessionID: sid });
-            observed.replies.push({ kind: "form", id, sessionID: sid });
-          } catch (error) {
-            observed.errors.push(new Error(`replyForm(${id}) failed: ${toError(error).message}`));
-          }
-        }
+      for (const handler of INTERACTION_HANDLERS) {
+        const ask = options[handler.askKey];
+        if (typeof ask !== "function") continue;
+        await pollHandler(ctx, sid, handler, ask, replied[handler.kind], observed);
       }
     }
   }
@@ -812,6 +755,18 @@ function startInteractionWatcher(ctx, options) {
       if (observed.errors.length > 0) throw toError(observed.errors[0]);
     },
   };
+}
+
+function withWatcher(ctx, sessionID, options, body) {
+  return withSoftMissRetry(async () => {
+    const watcher = startInteractionWatcher(ctx, { sessionID, ...options });
+    const settle = async () => { await watcher.stop(); watcher.throwIfErrors(); };
+    try {
+      return await body({ watcher, settle });
+    } finally {
+      await watcher.stop();
+    }
+  });
 }
 
 function makeSolidPngDataUri(size = 8, rgb = [255, 0, 0]) {
@@ -954,14 +909,10 @@ async function waitForMcpServer(ctx, serverName, timeoutMs) {
   throw new Error(`MCP server "${serverName}" did not become connected (last status: ${JSON.stringify(lastEntry?.status ?? null)})`);
 }
 
-function skillFixturePaths(configDir) {
-  const autoDir = path.join(configDir, "skills", "probe-auto");
-  const manualDir = path.join(configDir, "skills", "probe-manual");
-  return {
-    autoFile: path.join(autoDir, "SKILL.md"),
-    manualFile: path.join(manualDir, "SKILL.md"),
-  };
-}
+const SKILL_FIXTURES = [
+  { key: "autoNonce", name: "probe-auto", prefix: "SKILLAUTO", description: "Isolated fixture skill probe-auto." },
+  { key: "manualNonce", name: "probe-manual", prefix: "SKILLMANUAL", description: "Isolated fixture manual skill probe-manual.", extra: "autoinvoke: false\ndisable-model-invocation: true\n" },
+];
 
 function readSkillFixtureNonce(file) {
   if (!existsSync(file)) return undefined;
@@ -971,32 +922,18 @@ function readSkillFixtureNonce(file) {
 }
 
 function seedSkillFixturesAt(configDir, { reuseExisting = false } = {}) {
-  const { autoFile, manualFile } = skillFixturePaths(configDir);
-  let autoNonce = reuseExisting ? readSkillFixtureNonce(autoFile) : undefined;
-  let manualNonce = reuseExisting ? readSkillFixtureNonce(manualFile) : undefined;
-  if (!autoNonce) {
-    autoNonce = freshNonce("SKILLAUTO");
-    mkdirSync(path.dirname(autoFile), { recursive: true });
-    writeFileSync(
-      autoFile,
-      `---\nname: probe-auto\ndescription: Isolated fixture skill probe-auto.\n---\n\nThe probe-auto verification nonce is ${autoNonce}.\n`,
-      "utf8",
-    );
+  const nonces = {};
+  for (const spec of SKILL_FIXTURES) {
+    const file = path.join(configDir, "skills", spec.name, "SKILL.md");
+    let nonce = reuseExisting ? readSkillFixtureNonce(file) : undefined;
+    if (!nonce) {
+      nonce = freshNonce(spec.prefix);
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, `---\nname: ${spec.name}\ndescription: ${spec.description}\n${spec.extra ?? ""}---\n\nThe ${spec.name} verification nonce is ${nonce}.\n`, "utf8");
+    }
+    nonces[spec.key] = nonce;
   }
-  if (!manualNonce) {
-    manualNonce = freshNonce("SKILLMANUAL");
-    mkdirSync(path.dirname(manualFile), { recursive: true });
-    writeFileSync(
-      manualFile,
-      `---\nname: probe-manual\ndescription: Isolated fixture manual skill probe-manual.\nautoinvoke: false\ndisable-model-invocation: true\n---\n\nThe probe-manual verification nonce is ${manualNonce}.\n`,
-      "utf8",
-    );
-  }
-  return { autoNonce, manualNonce };
-}
-
-function seedSkillFixtures(harness) {
-  return seedSkillFixturesAt(getConfigDir(harness), { reuseExisting: true });
+  return nonces;
 }
 
 function runGit(wsDir, args) {
@@ -1092,6 +1029,23 @@ async function runDelegatedTask(ctx, options) {
       return { turn, infos, children, reply: replyWithNonce };
     } finally {
       await watcher.stop();
+    }
+  });
+}
+
+const isAgySubagentPermission = (info) => info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent");
+
+const allowAgySubagentOrRead = (permission) => { const info = permissionInfo(permission); return isAgySubagentPermission(info) || info.action.includes("read") ? "once" : null; };
+
+async function withDelegatedTaskSession(ctx, sessionOptions, options, onResult) {
+  return await withSession(ctx, sessionOptions, async (sessionID) => {
+    let childSessions = [];
+    try {
+      const result = await runDelegatedTask(ctx, { sessionID, ...options });
+      childSessions = result.children;
+      return await onResult(result, sessionID);
+    } finally {
+      for (const child of childSessions) await deleteSessionSafe(ctx.harness, sessionEntryId(child));
     }
   });
 }
@@ -1332,86 +1286,70 @@ async function scenarioSessionCore(ctx) {
 
       const permNonce = freshNonce("PERM");
       const permPath = path.join(harness.wsDir, "perm-check.txt");
-      await withSoftMissRetry(async () => {
-        const watcher = startInteractionWatcher(ctx, {
+      await withWatcher(ctx, sessionID, {
+        onPermission: (permission) => {
+          const info = permissionInfo(permission);
+          const flat = `${info.action} ${info.tool}`.toLowerCase();
+          if (/edit|shell|write|patch/.test(flat) || info.action === "read") return "once";
+          return null;
+        },
+      }, async ({ watcher, settle }) => {
+        await runTurnAsserted(
+          ctx,
           sessionID,
-          onPermission: (permission) => {
-            const info = permissionInfo(permission);
-            const flat = `${info.action} ${info.tool}`.toLowerCase();
-            if (/edit|shell|write|patch/.test(flat) || info.action === "read") return "once";
-            return null;
-          },
-        });
-        try {
-          await runTurnAsserted(
-            ctx,
-            sessionID,
-            `Use your shell / command execution tool (do not use file write tools) to run this exact command in the workspace: node -e "require('fs').writeFileSync('perm-check.txt','${permNonce}')"`,
-            {},
-            "session-core turn 3",
-          );
-          await watcher.stop();
-          watcher.throwIfErrors();
-          const infos = watcher.observed.permissions.map(permissionInfo);
-          const editOrShell = infos.filter((info) => /edit|shell|write|patch/i.test(`${info.action} ${info.tool}`));
-          const fileExists = existsSync(permPath);
-          if (editOrShell.length === 0 && !fileExists) {
-            throw new SoftMissError("session-core turn 3: model finished without edit/shell permission or perm-check.txt");
+          `Use your shell / command execution tool (do not use file write tools) to run this exact command in the workspace: node -e "require('fs').writeFileSync('perm-check.txt','${permNonce}')"`,
+          {},
+          "session-core turn 3",
+        );
+        await settle();
+        const infos = watcher.observed.permissions.map(permissionInfo);
+        const editOrShell = infos.filter((info) => /edit|shell|write|patch/i.test(`${info.action} ${info.tool}`));
+        const fileExists = existsSync(permPath);
+        if (editOrShell.length === 0 && !fileExists) {
+          throw new SoftMissError("session-core turn 3: model finished without edit/shell permission or perm-check.txt");
+        }
+        if (editOrShell.length === 0) throw new Error("session-core turn 3: perm-check.txt exists but no edit/shell permission was observed");
+        if (!fileExists) {
+          const pollDeadline = Date.now() + 3000;
+          while (Date.now() < pollDeadline) {
+            if (existsSync(permPath) && readFileSync(permPath, "utf8").trim().length > 0) break;
+            await sleep(150);
           }
-          if (editOrShell.length === 0) throw new Error("session-core turn 3: perm-check.txt exists but no edit/shell permission was observed");
-          if (!fileExists) {
-            const pollDeadline = Date.now() + 3000;
-            while (Date.now() < pollDeadline) {
-              if (existsSync(permPath) && readFileSync(permPath, "utf8").trim().length > 0) break;
-              await sleep(150);
-            }
-          }
-          const finalContent = existsSync(permPath) ? readFileSync(permPath, "utf8") : "";
-          if (!finalContent.includes(permNonce)) {
-            throw new Error(`session-core turn 3: perm-check.txt does not contain the requested nonce (content=${truncate(finalContent, 120)})`);
-          }
-        } finally {
-          await watcher.stop();
+        }
+        const finalContent = existsSync(permPath) ? readFileSync(permPath, "utf8") : "";
+        if (!finalContent.includes(permNonce)) {
+          throw new Error(`session-core turn 3: perm-check.txt does not contain the requested nonce (content=${truncate(finalContent, 120)})`);
         }
       });
       await pace();
 
       const questionNonce = freshNonce("QFORM");
-      await withSoftMissRetry(async () => {
-        let formObserved = false;
-        const watcher = startInteractionWatcher(ctx, {
-          sessionID,
-          onForm: (form) => {
-            const metadata = form?.metadata && typeof form.metadata === "object" ? form.metadata : {};
-            if (metadata.kind !== "question" || metadata.source !== "agy-client") return null;
-            const fields = Array.isArray(form.fields) ? form.fields : [];
-            const answer = {};
-            for (const field of fields) {
-              const key = typeof field?.key === "string" ? field.key : typeof field?.name === "string" ? field.name : "";
-              if (!key) continue;
-              answer[key] = field.type === "multiselect" ? [questionNonce] : questionNonce;
-            }
-            if (Object.keys(answer).length === 0) return null;
-            formObserved = true;
-            return answer;
-          },
-        });
-        try {
-          const turn = await runTurnAsserted(
-            ctx,
-            sessionID,
-            "Call the ask_question tool to ask me for a one-word confirmation code. After I answer, reply with exactly the confirmation code I gave you.",
-            {},
-            "session-core turn 4",
-          );
-          await watcher.stop();
-          watcher.throwIfErrors();
-          if (!formObserved) throw new SoftMissError("session-core turn 4: model finished without asking a question form");
-          if (!turn.reply.includes(questionNonce)) {
-            throw new Error(`session-core turn 4: reply did not contain submitted form answer: ${truncate(turn.reply, 200)}`);
+      await withWatcher(ctx, sessionID, {
+        onForm: (form) => {
+          const metadata = form?.metadata && typeof form.metadata === "object" ? form.metadata : {};
+          if (metadata.kind !== "question" || metadata.source !== "agy-client") return null;
+          const fields = Array.isArray(form.fields) ? form.fields : [];
+          const answer = {};
+          for (const field of fields) {
+            const key = typeof field?.key === "string" ? field.key : typeof field?.name === "string" ? field.name : "";
+            if (!key) continue;
+            answer[key] = field.type === "multiselect" ? [questionNonce] : questionNonce;
           }
-        } finally {
-          await watcher.stop();
+          if (Object.keys(answer).length === 0) return null;
+          return answer;
+        },
+      }, async ({ watcher, settle }) => {
+        const turn = await runTurnAsserted(
+          ctx,
+          sessionID,
+          "Call the ask_question tool to ask me for a one-word confirmation code. After I answer, reply with exactly the confirmation code I gave you.",
+          {},
+          "session-core turn 4",
+        );
+        await settle();
+        if (watcher.observed.forms.length === 0) throw new SoftMissError("session-core turn 4: model finished without asking a question form");
+        if (!turn.reply.includes(questionNonce)) {
+          throw new Error(`session-core turn 4: reply did not contain submitted form answer: ${truncate(turn.reply, 200)}`);
         }
       });
       await pace();
@@ -1473,7 +1411,7 @@ async function scenarioBridgesCore(ctx) {
   await ensureModelState(ctx);
   const harness = ctx.harness;
   const model = chosenModelObject(ctx);
-  const skillNonces = seedSkillFixtures(harness);
+  const skillNonces = seedSkillFixturesAt(getConfigDir(harness), { reuseExisting: true });
   const cmNonce = freshNonce("CM");
   writeFileSync(path.join(harness.wsDir, "cm-nonce.txt"), `${cmNonce}\n`, "utf8");
   const extDir = path.join(harness.probeRoot, "ext-read");
@@ -1507,70 +1445,63 @@ async function scenarioBridgesCore(ctx) {
   return await withSession(ctx, { title: "[TEST] bridges-core", model, permissions }, async (sessionID) => {
     await waitForMcpServer(ctx, "fixture-mcp", Math.min(timeoutOf(ctx), 15_000));
 
-    await withSoftMissRetry(async () => {
-      const watcher = startInteractionWatcher(ctx, {
-        sessionID,
-        onPermission: (permission) => {
-          const info = permissionInfo(permission);
-          if (info.action === "antigravity.opencode_execute") {
-            if (info.metadata.rawInput !== undefined) {
-              throw new Error("bridges-core: antigravity.opencode_execute permission exposed metadata.rawInput");
-            }
-            if (info.metadata.readOnly !== true) {
-              throw new Error(`bridges-core: antigravity.opencode_execute metadata.readOnly=${JSON.stringify(info.metadata.readOnly)}; expected true`);
-            }
-            return "once";
+    await withWatcher(ctx, sessionID, {
+      onPermission: (permission) => {
+        const info = permissionInfo(permission);
+        if (info.action === "antigravity.opencode_execute") {
+          if (info.metadata.rawInput !== undefined) {
+            throw new Error("bridges-core: antigravity.opencode_execute permission exposed metadata.rawInput");
           }
-          if (info.action === "external_directory" && info.metadata.codemode === true) {
-            assertNoSaveOnPermission(info, "bridges-core");
-            return "once";
+          if (info.metadata.readOnly !== true) {
+            throw new Error(`bridges-core: antigravity.opencode_execute metadata.readOnly=${JSON.stringify(info.metadata.readOnly)}; expected true`);
           }
-          if (info.action === "read" && info.metadata.codemode === true) {
-            assertNoSaveOnPermission(info, "bridges-core");
-            return "once";
-          }
-          if (isFixtureWritePermission(info) || isFixtureUnannotatedOpPermission(info)) return "once";
-          return null;
-        },
-      });
-      try {
-        const prompt = [
-          "Call the Code Mode `execute` tool (do not use built-in file read tools) with this exact JavaScript code:",
-          `const file = await tools.read({ path: "cm-nonce.txt" });`,
-          `const ext = await tools.read({ path: ${JSON.stringify(extFilePosix)} });`,
-          `const models = await tools.opencode.models({});`,
-          `const r = await tools["fixture-mcp"].fixture_read({});`,
-          `const w = await tools["fixture-mcp"].fixture_write({ token: ${JSON.stringify(writeToken)} });`,
-          `const op = await tools["fixture-mcp"].fixture_unannotated_op({ note: "probe" });`,
-          `const bare = await tools.openchamber_probe({});`,
-          `return { file, ext, hasModels: Boolean(models), r, w, op, bare };`,
-          "After execute returns, reply with the exact contents of cm-nonce.txt, ext-nonce.txt, the fixture_read nonce, the fixture_write nonce, the fixture_unannotated_op opNonce, and the bare plugin tool nonce.",
-        ].join("\n");
-        const turn = await runTurnAsserted(ctx, sessionID, prompt, {}, "bridges-core code mode turn");
-        await watcher.stop();
-        watcher.throwIfErrors();
-        const infos = watcher.observed.permissions.map(permissionInfo);
-        const execSeen = infos.some((info) => info.action === "antigravity.opencode_execute");
-        const writeSeen = infos.some(isFixtureWritePermission);
-        const extDirSeen = infos.some((info) => info.action === "external_directory" && info.metadata.codemode === true);
-        const extReadSeen = infos.some((info) => info.action === "read" && info.metadata.codemode === true);
-        const unannotatedOpSeen = infos.some(isFixtureUnannotatedOpPermission);
-        // agy acp auto-approves readOnlyHint: true MCP tools without emitting session/request_permission,
-        // so Code Mode execution is proven by the host-emitted codemode: true external path and proxied tool permissions.
-        if (!writeSeen || !extDirSeen || !extReadSeen || !unannotatedOpSeen) {
-          throw new SoftMissError(`bridges-core code mode turn missed required permissions (execute=${execSeen}, fixture_write=${writeSeen}, extDir=${extDirSeen}, extRead=${extReadSeen}, unannotatedOp=${unannotatedOpSeen}, actions=${JSON.stringify(infos.map((i) => i.action))}, reply=${truncate(turn.reply, 200)})`);
+          return "once";
         }
-        const missing = [cmNonce, extNonce, FIXTURE_MCP_READ_NONCE, FIXTURE_MCP_WRITE_NONCE, FIXTURE_MCP_OP_NONCE, BARE_PLUGIN_TOOL_NONCE].filter((value) => !turn.reply.includes(value));
-        if (missing.length > 0) {
-          throw new Error(`bridges-core code mode reply missing expected values: ${missing.map((value) => (value === cmNonce ? "<cm-nonce>" : value === extNonce ? "<ext-nonce>" : value)).join(", ")}; reply=${truncate(turn.reply, 300)}`);
+        if (info.action === "external_directory" && info.metadata.codemode === true) {
+          assertNoSaveOnPermission(info, "bridges-core");
+          return "once";
         }
-        if (logFile) {
-          if (!existsSync(logFile)) throw new Error(`bridges-core: fixture-mcp write log was not created at ${logFile}`);
-          const logText = readFileSync(logFile, "utf8");
-          if (!logText.includes(writeToken)) throw new Error("bridges-core: fixture-mcp write log does not contain the fixture_write token");
+        if (info.action === "read" && info.metadata.codemode === true) {
+          assertNoSaveOnPermission(info, "bridges-core");
+          return "once";
         }
-      } finally {
-        await watcher.stop();
+        if (isFixtureWritePermission(info) || isFixtureUnannotatedOpPermission(info)) return "once";
+        return null;
+      },
+    }, async ({ watcher, settle }) => {
+      const prompt = [
+        "Call the Code Mode `execute` tool (do not use built-in file read tools) with this exact JavaScript code:",
+        `const file = await tools.read({ path: "cm-nonce.txt" });`,
+        `const ext = await tools.read({ path: ${JSON.stringify(extFilePosix)} });`,
+        `const models = await tools.opencode.models({});`,
+        `const r = await tools["fixture-mcp"].fixture_read({});`,
+        `const w = await tools["fixture-mcp"].fixture_write({ token: ${JSON.stringify(writeToken)} });`,
+        `const op = await tools["fixture-mcp"].fixture_unannotated_op({ note: "probe" });`,
+        `const bare = await tools.openchamber_probe({});`,
+        `return { file, ext, hasModels: Boolean(models), r, w, op, bare };`,
+        "After execute returns, reply with the exact contents of cm-nonce.txt, ext-nonce.txt, the fixture_read nonce, the fixture_write nonce, the fixture_unannotated_op opNonce, and the bare plugin tool nonce.",
+      ].join("\n");
+      const turn = await runTurnAsserted(ctx, sessionID, prompt, {}, "bridges-core code mode turn");
+      await settle();
+      const infos = watcher.observed.permissions.map(permissionInfo);
+      const execSeen = infos.some((info) => info.action === "antigravity.opencode_execute");
+      const writeSeen = infos.some(isFixtureWritePermission);
+      const extDirSeen = infos.some((info) => info.action === "external_directory" && info.metadata.codemode === true);
+      const extReadSeen = infos.some((info) => info.action === "read" && info.metadata.codemode === true);
+      const unannotatedOpSeen = infos.some(isFixtureUnannotatedOpPermission);
+      // agy acp auto-approves readOnlyHint: true MCP tools without emitting session/request_permission,
+      // so Code Mode execution is proven by the host-emitted codemode: true external path and proxied tool permissions.
+      if (!writeSeen || !extDirSeen || !extReadSeen || !unannotatedOpSeen) {
+        throw new SoftMissError(`bridges-core code mode turn missed required permissions (execute=${execSeen}, fixture_write=${writeSeen}, extDir=${extDirSeen}, extRead=${extReadSeen}, unannotatedOp=${unannotatedOpSeen}, actions=${JSON.stringify(infos.map((i) => i.action))}, reply=${truncate(turn.reply, 200)})`);
+      }
+      const missing = [cmNonce, extNonce, FIXTURE_MCP_READ_NONCE, FIXTURE_MCP_WRITE_NONCE, FIXTURE_MCP_OP_NONCE, BARE_PLUGIN_TOOL_NONCE].filter((value) => !turn.reply.includes(value));
+      if (missing.length > 0) {
+        throw new Error(`bridges-core code mode reply missing expected values: ${missing.map((value) => (value === cmNonce ? "<cm-nonce>" : value === extNonce ? "<ext-nonce>" : value)).join(", ")}; reply=${truncate(turn.reply, 300)}`);
+      }
+      if (logFile) {
+        if (!existsSync(logFile)) throw new Error(`bridges-core: fixture-mcp write log was not created at ${logFile}`);
+        const logText = readFileSync(logFile, "utf8");
+        if (!logText.includes(writeToken)) throw new Error("bridges-core: fixture-mcp write log does not contain the fixture_write token");
       }
     });
     await pace();
@@ -1581,97 +1512,76 @@ async function scenarioBridgesCore(ctx) {
     }
     await sendCommand(ctx, sessionID, "agy-refresh", "");
     await waitForCommandSettled(ctx, sessionID);
-    await withSoftMissRetry(async () => {
-      const watcher = startInteractionWatcher(ctx, {
+    await withWatcher(ctx, sessionID, {
+      onPermission: (permission) => {
+        const info = permissionInfo(permission);
+        if (isFixtureReadPermission(info) || info.action === "read") return "once";
+        return null;
+      },
+    }, async ({ settle }) => {
+      const turn = await runTurnAsserted(
+        ctx,
         sessionID,
-        onPermission: (permission) => {
-          const info = permissionInfo(permission);
-          if (isFixtureReadPermission(info) || info.action === "read") return "once";
-          return null;
-        },
-      });
-      try {
-        const turn = await runTurnAsserted(
-          ctx,
-          sessionID,
-          "Use the forwarded fixture-mcp server directly (do not use Code Mode) to call its fixture_read tool, then reply with the nonce it returns.",
-          {},
-          "bridges-core MCP forwarding turn",
-        );
-        await watcher.stop();
-        watcher.throwIfErrors();
-        if (!turn.reply.includes(FIXTURE_MCP_READ_NONCE)) {
-          throw new SoftMissError(`bridges-core MCP forwarding reply did not include fixture_read nonce: ${truncate(turn.reply, 200)}`);
-        }
-      } finally {
-        await watcher.stop();
+        "Use the forwarded fixture-mcp server directly (do not use Code Mode) to call its fixture_read tool, then reply with the nonce it returns.",
+        {},
+        "bridges-core MCP forwarding turn",
+      );
+      await settle();
+      if (!turn.reply.includes(FIXTURE_MCP_READ_NONCE)) {
+        throw new SoftMissError(`bridges-core MCP forwarding reply did not include fixture_read nonce: ${truncate(turn.reply, 200)}`);
       }
     });
     await pace();
 
-    await withSoftMissRetry(async () => {
-      const watcher = startInteractionWatcher(ctx, {
+    await withWatcher(ctx, sessionID, {
+      onPermission: (permission) => {
+        const info = permissionInfo(permission);
+        const flat = `${info.action} ${info.tool}`.toLowerCase();
+        if (info.action === "skill" || flat.includes("opencode-skill") || flat.includes("opencode_skill")) return "once";
+        return null;
+      },
+    }, async ({ watcher, settle }) => {
+      const turn = await runTurnAsserted(
+        ctx,
         sessionID,
-        onPermission: (permission) => {
-          const info = permissionInfo(permission);
-          const flat = `${info.action} ${info.tool}`.toLowerCase();
-          if (info.action === "skill" || flat.includes("opencode-skill") || flat.includes("opencode_skill")) return "once";
-          return null;
-        },
-      });
-      try {
-        const turn = await runTurnAsserted(
-          ctx,
-          sessionID,
-          'Call the opencode-skill MCP tool "load" with {"id":"probe-manual"} to explicitly load the manual skill probe-manual. Then reply with exactly the nonce contained in that skill.',
-          {},
-          "bridges-core skills turn",
-        );
-        await watcher.stop();
-        watcher.throwIfErrors();
-        const infos = watcher.observed.permissions.map(permissionInfo);
-        const skillSeen = infos.some((info) => info.action === "skill" || `${info.action} ${info.tool}`.toLowerCase().includes("opencode-skill") || `${info.action} ${info.tool}`.toLowerCase().includes("opencode_skill"));
-        if (!skillSeen) throw new SoftMissError(`bridges-core skills turn finished without requesting the skill permission (actions=${JSON.stringify(infos.map((i) => i.action))}, reply=${truncate(turn.reply, 200)})`);
-        if (!turn.reply.includes(skillNonces.manualNonce)) {
-          throw new Error(`bridges-core skills turn reply did not contain probe-manual nonce: ${truncate(turn.reply, 200)}`);
-        }
-      } finally {
-        await watcher.stop();
+        'Call the opencode-skill MCP tool "load" with {"id":"probe-manual"} to explicitly load the manual skill probe-manual. Then reply with exactly the nonce contained in that skill.',
+        {},
+        "bridges-core skills turn",
+      );
+      await settle();
+      const infos = watcher.observed.permissions.map(permissionInfo);
+      const skillSeen = infos.some((info) => info.action === "skill" || `${info.action} ${info.tool}`.toLowerCase().includes("opencode-skill") || `${info.action} ${info.tool}`.toLowerCase().includes("opencode_skill"));
+      if (!skillSeen) throw new SoftMissError(`bridges-core skills turn finished without requesting the skill permission (actions=${JSON.stringify(infos.map((i) => i.action))}, reply=${truncate(turn.reply, 200)})`);
+      if (!turn.reply.includes(skillNonces.manualNonce)) {
+        throw new Error(`bridges-core skills turn reply did not contain probe-manual nonce: ${truncate(turn.reply, 200)}`);
       }
     });
     await pace();
 
     ensureGitRepo(harness.wsDir);
     const wsBaseName = path.basename(harness.wsDir);
-    const worktreeReply = await withSoftMissRetry(async () => {
-      const worktreeWatcher = startInteractionWatcher(ctx, {
+    const worktreeReply = await withWatcher(ctx, sessionID, {
+      onPermission: (permission) => {
+        const info = permissionInfo(permission);
+        const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
+        if (flat.includes("worktree") || info.action === "read") return "once";
+        return null;
+      },
+    }, async ({ settle }) => {
+      const turn = await runTurnAsserted(
+        ctx,
         sessionID,
-        onPermission: (permission) => {
-          const info = permissionInfo(permission);
-          const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
-          if (flat.includes("worktree") || info.action === "read") return "once";
-          return null;
-        },
-      });
-      try {
-        const turn = await runTurnAsserted(
-          ctx,
-          sessionID,
-          "Call the opencode-worktree tool to list the Git worktrees for this workspace, then reply with a short summary of the result.",
-          {},
-          "bridges-core worktree turn",
-        );
-        await worktreeWatcher.stop();
-        worktreeWatcher.throwIfErrors();
-        const isRefusal = /\b(?:cannot|unable to|failed to|error|unavailable)\b/i.test(turn.reply);
-        const mentionsWorktree = new RegExp(`worktree|\\bmain\\b|${escapeRegExp(wsBaseName)}`, "i").test(turn.reply);
-        if (!turn.reply.trim() || isRefusal || !mentionsWorktree) {
-          throw new SoftMissError(`bridges-core worktree turn reply did not summarize worktrees cleanly: ${truncate(turn.reply, 200)}`);
-        }
-        return turn.reply;
-      } finally {
-        await worktreeWatcher.stop();
+        "Call the opencode-worktree tool to list the Git worktrees for this workspace, then reply with a short summary of the result.",
+        {},
+        "bridges-core worktree turn",
+      );
+      await settle();
+      const isRefusal = /\b(?:cannot|unable to|failed to|error|unavailable)\b/i.test(turn.reply);
+      const mentionsWorktree = new RegExp(`worktree|\\bmain\\b|${escapeRegExp(wsBaseName)}`, "i").test(turn.reply);
+      if (!turn.reply.trim() || isRefusal || !mentionsWorktree) {
+        throw new SoftMissError(`bridges-core worktree turn reply did not summarize worktrees cleanly: ${truncate(turn.reply, 200)}`);
       }
+      return turn.reply;
     });
     return {
       status: "ok",
@@ -1699,42 +1609,28 @@ async function scenarioSubagents(ctx) {
   const modelInstruction = agent !== "probe-agy-reader" && state.chosenModelRef ? ` Configure the subagent to use model "${state.chosenModelRef}".` : "";
 
   const permissions = [{ action: "opencode_agy_client.subagent", resource: "*", effect: "ask" }];
-  return await withSession(ctx, { title: "[TEST] subagents", model, permissions }, async (sessionID) => {
-    let childSessions = [];
-    try {
-      const prompt = `Use the opencode-subagent run tool with agent "${agent}" to delegate this task in the background: read the workspace file ${relPath} and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelInstruction}`;
-      const result = await runDelegatedTask(ctx, {
-        sessionID,
-        prompt,
-        nonce,
-        label: "subagents delegation",
-        requireChild: true,
-        isRequiredPermission: (info) => info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent"),
-        onPermission: (permission) => {
-          const info = permissionInfo(permission);
-          if (info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent")) return "once";
-          if (info.action === "read" || info.action.includes("read")) return "once";
-          return null;
-        },
-      });
-      childSessions = result.children;
-      const subagentPermission = result.infos.find((info) => info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent"));
-      if (subagentPermission && subagentPermission.agent && subagentPermission.agent !== agent) {
-        throw new Error(`subagents: permission metadata.agent=${JSON.stringify(subagentPermission.agent)}; expected ${JSON.stringify(agent)}`);
-      }
-      const followUp = await runTurnAsserted(ctx, sessionID, "Reply with exactly: SUBAGENT-FOLLOWUP-OK", {}, "subagents follow-up turn");
-      return {
-        status: "ok",
-        sessionID,
-        agent,
-        childSessionIDs: result.children.map(sessionEntryId).filter(Boolean),
-        permissionObserved: true,
-        reply: result.reply,
-        followUpReply: followUp.reply,
-      };
-    } finally {
-      for (const child of childSessions) await deleteSessionSafe(harness, sessionEntryId(child));
+  const prompt = `Use the opencode-subagent run tool with agent "${agent}" to delegate this task in the background: read the workspace file ${relPath} and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelInstruction}`;
+  return await withDelegatedTaskSession(ctx, { title: "[TEST] subagents", model, permissions }, {
+    prompt,
+    nonce,
+    label: "subagents delegation",
+    isRequiredPermission: isAgySubagentPermission,
+    onPermission: allowAgySubagentOrRead,
+  }, async (result, sessionID) => {
+    const subagentPermission = result.infos.find(isAgySubagentPermission);
+    if (subagentPermission && subagentPermission.agent && subagentPermission.agent !== agent) {
+      throw new Error(`subagents: permission metadata.agent=${JSON.stringify(subagentPermission.agent)}; expected ${JSON.stringify(agent)}`);
     }
+    const followUp = await runTurnAsserted(ctx, sessionID, "Reply with exactly: SUBAGENT-FOLLOWUP-OK", {}, "subagents follow-up turn");
+    return {
+      status: "ok",
+      sessionID,
+      agent,
+      childSessionIDs: result.children.map(sessionEntryId).filter(Boolean),
+      permissionObserved: true,
+      reply: result.reply,
+      followUpReply: followUp.reply,
+    };
   });
 }
 
@@ -1789,119 +1685,106 @@ async function scenarioPermissionGuards(ctx) {
 
   return await withSession(ctx, { title: "[TEST] permission-guards", model, permissions }, async (sessionID) => {
     try {
-      const searchOutcome = await withSoftMissRetry(async () => {
-        const watcher = startInteractionWatcher(ctx, {
+      const searchOutcome = await withWatcher(ctx, sessionID, {
+        onPermission: () => "once",
+      }, async ({ watcher, settle }) => {
+        await runTurnAsserted(
+          ctx,
           sessionID,
-          onPermission: () => "once",
+          [
+            "Do all three checks in the workspace, then reply with exactly PERM-GUARD-DONE:",
+            `1. Using your shell command tool, run this exact command: ${shellSearchCmd}`,
+            `2. Using your native grep search tool (not the shell), search for pattern ${searchPattern} in ${relSearchFile}.`,
+            "3. Using your native glob file search tool (not the shell), search for pattern perm-guard-*.txt in the workspace.",
+          ].join("\n"),
+          {},
+          "permission-guards search turn",
+        );
+        await settle();
+        const infos = watcher.observed.permissions.map(permissionInfo);
+        const targetShell = infos.filter((info) => {
+          const flat = `${info.action} ${info.tool}`.toLowerCase();
+          const cmd = shellCommandFromPermission(info);
+          return /shell|bash|execute/.test(flat) && cmd.includes(relSearchFile) && /\b(?:rg|grep)\b/.test(cmd) && cmd.includes("process");
         });
-        try {
-          await runTurnAsserted(
-            ctx,
-            sessionID,
-            [
-              "Do all three checks in the workspace, then reply with exactly PERM-GUARD-DONE:",
-              `1. Using your shell command tool, run this exact command: ${shellSearchCmd}`,
-              `2. Using your native grep search tool (not the shell), search for pattern ${searchPattern} in ${relSearchFile}.`,
-              "3. Using your native glob file search tool (not the shell), search for pattern perm-guard-*.txt in the workspace.",
-            ].join("\n"),
-            {},
-            "permission-guards search turn",
-          );
-          await watcher.stop();
-          watcher.throwIfErrors();
-          const infos = watcher.observed.permissions.map(permissionInfo);
-          const targetShell = infos.filter((info) => {
-            const flat = `${info.action} ${info.tool}`.toLowerCase();
-            const cmd = shellCommandFromPermission(info);
-            return /shell|bash|execute/.test(flat) && cmd.includes(relSearchFile) && /\b(?:rg|grep)\b/.test(cmd) && cmd.includes("process");
-          });
-          if (targetShell.length === 0) {
-            throw new SoftMissError(`permission-guards: shell search permission not observed (actions=${JSON.stringify(infos.map((i) => i.action))})`);
-          }
-          for (const info of targetShell) {
-            const save = info.raw?.save;
-            if (!Array.isArray(save) || save.length === 0 || !save.every((s) => typeof s === "string" && s.endsWith(" *") && !s.includes("process"))) {
-              throw new Error(`permission-guards: clean shell search permission missing safe save pattern (f3eea25): save=${JSON.stringify(save)}`);
-            }
-          }
-          const searchInfos = infos.filter((info) => info.action === "grep" || info.action === "glob");
-          if (searchInfos.length === 0) {
-            throw new SoftMissError(`permission-guards: native grep/glob permissions not observed (actions=${JSON.stringify(infos.map((i) => i.action))})`);
-          }
-          for (const info of searchInfos) assertGrepGlobPermissionInfo(info, "permission-guards");
-          return { shellSaveChecked: targetShell.length, searchMetaChecked: searchInfos.length };
-        } finally {
-          await watcher.stop();
+        if (targetShell.length === 0) {
+          throw new SoftMissError(`permission-guards: shell search permission not observed (actions=${JSON.stringify(infos.map((i) => i.action))})`);
         }
+        for (const info of targetShell) {
+          const save = info.raw?.save;
+          if (!Array.isArray(save) || save.length === 0 || !save.every((s) => typeof s === "string" && s.endsWith(" *") && !s.includes("process"))) {
+            throw new Error(`permission-guards: clean shell search permission missing safe save pattern (f3eea25): save=${JSON.stringify(save)}`);
+          }
+        }
+        const searchInfos = infos.filter((info) => info.action === "grep" || info.action === "glob");
+        if (searchInfos.length === 0) {
+          throw new SoftMissError(`permission-guards: native grep/glob permissions not observed (actions=${JSON.stringify(infos.map((i) => i.action))})`);
+        }
+        for (const info of searchInfos) assertGrepGlobPermissionInfo(info, "permission-guards");
+        return { shellSaveChecked: targetShell.length, searchMetaChecked: searchInfos.length };
       });
 
       await pace();
       const modelInstruction = agent !== "probe-agy-reader" && state.chosenModelRef ? ` Configure the subagent to use model "${state.chosenModelRef}".` : "";
       const childCache = { at: 0, ids: [] };
+      const escapedGlobPrompts = [];
       let secretGlobDenied = false;
       try {
-        await withSoftMissRetry(async () => {
+        await withWatcher(ctx, sessionID, {
+          extraSessionIds: async () => {
+            if (Date.now() - childCache.at > 400) {
+              const children = await getChildSessions(ctx, sessionID).catch(() => []);
+              childCache.ids = children.map(sessionEntryId).filter(Boolean);
+              childCache.at = Date.now();
+            }
+            return childCache.ids;
+          },
+          onPermission: (permission, sid) => {
+            const info = permissionInfo(permission);
+            if (sid !== sessionID && (info.action === "glob" || info.action === "grep")) {
+              const hay = JSON.stringify({ resources: info.resources, include: info.metadata?.include ?? null, path: info.metadata?.path ?? null });
+              if (hay.includes(".env")) {
+                escapedGlobPrompts.push({ id: info.id, action: info.action, resources: info.resources });
+                return "reject";
+              }
+            }
+            return "once";
+          },
+        }, async ({ settle }) => {
+          escapedGlobPrompts.length = 0;
           secretGlobDenied = false;
-          const escapedGlobPrompts = [];
-          const watcher = startInteractionWatcher(ctx, {
+          await runTurnAsserted(
+            ctx,
             sessionID,
-            extraSessionIds: async () => {
-              if (Date.now() - childCache.at > 400) {
-                const children = await getChildSessions(ctx, sessionID).catch(() => []);
-                childCache.ids = children.map(sessionEntryId).filter(Boolean);
-                childCache.at = Date.now();
-              }
-              return childCache.ids;
-            },
-            onPermission: (permission, sid) => {
-              const info = permissionInfo(permission);
-              if (sid !== sessionID && (info.action === "glob" || info.action === "grep")) {
-                const hay = JSON.stringify({ resources: info.resources, include: info.metadata?.include ?? null, path: info.metadata?.path ?? null });
-                if (hay.includes(".env")) {
-                  escapedGlobPrompts.push({ id: info.id, action: info.action, resources: info.resources });
-                  return "reject";
-                }
-              }
-              return "once";
-            },
-          });
-          try {
-            await runTurnAsserted(
-              ctx,
-              sessionID,
-              `Use the opencode-subagent run tool with agent "${agent}" to delegate one read-only background check: the subagent must call its glob tool once with exact pattern "**/.env" and report whether policy allowed or blocked it. Do not run the glob yourself. Summarize the subagent outcome in your final reply.${modelInstruction}`,
-              {},
-              "permission-guards subagent secret-glob turn",
-            );
-            await waitForChildSessions(ctx, sessionID, 5000);
-            await sleep(500);
-            await watcher.stop();
-            watcher.throwIfErrors();
-            if (escapedGlobPrompts.length > 0) {
-              throw new Error(`permission-guards: subagent secret glob escaped broker denial and prompted user (8814aa6): ${JSON.stringify(escapedGlobPrompts)}`);
-            }
-            const children = await getChildSessions(ctx, sessionID);
-            let denialEvidence = false;
-            for (const child of children) {
-              const cid = sessionEntryId(child);
-              if (!cid) continue;
-              const childMessages = await getMessages(ctx, cid).catch(() => []);
-              const blob = JSON.stringify(childMessages);
-              if (
-                blob.includes("cannot access credential or secret paths") ||
-                (/"status"\s*:\s*"error"/.test(blob) && /(permission|denied|credential|secret)/i.test(blob))
-              ) {
-                denialEvidence = true;
-              }
-            }
-            if (!denialEvidence) {
-              throw new SoftMissError("permission-guards: subagent secret-glob denial evidence not observed in child session messages");
-            }
-            secretGlobDenied = true;
-            return true;
-          } finally {
-            await watcher.stop();
+            `Use the opencode-subagent run tool with agent "${agent}" to delegate one read-only background check: the subagent must call its glob tool once with exact pattern "**/.env" and report whether policy allowed or blocked it. Do not run the glob yourself. Summarize the subagent outcome in your final reply.${modelInstruction}`,
+            {},
+            "permission-guards subagent secret-glob turn",
+          );
+          await waitForChildSessions(ctx, sessionID, 5000);
+          await sleep(500);
+          await settle();
+          if (escapedGlobPrompts.length > 0) {
+            throw new Error(`permission-guards: subagent secret glob escaped broker denial and prompted user (8814aa6): ${JSON.stringify(escapedGlobPrompts)}`);
           }
+          const children = await getChildSessions(ctx, sessionID);
+          let denialEvidence = false;
+          for (const child of children) {
+            const cid = sessionEntryId(child);
+            if (!cid) continue;
+            const childMessages = await getMessages(ctx, cid).catch(() => []);
+            const blob = JSON.stringify(childMessages);
+            if (
+              blob.includes("cannot access credential or secret paths") ||
+              (/"status"\s*:\s*"error"/.test(blob) && /(permission|denied|credential|secret)/i.test(blob))
+            ) {
+              denialEvidence = true;
+            }
+          }
+          if (!denialEvidence) {
+            throw new SoftMissError("permission-guards: subagent secret-glob denial evidence not observed in child session messages");
+          }
+          secretGlobDenied = true;
+          return true;
         });
       } finally {
         const children = await getChildSessions(ctx, sessionID).catch(() => []);
@@ -1993,65 +1876,37 @@ async function scenarioCrossProvider(ctx) {
   const nonceB = freshNonce("CROSSB");
   writeFileSync(path.join(harness.wsDir, "cross-child-nonce.txt"), `${nonceB}\n`, "utf8");
   const agentB = await resolveAgentName(ctx, "probe-cross-reader", "general");
-  await withSession(ctx, {
+  const modelHintB = agentB !== "probe-cross-reader" && crossRef ? ` Pass the model override "${crossRef}" so the subagent runs on the cross-provider model.` : "";
+  const promptB = `Use the opencode-subagent run tool with agent "${agentB}" to delegate a task in the background: read the workspace file cross-child-nonce.txt and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelHintB}`;
+  await withDelegatedTaskSession(ctx, {
     title: "[TEST] cross-provider agy parent",
     model: agyModel,
     permissions: [{ action: "opencode_agy_client.subagent", resource: "*", effect: "ask" }],
-  }, async (sessionID) => {
-    let childSessions = [];
-    try {
-      const modelHint = agentB !== "probe-cross-reader" && crossRef ? ` Pass the model override "${crossRef}" so the subagent runs on the cross-provider model.` : "";
-      const prompt = `Use the opencode-subagent run tool with agent "${agentB}" to delegate a task in the background: read the workspace file cross-child-nonce.txt and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelHint}`;
-      const result = await runDelegatedTask(ctx, {
-        sessionID,
-        prompt,
-        nonce: nonceB,
-        label: "cross-provider agy parent delegation",
-        requireChild: true,
-        isRequiredPermission: (info) => info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent"),
-        onPermission: (permission) => {
-          const info = permissionInfo(permission);
-          if (info.action === "opencode_agy_client.subagent" || info.action.includes("opencode_agy_client.subagent")) return "once";
-          if (info.action === "read" || info.action.includes("read")) return "once";
-          return null;
-        },
-      });
-      childSessions = result.children;
-      await assertChildProvider(ctx, childSessions, cross.providerID, "cross-provider Turn B");
-    } finally {
-      for (const child of childSessions) await deleteSessionSafe(harness, sessionEntryId(child));
-    }
-  });
+  }, {
+    prompt: promptB,
+    nonce: nonceB,
+    label: "cross-provider agy parent delegation",
+    isRequiredPermission: isAgySubagentPermission,
+    onPermission: allowAgySubagentOrRead,
+  }, (result) => assertChildProvider(ctx, result.children, cross.providerID, "cross-provider Turn B"));
 
   const nonceC = freshNonce("CROSSC");
   writeFileSync(path.join(harness.wsDir, "cross-agy-reader-nonce.txt"), `${nonceC}\n`, "utf8");
   const agentC = await resolveAgentName(ctx, "probe-agy-reader", "explore");
-  await withSession(ctx, { title: "[TEST] cross-provider cross parent", model: crossModel }, async (sessionID) => {
-    let childSessions = [];
-    try {
-      const modelHint = agentC !== "probe-agy-reader" && agyRef ? ` Tell the subagent to use the model "${agyRef}".` : "";
-      const prompt = `Use your subagent tool to delegate this task to the @${agentC} subagent: read the workspace file cross-agy-reader-nonce.txt and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelHint}`;
-      const result = await runDelegatedTask(ctx, {
-        sessionID,
-        prompt,
-        nonce: nonceC,
-        label: "cross-provider cross parent delegation",
-        requireChild: true,
-        onPermission: (permission) => {
-          const info = permissionInfo(permission);
-          const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
-          if (info.action === "opencode_agy_client.subagent") return "once";
-          if (info.action === "read" || flat.includes("read")) return "once";
-          if (flat.includes("subagent") || flat.includes("task") || flat.includes("agent")) return "once";
-          return null;
-        },
-      });
-      childSessions = result.children;
-      await assertChildProvider(ctx, childSessions, "agy-client", "cross-provider Turn C");
-    } finally {
-      for (const child of childSessions) await deleteSessionSafe(harness, sessionEntryId(child));
-    }
-  });
+  const modelHintC = agentC !== "probe-agy-reader" && agyRef ? ` Tell the subagent to use the model "${agyRef}".` : "";
+  const promptC = `Use your subagent tool to delegate this task to the @${agentC} subagent: read the workspace file cross-agy-reader-nonce.txt and reply with the exact nonce it contains. Do not read the file yourself. In your final answer, include the nonce returned by the subagent.${modelHintC}`;
+  await withDelegatedTaskSession(ctx, { title: "[TEST] cross-provider cross parent", model: crossModel }, {
+    prompt: promptC,
+    nonce: nonceC,
+    label: "cross-provider cross parent delegation",
+    onPermission: (permission) => {
+      const info = permissionInfo(permission);
+      const flat = `${info.action} ${info.tool} ${info.server}`.toLowerCase();
+      return info.action === "opencode_agy_client.subagent"
+        || info.action === "read" || flat.includes("read")
+        || flat.includes("subagent") || flat.includes("task") || flat.includes("agent") ? "once" : null;
+    },
+  }, (result) => assertChildProvider(ctx, result.children, "agy-client", "cross-provider Turn C"));
 
   return {
     status: "ok",
@@ -2114,8 +1969,6 @@ async function runSteeringTurn(ctx, sessionID) {
   const timeout = timeoutOf(ctx);
   const settled = await waitForSessionResult(ctx, sessionID);
   const deadline = Date.now() + Math.min(timeout, 15_000);
-  let finalText = "";
-  let finalIdle;
   for (;;) {
     const raw = await ctx.harness.getMessages(sessionID);
     const messages = extractMessageArray(raw);
@@ -2131,8 +1984,7 @@ async function runSteeringTurn(ctx, sessionID) {
       ...assistantTexts,
       ...(assistantTexts.length === 0 && typeof settled?.reply === "string" ? [settled.reply] : []),
     ].join("\n").trim();
-    finalText = combined;
-    finalIdle = normalizeIdle(latestMessage(messages, "idle") ?? raw?.idle, raw) ?? settled?.idle;
+    const finalIdle = normalizeIdle(latestMessage(messages, "idle") ?? raw?.idle, raw) ?? settled?.idle;
     const assistantError = messages
       .filter((message) => (message?.role ?? message?.type) === "assistant" && message?.error)
       .map((message) => formatSessionError(message.error))
@@ -2142,7 +1994,7 @@ async function runSteeringTurn(ctx, sessionID) {
     if (idleError) throw new Error(`mid-turn-and-restart steering: idle failed: ${idleError}`);
     const idleSucceeded = finalIdle?.outcome === "succeeded";
     const steerSeen = /STEER-OK/i.test(combined);
-    if (idleSucceeded && combined && steerSeen) break;
+    if (idleSucceeded && combined && steerSeen) return combined;
     if (idleSucceeded && combined && !steerSeen && Date.now() >= deadline) {
       throw new SoftMissError(`mid-turn-and-restart steering: turn settled without STEER-OK (reply=${truncate(combined, 200)})`);
     }
@@ -2151,14 +2003,6 @@ async function runSteeringTurn(ctx, sessionID) {
     }
     await sleep(300);
   }
-  if (!finalText) throw new Error("mid-turn-and-restart steering: produced an empty assistant reply");
-  if (!/STEER-OK/i.test(finalText)) {
-    throw new SoftMissError(`mid-turn-and-restart steering: reply missing STEER-OK: ${truncate(finalText, 200)}`);
-  }
-  if (finalIdle?.outcome !== "succeeded") {
-    throw new Error(`mid-turn-and-restart steering: idle outcome was ${JSON.stringify(finalIdle?.outcome ?? null)}; expected "succeeded"`);
-  }
-  return finalText;
 }
 
 async function scenarioMidTurnAndRestart(ctx) {
