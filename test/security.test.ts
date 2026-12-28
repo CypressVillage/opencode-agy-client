@@ -473,12 +473,23 @@ describe("isSensitiveResource URL handling", () => {
     expect(isSensitiveResource("http://127.0.0.1:$port?token=abc")).toBe(true);
     expect(isSensitiveResource("http://127.0.0.1:$port?api_key=abc")).toBe(true);
   });
+
+  test("blocks sensitive system paths after collapsing repeated slashes and dot segments", () => {
+    for (const resource of ["/etc//shadow", "//etc/passwd", "/etc/./passwd", "/proc//self/environ", "file:///etc//shadow"]) {
+      expect(isSensitiveResource(resource)).toBe(true);
+      expect(isSensitiveExternalPath(resource)).toBe(true);
+    }
+  });
 });
 
 describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
   const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
   const refIsSensitiveQueryName = (name: string) =>
     name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => REF_SENSITIVE_QUERY_WORDS.has(w));
+  const refDecodeQueryName = (name: string) => {
+    if (!name.includes("%")) return name;
+    try { return decodeURIComponent(name); } catch { return name; }
+  };
 
   function unguardedScrubSecrets(text: string, secrets?: readonly string[]): string {
     if (!text) return text;
@@ -492,8 +503,8 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
       .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m: string, scheme: string, _user: string, password?: string) =>
         password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
       )
-      .replace(/([?&])([A-Za-z0-9_.-]+)=([^&#\s"']+)/g, (match: string, sep: string, name: string) =>
-        refIsSensitiveQueryName(name) ? `${sep}${name}=[REDACTED]` : match,
+      .replace(/([?&])((?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+)=([^&#\s"']+)/g, (match: string, sep: string, name: string) =>
+        refIsSensitiveQueryName(refDecodeQueryName(name)) ? `${sep}${name}=[REDACTED]` : match,
       )
       .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
       .replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m: string, h: string) => `${h}: [REDACTED]`)
@@ -510,7 +521,7 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
       .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
       .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
       .replace(
-        /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+        /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
         (_m: string, name: string) => `${name}=[REDACTED]`,
       );
   }
@@ -672,6 +683,18 @@ describe("scrubSecrets guarded stages match the unguarded regex chain", () => {
     }),
   );
 
+  test("redacts hyphenated credential key-value names on short and long strings", () => {
+    for (const name of ["api-key", "x-api-key", "access-key", "private-key", "client-secret", "X-API-KEY", "MY-SECRET", "MY-TOKEN", "MY-KEY"]) {
+      const text = `${name}=hyphensecretvalue123 end`;
+      const out = scrubSecrets(text);
+      expect(out).toBe(`${name}=[REDACTED] end`);
+      expect(out).toBe(unguardedScrubSecrets(text));
+      expect(mightContainSecret(text)).toBe(true);
+    }
+    const longText = `${"prose words with: colons = equals and commas, ".repeat(16)} x-api-key=hyphensecretvalue123 tail`;
+    expect(scrubSecrets(longText)).toBe(unguardedScrubSecrets(longText));
+    expect(scrubSecrets(longText)).toContain("x-api-key=[REDACTED]");
+  });
 });
 
 test("isSensitiveRelativePath checks single-dot extensions accurately", () => {
@@ -1229,6 +1252,10 @@ describe("scrubSecrets query parameter scanner parity", () => {
   const REF_SENSITIVE_QUERY_WORDS = new Set(["token", "secret", "password", "passwd", "pwd", "key", "signature", "sig", "credential", "credentials", "auth", "authorization", "apikey", "jwt", "bearer"]);
   const refIsSensitiveQueryName = (name: string) =>
     name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((w) => REF_SENSITIVE_QUERY_WORDS.has(w));
+  const refDecodeQueryName = (name: string) => {
+    if (!name.includes("%")) return name;
+    try { return decodeURIComponent(name); } catch { return name; }
+  };
 
   function referenceScrubSecrets(text: string, secrets?: readonly string[]): string {
     if (!text) return text;
@@ -1242,8 +1269,8 @@ describe("scrubSecrets query parameter scanner parity", () => {
       .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+)(?::([^/\s@]+))?@/gi, (_m: string, scheme: string, _user: string, password?: string) =>
         password === undefined ? `${scheme}[REDACTED]@` : `${scheme}[REDACTED]:[REDACTED]@`,
       )
-      .replace(/([?&])([A-Za-z0-9_.-]+)=([^&#\s"']+)/g, (match: string, sep: string, name: string) =>
-        refIsSensitiveQueryName(name) ? `${sep}${name}=[REDACTED]` : match,
+      .replace(/([?&])((?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+)=([^&#\s"']+)/g, (match: string, sep: string, name: string) =>
+        refIsSensitiveQueryName(refDecodeQueryName(name)) ? `${sep}${name}=[REDACTED]` : match,
       )
       .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
       .replace(/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*([^\r\n]+)/gi, (_m: string, h: string) => `${h}: [REDACTED]`)
@@ -1260,7 +1287,7 @@ describe("scrubSecrets query parameter scanner parity", () => {
       .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]")
       .replace(/\bxox[baprs]-[A-Za-z0-9-]{4,}/g, "[REDACTED]")
       .replace(
-        /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+        /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
         (_m: string, name: string) => `${name}=[REDACTED]`,
       );
   }
@@ -1280,6 +1307,22 @@ describe("scrubSecrets query parameter scanner parity", () => {
       expect(scrubSecrets(input)).toBe(expected);
       expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
     }
+  });
+
+  test("decodes percent-encoded sensitive query parameter names and matches the reference scanner", () => {
+    const cases: Array<[string, string]> = [
+      ["?%74oken=supersecret", "?%74oken=[REDACTED]"],
+      ["?api%5Fkey=secret", "?api%5Fkey=[REDACTED]"],
+      ["?api%2Dkey=secret&page=2", "?api%2Dkey=[REDACTED]&page=2"],
+      ["?%ZZtoken=abc", "?%ZZtoken=abc"],
+      ["?page=%74oken", "?page=%74oken"],
+    ];
+    for (const [input, expected] of cases) {
+      expect(scrubSecrets(input)).toBe(expected);
+      expect(scrubSecrets(input)).toBe(referenceScrubSecrets(input));
+    }
+    expect(mightContainSecret("?%74oken=supersecret")).toBe(true);
+    expect(mightContainSecret("?api%5Fkey=secret")).toBe(true);
   });
 
   test("leaves non-sensitive query parameters unchanged", () => {

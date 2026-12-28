@@ -27,6 +27,11 @@ const isSensitiveQueryName = (name) => {
   sensitiveQueryNameCache.set(name, result);
   return result;
 };
+const isHexCode = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+const decodeQueryName = (name) => {
+  if (!name.includes("%")) return name;
+  try { return decodeURIComponent(name); } catch { return name; }
+};
 const SHELL_PORT_VAR_URL_RE =
   /^(https?:\/\/(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)):(?:\$(?:\{(?:env:)?([a-z_][a-z0-9_]*)\}|(?:env:)?([a-z_][a-z0-9_]*))|%([a-z_][a-z0-9_]*)%)(?=$|[/?#])/i;
 
@@ -75,7 +80,7 @@ export const PEM_TRIGGER_RE = /-----BEGIN/i;
 export const SECRET_ENV_KEY_RE = /(?:key|token|secret|pass|pwd|auth|credential|cookie|private|bearer|session)/i;
 const BEARER_TRIGGER_RE = /\bBearer\s/i;
 const AUTH_HEADER_TRIGGER_RE = /\b(?:authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:/i;
-const KEY_VALUE_TRIGGER_RE = /\b(?:password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]/i;
+const KEY_VALUE_TRIGGER_RE = /\b(?:password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]/i;
 const SECRET_PREFIX_RULES = [
   [["eyJ"], /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g],
   [["ya29."], /\bya29\.[A-Za-z0-9._-]{10,}\b/g],
@@ -94,9 +99,9 @@ const SECRET_PREFIXES_SOURCE = SECRET_PREFIX_RULES.flatMap(([tokens]) => tokens)
 const NON_PUNCT_TRIGGER_RE = new RegExp(`-----[Bb][Ee][Gg][Ii][Nn]|\\b[Bb][Ee][Aa][Rr][Ee][Rr]\\s|${SECRET_PREFIXES_SOURCE}`);
 
 const URL_USERINFO_PRECHECK_RE = /\/\/[^\s/@]+@/;
-const QUERY_PARAM_ASSIGN_RE = /[?&][A-Za-z0-9_.-]+=/;
+const QUERY_PARAM_ASSIGN_RE = /[?&](?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+=/;
 const AUTH_HEADER_HINT_RE = /authorization|cookie|x-api-key/i;
-const KEY_VALUE_HINT_RE = /password|passwd|pwd|token|secret|_key|apikey/i;
+const KEY_VALUE_HINT_RE = /password|passwd|pwd|token|secret|[-_]key|apikey/i;
 
 /** Returns true if `text` matches any built-in secret trigger checked by `scrubSecrets`. */
 export function mightContainSecret(text) {
@@ -205,6 +210,11 @@ function redactSensitiveQueryParams(text) {
     let j = i + 1;
     while (j < length) {
       const c = text.charCodeAt(j);
+      if (c === 37) {
+        if (!isHexCode(text.charCodeAt(j + 1)) || !isHexCode(text.charCodeAt(j + 2))) break;
+        j += 3;
+        continue;
+      }
       if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 45)) break;
       j += 1;
     }
@@ -224,7 +234,7 @@ function redactSensitiveQueryParams(text) {
       if (!valueChar) break;
       k += 1;
     }
-    if (k > valueStart && isSensitiveQueryName(text.slice(i + 1, j))) {
+    if (k > valueStart && isSensitiveQueryName(decodeQueryName(text.slice(i + 1, j)))) {
       out = (out ?? "") + text.slice(last, valueStart) + "[REDACTED]";
       last = k;
     }
@@ -312,7 +322,7 @@ function scrubSecretsWithSorted(text, sorted) {
   }
   if (hasColonOrEq && (scrubbed.length <= 256 || KEY_VALUE_HINT_RE.test(scrubbed))) {
     scrubbed = scrubbed.replace(
-      /\b(password|passwd|pwd|token|secret|api_key|apikey|access_key|private_key|client_secret|[A-Z0-9_]+_(?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
+      /\b(password|passwd|pwd|token|secret|api[-_]key|apikey|access[-_]key|private[-_]key|client[-_]secret|[A-Z0-9_-]+[-_](?:KEY|TOKEN|SECRET|PASSWORD))["']?\s*[:=]\s*("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|`(?:[^`\\\r\n]|\\.)*`|["'`][^\s]*|[^\s"'`{}()[\],;][^\s"'`]*)/gi,
       (_m, name) => `${name}=[REDACTED]`,
     );
   }
@@ -521,7 +531,7 @@ function inspectSensitiveResource(resource) {
       return { blocked: true, relative: undefined };
     }
   }
-  const norm = value.replaceAll("\\", "/").toLowerCase();
+  const norm = path.posix.normalize(value.replaceAll("\\", "/").toLowerCase().replace(/\/+/g, "/"));
   if (
     norm === "/etc/shadow" ||
     norm === "/etc/passwd" ||

@@ -546,6 +546,22 @@ function redactMultilineSecrets(rawText) {
   return normalized.split("\n").map((line) => scrubSecrets(line)).join("\n");
 }
 
+const PEM_LINE_BEGIN_RE = /-----BEGIN [A-Z0-9 ]+-----/i;
+const PEM_LINE_END_RE = /-----END [A-Z0-9 ]+-----/i;
+
+function createPemLineRedactor() {
+  let inPem = false;
+  return (line) => {
+    if (inPem) {
+      if (PEM_LINE_END_RE.test(line)) inPem = false;
+      return "[REDACTED]";
+    }
+    if (!PEM_LINE_BEGIN_RE.test(line)) return line;
+    inPem = !PEM_LINE_END_RE.test(line);
+    return "[REDACTED]";
+  };
+}
+
 function rankFileSuggestionNames(base, names) {
   const lowerBase = base.toLowerCase(), stemBase = path.parse(base).name.toLowerCase();
   const scored = [];
@@ -722,7 +738,10 @@ async function readTool(input, root, limits, checkExternalPath) {
   const text = await readTextFile(boundary, absolute, limits.maxFileBytes, stat, isExternal);
   const scanned = scanReadLineWindow(text, offset, limit);
   const { totalLines, startOffset, tail, startIdx, endIdx, winStart } = scanned;
-  const selectedRaw = redactMultilineSecrets(scanned.rawText).split("\n").slice(startIdx - winStart, endIdx - winStart);
+  const hasPem = PEM_TRIGGER_RE.test(text);
+  const redactedText = hasPem ? redactMultilineSecrets(text) : redactMultilineSecrets(scanned.rawText);
+  const sliceBase = hasPem ? 0 : winStart;
+  const selectedRaw = redactedText.split("\n").slice(startIdx - sliceBase, endIdx - sliceBase);
   const oversized = [];
   const selected = selectedRaw.map((line, idx) => {
     if (line.length <= 2_000) return line;
@@ -829,8 +848,10 @@ async function grepTool(input, root, limits, checkExternalPath) {
   const createLineScanner = (rel) => {
     const localMatches = [], beforeBuffer = [], pendingAfter = [];
     let perFile = 0, count = 0, lineNumber = 0;
-    const feed = (line) => {
+    const redactPemLine = createPemLineRedactor();
+    const feed = (rawLine) => {
       lineNumber += 1;
+      const line = redactPemLine(rawLine);
       let contextEntry;
       const contextScrubbed = () => {
         if (!contextEntry) contextEntry = { raw: line, scrubbed: scrubbedGrepLine(line) };
@@ -961,6 +982,10 @@ async function grepTool(input, root, limits, checkExternalPath) {
       if (lines !== undefined) return;
       lines = item.text.split(/\r?\n/);
       starts = lineStartsOf(item.text);
+      if (PEM_TRIGGER_RE.test(item.text)) {
+        const redactPemLine = createPemLineRedactor();
+        lines = lines.map(redactPemLine);
+      }
       scrubbedByLine = new Map();
       scrubContextLine = (index) => {
         let scrubbed = scrubbedByLine.get(index);

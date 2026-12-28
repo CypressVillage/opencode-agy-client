@@ -5505,3 +5505,75 @@ describe("namespace-less bare MCP plugin tools", () => {
     WORKER_TEST_TIMEOUT_MS,
   );
 });
+
+describe("Code Mode PEM redaction across read windows and grep paths", () => {
+  test("read redacts PEM blocks crossing the windowed line-slice boundary", async () => {
+    await withTempDir("cm-read-windowed-pem-", async (ws) => {
+      const pemLines = [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        ...Array.from({ length: 220 }, (_, i) => `MIIEowIBAAKCAQEAwindowsecret${String(i).padStart(3, "0")}`),
+        "-----END RSA PRIVATE KEY-----",
+      ];
+      const visible = Array.from({ length: 300 }, (_, i) => `visible-${i}`);
+      fs.writeFileSync(path.join(ws, "windowed-pem.txt"), [...pemLines, ...visible].join("\n"), "utf8");
+      const res = await executeCodeModeScript(
+        {
+          code: 'return { mid: await tools.read({ path: "windowed-pem.txt", offset: 120, limit: 10, lineNumbers: true }), tail: await tools.read({ path: "windowed-pem.txt", offset: 210, limit: 25, lineNumbers: true }) };',
+          workspaceRoot: ws,
+          timeoutMs: 5_000,
+          maxOutputBytes: 65_536,
+          maxFileBytes: 512 * 1024,
+        },
+        { search: async () => [], call: async () => null },
+      );
+      const { mid, tail } = res.output.result;
+      expect(mid.content).not.toContain("windowsecret");
+      expect(mid.content.split("\n")).toEqual(Array.from({ length: 10 }, (_, i) => `${120 + i}: [REDACTED]`));
+      expect(tail.content).not.toContain("windowsecret");
+      const tailLines = tail.content.split("\n");
+      expect(tailLines.slice(0, 13)).toEqual(Array.from({ length: 13 }, (_, i) => `${210 + i}: [REDACTED]`));
+      expect(tailLines.slice(13)).toEqual(Array.from({ length: 12 }, (_, i) => `${223 + i}: visible-${i}`));
+      for (const text of [mid.content, tail.content]) {
+        expect(text).not.toContain("-----BEGIN");
+        expect(text).not.toContain("-----END");
+        expect(text).not.toContain("MIIEowIBAAKCAQEA");
+      }
+    });
+  });
+
+  test("grep redacts PEM blocks in both in-memory and streaming files", async () => {
+    await withTempDir("cm-grep-pem-", async (ws) => {
+      const pem = [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "MIIEowIBAAKCAQEAgreppemsecret123",
+        "abcdefghijklmnopqrstuvwxyz",
+        "-----END RSA PRIVATE KEY-----",
+      ];
+      fs.writeFileSync(path.join(ws, "small-pem.txt"), ["visible before", ...pem, "visible after"].join("\n"), "utf8");
+      fs.writeFileSync(path.join(ws, "large-pem.txt"), ["x".repeat(70_000), ...pem, "visible after"].join("\n"), "utf8");
+      const res = await executeCodeModeScript(
+        {
+          code: [
+            'const pattern = "visible|BEGIN|PRIVATE|MIIE|END";',
+            'return { small: await tools.grep({ pattern, path: "small-pem.txt" }), large: await tools.grep({ pattern, path: "large-pem.txt" }) };',
+          ].join("\n"),
+          workspaceRoot: ws,
+          timeoutMs: 5_000,
+          maxOutputBytes: 65_536,
+          maxFileBytes: 512 * 1024,
+        },
+        { search: async () => [], call: async () => null },
+      );
+      const { small, large } = res.output.result;
+      expect(small.matches.map((m: { line: number }) => m.line)).toEqual([1, 6]);
+      expect(small.matches.map((m: { text: string }) => m.text)).toEqual(["visible before", "visible after"]);
+      expect(large.matches.map((m: { line: number }) => m.line)).toEqual([6]);
+      expect(large.matches.map((m: { text: string }) => m.text)).toEqual(["visible after"]);
+      for (const text of [JSON.stringify(small), JSON.stringify(large)]) {
+        expect(text).not.toContain("-----BEGIN");
+        expect(text).not.toContain("-----END");
+        expect(text).not.toContain("MIIEowIBAAKCAQEAgreppemsecret123");
+      }
+    });
+  });
+});
