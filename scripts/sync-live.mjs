@@ -449,6 +449,6 @@ if (restartResult.status !== 0) {
 console.log("OpenCode service restart complete.");
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && samePath(process.argv[1], fileURLToPath(import.meta.url))) {
   main();
 }
