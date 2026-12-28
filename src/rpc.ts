@@ -101,17 +101,11 @@ export interface AgySettingsSnapshot {
   readonly updatedAt: number;
 }
 
-export interface AgyUpdateSettingsInput {
-  readonly tui?: Partial<AgyTuiSettings>;
+export type AgyUpdateSettingsInput = Omit<AgySettingsOverrides, "gui" | "quotaBridge" | "authMethod"> & {
   readonly gui?: { readonly quotaPill?: AgyGuiQuotaPillSetting | boolean; readonly commands?: boolean };
-  readonly updates?: Partial<AgyEffectiveSettings["updates"]>;
-  readonly codeMode?: Partial<AgyEffectiveSettings["codeMode"]>;
-  readonly skills?: boolean;
-  readonly worktrees?: boolean;
   readonly quotaBridge?: { readonly enabled?: boolean; readonly port?: number | null; readonly token?: string | null };
   readonly authMethod?: AgyAuthMethodSetting | "oauth-business";
-  readonly mcpForward?: Partial<AgyEffectiveSettings["mcpForward"]>;
-}
+};
 
 export interface AgyResetSettingsInput {
   readonly sections?: readonly AgySettingsSection[];
@@ -175,32 +169,12 @@ const EFFECTIVE_SETTINGS_SCHEMA = obj(
   [...SETTINGS_SECTIONS],
 );
 
-const SETTINGS_OVERRIDES_SCHEMA = obj({
-  tui: obj(TUI_PROPS),
-  gui: obj(GUI_PROPS),
-  updates: obj(UPDATES_PROPS),
-  codeMode: obj(CODE_MODE_PROPS),
-  skills: bool,
-  worktrees: bool,
-  quotaBridge: obj({ ...QUOTA_BRIDGE_BASE_PROPS, hasTokenOverride: bool }),
-  authMethod: AUTH_METHOD_SCHEMA,
-  mcpForward: obj(MCP_FORWARD_PROPS),
-});
-
+const SHARED_SETTINGS_MUTATION_PROPS = { tui: obj(TUI_PROPS), updates: obj(UPDATES_PROPS), codeMode: obj(CODE_MODE_PROPS), skills: bool, worktrees: bool, mcpForward: obj(MCP_FORWARD_PROPS) } as const;
+const SETTINGS_OVERRIDES_SCHEMA = obj({ ...SHARED_SETTINGS_MUTATION_PROPS, gui: obj(GUI_PROPS), quotaBridge: obj({ ...QUOTA_BRIDGE_BASE_PROPS, hasTokenOverride: bool }), authMethod: AUTH_METHOD_SCHEMA });
 const UPDATE_SETTINGS_INPUT_SCHEMA = obj({
-  tui: obj(TUI_PROPS),
-  gui: obj(GUI_INPUT_PROPS),
-  updates: obj(UPDATES_PROPS),
-  codeMode: obj(CODE_MODE_PROPS),
-  skills: bool,
-  worktrees: bool,
-  quotaBridge: obj({
-    enabled: bool,
-    port: { anyOf: [QUOTA_BRIDGE_PORT_SCHEMA, { type: "null" }] },
-    token: { anyOf: [str, { type: "null" }] },
-  }),
+  ...SHARED_SETTINGS_MUTATION_PROPS, gui: obj(GUI_INPUT_PROPS),
+  quotaBridge: obj({ enabled: bool, port: { anyOf: [QUOTA_BRIDGE_PORT_SCHEMA, { type: "null" }] }, token: { anyOf: [str, { type: "null" }] } }),
   authMethod: AUTH_METHOD_INPUT_SCHEMA,
-  mcpForward: obj(MCP_FORWARD_PROPS),
 });
 
 const SETTINGS_SNAPSHOT_PROPERTIES = {

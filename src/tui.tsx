@@ -57,36 +57,12 @@ const SUBMENU_KINDS: Partial<Record<SettingsRowId, AgyMcpListKind>> = {
   "codeMode.mcpServers": "codeMode", "mcpForward.servers": "mcpForward",
 };
 
-interface MarkdownSyntaxStyleEntry {
-  readonly fg?: unknown;
-  readonly bold?: boolean;
-  readonly italic?: boolean;
-  readonly strikethrough?: boolean;
-  readonly dim?: boolean;
-  readonly underline?: boolean;
-}
-
-function markdownThemeToken(themeMarkdown: unknown, keys: readonly string[]): unknown {
-  if (!themeMarkdown || typeof themeMarkdown !== "object") return undefined;
-  const record = themeMarkdown as Record<string, unknown>;
-  for (const key of keys) {
-    const value = record[key];
-    if ((typeof value === "string" && value) || (value !== null && typeof value === "object")) return value;
-  }
-  return undefined;
-}
-
+type MarkdownSyntaxStyleEntry = { readonly fg?: unknown; readonly bold?: boolean; readonly italic?: boolean; readonly strikethrough?: boolean; readonly dim?: boolean; readonly underline?: boolean };
+const MARKDOWN_TOKEN_KEYS = [["heading"], ["strong", "bold"], ["emphasis", "emph", "italic", "em"], ["blockQuote", "quote"], ["code"], ["link"], ["linkText", "link"], ["listItem", "list"]] as const;
+const isMarkdownToken = (value: unknown) => (typeof value === "string" && value !== "") || (value !== null && typeof value === "object");
 function extractMarkdownThemeTokens(themeMarkdown: unknown): readonly unknown[] {
-  return [
-    markdownThemeToken(themeMarkdown, ["heading"]),
-    markdownThemeToken(themeMarkdown, ["strong", "bold"]),
-    markdownThemeToken(themeMarkdown, ["emphasis", "emph", "italic", "em"]),
-    markdownThemeToken(themeMarkdown, ["blockQuote", "quote"]),
-    markdownThemeToken(themeMarkdown, ["code"]),
-    markdownThemeToken(themeMarkdown, ["link"]),
-    markdownThemeToken(themeMarkdown, ["linkText", "link"]),
-    markdownThemeToken(themeMarkdown, ["listItem", "list"]),
-  ];
+  const record = themeMarkdown && typeof themeMarkdown === "object" ? (themeMarkdown as Record<string, unknown>) : undefined;
+  return MARKDOWN_TOKEN_KEYS.map((keys) => record ? keys.map((key) => record[key]).find(isMarkdownToken) : undefined);
 }
 
 function buildMarkdownSyntaxStyles(themeMarkdown: unknown): Record<string, MarkdownSyntaxStyleEntry> {
@@ -131,17 +107,11 @@ export default Plugin.define({
     };
     const destroyMarkdownStyle = (style: unknown) => {
       if (!style || typeof (style as { destroy?: unknown }).destroy !== "function") return;
-      const destroyable = style as { destroy: () => void };
-      const destroyStyle = () => { try { destroyable.destroy(); } catch {} };
+      const destroy = () => { try { (style as { destroy: () => void }).destroy(); } catch {} };
       let idle: unknown;
-      try {
-        idle = (context.renderer as { idle?: () => unknown } | undefined)?.idle?.();
-      } catch {
-        destroyStyle();
-        return;
-      }
-      if (idle && typeof (idle as { then?: unknown }).then === "function") void Promise.resolve(idle).then(destroyStyle, destroyStyle);
-      else destroyStyle();
+      try { idle = (context.renderer as { idle?: () => unknown } | undefined)?.idle?.(); } catch { destroy(); return; }
+      if (idle && typeof (idle as { then?: unknown }).then === "function") void Promise.resolve(idle).then(destroy, destroy);
+      else destroy();
     };
 
     try {
@@ -154,10 +124,7 @@ export default Plugin.define({
       const mode = String(context.themeMode);
       const tokens = extractMarkdownThemeTokens(context.theme?.markdown);
       const previousTokens = cachedThemeTokens;
-      if (
-        cachedThemeFingerprint !== undefined && cachedThemeMode === mode && previousTokens !== undefined &&
-        previousTokens.length === tokens.length && tokens.every((token, index) => Object.is(token, previousTokens[index]))
-      ) return cachedThemeFingerprint;
+      if (cachedThemeFingerprint !== undefined && cachedThemeMode === mode && previousTokens !== undefined && previousTokens.length === tokens.length && tokens.every((token, index) => Object.is(token, previousTokens[index]))) return cachedThemeFingerprint;
       const fingerprint = `${mode}:${stableStringify(tokens)}`;
       cachedThemeMode = mode;
       cachedThemeTokens = tokens;
@@ -179,10 +146,8 @@ export default Plugin.define({
         if (previousStyle && previousStyle !== style) destroyMarkdownStyle(previousStyle);
       })();
       markdownStylePromise = promise;
-      void promise.then(
-        () => { if (markdownStylePromise === promise) markdownStylePromise = null; },
-        () => { if (markdownStylePromise === promise) markdownStylePromise = null; },
-      );
+      const clear = () => { if (markdownStylePromise === promise) markdownStylePromise = null; };
+      void promise.then(clear, clear);
       return promise;
     };
     const ensureMarkdownSyntaxStyle = (): Promise<void> => {
@@ -295,9 +260,7 @@ export default Plugin.define({
       const nextAlert = alert || undefined;
       const entriesProvided = entries !== undefined;
       const entriesEqual = !entriesProvided || quotaEntriesEqual(quotaState.entries, entries);
-      const blockEqual = blockStatesEqual(quotaState.block, nextBlock);
-      const alertEqual = quotaState.alert === nextAlert;
-      if (entriesEqual && blockEqual && alertEqual) return;
+      if (entriesEqual && blockStatesEqual(quotaState.block, nextBlock) && quotaState.alert === nextAlert) return;
       updateQuotaState((d) => {
         if (entriesProvided && !entriesEqual) d.entries = entries.map((e) => ({ ...e }));
         d.block = nextBlock;
@@ -358,9 +321,7 @@ export default Plugin.define({
     }
 
     let quotaTimer: ReturnType<typeof setTimeout> | undefined;
-    function clearQuotaTimer(): void {
-      if (quotaTimer !== undefined) { clearTimeout(quotaTimer); quotaTimer = undefined; }
-    }
+    function clearQuotaTimer(): void { if (quotaTimer !== undefined) { clearTimeout(quotaTimer); quotaTimer = undefined; } }
     cleanups.push(clearQuotaTimer);
     function scheduleQuotaTimer(delay: number): void {
       clearQuotaTimer();
@@ -469,9 +430,7 @@ export default Plugin.define({
       if (options?.markdown) void ensureMarkdownSyntaxStyle();
       const [copyFeedback, setCopyFeedback] = createSignal("");
       let copyTimer: ReturnType<typeof setTimeout> | undefined;
-      const clearCopyTimer = () => {
-        if (copyTimer !== undefined) { clearTimeout(copyTimer); copyTimer = undefined; }
-      };
+      const clearCopyTimer = () => { if (copyTimer !== undefined) { clearTimeout(copyTimer); copyTimer = undefined; } };
       const onDialogClose = () => {
         clearCopyTimer();
         const idx = cleanups.indexOf(clearCopyTimer);
@@ -705,14 +664,10 @@ export default Plugin.define({
         const snap = settingsSnapshot();
         if (!snap) return;
 
-        const options: Array<{ value: DialogChoice; title: string; footer?: string; description?: string }> = [];
-        if (requiresRefresh() && currentSessionID()) {
-          options.push({ value: "refresh.now", title: "Apply changes to this session", footer: "Run /agy-refresh", description: "Refresh this session to apply the new settings now." });
-        }
-        for (const item of buildSettingsMenuRows(snap)) {
-          if (item.kind === "section") continue;
-          options.push({ value: item.id, title: item.label, footer: item.value, description: item.description });
-        }
+        const options: Array<{ value: DialogChoice; title: string; footer?: string; description?: string }> = requiresRefresh() && currentSessionID()
+          ? [{ value: "refresh.now", title: "Apply changes to this session", footer: "Run /agy-refresh", description: "Refresh this session to apply the new settings now." }]
+          : [];
+        for (const item of buildSettingsMenuRows(snap)) if (item.kind !== "section") options.push({ value: item.id, title: item.label, footer: item.value, description: item.description });
 
         let triggerResetAll = false;
         const selecting = context.ui.dialog.select<DialogChoice>({
@@ -731,10 +686,7 @@ export default Plugin.define({
         if (selected === "refresh.now") { await runRefresh(); currentRow = undefined; continue; }
         if (selected === "updates.checkNow") { await runCheckForUpdates({ manual: true }); return; }
         if (selected === "quotaBridge.token.clear") { await commitSettingsPatch({ quotaBridge: { token: null } }, "Quota bridge token cleared."); continue; }
-        if (selected === "quotaBridge.port" || selected === "quotaBridge.token") {
-          await editQuotaBridgePrompt(latestSnap, selected === "quotaBridge.port" ? "port" : "token");
-          continue;
-        }
+        if (selected === "quotaBridge.port" || selected === "quotaBridge.token") { await editQuotaBridgePrompt(latestSnap, selected === "quotaBridge.port" ? "port" : "token"); continue; }
         const submenuKind = SUBMENU_KINDS[selected];
         if (submenuKind) { await openMcpPicker(submenuKind); continue; }
 
@@ -764,27 +716,19 @@ export default Plugin.define({
       },
     };
 
+    const defineCommandGetter = (command: Record<string, unknown>, prop: string, get: () => unknown) => Object.defineProperty(command, prop, { enumerable: true, get });
     context.keymap.layer(() => ({
       mode: "global",
       commands: [
         { id: "agy-client.settings", title: "Antigravity: Settings", description: "Configure Antigravity settings, quota display, and updates", group: "Antigravity", palette: true as const, enabled: () => tuiOpts().enabled, run: () => openSettingsDialog() },
         ...AGY_COMMAND_DESCRIPTORS.map((d) => {
-          const command: Record<string, unknown> = {
-            id: `agy-client.${d.id}`,
-            title: d.title,
-            description: d.description,
-            group: d.group, palette: true as const, enabled: () => areUtilityCommandsEnabled(tuiOpts()), run: COMMAND_RUNNERS[d.id],
-          };
-          if (d.id === "update.auto") {
-            Object.defineProperty(command, "title", { enumerable: true, get: () => (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off) });
-          }
+          const command: Record<string, unknown> = { id: `agy-client.${d.id}`, title: d.title, description: d.description, group: d.group, palette: true as const, enabled: () => areUtilityCommandsEnabled(tuiOpts()), run: COMMAND_RUNNERS[d.id] };
+          if (d.id === "update.auto") defineCommandGetter(command, "title", () => (autoUpdateCheckEnabled() ? AUTO_UPDATE_COMMAND_TITLES.on : AUTO_UPDATE_COMMAND_TITLES.off));
           if (d.id === "update.check") {
-            Object.defineProperty(command, "title", { enumerable: true, get: () => (updateAvailable() ? "Antigravity: Check for updates (update available)" : d.title) });
-            Object.defineProperty(command, "suggested", { enumerable: true, get: () => updateAvailable() });
+            defineCommandGetter(command, "title", () => (updateAvailable() ? "Antigravity: Check for updates (update available)" : d.title));
+            defineCommandGetter(command, "suggested", () => updateAvailable());
           }
-          if (d.id === "refresh") {
-            Object.defineProperty(command, "suggested", { enumerable: true, get: () => requiresRefresh() });
-          }
+          if (d.id === "refresh") defineCommandGetter(command, "suggested", () => requiresRefresh());
           return command as any;
         }),
       ],
@@ -959,9 +903,7 @@ export default Plugin.define({
         if (tuiOpts().quotaIndicator !== false) void ensureQuotaPluginChecked();
       }));
     }
-    cleanups.push(() => {
-      if (reconnectDebounceTimer !== undefined) { clearTimeout(reconnectDebounceTimer); reconnectDebounceTimer = undefined; }
-    });
+    cleanups.push(() => { if (reconnectDebounceTimer !== undefined) { clearTimeout(reconnectDebounceTimer); reconnectDebounceTimer = undefined; } });
 
     async function hydrateInitialState(): Promise<void> {
       const seq = ++hydrationSeq;
