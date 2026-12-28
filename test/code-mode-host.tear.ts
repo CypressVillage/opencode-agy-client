@@ -930,9 +930,13 @@ const cmHost = host<App, Act, Reply, Snap>({
       const names = ["cs0", "cs1", "cs2", "cs3", "cs4", "cs5", "cs6", "cs7"];
       const entries = names.map((name) => [name, { type: "local", enabled: true, command: [process.execPath, "-e", "0"] }] as const);
       const tempHost = new CodeModeHost(app.cwd, { enabled: true, mcpAllow: names }, () => entries, { tool: { list: async () => [] } } as any);
+      // SAFETY: tear scenarios inject a partial OpenCode tool context into CodeModeHost.
+      const probeHost = new CodeModeHost(app.cwd, { enabled: true, mcpAllow: ["probe"] }, () => [["probe", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }]], { tool: { list: async () => [] } } as any);
       const th = tempHost as any;
+      // SAFETY: tear scenarios probe private CodeModeHost proxied-client state.
+      const ph = probeHost as any;
       try {
-        const client: any = await th.getOrConnectProxiedClient({ type: "stdio", name: "probe", command: process.execPath, args: ["-e", FAKE_MCP_INLINE] });
+        const client: any = await ph.getOrConnectProxiedClient({ type: "stdio", name: "probe", command: process.execPath, args: ["-e", FAKE_MCP_INLINE] });
         let listCalls = 0;
         client.requestReadOnlyWithRetry = async () => { listCalls += 1; client.invalidateTools(); return { tools: [] }; };
         client.invalidateTools();
@@ -958,7 +962,7 @@ const cmHost = host<App, Act, Reply, Snap>({
         app.catalogPerfViolations += 1;
         return { op: "catalogPerfBounds", ok: false, error: err instanceof Error ? err.message : String(err) };
       } finally {
-        await tempHost.dispose().catch(() => {});
+        await Promise.allSettled([probeHost.dispose().catch(() => {}), tempHost.dispose().catch(() => {})]);
       }
     }
 

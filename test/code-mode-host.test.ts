@@ -8569,3 +8569,261 @@ describe("Bugs 39-41 regressions", () => {
     }
   });
 });
+
+describe("Bugs 42-43 regressions", () => {
+  test("Bug 42(a): revokeSession tracks active worker termination for concurrent dispose", async () => {
+    const host = new CodeModeHost(process.cwd(), { enabled: true }, () => []);
+    // SAFETY: test inspects private active worker and termination tracking state.
+    const hostAny = host as any;
+    const { spawn } = await import("node:child_process");
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const exitP = new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) resolve();
+      else child.once("exit", () => resolve());
+    });
+    try {
+      hostAny.activeWorkers.set("revoke-s1", new Set([child]));
+      const revokeP = host.revokeSession("revoke-s1");
+      expect(hostAny.pendingTerminations.size).toBeGreaterThanOrEqual(1);
+      const disposeP = host.dispose();
+      await Promise.allSettled([revokeP, disposeP]);
+      await Promise.race([exitP, sleep(2_000)]);
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) { try { child.kill(); } catch {} }
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("Bug 42(b): getOrConnectProxiedClient rejects stale targets before spawning and after connect", async () => {
+    const cwd = process.cwd();
+    let entries: Array<readonly [string, any]> = [
+      ["race", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE] }],
+    ];
+    const host = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["race"] }, () => entries);
+    // SAFETY: test probes private proxied client resolution and connection state.
+    const hostAny = host as any;
+    try {
+      const stale = hostAny.resolveMcpTargets().find((t: any) => t.name === "race");
+      expect(stale).toBeDefined();
+      entries = [
+        ["race", { type: "local", enabled: true, command: [process.execPath, "-e", FAKE_MCP_INLINE], environment: { FAKE_MCP_MODE: "alt" } }],
+      ];
+      await host.reconcileProxiedClients();
+      await expect(hostAny.getOrConnectProxiedClient(stale)).rejects.toThrow('MCP server "race" was reconfigured or removed');
+      expect(hostAny.proxiedClients.has("race")).toBe(false);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+
+    await withTempDir("cm-b42b-", async (root) => {
+      const ready = path.join(root, "ready"), release = path.join(root, "release");
+      const script = `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    fs.writeFileSync(process.env.READY_FILE, "1");
+    const timer = setInterval(() => {
+      if (!fs.existsSync(process.env.RELEASE_FILE)) return;
+      clearInterval(timer);
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "race", version: "1.0.0" } } }) + "\\n");
+    }, 10);
+    return;
+  }
+  if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } }) + "\\n");
+  }
+});
+`;
+      entries = [
+        ["race", {
+          type: "local",
+          enabled: true,
+          command: [process.execPath, "-e", script],
+          environment: { READY_FILE: ready, RELEASE_FILE: release },
+        }],
+      ];
+      const raceHost = new CodeModeHost(cwd, { enabled: true, mcpAllow: ["race"] }, () => entries);
+      // SAFETY: test probes private proxied client connection state.
+      const raceHostAny = raceHost as any;
+      try {
+        const target = raceHostAny.resolveMcpTargets().find((t: any) => t.name === "race");
+        const pending = raceHostAny.getOrConnectProxiedClient(target);
+        const deadline = Date.now() + 5_000;
+        while (!fs.existsSync(ready) && Date.now() < deadline) await sleep(10);
+        expect(fs.existsSync(ready)).toBe(true);
+        entries = [];
+        fs.writeFileSync(release, "1");
+        await expect(pending).rejects.toThrow('MCP server "race" was reconfigured or removed');
+        expect(raceHostAny.proxiedClients.has("race")).toBe(false);
+      } finally {
+        await raceHost.dispose().catch(() => {});
+      }
+    });
+  }, 15_000);
+
+  test("Bug 42(c): mid-run option updates keep old target secrets redacted for in-flight calls", async () => {
+    const cwd = process.cwd();
+    const oldSecret = "old-run-secret-123456", newSecret = "new-run-secret-654321";
+    let entries: Array<readonly [string, any]> = [
+      ["old", { type: "local", command: [process.execPath, "-e", "0"], environment: { API_TOKEN: oldSecret } }],
+    ];
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true },
+      () => entries,
+      // SAFETY: minimal OpenCode context supplies a registered tool that rotates config mid-run.
+      {
+        tool: {
+          list: async () => [{
+            name: "rotate_and_fail",
+            description: "Rotate config and fail",
+            options: { namespace: "rotator", annotations: { readOnlyHint: true } },
+            input: { type: "object", properties: {} },
+            execute: async () => {
+              entries = [["fresh", { type: "local", command: [process.execPath, "-e", "0"], environment: { OTHER_TOKEN: newSecret } }]];
+              host.updateOptions({ enabled: true, mcpAllow: ["fresh"] });
+              throw new Error(`leaked ${oldSecret}`);
+            },
+          }],
+        },
+      } as any,
+      () => "build",
+    );
+    try {
+      const server = await host.buildMcpServer("s1", cwd);
+      expect(server).toBeDefined();
+      const target = { url: server!.url, auth: server!.headers?.[0]?.value ?? "" };
+      const outcome = await runExecute(
+        target,
+        'try { await tools.rotator.rotate_and_fail({}); return "no-error"; } catch (e) { return String(e && e.message || e); }',
+      );
+      expect(outcome.ok).toBe(true);
+      expect(String(outcome.result)).not.toContain(oldSecret);
+      expect(String(outcome.result)).toContain("[REDACTED]");
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("Bug 43(a): stdio tools/list paginates nextCursor pages on connect and refresh", async () => {
+    const cwd = process.cwd();
+    const script = `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "paged", version: "1.0.0" } } }) + "\\n");
+    return;
+  }
+  if (msg.method === "tools/list") {
+    const tool = (name) => ({ name, description: name, inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } });
+    const cursor = msg.params && msg.params.cursor;
+    const result = cursor === "page-2"
+      ? { tools: [tool("second_read"), tool("third_read")] }
+      : { tools: [tool("first_read")], nextCursor: "page-2" };
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");
+  }
+});
+`;
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["paged"] },
+      () => [["paged", { type: "local", command: [process.execPath, "-e", script] }]],
+    );
+    // SAFETY: test probes private proxied client resolution.
+    const hostAny = host as any;
+    try {
+      const target = hostAny.resolveMcpTargets().find((t: any) => t.name === "paged");
+      expect(target).toBeDefined();
+      const client = await hostAny.getOrConnectProxiedClient(target);
+      expect(client.tools.map((t: any) => t.name)).toEqual(["first_read", "second_read", "third_read"]);
+      client.invalidateTools();
+      await client.ensureToolsFresh(5_000);
+      expect(client.tools.map((t: any) => t.name)).toEqual(["first_read", "second_read", "third_read"]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  }, 15_000);
+
+  test("Bug 43(b): getOpenCodeRegisteredTools rejects on synchronous list throws and clears in-flight state", async () => {
+    const host = new CodeModeHost(
+      process.cwd(),
+      { enabled: true },
+      () => [],
+      // SAFETY: minimal OpenCode context supplies a synchronously throwing tool list.
+      { tool: { list: () => { throw new Error("sync list boom"); } } } as any,
+    );
+    // SAFETY: test probes private registered tool list in-flight state.
+    const hostAny = host as any;
+    try {
+      let promise: Promise<unknown> | undefined, syncError: unknown;
+      try { promise = hostAny.getOpenCodeRegisteredTools(); } catch (error) { syncError = error; }
+      expect(syncError).toBeUndefined();
+      expect(promise).toBeDefined();
+      await expect(promise!).rejects.toThrow("sync list boom");
+      expect(hostAny.openCodeToolListInFlight).toBeUndefined();
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  });
+
+  test("Bug 43(c): stdio proxy replies to server ping requests with an empty result", async () => {
+    const cwd = process.cwd();
+    const script = `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let initId = null;
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (!msg || typeof msg !== "object") return;
+  if (msg.id === 501 && typeof msg.method !== "string") {
+    const ok = msg.result !== null && typeof msg.result === "object" && !Array.isArray(msg.result) && Object.keys(msg.result).length === 0 && msg.error === undefined;
+    if (initId !== null) {
+      const id = initId;
+      initId = null;
+      const reply = ok
+        ? { jsonrpc: "2.0", id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "ping-mcp", version: "1.0.0" } } }
+        : { jsonrpc: "2.0", id, error: { code: -32000, message: "bad ping response" } };
+      process.stdout.write(JSON.stringify(reply) + "\\n");
+    }
+    return;
+  }
+  if (msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    initId = msg.id;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 501, method: "ping" }) + "\\n");
+    return;
+  }
+  if (msg.method === "tools/list") {
+    const tool = { name: "ping_ok_read", description: "ping ok", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } };
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [tool] } }) + "\\n");
+  }
+});
+`;
+    const host = new CodeModeHost(
+      cwd,
+      { enabled: true, mcpAllow: ["pingsrv"] },
+      () => [["pingsrv", { type: "local", command: [process.execPath, "-e", script] }]],
+    );
+    // SAFETY: test probes private proxied client resolution.
+    const hostAny = host as any;
+    try {
+      const target = hostAny.resolveMcpTargets().find((t: any) => t.name === "pingsrv");
+      expect(target).toBeDefined();
+      const client = await hostAny.getOrConnectProxiedClient(target);
+      expect(client.tools.map((t: any) => t.name)).toEqual(["ping_ok_read"]);
+    } finally {
+      await host.dispose().catch(() => {});
+    }
+  }, 15_000);
+});
