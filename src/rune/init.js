@@ -1302,8 +1302,16 @@ module.exports = plugin.defineWindow((ctx) => {
                 const targetsRouted = resetId === "" || resetId === (session ? session.id : "");
                 if (!targetsRouted && !(resetId !== "" && resetId === state.quotaSessionId)) return;
                 applyBlockEventCore({ kind: "session_reset" });
-                quotaRefreshFlight = null;
-                quotaSeq.next();
+                const requestServerKey = currentServerKey();
+                const reusableFlight = Boolean(
+                    quotaRefreshFlight &&
+                    !quotaRefreshFlight.pushInvalidated &&
+                    quotaFlightMatches(requestServerKey, session ? session.id : ""),
+                );
+                if (!reusableFlight) {
+                    quotaRefreshFlight = null;
+                    quotaSeq.next();
+                }
                 state.quotaEntries = [];
                 state.quotaUpdatedAt = 0;
                 state.quotaLoading = false;

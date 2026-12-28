@@ -33,6 +33,7 @@ interface RuneApp {
   pendingQuota: PendingQuota[];
   nextQuotaRequestId: number;
   backgroundQuotaId: number | null;
+  backgroundQuotaPushInvalidated: boolean;
   quotaInvalidations: number;
   connectedState: boolean;
   deferredAutoUpdate: boolean;
@@ -52,6 +53,7 @@ interface RuneSnap {
   readonly pillPercent: number | null;
   readonly pillAlert: string | null;
   readonly backgroundQuotaInFlight: boolean;
+  readonly backgroundQuotaPushInvalidated: boolean;
   readonly prefsAutoCheck: boolean;
   readonly settingsSwitchChecked: boolean | null;
   readonly lastCheckedAt: number;
@@ -196,6 +198,7 @@ function snap(app: RuneApp): RuneSnap {
     pillPercent: pill.percent,
     pillAlert: pill.alert,
     backgroundQuotaInFlight: app.backgroundQuotaId !== null,
+    backgroundQuotaPushInvalidated: app.backgroundQuotaPushInvalidated,
     prefsAutoCheck: prefs.autoCheck !== false,
     settingsSwitchChecked: settingsSwitchChecked(h),
     lastCheckedAt: typeof prefs.lastCheckedAt === "number" ? prefs.lastCheckedAt : 0,
@@ -225,6 +228,11 @@ function snap(app: RuneApp): RuneSnap {
     memoryBlock: memBlockRaw === "cooldown" || memBlockRaw === "tos_disabled" ? memBlockRaw : "none",
     connected: app.connectedState,
   };
+}
+
+function setBackgroundQuotaId(app: RuneApp, id: number | null) {
+  app.backgroundQuotaId = id;
+  app.backgroundQuotaPushInvalidated = false;
 }
 
 function enqueue<T>(app: RuneApp, fn: () => Promise<T>): Promise<T> {
@@ -275,6 +283,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       pendingQuota: [],
       nextQuotaRequestId: 0,
       backgroundQuotaId: null,
+      backgroundQuotaPushInvalidated: false,
       quotaInvalidations: 0,
       connectedState: true,
       deferredAutoUpdate: false,
@@ -305,7 +314,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
     h.boot();
     await flushMicrotasks(140);
     if (app.pendingQuota.length > 0) {
-      app.backgroundQuotaId = app.pendingQuota[app.pendingQuota.length - 1]!.id;
+      setBackgroundQuotaId(app, app.pendingQuota[app.pendingQuota.length - 1]!.id);
     }
     return app;
   },
@@ -316,7 +325,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
 
       if (action.op === "dispose") {
         app.quotaInvalidations += 1;
-        app.backgroundQuotaId = null;
+        setBackgroundQuotaId(app, null);
         app.h.dispose();
         const after = snap(app);
         assert(after.disposed === true, "dispose-marks-disposed", "harness disposed flag not set");
@@ -369,7 +378,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         const entry = app.pendingQuota.splice(idx, 1)[0]!;
         const requestId = entry.id;
         const stale = entry.id !== app.nextQuotaRequestId || entry.epoch !== app.quotaInvalidations;
-        if (entry.id === app.backgroundQuotaId) app.backgroundQuotaId = null;
+        if (entry.id === app.backgroundQuotaId) setBackgroundQuotaId(app, null);
         entry.resolve(
           rpcOutput({
             entries: [{ name: "gemini", label: "Gemini", percentRemaining: action.percent }],
@@ -386,7 +395,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         const idx = action.which === "newest" ? app.pendingQuota.length - 1 : 0;
         const entry = app.pendingQuota.splice(idx, 1)[0]!;
         const stale = entry.id !== app.nextQuotaRequestId || entry.epoch !== app.quotaInvalidations;
-        if (entry.id === app.backgroundQuotaId) app.backgroundQuotaId = null;
+        if (entry.id === app.backgroundQuotaId) setBackgroundQuotaId(app, null);
         entry.reject(quotaErrorPayload(action.kind));
         await flushMicrotasks(140);
         const after = snap(app);
@@ -395,6 +404,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
 
       if (action.op === "sseQuotaUpdated") {
         app.quotaInvalidations += 1;
+        if (app.backgroundQuotaId !== null) app.backgroundQuotaPushInvalidated = true;
         app.h.emit("rpc.agy-client.quota_updated", {
           entries: [{ name: "gemini", label: "Gemini", percentRemaining: action.percent }],
           text: "Gemini " + action.percent + "%",
@@ -412,12 +422,12 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
               ? { kind: "tos_disabled", message: "Antigravity access is disabled on this account for a Terms of Service violation." }
               : { kind: "none" };
         app.quotaInvalidations += 1;
-        app.backgroundQuotaId = null;
+        setBackgroundQuotaId(app, null);
         const prevQuotaId = app.nextQuotaRequestId;
         app.h.emit("rpc.agy-client.state_changed", block);
         await flushMicrotasks(140);
         if (app.nextQuotaRequestId > prevQuotaId) {
-          app.backgroundQuotaId = app.nextQuotaRequestId;
+          setBackgroundQuotaId(app, app.nextQuotaRequestId);
         }
         return { op, before, after: snap(app) };
       }
@@ -438,9 +448,9 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         app.connectedState = action.value;
         if (!action.value) {
           app.quotaInvalidations += 1;
-          app.backgroundQuotaId = null;
+          setBackgroundQuotaId(app, null);
         } else if (!beforeConnected) {
-          app.backgroundQuotaId = null;
+          setBackgroundQuotaId(app, null);
         }
         if (action.value === true && app.deferredAutoUpdate) {
           app.deferredAutoUpdate = false;
@@ -448,7 +458,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         app.h.setConnected(action.value);
         await flushMicrotasks(140);
         if (!beforeConnected && action.value && app.nextQuotaRequestId > prevQuotaId) {
-          app.backgroundQuotaId = app.nextQuotaRequestId;
+          setBackgroundQuotaId(app, app.nextQuotaRequestId);
         }
         return { op, before, after: snap(app), beforeConnected, deferredAutoUpdate, value: action.value };
       }
@@ -461,7 +471,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         app.h.emitRoutedChanged();
         await flushMicrotasks(140);
         if (app.nextQuotaRequestId > prevQuotaId) {
-          app.backgroundQuotaId = app.nextQuotaRequestId;
+          setBackgroundQuotaId(app, app.nextQuotaRequestId);
         }
         return { op, before, after: snap(app) };
       }
@@ -488,7 +498,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
           button.props.onPress();
         }
         await flushMicrotasks(140);
-        if (app.nextQuotaRequestId > prevQuotaId) app.backgroundQuotaId = app.nextQuotaRequestId;
+        if (app.nextQuotaRequestId > prevQuotaId) setBackgroundQuotaId(app, app.nextQuotaRequestId);
         return { op, before, after: snap(app), value: action.valid };
       }
 
@@ -508,7 +518,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         if (!clicked) return { op, before, after: before, skipped: "missing" };
         await flushMicrotasks(140);
         if (app.nextQuotaRequestId > prevQuotaId) {
-          app.backgroundQuotaId = app.nextQuotaRequestId;
+          setBackgroundQuotaId(app, app.nextQuotaRequestId);
         }
         const flightId = app.backgroundQuotaId;
         const flightEntry = flightId === null ? undefined : app.pendingQuota.find((entry) => entry.id === flightId);
@@ -523,7 +533,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         command.run();
         await flushMicrotasks(140);
         if (app.nextQuotaRequestId > prevQuotaId) {
-          app.backgroundQuotaId = app.nextQuotaRequestId;
+          setBackgroundQuotaId(app, app.nextQuotaRequestId);
         }
         const flightId = app.backgroundQuotaId;
         const flightEntry = flightId === null ? undefined : app.pendingQuota.find((entry) => entry.id === flightId);
@@ -553,7 +563,11 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         const prevQuotaId = app.nextQuotaRequestId;
         app.h.emit("rpc.agy-client.session_reset", { sessionID: SESSION_ID });
         await flushMicrotasks(140);
-        if (app.nextQuotaRequestId > prevQuotaId) app.backgroundQuotaId = app.nextQuotaRequestId;
+        if (app.nextQuotaRequestId > prevQuotaId) {
+          setBackgroundQuotaId(app, app.nextQuotaRequestId);
+        } else if (app.backgroundQuotaPushInvalidated) {
+          setBackgroundQuotaId(app, null);
+        }
         return { op, before, after: snap(app) };
       }
 
@@ -565,7 +579,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
           settingsPayload({ effective: { gui: { quotaPill: action.mode }, updates: { autoCheck: before.prefsAutoCheck } } }),
         );
         await flushMicrotasks(140);
-        if (app.nextQuotaRequestId > prevQuotaId) app.backgroundQuotaId = app.nextQuotaRequestId;
+        if (app.nextQuotaRequestId > prevQuotaId) setBackgroundQuotaId(app, app.nextQuotaRequestId);
         return { op, before, after: snap(app) };
       }
 
@@ -585,7 +599,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
         const prevQuotaId = app.nextQuotaRequestId;
         app.h.emitSessionChanged(nextSession);
         await flushMicrotasks(140);
-        if (app.nextQuotaRequestId > prevQuotaId) app.backgroundQuotaId = app.nextQuotaRequestId;
+        if (app.nextQuotaRequestId > prevQuotaId) setBackgroundQuotaId(app, app.nextQuotaRequestId);
         return { op, before, after: snap(app), prevProvider, nextProvider };
       }
 
@@ -618,7 +632,7 @@ const runeHost = host<RuneApp, Act, RuneReply, RuneSnap>({
       }
       await flushMicrotasks(180);
       if (retryFired > 0 && app.nextQuotaRequestId > prevQuotaId) {
-        app.backgroundQuotaId = app.nextQuotaRequestId;
+        setBackgroundQuotaId(app, app.nextQuotaRequestId);
       }
       return { op, before, after: snap(app), autoFired, retryFired, beforeConnected };
     });
@@ -981,6 +995,12 @@ export default test<Act, Record<string, never>, { rune: typeof runeHost }>({
         assert(
           after.quotaRpcCalls === before.quotaRpcCalls + 1 && after.pendingQuotaCount === before.pendingQuotaCount + 1,
           "session-reset-unblocked-starts-background-refresh",
+          "quota delta " + String(after.quotaRpcCalls - before.quotaRpcCalls) + " pending delta " + String(after.pendingQuotaCount - before.pendingQuotaCount),
+        );
+      } else if (before.backgroundQuotaPushInvalidated) {
+        assert(
+          after.quotaRpcCalls === before.quotaRpcCalls + 1 && after.pendingQuotaCount === before.pendingQuotaCount + 1,
+          "session-reset-invalidated-flight-starts-background-refresh",
           "quota delta " + String(after.quotaRpcCalls - before.quotaRpcCalls) + " pending delta " + String(after.pendingQuotaCount - before.pendingQuotaCount),
         );
       } else {
