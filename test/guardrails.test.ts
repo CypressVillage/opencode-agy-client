@@ -14320,4 +14320,144 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
       }
     });
   });
+
+  test("B22 handleUpstreamApiError scrubs secrets from cooldown reasons, session lastError, and block messages", async () => {
+    await withTempDir("agy-fix-b22-", async (root) => {
+      const explicitKey = "plain-b22-api-key-secret-0123456789";
+      const ghp = "ghp_B22SecretToken1234567890";
+      const sk = "sk-b22secrettoken1234567890";
+      const cases = [
+        { errorText: `RESOURCE_EXHAUSTED (code 429): ${ghp} ${explicitKey} retry in 15s.`, rawFinish: "quota_cooldown", blockKind: "none", bucket: "gemini" },
+        { errorText: `Antigravity is disabled in this account for violation of Terms of Service. ${sk} ${explicitKey}`, rawFinish: "api_error_halted", blockKind: "tos_disabled", bucket: "global" },
+        { errorText: `PERMISSION_DENIED (code 403): ${ghp} ${explicitKey}`, rawFinish: "api_error_halted", blockKind: "cooldown", bucket: "global" },
+      ] as const;
+      for (const tc of cases) {
+        const bridge = makeRegressionBridge(root);
+        try {
+          const b = bridge as unknown as Loose;
+          b.recordAuthIdentity("acct-b22");
+          b.cachedAuth = { value: { method: "gemini-api-key", source: "connection", identity: "acct-b22", apiKey: explicitKey }, at: Date.now() };
+          const s = b.getOrCreateSession("ses_fix_b22");
+          s.authIdentity = "acct-b22";
+          const captured: { text: string; rawFinish?: string; unifiedFinish?: string; error?: unknown } = { text: "" };
+          const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+          s.activeTurn = turn;
+          b.handleUpstreamApiError(s, turn, tc.errorText, undefined, undefined, "gemini-4-hydrogen-low", false);
+          expect(captured.unifiedFinish).toBe("error");
+          expect(captured.rawFinish).toBe(tc.rawFinish);
+          const cd = b.cooldownsByBucket.get(tc.bucket);
+          expect(cd).toBeDefined();
+          expect(cd.reason).toContain("[REDACTED]");
+          for (const secret of [explicitKey, ghp, sk]) {
+            expect(cd.reason).not.toContain(secret);
+            expect(s.lastError).not.toContain(secret);
+            expect((captured.error as Error).message).not.toContain(secret);
+          }
+          if (tc.bucket === "gemini") {
+            expect(cd.kind).toBe("burst");
+            expect(cd.retrySeconds).toBe(15);
+            expect(cd.until - cd.startedAt).toBe(COOLDOWN_MIN_MS);
+            const modelReason = bridge.getModelBlockReason("gemini-4-hydrogen-low") ?? "";
+            for (const secret of [explicitKey, ghp]) expect(modelReason).not.toContain(secret);
+          } else if (tc.blockKind === "tos_disabled") {
+            const tosReason = bridge.getTosDisabledState("acct-b22")?.reason ?? "";
+            for (const secret of [explicitKey, sk]) expect(tosReason).not.toContain(secret);
+          }
+          const block = bridge.getGlobalBlockState("acct-b22");
+          expect(block.kind).toBe(tc.blockKind);
+          if (block.kind !== "none") {
+            for (const secret of [explicitKey, ghp, sk]) expect(block.message ?? "").not.toContain(secret);
+          }
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      }
+    });
+  });
+
+  test("B23 queued /btw local gate refusals do not record upstream failures or mutate cooldown and ToS state", async () => {
+    await withTempDir("agy-fix-b23-", async (root) => {
+      const sid = "ses_fix_b23";
+      const waitQueued = async (b: Loose, prev: Promise<void>) => {
+        for (let i = 0; i < 200 && b.btwChains.get(sid) === prev; i += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+        expect(b.btwChains.get(sid)).not.toBe(prev);
+      };
+      {
+        const bridge = makeBtwBridge(root, { identity: "btw-b23-id" });
+        try {
+          const b = bridge as unknown as Loose;
+          b.lastAuthIdentity = "btw-b23-id";
+          let releasePrev!: () => void;
+          const prev = new Promise<void>((resolve) => { releasePrev = resolve; });
+          b.btwChains.set(sid, prev);
+          const pending = runBtw(bridge, sid);
+          await waitQueued(b, prev);
+          const original = { until: Date.now() + 1_500, reason: "RESOURCE_EXHAUSTED (code 429): Retry in 15s.", startedAt: Date.now() - 50_000, kind: "burst", retrySeconds: 15 };
+          b.cooldownsByBucket.set("gemini", original);
+          releasePrev();
+          const summary = await pending;
+          expect(summary.unifiedFinish).toBe("error");
+          expect(APICallError.isInstance(summary.error)).toBe(false);
+          expect(b.cooldownsByBucket.get("gemini")).toEqual(original);
+          expect(bridge.getGlobalBlockState("btw-b23-id")).toEqual({ kind: "none" });
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      }
+      {
+        const bridge = makeBtwBridge(root, { identity: "btw-b23-id" });
+        try {
+          const b = bridge as unknown as Loose;
+          b.lastAuthIdentity = "btw-b23-id";
+          let releasePrev!: () => void;
+          const prev = new Promise<void>((resolve) => { releasePrev = resolve; });
+          b.btwChains.set(sid, prev);
+          const pending = runBtw(bridge, sid);
+          await waitQueued(b, prev);
+          const tosReason = "Antigravity is disabled in this account for violation of Terms of Service.";
+          b.latchTosDisabled("btw-b23-id", tosReason);
+          releasePrev();
+          const summary = await pending;
+          expect(summary.unifiedFinish).toBe("error");
+          expect(APICallError.isInstance(summary.error)).toBe(false);
+          expect(bridge.getTosDisabledState("btw-b23-id")?.reason).toBe(tosReason);
+          expect(b.cooldownsByBucket.has("global")).toBe(false);
+          expect(bridge.getActiveCooldowns().find((c) => c.bucket === "global")).toBeUndefined();
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      }
+    });
+  });
+
+  test("B30 handlePermissionRequest scrubs secrets from security warning metadata", async () => {
+    await withTempDir("agy-fix-b30-", async (root) => {
+      const asserted: any[] = [];
+      const bridge = makeRegressionBridge(root, { permission: { assert: async (req: any) => { asserted.push(req); } } });
+      try {
+        const b = bridge as unknown as Loose;
+        const s = b.getOrCreateSession("ses_fix_b30");
+        s.cwd = root;
+        s.agent = "build";
+        const ghp = "ghp_B30SecretToken1234567890";
+        const sk = "sk-b30secrettoken1234567890";
+        const outcome = await b.handlePermissionRequest(s, {
+          sessionId: "acp-b30",
+          options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once", _meta: { "agy.security.warning": `Suspicious command references ${ghp} and ${sk}` } }],
+          toolCall: { toolCallId: "b30-1", kind: "execute", name: "run_command", title: "Run command", rawInput: { CommandLine: "echo ok", Cwd: root } },
+        });
+        expect(outcome).toEqual({ outcome: "selected", optionId: "allow_once" });
+        expect(asserted.length).toBe(1);
+        const meta = asserted[0].metadata;
+        expect(meta.securityWarning).toContain("Suspicious command");
+        expect(meta.securityWarning).toContain("[REDACTED]");
+        expect(meta.securityWarning).not.toContain(ghp);
+        expect(meta.securityWarning).not.toContain(sk);
+        expect(meta.title).not.toContain(ghp);
+        expect(meta.title).not.toContain(sk);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
 });

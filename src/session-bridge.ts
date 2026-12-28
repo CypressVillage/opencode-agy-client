@@ -2525,6 +2525,13 @@ export class AgySessionBridge {
     const fp = auth.apiKey ? createHash("sha256").update(auth.apiKey).digest("hex").slice(0, 16) : "";
     return [auth.identity, auth.method ?? "", fp, binaryPath ?? ""].join("\0");
   }
+  private activeAuthSecrets(): readonly string[] | undefined {
+    const secrets: string[] = [], cachedKey = this.cachedAuth?.value.apiKey;
+    if (cachedKey) secrets.push(cachedKey);
+    const envKey = (process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY)?.trim();
+    if (envKey) secrets.push(envKey);
+    return secrets.length > 0 ? secrets : undefined;
+  }
 
   private getSlot<K extends keyof WarmProcSlotMap>(slot: K): WarmProcSlotMap[K] | undefined {
     return (slot === "warmProc" ? this.warmProc : this.btwWarmProc) as WarmProcSlotMap[K] | undefined;
@@ -3233,7 +3240,7 @@ export class AgySessionBridge {
     const durationMs = Math.min(COOLDOWN_MAX_MS, Math.max(COOLDOWN_MIN_MS, parsedMs)), existing = this.cooldownsByBucket.get(bucket);
     const entry: CooldownEntry = {
       until: existing && existing.until > now ? Math.max(existing.until, now + durationMs) : now + durationMs,
-      reason: reason.trim().slice(0, 180),
+      reason: scrubSecrets(reason, this.activeAuthSecrets()).trim().slice(0, 180),
       startedAt: now,
       ...(c ? { kind: c.kind } : {}),
       ...(c?.retrySeconds !== undefined ? { retrySeconds: c.retrySeconds } : {}),
@@ -3244,7 +3251,7 @@ export class AgySessionBridge {
   }
 
   private latchTosDisabled(identity: string | undefined, reason: string): string {
-    const trimmed = scrubSecrets(reason.trim().slice(0, 180)), resolvedId = identity ?? this.lastAuthIdentity ?? "default";
+    const trimmed = scrubSecrets(reason, this.activeAuthSecrets()).trim().slice(0, 180), resolvedId = identity ?? this.lastAuthIdentity ?? "default";
     this.tosDisabledState = { identity: resolvedId, reason: trimmed }; void this.disposeWarmProc(); void this.disposeBtwWarmProc(); this.notifyBlockStateChanged({ identity: resolvedId });
     return trimmed;
   }
@@ -3906,7 +3913,10 @@ export class AgySessionBridge {
     for (const o of opts) {
       const w = o._meta?.["agy.security.warning"];
       if (w !== undefined && w !== null && w !== false && w !== "") hasWarning = true;
-      if (typeof w === "string" && w.trim() && !warnings.includes(w.trim())) warnings.push(w.trim());
+      if (typeof w === "string" && w.trim()) {
+        const scrubbed = scrubSecrets(w.trim(), this.activeAuthSecrets());
+        if (!warnings.includes(scrubbed)) warnings.push(scrubbed);
+      }
     }
     const warningText = warnings.join(" "), rawPermTitle = typeof params.toolCall?.title === "string" ? params.toolCall.title.trim() : "";
     const baseTitle = rawPermTitle && !(unwrapped && GENERIC_CALL_MCP_TITLE_RE.test(rawPermTitle)) ? rawPermTitle : effectiveName;
@@ -5434,12 +5444,13 @@ export class AgySessionBridge {
     t.abortedOnApiError = true;
     const errorIdentity = s.authIdentity ?? this.lastAuthIdentity;
     const staleIdentity = Boolean(this.lastAuthIdentity && errorIdentity && errorIdentity !== this.lastAuthIdentity);
-    if (isGlobalBreakerError(errorText)) {
-      const tosDisabled = isTosDisabledError(errorText);
+    const safeErrorText = scrubSecrets(errorText, this.activeAuthSecrets());
+    if (isGlobalBreakerError(safeErrorText)) {
+      const tosDisabled = isTosDisabledError(safeErrorText);
       let entry: CooldownEntry | undefined;
       if (!staleIdentity) {
-        if (tosDisabled) this.latchTosDisabled(s.authIdentity ?? this.lastAuthIdentity, errorText);
-        entry = this.tripCircuitBreaker(errorText, "global"); s.lastError = entry.reason;
+        if (tosDisabled) this.latchTosDisabled(s.authIdentity ?? this.lastAuthIdentity, safeErrorText);
+        entry = this.tripCircuitBreaker(safeErrorText, "global"); s.lastError = entry.reason;
         if (tosDisabled) void this.publishConnectionStatus({ message: s.lastError, url: ANTIGRAVITY_TERMS_URL });
       }
       void this.storeDel(`${KEY_PREFIX.session}${s.sessionID}`);
@@ -5447,16 +5458,16 @@ export class AgySessionBridge {
       void this.clearSessionProc(s, proc, { graceMs: 0 }); s.lastModelId = undefined;
       const prefix = tosDisabled ? 'Google disabled Antigravity on this account for a Terms of Service violation. Appeal to Google, or switch accounts or API keys with /connect:' : "Antigravity stopped after an upstream error:";
       const cdSec = entry ? Math.max(1, Math.ceil((entry.until - Date.now()) / 1000)) : undefined;
-      this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${prefix}\n${errorText.trim()}`, statusCode: 403, errorCode: "permission_denied", ...(tosDisabled || cdSec === undefined ? {} : { retryAfterSeconds: cdSec }) }), { rawFinish: "api_error_halted", local: true, contextUsed: s.lastContextUsed });
+      this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${prefix}\n${safeErrorText.trim()}`, statusCode: 403, errorCode: "permission_denied", ...(tosDisabled || cdSec === undefined ? {} : { retryAfterSeconds: cdSec }) }), { rawFinish: "api_error_halted", local: true, contextUsed: s.lastContextUsed });
       if (s.activeTurn === t) s.activeTurn = undefined;
       return;
     }
-    const bucket = quotaBucketForModel(t.modelID || s.lastModelId || fallbackModelID), cls = classifyQuotaError(errorText);
-    const entry = staleIdentity ? undefined : this.tripCircuitBreaker(errorText, bucket, cls);
+    const bucket = quotaBucketForModel(t.modelID || s.lastModelId || fallbackModelID), cls = classifyQuotaError(safeErrorText);
+    const entry = staleIdentity ? undefined : this.tripCircuitBreaker(safeErrorText, bucket, cls);
     if (entry) s.lastError = entry.reason;
     if (proc && !proc.isClosed && acpSid) proc.notifyCancel(acpSid);
     const cdSec = entry ? Math.max(1, Math.ceil((entry.until - Date.now()) / 1000)) : Math.max(1, Math.ceil(COOLDOWN_MIN_MS / 1000));
-    this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${formatQuotaHaltedPrefix({ bucket, fromStreamNotice, classification: cls, cooldownSec: cdSec })}\n${errorText.trim()}`, statusCode: 429, retryAfterSeconds: cdSec, errorCode: cls.kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota" }), { rawFinish: "quota_cooldown", local: true, contextUsed: s.lastContextUsed });
+    this.finishControllerWithError(s, t, createAcpApiCallError({ message: `${formatQuotaHaltedPrefix({ bucket, fromStreamNotice, classification: cls, cooldownSec: cdSec })}\n${safeErrorText.trim()}`, statusCode: 429, retryAfterSeconds: cdSec, errorCode: cls.kind === "burst" ? "rate_limit_exceeded" : "insufficient_quota" }), { rawFinish: "quota_cooldown", local: true, contextUsed: s.lastContextUsed });
     if (s.activeTurn === t) s.activeTurn = undefined;
     const promptPromise = t.promptPromise;
     if (fromStreamNotice && proc && !proc.isClosed && promptPromise) {
@@ -5992,6 +6003,7 @@ export class AgySessionBridge {
           let proc: AcpProcess | undefined, acpSessionId: string | undefined, btwOk = false, btwAuthed = false;
           let btwAuthKey = "", btwCwd = "", btwAuthIdentity: string | undefined, secrets: readonly string[] | undefined;
           let textStarted = false, textCarry = "", carryWindow = MAX_PATTERN_SECRET_LEN + 64, prompting = false;
+          let isLocalGateRefusal = false;
           const textId = "t_1";
           const emitTextDelta = (delta: string) => {
             if (delta) { if (!textStarted) { textStarted = true; safeEnqueue({ type: "text-start", id: textId }); } safeEnqueue({ type: "text-delta", id: textId, delta }); }
@@ -6021,16 +6033,16 @@ export class AgySessionBridge {
             if (this.disposed) throw new Error("Plugin disposed");
             if (abortSignal?.aborted) throw new Error("Aborted");
             const tosAfterQueue = this.getTosDisabledState(this.sessions.get(sessionID)?.authIdentity ?? this.lastAuthIdentity);
-            if (tosAfterQueue) throw new Error(formatTosDisabledMessage(tosAfterQueue.reason));
+            if (tosAfterQueue) { isLocalGateRefusal = true; throw new Error(formatTosDisabledMessage(tosAfterQueue.reason)); }
             const cooldownAfterQueue = await this.maybeRecoverBucketCooldown(modelID, { signal: combinedAbort.signal });
             if (combinedAbort.signal.aborted) throw new Error("Aborted");
-            if (cooldownAfterQueue) throw new Error(formatCircuitOpenMessage(cooldownAfterQueue));
+            if (cooldownAfterQueue) { isLocalGateRefusal = true; throw new Error(formatCircuitOpenMessage(cooldownAfterQueue)); }
             const auth = await raceAbort(this.resolveAuth());
             secrets = auth.apiKey ? [auth.apiKey] : undefined;
             carryWindow = Math.max(secrets?.reduce((m, s) => Math.max(m, s.length), 0) ?? 0, MAX_PATTERN_SECRET_LEN) + 64;
             btwAuthIdentity = auth.identity;
             const tosAfterAuth = this.getTosDisabledState(auth.identity ?? this.lastAuthIdentity);
-            if (tosAfterAuth) throw new Error(formatTosDisabledMessage(tosAfterAuth.reason));
+            if (tosAfterAuth) { isLocalGateRefusal = true; throw new Error(formatTosDisabledMessage(tosAfterAuth.reason)); }
             const rawVar = String(headers["x-opencode-variant"] ?? "").trim();
             const variant = rawVar && rawVar.toLowerCase() !== "default" ? rawVar : undefined;
             const target = resolveAcpModelTarget(this.catalog, modelID, variant);
@@ -6125,7 +6137,7 @@ export class AgySessionBridge {
           } catch (err) {
             const rawMsg = err instanceof Error ? err.message : String(err ?? "");
             const safeMessage = scrubSecrets(timedOut ? `Side question timed out after ${btwTimeoutMs}ms` : rawMsg, secrets) || "Antigravity side question failed";
-            if (isTosDisabledError(safeMessage) || isQuotaFailureError(safeMessage) || isGlobalBreakerError(safeMessage)) {
+            if (!isLocalGateRefusal && (isTosDisabledError(safeMessage) || isQuotaFailureError(safeMessage) || isGlobalBreakerError(safeMessage))) {
               try { this.recordUpstreamFailure(safeMessage, { modelID, secrets, identity: btwAuthIdentity }); } catch {}
             }
             flushTextCarry();
