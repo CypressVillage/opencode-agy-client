@@ -632,7 +632,7 @@ describe("src/tui.tsx", () => {
     }
   });
 
-  test("manual quota dialog requires both dialog and quota sequence guards", async () => {
+  test("manual quota dialog survives quota_updated in flight and only a newer dialog request supersedes it", async () => {
     const h = createHarness();
     let quotaMemory: any;
     h.context.storage.memory = (_key: string, { initial }: any) => {
@@ -652,25 +652,36 @@ describe("src/tui.tsx", () => {
         },
       });
       pending[0]!.resolve({
-        text: "stale manual quota",
+        text: "first manual quota",
         entries: [{ name: "gemini", label: "Gemini", percentRemaining: 70 }],
       });
       await firstRun;
       expect(quotaMemory.entries.map((entry: any) => entry.name)).toEqual(["claude"]);
-      expect(h.dialogShows).toHaveLength(0);
-
-      const secondRun = globalCommand(h, "agy-client.quota").run();
-      expect(pending).toHaveLength(2);
-      pending[1]!.resolve({
-        text: "latest manual quota",
-        entries: [{ name: "gemini", label: "Gemini", percentRemaining: 70 }],
-      });
-      await secondRun;
       expect(h.dialogShows).toHaveLength(1);
       expect(h.dialogSets.at(-1)).toMatchObject({ size: "large", centered: true });
-      const texts = findAll(h.dialogShows[0]!(), "text").map((node) => node.props.children);
-      expect(texts).toContain("Antigravity Quota");
+      const firstTexts = findAll(h.dialogShows[0]!(), "text").map((node) => node.props.children);
+      expect(firstTexts).toContain("Antigravity Quota");
+      expect(firstTexts.join("\n")).toContain("Gemini");
+      expect(firstTexts.join("\n")).toContain("70%");
+
+      const olderRun = globalCommand(h, "agy-client.quota").run();
+      const newerRun = globalCommand(h, "agy-client.quota").run();
+      expect(pending).toHaveLength(3);
+      pending[2]!.resolve({
+        text: "latest manual quota",
+        entries: [{ name: "gemini", label: "Gemini", percentRemaining: 80 }],
+      });
+      await newerRun;
+      expect(h.dialogShows).toHaveLength(2);
       expect(quotaMemory.entries.map((entry: any) => entry.name)).toEqual(["gemini"]);
+      pending[1]!.resolve({
+        text: "superseded manual quota",
+        entries: [{ name: "gemini", label: "Gemini", percentRemaining: 60 }],
+      });
+      await olderRun;
+      expect(h.dialogShows).toHaveLength(2);
+      expect(quotaMemory.entries.map((entry: any) => entry.name)).toEqual(["gemini"]);
+      expect(quotaMemory.entries[0].percentRemaining).toBe(80);
       expect(h.toasts).toHaveLength(0);
     } finally { cleanup(); await Promise.resolve(); }
   });
@@ -1721,7 +1732,7 @@ describe("src/tui.tsx", () => {
   });
 
 
-  test("cooldown wake-up arms only while the agy model is active on an active quota surface", async () => {
+  test("cooldown expiry timer stays armed on inactive surfaces while quota polling keeps paused", async () => {
     solidState.effects = [];
     const h = createHarness();
     let model: any = { providerID: "agy-client", modelID: "gemini-3" };
@@ -1757,10 +1768,6 @@ describe("src/tui.tsx", () => {
       quotaEffect();
       await flushMicrotasks(10);
       expect(quotaCalls).toBe(1);
-      expect(pendingWakes()).toHaveLength(0);
-      model = { providerID: "agy-client", modelID: "gemini-3" };
-      quotaEffect();
-      await flushMicrotasks(10);
       expect(pendingWakes()).toHaveLength(1);
       expect(pendingWakes()[0]!.delay).toBeGreaterThan(0);
       expect(pendingWakes()[0]!.delay).toBeLessThanOrEqual(60_000);
@@ -1769,16 +1776,17 @@ describe("src/tui.tsx", () => {
       });
       quotaEffect();
       await flushMicrotasks(10);
-      expect(pendingWakes()).toHaveLength(0);
-      h.handlers.get(AGY_RPC_EVENT_TYPES.settingsChanged)?.[0]?.({
-        data: { effective: { ...baseSettings.effective, tui: { quotaIndicator: false, sidebar: true, commands: true } }, overrides: {}, requiresRefresh: false },
-      });
-      quotaEffect();
-      await flushMicrotasks(10);
+      expect(quotaCalls).toBe(1);
       expect(pendingWakes()).toHaveLength(1);
       expect(pendingWakes()[0]!.delay).toBeGreaterThan(0);
       expect(pendingWakes()[0]!.delay).toBeLessThanOrEqual(60_000);
+      model = { providerID: "agy-client", modelID: "gemini-3" };
+      quotaEffect();
+      await flushMicrotasks(10);
       expect(quotaCalls).toBe(1);
+      expect(pendingWakes()).toHaveLength(1);
+      expect(pendingWakes()[0]!.delay).toBeGreaterThan(0);
+      expect(pendingWakes()[0]!.delay).toBeLessThanOrEqual(60_000);
     } finally {
       cleanup();
       globalThis.setTimeout = realSetTimeout;
@@ -1966,6 +1974,129 @@ describe("src/tui.tsx", () => {
       Date.now = realDateNow;
       globalThis.setTimeout = realSetTimeout;
       globalThis.clearTimeout = realClearTimeout;
+      await flushMicrotasks(10);
+    }
+  });
+
+  test("expired cooldown clears home alert and composer banner on inactive surfaces without quota RPC", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    let quotaMemory: any;
+    h.context.storage.memory = (_key: string, { initial }: any) => {
+      quotaMemory = initial;
+      return [initial, (mutate: (d: any) => void) => { mutate(initial); }];
+    };
+    const realDateNow = Date.now;
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    let fakeNow = realDateNow();
+    Date.now = () => fakeNow;
+    const cooldownBlock = { kind: "cooldown" as const, untilMs: fakeNow + 60_000, message: "Rate limited; retry later." };
+    h.rpc.status = async () => ({ ...baseStatus, block: cooldownBlock, tui: { ...baseStatus.tui, quotaIndicator: false, sidebar: false } });
+    h.rpc.getSettings = async () => ({
+      ...baseSettings,
+      effective: { ...baseSettings.effective, tui: { quotaIndicator: false, sidebar: false, commands: true } },
+    });
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    let quotaCalls = 0;
+    h.rpc.quota = async () => { quotaCalls += 1; return { text: "", entries: [] }; };
+    const timers: Array<{ fn: () => void; delay: number; cleared: boolean }> = [];
+    globalThis.setTimeout = ((fn: any, delay?: number) => {
+      const timer = { fn: () => fn(), delay: delay ?? 0, cleared: false };
+      const innerFn = timer.fn;
+      timer.fn = () => { timer.cleared = true; innerFn(); };
+      timers.push(timer);
+      return timer as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearTimeout;
+    const cleanup = await plugin.setup(h.context);
+    try {
+      await flushMicrotasks(25);
+      expect(quotaCalls).toBe(0);
+      expect(quotaMemory.block).toEqual(cooldownBlock);
+      const homeSlot = h.slots.find((s) => s.append === "home.footer.status")!;
+      const bannerSlot = h.slots.find((s) => s.append === "session.composer.top")!;
+      expect(homeSlot.render({}).props.when).toBeDefined();
+      expect(bannerSlot.render({}).props.when).toMatchObject({ kind: "blocked" });
+      const wake = timers.filter((t) => !t.cleared && t.delay > 0 && t.delay <= 60_000).at(-1);
+      expect(wake).toBeDefined();
+      fakeNow = cooldownBlock.untilMs;
+      wake!.fn();
+      await flushMicrotasks(10);
+      expect(quotaCalls).toBe(0);
+      expect(quotaMemory.block).toBeUndefined();
+      expect(quotaMemory.alert).toBeUndefined();
+      expect(homeSlot.render({}).props.when).toBeUndefined();
+      expect(bannerSlot.render({}).props.when).toBeFalsy();
+    } finally {
+      cleanup();
+      Date.now = realDateNow;
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+      await flushMicrotasks(10);
+    }
+  });
+
+  test("quota countdown ticker updates relative text every 60 seconds only while timed data exists", async () => {
+    const h = createHarness({ type: "session", sessionID: "sess-1" });
+    h.rpc.status = async () => ({ ...baseStatus, tui: { ...baseStatus.tui, quotaIndicator: true, sidebar: true } });
+    h.rpc.getSettings = async () => ({
+      ...baseSettings,
+      effective: { ...baseSettings.effective, tui: { ...baseSettings.effective.tui, quotaIndicator: true, sidebar: true } },
+    });
+    h.context.ui.model.current = () => ({ providerID: "agy-client", modelID: "gemini-3" });
+    const realDateNow = Date.now;
+    const realSetInterval = globalThis.setInterval;
+    const realClearInterval = globalThis.clearInterval;
+    let fakeNow = realDateNow();
+    Date.now = () => fakeNow;
+    const intervals: Array<{ fn: () => void; delay: number; cleared: boolean; unrefCalls: number }> = [];
+    globalThis.setInterval = ((fn: any, delay?: number) => {
+      const handle = { fn: () => fn(), delay: delay ?? 0, cleared: false, unrefCalls: 0, unref() { handle.unrefCalls += 1; } };
+      intervals.push(handle);
+      return handle as unknown as ReturnType<typeof setInterval>;
+    }) as typeof setInterval;
+    globalThis.clearInterval = ((handle: any) => { if (handle && typeof handle === "object") handle.cleared = true; }) as typeof clearInterval;
+    let cleanup: (() => void) | undefined;
+    try {
+      cleanup = await plugin.setup(h.context);
+      await flushMicrotasks(25);
+      const activeIntervals = () => intervals.filter((item) => !item.cleared);
+      expect(activeIntervals()).toHaveLength(0);
+      const resetTimeIso = new Date(fakeNow + 2 * 3_600_000 + 30 * 60_000).toISOString();
+      h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
+        data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 40, resetTimeIso }], updatedAt: fakeNow },
+      });
+      expect(activeIntervals()).toHaveLength(1);
+      expect(activeIntervals()[0]!.delay).toBe(60_000);
+      expect(activeIntervals()[0]!.unrefCalls).toBe(1);
+      const sidebarClaim = h.slots.find((entry) => entry.append === "sidebar.content")!;
+      const badgeClaim = h.slots.find((entry) => entry.append === "prompt.footer")!;
+      const sidebarReset = () => sidebarClaim.render({}).props.when.rows[0].resetText;
+      const badgeReset = () => badgeClaim.render({ mode: "normal", showDetails: true }).props.when.resetText;
+      expect(sidebarReset()).toBe("in 2h 30m");
+      expect(badgeReset()).toBe(" · 2h30m");
+      fakeNow += 3_600_000;
+      expect(sidebarReset()).toBe("in 2h 30m");
+      expect(badgeReset()).toBe(" · 2h30m");
+      activeIntervals()[0]!.fn();
+      expect(sidebarReset()).toBe("in 1h 30m");
+      expect(badgeReset()).toBe(" · 1h30m");
+      h.handlers.get(AGY_RPC_EVENT_TYPES.quotaUpdated)?.[0]?.({
+        data: { entries: [{ name: "gemini", label: "Gemini", percentRemaining: 40 }], updatedAt: fakeNow },
+      });
+      expect(activeIntervals()).toHaveLength(0);
+      expect(intervals).toHaveLength(1);
+      h.handlers.get(AGY_RPC_EVENT_TYPES.stateChanged)?.[0]?.({ data: { kind: "cooldown", untilMs: fakeNow + 60_000, message: "Rate limited; retry later." } });
+      expect(activeIntervals()).toHaveLength(1);
+      expect(intervals).toHaveLength(2);
+      expect(activeIntervals()[0]!.unrefCalls).toBe(1);
+      cleanup?.();
+      expect(activeIntervals()).toHaveLength(0);
+    } finally {
+      cleanup?.();
+      Date.now = realDateNow;
+      globalThis.setInterval = realSetInterval;
+      globalThis.clearInterval = realClearInterval;
       await flushMicrotasks(10);
     }
   });

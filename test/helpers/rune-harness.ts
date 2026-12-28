@@ -519,6 +519,7 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     };
   }
 
+  const eachCache = new Map<string, { version: string; node: any }>();
   const ui: Record<string, any> = {
     switch: (props: any) => makeNode("switch", props),
     button: (props: any) => makeNode("button", props),
@@ -537,8 +538,16 @@ export function createRuneHarness(options: RuneHarnessOptions = {}) {
     divider: (props: any) => makeNode("divider", props),
     badge: (props: any) => makeNode("badge", props),
     progressCircle: (props: any) => makeNode("progressCircle", props),
-    each: (items: any[], _key: (item: any, index: number) => string, _version: (item: any, index: number) => string, render: (item: any, index: number) => any) =>
-      items.map((item, index) => render(item, index)),
+    each: (items: any[], key: (item: any, index: number) => string, version: (item: any, index: number) => string, render: (item: any, index: number) => any) =>
+      items.map((item, index) => {
+        const cacheKey = String(key(item, index));
+        const nextVersion = version(item, index);
+        const cached = eachCache.get(cacheKey);
+        if (cached && cached.version === nextVersion) return cached.node;
+        const node = render(item, index);
+        eachCache.set(cacheKey, { version: nextVersion, node });
+        return node;
+      }),
   };
 
   const getServiceCalls: string[] = [];

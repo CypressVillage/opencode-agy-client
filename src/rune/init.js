@@ -812,21 +812,23 @@ module.exports = plugin.defineWindow((ctx) => {
                 ...ui.each(
                     serverRows,
                     (row) => "agy-mcp-" + opts.scope + "-" + row.name,
-                    (row) => [row.name, String(row.enabled), row.description, String(row.available), String(row.eligible), String(state.saving)].join("|"),
+                    (row) => [row.name, String(row.enabled), row.description, String(row.available), String(row.eligible), String(state.saving), lists.allow.join(","), lists.deny.join(",")].join("|"),
                     (row) => {
                         const rowKey = "agy-mcp-" + opts.scope + "-" + row.name;
+                        const liveLists = () => opts.lists(state.snapshot.effective);
                         return ui.settingsRow(
                             { id: rowKey, key: rowKey, title: row.name, description: row.description },
                             !row.available
-                                ? ui.button({ key: rowKey + "-remove", text: "Remove", icon: "trash", variant: "ghost", size: "small", disabled: state.saving, onPress: () => { void mutateSettings(opts.patch(helpers.removeMcpServerFromLists(lists.allow, lists.deny, row.name))); } })
+                                ? ui.button({ key: rowKey + "-remove", text: "Remove", icon: "trash", variant: "ghost", size: "small", disabled: state.saving, onPress: () => { const live = liveLists(); void mutateSettings(opts.patch(helpers.removeMcpServerFromLists(live.allow, live.deny, row.name))); } })
                                 : ui.switch({
                                     key: rowKey + "-switch",
                                     label: row.name + " (" + scopeLabel + ")",
                                     checked: row.enabled === true,
                                     disabled: state.saving || !row.eligible,
                                     onChange: (e) => {
+                                        const live = liveLists();
                                         const next = e.checked === true;
-                                        void mutateSettings(opts.patch(helpers.toggleMcpServerAccess(lists.allow, lists.deny, row.name, next, opts.scope)));
+                                        void mutateSettings(opts.patch(helpers.toggleMcpServerAccess(live.allow, live.deny, row.name, next, opts.scope)));
                                     },
                                 }),
                         );

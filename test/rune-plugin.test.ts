@@ -730,6 +730,50 @@ describe("Rune host runtime", () => {
     expect(lastInput(harness, "updateSettings")).toEqual({ mcpForward: { allow: ["fs"], deny: [] } });
   });
 
+  test("settings MCP row memoization never applies stale allow/deny lists", async () => {
+    const fsServer = {
+      name: "fs",
+      type: "local",
+      status: "connected",
+      codeModeEligible: true,
+      forwardEligible: true,
+      disabled: false,
+      codemode: true,
+    };
+    const ghServer = {
+      name: "gh",
+      type: "local",
+      status: "connected",
+      codeModeEligible: true,
+      forwardEligible: true,
+      disabled: false,
+      codemode: true,
+    };
+    const harness = await bootWithSettings({ availableMcpServers: [fsServer, ghServer] });
+    let codeMode = { mcpAllow: [] as string[], mcpDeny: [] as string[] };
+    harness.rpcHandlers.set("updateSettings", async (input: any) => {
+      codeMode = {
+        mcpAllow: input?.codeMode?.mcpAllow ?? codeMode.mcpAllow,
+        mcpDeny: input?.codeMode?.mcpDeny ?? codeMode.mcpDeny,
+      };
+      return rpcOutput(settingsPayload({ availableMcpServers: [fsServer, ghServer], effective: { codeMode } }));
+    });
+    const page = harness.settingsPages[0];
+    findByKey(page.render(harness.view), "agy-mcp-codeMode-fs-switch").props.onChange({ checked: false });
+    await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpDeny: ["fs"] } });
+
+    const secondTree = page.render(harness.view);
+    expect(findByKey(secondTree, "agy-mcp-codeMode-fs-switch").props.checked).toBe(false);
+    findByKey(secondTree, "agy-mcp-codeMode-gh-switch").props.onChange({ checked: false });
+    await flushMicrotasks();
+    expect(lastInput(harness, "updateSettings")).toEqual({ codeMode: { mcpAllow: [], mcpDeny: ["fs", "gh"] } });
+
+    const thirdTree = page.render(harness.view);
+    expect(findByKey(thirdTree, "agy-mcp-codeMode-fs-switch").props.checked).toBe(false);
+    expect(findByKey(thirdTree, "agy-mcp-codeMode-gh-switch").props.checked).toBe(false);
+  });
+
   test("settings MCP switches remove stale servers, show the custom-list banner, and allow all servers", async () => {
     const fsServer = {
       name: "fs",

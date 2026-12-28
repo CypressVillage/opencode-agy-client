@@ -448,7 +448,7 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
         const idx = action.which === "newest" ? app.pendingQuota.length - 1 : 0;
         const entry = app.pendingQuota.splice(idx, 1)[0]!;
         const staleQuota = entry.gen !== app.quotaGen;
-        const staleDialog = entry.kind === "command" && (entry.id !== app.latestCommandId || staleQuota);
+        const staleDialog = entry.kind === "command" && entry.id !== app.latestCommandId;
         entry.resolve({ text: "manual", entries: quotaEntries(action.percent) });
         await flushMicrotasks();
         let after = snap(app);
@@ -464,7 +464,7 @@ const tuiHost = host<TuiApp, Act, TuiReply, TuiSnap>({
         const idx = action.which === "newest" ? app.pendingQuota.length - 1 : 0;
         const entry = app.pendingQuota.splice(idx, 1)[0]!;
         const staleQuota = entry.gen !== app.quotaGen;
-        const staleDialog = entry.kind === "command" && (entry.id !== app.latestCommandId || staleQuota);
+        const staleDialog = entry.kind === "command" && entry.id !== app.latestCommandId;
         entry.reject(quotaErrorPayload(action.kind));
         await flushMicrotasks();
         let after = snap(app);

@@ -228,6 +228,22 @@ export default Plugin.define({
       initial: { entries: [] as QuotaEntryLike[], alert: undefined as string | undefined, block: undefined as AgyBlockState | undefined },
     });
 
+    const [nowTick, setNowTick] = createSignal(Date.now());
+    let nowTimer: ReturnType<typeof setInterval> | undefined;
+    const clearNowTimer = () => { if (nowTimer !== undefined) { clearInterval(nowTimer); nowTimer = undefined; } };
+    const syncNowTimer = () => {
+      const entries = Array.isArray(quotaState.entries) ? quotaState.entries : [];
+      const block = quotaState.block;
+      const timed = entries.some((entry) => typeof entry.resetTimeIso === "string" && entry.resetTimeIso !== "") || (block?.kind === "cooldown" && isBlockActive(block, Date.now()));
+      if (disposed || !timed) { clearNowTimer(); return; }
+      if (nowTimer !== undefined) return;
+      setNowTick(Date.now());
+      nowTimer = setInterval(() => setNowTick(Date.now()), 60_000);
+      (nowTimer as unknown as { unref?: () => void }).unref?.();
+    };
+    cleanups.push(clearNowTimer);
+    syncNowTimer();
+
     const updateAvailable = () => (updatePrefs as { readonly updateAvailable?: unknown }).updateAvailable === true;
     const setUpdateAvailable = (available: boolean) => {
       if (updateAvailable() === available) return;
@@ -287,6 +303,7 @@ export default Plugin.define({
         d.block = nextBlock;
         d.alert = nextAlert;
       });
+      syncNowTimer();
     }
 
     const applyBlockTransition = (ev: { readonly kind: "state_changed"; readonly block: AgyBlockState } | { readonly kind: "quota_updated" } | { readonly kind: "session_reset" }, entries?: readonly QuotaEntryLike[]) => {
@@ -323,7 +340,7 @@ export default Plugin.define({
           lastRefreshedAt = Date.now();
           applyBlockTransition({ kind: "quota_updated" }, res.entries);
         }
-        if (dialog && quotaDialogSeq.isLatest(dialogSeq) && quotaSeq.isLatest(seq)) {
+        if (dialog && quotaDialogSeq.isLatest(dialogSeq)) {
           showTextDialog("Antigravity Quota", formatQuotaDialogMessage(res.entries, res.text, Date.now()), "large", { markdown: false });
         }
       } catch (err) {
@@ -364,7 +381,7 @@ export default Plugin.define({
       if (disposed) return;
       if (!quotaPollingActive()) {
         const block = quotaState.block;
-        if (block?.kind === "cooldown" && isBlockActive(block, Date.now()) && typeof block.untilMs === "number" && isQuotaSurfaceActive() && isAgyModelActive()) {
+        if (block?.kind === "cooldown" && isBlockActive(block, Date.now()) && typeof block.untilMs === "number") {
           const delay = block.untilMs - Date.now();
           if (delay > 0) scheduleQuotaTimer(delay);
         }
@@ -440,7 +457,7 @@ export default Plugin.define({
       const model = context.ui.model.current();
       return !isQuotaIndicatorVisible() || model?.providerID !== PROVIDER_ID
         ? undefined
-        : formatQuotaBadge(quotaState.entries, model.modelID, Date.now(), { block: quotaState.block, alert: quotaState.alert });
+        : formatQuotaBadge(quotaState.entries, model.modelID, nowTick(), { block: quotaState.block, alert: quotaState.alert });
     }
 
     let visibleBadge: (input?: { readonly mode?: string; readonly showDetails?: boolean }) => QuotaBadgeView | undefined = () => undefined;
@@ -788,7 +805,7 @@ export default Plugin.define({
         currentSidebar = createMemo<QuotaSidebarView | undefined>(() =>
           !tuiOpts().sidebar || !isAgyModelActive()
             ? undefined
-            : formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert, block: quotaState.block }),
+            : formatQuotaSidebar(quotaState.entries, { alert: quotaState.alert, block: quotaState.block, nowMs: nowTick() }),
         );
         currentHomeAlert = createMemo<QuotaSidebarAlert | undefined>(() =>
           isBlockActive(quotaState.block) ? formatSidebarAlert(quotaState.alert, quotaState.block) : undefined,
@@ -796,7 +813,7 @@ export default Plugin.define({
         currentComposerBanner = createMemo<ComposerTopBannerView | null>(() => {
           const homeAlert = currentHomeAlert();
           return buildComposerTopBanner({
-            blocked: isAgyModelActive() && isBlockActive(quotaState.block, Date.now()),
+            blocked: isAgyModelActive() && isBlockActive(quotaState.block, nowTick()),
             requiresRefresh: requiresRefresh(),
             updateAvailable: updateAvailable(),
             alertText: quotaState.alert ?? quotaState.block?.message,
@@ -967,6 +984,7 @@ export default Plugin.define({
           } else if (quotaState.block !== undefined || quotaState.alert !== undefined) {
             updateQuotaState((d) => { d.block = undefined; d.alert = undefined; });
           }
+          syncNowTimer();
         }
         if (settings && !settingsAdvanced) applySettingsSnapshot(settings);
       } finally {
