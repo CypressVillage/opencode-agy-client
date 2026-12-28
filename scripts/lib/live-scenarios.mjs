@@ -1670,7 +1670,15 @@ async function scenarioPermissionGuards(ctx) {
   const harness = ctx.harness;
   const state = ctx.state;
   const model = chosenModelObject(ctx);
-  const agent = await resolveAgentName(ctx, "probe-agy-reader", "explore");
+  let agent;
+  let modelInstruction;
+  if (state.hasCrossModel && state.crossModelRef) {
+    agent = await resolveAgentName(ctx, "probe-cross-reader", "explore");
+    modelInstruction = agent !== "probe-cross-reader" ? ` Pass the model override "${state.crossModelRef}" so the subagent runs on the cross-provider model.` : "";
+  } else {
+    agent = await resolveAgentName(ctx, "probe-agy-reader", "explore");
+    modelInstruction = agent !== "probe-agy-reader" && state.chosenModelRef ? ` Configure the subagent to use model "${state.chosenModelRef}".` : "";
+  }
   const relSearchFile = "perm-guard-search.txt";
   const marker = freshNonce("PERMGUARD");
   writeFileSync(path.join(harness.wsDir, relSearchFile), `const value = process.env.${marker.replaceAll("-", "_")};\n`, "utf8");
@@ -1721,7 +1729,6 @@ async function scenarioPermissionGuards(ctx) {
       });
 
       await pace();
-      const modelInstruction = agent !== "probe-agy-reader" && state.chosenModelRef ? ` Configure the subagent to use model "${state.chosenModelRef}".` : "";
       const childCache = { at: 0, ids: [] };
       const escapedGlobPrompts = [];
       let secretGlobDenied = false;
@@ -1756,20 +1763,25 @@ async function scenarioPermissionGuards(ctx) {
             {},
             "permission-guards subagent secret-glob turn",
           );
-          await waitForChildSessions(ctx, sessionID, 5000);
+          const children = await waitForChildSessions(ctx, sessionID, 5000);
+          for (const child of children) {
+            const cid = sessionEntryId(child);
+            if (cid) await harness.waitForSession(cid, Math.min(timeoutOf(ctx), 30_000)).catch(() => {});
+          }
           await sleep(500);
           await settle();
           if (escapedGlobPrompts.length > 0) {
             throw new Error(`permission-guards: subagent secret glob escaped broker denial and prompted user (8814aa6): ${JSON.stringify(escapedGlobPrompts)}`);
           }
-          const children = await getChildSessions(ctx, sessionID);
+          const currentChildren = await getChildSessions(ctx, sessionID);
           let denialEvidence = false;
-          for (const child of children) {
+          for (const child of currentChildren) {
             const cid = sessionEntryId(child);
             if (!cid) continue;
             const childMessages = await getMessages(ctx, cid).catch(() => []);
             const blob = JSON.stringify(childMessages);
             if (
+              blob.includes("Accessing credential or secret paths is blocked") ||
               blob.includes("cannot access credential or secret paths") ||
               (/"status"\s*:\s*"error"/.test(blob) && /(permission|denied|credential|secret)/i.test(blob))
             ) {
