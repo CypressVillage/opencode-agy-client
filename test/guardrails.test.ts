@@ -13728,3 +13728,338 @@ describe("resetSession subagent preservation", () => {
     }
   });
 });
+
+describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
+  type BridgeCtx = ConstructorParameters<typeof AgySessionBridge>[0];
+  type BridgeOpts = NonNullable<ConstructorParameters<typeof AgySessionBridge>[2]>;
+  type StreamOptions = Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0];
+  type Loose = Record<string, any>;
+  const makeBtwBridge = (
+    directory: string,
+    options: {
+      readonly apiKey?: string;
+      readonly identity?: string;
+      readonly chunks?: readonly string[];
+      readonly promptError?: string;
+      readonly onPromptStart?: (bridge: AgySessionBridge) => void;
+    },
+  ) => {
+    let sessionSeq = 0;
+    const bridge = new AgySessionBridge(
+      {
+        location: { directory, project: { id: "proj_session_fixes" } },
+        storage: createReloadTestStorage(),
+        permission: { assert: async () => {} },
+        provider: { reload: async () => {} },
+        session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory } }) },
+      } as unknown as BridgeCtx,
+      directory,
+      {
+        disableHandover: true,
+        codeMode: { enabled: false },
+        skills: false,
+        worktrees: false,
+        resolveBinaryDiagnostic: () => ({ path: null, error: null }),
+        createProc: (procOptions: any): any => {
+          const handlers: any = { onUpdate: procOptions.onUpdate };
+          const proc: any = makeFakeAcpProc({
+            supportsForkSession: () => false,
+            newSession: async () => ({ sessionId: `acp-fix-${++sessionSeq}`, models: { currentModelId: "gemini-4-neon" } }),
+            prompt: async (sessionId: string) => {
+              options.onPromptStart?.(bridge);
+              for (const text of options.chunks ?? []) {
+                handlers.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+              }
+              if (options.promptError) throw new Error(options.promptError);
+              return { stopReason: "end_turn" };
+            },
+            rebindHandlers: (next: any) => Object.assign(handlers, next),
+            dispose: async () => { proc.isClosed = true; },
+          });
+          return proc;
+        },
+      } as unknown as BridgeOpts,
+    );
+    const b = bridge as unknown as Loose;
+    const identity = options.identity ?? "btw-fix-id";
+    b.resolveAuth = async () => {
+      const auth = {
+        method: options.apiKey ? "gemini-api-key" : "oauth-personal",
+        source: options.apiKey ? "option" : "connection",
+        identity,
+        ...(options.apiKey ? { apiKey: options.apiKey } : {}),
+      };
+      b.recordAuthIdentity(identity);
+      return auth;
+    };
+    return bridge;
+  };
+  const runBtw = async (bridge: AgySessionBridge, sessionID: string) =>
+    drainStream((await (bridge as unknown as Loose).runEphemeralGenerate({
+      sessionID,
+      modelID: "gemini-4-neon",
+      headers: {},
+      prompt: [{ role: "user", content: [{ type: "text", text: "quick question" }] }],
+    })).stream);
+
+  test("#3 disabling settings updates codeModeHost options and revokes stale host capabilities", async () => {
+    await withTempDir("agy-fix3-runtime-", async (root) => {
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory: root, project: { id: "proj_fix3_runtime" } },
+          storage: createReloadTestStorage(),
+          permission: { assert: async () => {} },
+          provider: { reload: async () => {} },
+          session: { get: async () => ({}) },
+        } as unknown as BridgeCtx,
+        root,
+        {
+          disableHandover: true,
+          codeMode: { enabled: true },
+          skills: true,
+          worktrees: true,
+          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+        } as unknown as BridgeOpts,
+      );
+      try {
+        const b = bridge as unknown as Loose;
+        const hosts = [
+          ["code", b.codeModeHost],
+          ["skills", b.skillBridgeHost],
+          ["worktrees", b.worktreeBridgeHost],
+        ] as const;
+        const updateCalls: unknown[] = [];
+        const hostCodes = b.codeModeHost;
+        const origUpdate = hostCodes.updateOptions.bind(hostCodes);
+        hostCodes.updateOptions = (opts: unknown) => { updateCalls.push(opts); origUpdate(opts); };
+        const revoked: Array<{ host: string; sid: string }> = [];
+        for (const [host, instance] of hosts) {
+          expect(instance).toBeDefined();
+          const origRevoke = instance.revokeSession.bind(instance);
+          instance.revokeSession = async (sid: string) => { revoked.push({ host, sid }); await origRevoke(sid); };
+        }
+        const sid = "ses_fix3_runtime";
+        b.getOrCreateSession(sid);
+        const disabledCodeMode = { enabled: false, mcpAllow: [], mcpDeny: [] };
+        await bridge.updateRuntimeConfig({ codeMode: disabledCodeMode, skills: false, worktrees: false });
+        expect(updateCalls.at(-1)).toEqual(disabledCodeMode);
+        for (const host of ["code", "skills", "worktrees"]) expect(revoked).toContainEqual({ host, sid });
+        revoked.length = 0;
+        await b.buildMcpServers(sid, root, false, undefined, false, false, false);
+        for (const host of ["code", "skills", "worktrees"]) expect(revoked).toContainEqual({ host, sid });
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("#3 ensureAcpSession reuses live proc only while bridge toggles are unchanged", async () => {
+    await withTempDir("agy-fix3-live-", async (root) => {
+      const cases = [
+        { name: "codeMode", initial: { codeMode: { enabled: true }, skills: false, worktrees: false }, disabled: { codeMode: { enabled: false }, skills: false, worktrees: false }, serverName: "code", target: "codeModeHost" },
+        { name: "worktrees", initial: { codeMode: { enabled: false }, skills: false, worktrees: true }, disabled: { codeMode: { enabled: false }, skills: false, worktrees: false }, serverName: "opencode-worktree", target: "worktreeBridgeHost" },
+      ] as const;
+      for (const tc of cases) {
+        let spawnCount = 0;
+        const mcpSets: string[][] = [];
+        const bridge = new AgySessionBridge(
+          {
+            location: { directory: root, project: { id: `proj_fix3_live_${tc.name}` } },
+            storage: createReloadTestStorage(),
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory: root } }) },
+          } as unknown as BridgeCtx,
+          root,
+          {
+            disableHandover: true,
+            ...tc.initial,
+            resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+            createProc: (): any => {
+              spawnCount += 1;
+              const proc: any = makeFakeAcpProc({
+                newSession: async () => ({ sessionId: `acp_fix3_${tc.name}_${spawnCount}` }),
+                resumeSession: async (sid: string) => ({ sessionId: sid }),
+                setMcpServers: (servers: any[]) => { mcpSets.push(servers.map((srv) => srv.name)); },
+                dispose: async () => { proc.isClosed = true; },
+              });
+              return proc;
+            },
+          } as unknown as BridgeOpts,
+        );
+        try {
+          const b = bridge as unknown as Loose;
+          const host = b[tc.target];
+          expect(host).toBeDefined();
+          host.buildMcpServer = async () => ({ type: "http", name: tc.serverName, url: "http://127.0.0.1:9/mcp", headers: [] });
+          if (tc.target === "codeModeHost") b.codeModeRuntimePrewarmed = true;
+          const s = b.getOrCreateSession(`ses_fix3_live_${tc.name}`);
+          const first = await b.ensureAcpSession(s, "gemini-4-neon");
+          expect(first.sessionState).toBe("fresh");
+          expect(mcpSets.at(-1)).toContain(tc.serverName);
+          const reused = await b.ensureAcpSession(s, "gemini-4-neon");
+          expect(reused.sessionState).toBe("live");
+          expect(spawnCount).toBe(1);
+
+          await bridge.updateRuntimeConfig(tc.disabled);
+          const rebuilt = await b.ensureAcpSession(s, "gemini-4-neon");
+          expect(rebuilt.sessionState).not.toBe("live");
+          expect(spawnCount).toBe(2);
+          expect(mcpSets.at(-1)).not.toContain(tc.serverName);
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      }
+    });
+  });
+
+  test("#7 /btw scrubs explicit and pattern secrets split across the emit window", async () => {
+    await withTempDir("agy-fix7-", async (root) => {
+      const apiKey = "plain-api-key-secret-0123456789";
+      const cases = [
+        { name: "explicit", apiKey, text: "p".repeat(40) + apiKey + "s".repeat(50), expected: "p".repeat(40) + "[REDACTED]" + "s".repeat(50), secret: apiKey },
+        { name: "explicit-wide-cut", apiKey, text: "p".repeat(200) + apiKey + "s".repeat(170), expected: "p".repeat(200) + "[REDACTED]" + "s".repeat(170), secret: apiKey },
+        { name: "aiza", text: "p".repeat(49) + " " + "AIzaSyA1234567890abcdefghij" + "!" + "s".repeat(20), expected: "p".repeat(49) + " [REDACTED]!" + "s".repeat(20), secret: "AIzaSyA1234567890abcdefghij" },
+        { name: "sk", text: "p".repeat(49) + " " + "sk-a1b2c3d4e5f6g7h8i9j0" + "!" + "s".repeat(20), expected: "p".repeat(49) + " [REDACTED]!" + "s".repeat(20), secret: "sk-a1b2c3d4e5f6g7h8i9j0" },
+      ];
+      for (const tc of cases) {
+        const bridge = makeBtwBridge(root, { ...(tc.apiKey ? { apiKey: tc.apiKey } : {}), chunks: [tc.text] });
+        try {
+          const summary = await runBtw(bridge, `ses_fix7_${tc.name}`);
+          expect(summary.rawFinish).toBe("end_turn");
+          expect(summary.text).toBe(tc.expected);
+          expect(summary.text).not.toContain(tc.secret);
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      }
+    });
+  });
+
+  test("#17 proc reset clears authIdentity and doStream ToS gate ignores stale session identity", async () => {
+    await withTempDir("agy-fix17-", async (root) => {
+      const bridge = createReloadTestBridge({
+        directory: root,
+        storage: createReloadTestStorage(),
+        session: { get: async () => ({}) },
+      } as unknown as Parameters<typeof createReloadTestBridge>[0]);
+      const ensureCalls: string[] = [];
+      try {
+        const b = bridge as unknown as Loose;
+        const s = b.getOrCreateSession("ses_fix17_reset");
+        s.proc = makeFakeAcpProc();
+        s.authIdentity = "old-acct";
+        b.resetSessionProcFields(s, s.proc);
+        expect(s.proc).toBeUndefined();
+        expect(s.authIdentity).toBeUndefined();
+
+        b.ensureAcpSession = async () => { ensureCalls.push("called"); throw new Error("reached ensureAcpSession"); };
+        b.lastAuthIdentity = "new-acct";
+        b.latchTosDisabled("new-acct", "Terms of Service disabled");
+        const variants = [
+          { name: "absent", proc: undefined },
+          { name: "closed", proc: { isClosed: true } },
+          { name: "stale-live", proc: { isClosed: false } },
+        ];
+        for (const variant of variants) {
+          const sid = `ses_fix17_${variant.name}`;
+          const sess = b.getOrCreateSession(sid);
+          sess.authIdentity = "old-acct";
+          sess.proc = variant.proc;
+          const summary = await drainStream((await bridge.createLanguageModel("gemini-4-neon").doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+            headers: { "x-opencode-request-kind": "primary", "x-opencode-session-id": sid },
+          } as unknown as StreamOptions)).stream);
+          expect(summary.rawFinish).toBe("tos_disabled");
+          expect(summary.unifiedFinish).toBe("error");
+        }
+        expect(ensureCalls).toEqual([]);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+
+  test("#18 /btw ToS failure ignores switched identity and latches with >=60s floor on matching identity", async () => {
+    await withTempDir("agy-fix18-", async (root) => {
+      const tosMessage = "Antigravity is disabled in this account for violation of Terms of Service.";
+      for (const switched of [true, false]) {
+        let bridge!: AgySessionBridge;
+        bridge = makeBtwBridge(root, {
+          identity: "btw-acct-a",
+          promptError: tosMessage,
+          onPromptStart: () => { if (switched) (bridge as unknown as Loose).lastAuthIdentity = "btw-acct-b"; },
+        });
+        try {
+          const summary = await runBtw(bridge, switched ? "ses_fix18_switched" : "ses_fix18_match");
+          expect(summary.unifiedFinish).toBe("error");
+          if (switched) {
+            expect(bridge.getTosDisabledState("btw-acct-b")).toBeUndefined();
+            expect(bridge.getGlobalBlockState("btw-acct-b").kind).toBe("none");
+            expect(bridge.getActiveCooldowns()).toEqual([]);
+          } else {
+            expect(bridge.getTosDisabledState("btw-acct-a")?.reason).toContain("Terms of Service");
+            expect(bridge.getGlobalBlockState("btw-acct-a").kind).toBe("tos_disabled");
+            const globalCooldown = bridge.getActiveCooldowns().find((c) => c.bucket === "global");
+            expect(globalCooldown).toBeDefined();
+            expect(globalCooldown!.untilMs - Date.now()).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 1_000);
+          }
+        } finally {
+          await bridge.disposeAll({ allowHandover: false });
+        }
+      }
+    });
+  });
+
+  test("#19 loadPersistedCooldown loads unexpired cooldown when identity changes back to persisted owner", async () => {
+    await withTempDir("agy-fix19-", async (root) => {
+      const storage = createReloadTestStorage();
+      await storage.set("opencode-agy-client:cooldowns:v1", {
+        identity: "conn:acct-a:oauth-personal",
+        gemini: { until: Date.now() + 120_000, reason: "RESOURCE_EXHAUSTED test" },
+      });
+      let connId = "acct-b";
+      const bridge = new AgySessionBridge(
+        {
+          location: { directory: root, project: { id: "proj_fix19" } },
+          storage,
+          provider: { reload: async () => {} },
+          integration: {
+            connection: {
+              active: async () => ({ id: connId, label: connId }),
+              resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+              status: async () => {},
+            },
+          },
+          session: { get: async () => ({}) },
+        } as unknown as BridgeCtx,
+        root,
+        {
+          disableHandover: true,
+          codeMode: { enabled: false },
+          skills: false,
+          worktrees: false,
+          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+          probeRunner: async () => undefined,
+        } as unknown as BridgeOpts,
+      );
+      try {
+        const b = bridge as unknown as Loose;
+        await bridge.resolveAuth();
+        expect(b.lastAuthIdentity).toBe("conn:acct-b:oauth-personal");
+        await bridge.checkGlobalBlockState();
+        expect(b.cooldownsByBucket.has("gemini")).toBe(false);
+
+        connId = "acct-a";
+        await bridge.handleCredentialChanged("agy-client");
+        await bridge.waitForCatalogProbe();
+        await bridge.checkGlobalBlockState();
+        expect(b.lastAuthIdentity).toBe("conn:acct-a:oauth-personal");
+        expect(bridge.getModelBlockReason("gemini-4-neon")).toContain("gemini");
+        expect((await storage.get("opencode-agy-client:cooldowns:v1") as { gemini?: unknown } | undefined)?.gemini).toBeDefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});

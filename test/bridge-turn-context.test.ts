@@ -10968,3 +10968,197 @@ describe("cancellation hardening regressions", () => {
     });
   });
 });
+
+describe("session bridge regression fixes (#5 #20 #21)", () => {
+  test("#5 persistInterruptedTurns re-persists deferred restart waiting sessions across reload and shutdown", async () => {
+    await withTempDir("agy-deferred-restart-persist-", async (directory) => {
+      const storage = createStorage();
+      const sid = "ses_parent_wait";
+      const pending = new Map<string, Array<Record<string, any>>>([
+        [sid, [{ sessionID: "ses_child_live", agent: "explore", description: "still running" }]],
+      ]);
+      const syntheticCalls: string[] = [];
+      const fakeBroker: Record<string, any> = {
+        isEnabled: true,
+        isChildSession: (id: string) => id.startsWith("ses_child"),
+        ownsChildSession: () => false,
+        hasActiveRuns: (id: string) => (pending.get(id)?.length ?? 0) > 0,
+        hasOtherActiveRuns: () => false,
+        findPendingParentSubagentWork: async (id: string) => pending.get(id) ?? [],
+        reconcileActiveRuns: async () => {},
+        listActiveRuns: (id: string) => pending.get(id) ?? [],
+        consumeSettledChildIds: () => new Set<string>(),
+        revokeSession: async () => {},
+      };
+      const makeBridge = () =>
+        new AgySessionBridge(
+          {
+            location: { directory, project: { id: "proj_deferred_persist" } },
+            storage,
+            permission: { assert: async () => {} },
+            provider: { reload: async () => {} },
+            session: {
+              get: async ({ sessionID }: { readonly sessionID: string }) => ({
+                id: sessionID,
+                model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+                location: { directory },
+              }),
+              context: async () => [],
+              wait: async () => {},
+              synthetic: async ({ sessionID }: { readonly sessionID: string }) => {
+                syntheticCalls.push(sessionID);
+              },
+            },
+          } as unknown as ConstructorParameters<typeof AgySessionBridge>[0],
+          directory,
+          {
+            disableHandover: true,
+            codeMode: { enabled: false },
+            skills: false,
+            worktrees: false,
+            subagentBroker: fakeBroker,
+            batchFlushGraceMs: 20,
+          } as unknown as NonNullable<ConstructorParameters<typeof AgySessionBridge>[2]>,
+        );
+      const bridge = makeBridge();
+      let bridge2: AgySessionBridge | undefined;
+      try {
+        const restartText =
+          "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+        const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: restartText }] }],
+          headers: primaryHeaders(sid, "build"),
+        } as unknown as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+        const chunks = await drainStream(stream);
+        expect(chunks.find((chunk) => chunk.type === "finish")?.finishReason?.raw).toBe("subagent_restart_waiting");
+        const internal = bridge as unknown as {
+          readonly sessions: Map<string, Record<string, any>>;
+          getOrCreateSession: (id: string) => Record<string, any>;
+          interruptedTurnsStorageKey: () => string;
+        };
+        expect(internal.sessions.get(sid)?.deferredRestartWaiting).toBe(true);
+        internal.getOrCreateSession("ses_child_wait").deferredRestartWaiting = true;
+        internal.getOrCreateSession("ses_cancelled_wait").deferredRestartWaiting = true;
+        await bridge.clearPersistedInterruptedTurn("ses_cancelled_wait");
+        const key = internal.interruptedTurnsStorageKey();
+
+        await bridge.persistInterruptedTurns({ reason: "reload" });
+        const persistedReload = storage.data.get(key) as { readonly sessions?: readonly string[] } | undefined;
+        expect(persistedReload?.sessions).toEqual([sid]);
+
+        await bridge.disposeAll({ allowHandover: false, reason: "shutdown" });
+        const persistedShutdown = storage.data.get(key) as
+          | { readonly reason?: string; readonly sessions?: readonly string[] }
+          | undefined;
+        expect(persistedShutdown?.sessions).toEqual([sid]);
+        expect(persistedShutdown?.reason).toBe("shutdown");
+
+        bridge2 = makeBridge();
+        await bridge2.resumeInterruptedTurns({ retryDelaysMs: [], jitterMaxMs: 0, settleTimeoutMs: 10 });
+        expect(syntheticCalls).toEqual([]);
+        const resumed = bridge2 as unknown as { readonly sessions: Map<string, Record<string, any>> };
+        expect(resumed.sessions.get(sid)?.deferredRestartWaiting).toBe(true);
+      } finally {
+        await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+        await bridge2?.disposeAll({ allowHandover: false }).catch(() => {});
+      }
+    });
+  });
+
+  test("#20 revive abort or disposal finishes as cancelled or plugin_disposed without 500 session_replaced", async () => {
+    for (const mode of ["abort", "dispose"] as const) {
+      await withTempDir(`agy-revive-${mode}-`, async (directory) => {
+        const harness = createLifecycleHarness(directory);
+        let markEntered!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          markEntered = resolve;
+        });
+        let procCount = 0;
+        const bridge = harness.makeBridge({
+          createProc: (procOptions: {
+            readonly onExit?: (code: number | null, signal: NodeJS.Signals | null, tail: string) => void;
+          }) => {
+            const index = ++procCount;
+            const proc: Record<string, any> = makeFakeAcpProc({
+              initialize: async () => {
+                if (index === 2) {
+                  markEntered();
+                  return await new Promise<never>(() => {});
+                }
+                return { agentInfo: { version: "1.6.0" } };
+              },
+              newSession: async () => ({
+                sessionId: `acp-revive-${index}`,
+                models: { currentModelId: index === 1 ? "stale-model" : "gemini-4-neon" },
+              }),
+              setModel: async () => {
+                if (index === 1) proc.isClosed = true;
+                return {};
+              },
+              prompt: async () => ({ stopReason: "end_turn" }),
+              dispose: async () => {
+                proc.disposed = true;
+                proc.isClosed = true;
+                procOptions?.onExit?.(0, null, "");
+              },
+            });
+            return proc;
+          },
+        });
+        const abortController = new AbortController();
+        try {
+          const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "revive" }] }],
+            headers: primaryHeaders(`ses_revive_${mode}`, "build"),
+            ...(mode === "abort" ? { abortSignal: abortController.signal } : {}),
+          } as unknown as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+          const draining = drainStream(stream);
+          await entered;
+          if (mode === "abort") {
+            abortController.abort();
+          } else {
+            const internal = bridge as unknown as { disposed: boolean; disposeAbort: AbortController };
+            internal.disposed = true;
+            internal.disposeAbort.abort(new Error("opencode-agy-client plugin was disposed"));
+          }
+          const chunks = await draining;
+          expect(chunks.find((chunk) => chunk.type === "error")).toBeUndefined();
+          expect(chunks.find((chunk) => chunk.type === "finish")?.finishReason?.raw).toBe(
+            mode === "abort" ? "cancelled" : "plugin_disposed",
+          );
+        } finally {
+          await bridge.disposeAll({ allowHandover: false }).catch(() => {});
+        }
+      });
+    }
+  });
+
+  test("#21 flushBufferedOnly preserves buffered subagent results when resetSession runs first", async () => {
+    await withTempDir("agy-flush-reset-", async (directory) => {
+      const harness = createBridgeHarness(directory);
+      const { bridge, promptCalls } = harness;
+      const sid = "ses_flush_buffered_reset";
+      try {
+        const internal = bridge as unknown as {
+          getOrCreateSession: (id: string) => Record<string, any>;
+        };
+        const session = internal.getOrCreateSession(sid);
+        const buffered =
+          '<background-result kind="subagent" sessionID="ses_child_buf" state="completed">buffered-child-result</background-result>';
+        session.bufferedBackgroundResults = [buffered];
+        session.pendingBatchFlush = true;
+        session.revertStaged = true;
+        const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "[opencode-agy-client:batch-flush]" }] }],
+          headers: primaryHeaders(sid, "build"),
+        } as unknown as Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0]);
+        const chunks = await drainStream(stream);
+        expect(chunks.find((chunk) => chunk.type === "finish")?.finishReason?.raw).toBe("end_turn");
+        expect(promptText(promptCalls)).toContain("buffered-child-result");
+        expect(session.bufferedBackgroundResults).toBeUndefined();
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  });
+});

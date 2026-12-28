@@ -759,8 +759,9 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       const sid = `iso-restart-${++app.nextIsolatedId}`;
       const spawned: FakeProc[] = [];
       const syntheticCalls: Array<{ readonly sessionID: string; readonly text: string }> = [];
+      const store = new Map<string, unknown>();
       const fakeBroker = makeFakeSubagentBroker();
-      const isolated = new AgySessionBridge(makeBridgeContext(new Map(), app, undefined, syntheticCalls), process.cwd(), {
+      const isolated = new AgySessionBridge(makeBridgeContext(store, app, undefined, syntheticCalls), process.cwd(), {
         codeMode: { enabled: false },
         disableHandover: true,
         batchFlushGraceMs: 30,
@@ -775,6 +776,13 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
         const tracked = ((isolated as any).sessions as Map<string, any>).get(sid);
         if (finish !== "subagent_restart_waiting" || spawned.length !== 0 || tracked?.deferredRestartWaiting !== true) {
           app.restartHoldIssue ??= `hold failed finish=${finish} spawns=${spawned.length} waiting=${String(tracked?.deferredRestartWaiting)}`;
+          return { op: "restartHoldAndDrain", ok: false };
+        }
+        const persistKey = (isolated as unknown as { interruptedTurnsStorageKey: () => string }).interruptedTurnsStorageKey();
+        await isolated.persistInterruptedTurns({ reason: "reload" });
+        const persisted = store.get(persistKey) as { readonly sessions?: readonly string[] } | undefined;
+        if (!persisted?.sessions?.includes(sid)) {
+          app.restartHoldIssue ??= `deferred restart lost across reload sessions=${JSON.stringify(persisted?.sessions)}`;
           return { op: "restartHoldAndDrain", ok: false };
         }
         fakeBroker.setPending(sid, []);

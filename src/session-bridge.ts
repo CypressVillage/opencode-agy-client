@@ -115,7 +115,7 @@ interface BridgeSession {
   acpSessionId?: string; knownAcpSessionIds?: string[]; proc?: AcpProcess; authIdentity?: string; lastModelId?: string; pendingModelId?: string; lastAppliedThoughtLevel?: string;
   hasConfigModelOption?: boolean; lastBaseModelId?: string; lastServerThoughtLevel?: string; hasConfigThoughtOption?: boolean; isChildSession?: boolean; isReadOnlySubagentChild?: boolean;
   subagentAttached?: boolean; subagentOmittedForCatalog?: boolean; subagentAgent?: string;
-  skillBridgeDesired?: boolean; skillBridgeAttached?: boolean; worktreeBridgeAttached?: boolean;
+  skillBridgeDesired?: boolean; skillBridgeAttached?: boolean; codeModeDesired?: boolean; worktreeBridgeDesired?: boolean; worktreeBridgeAttached?: boolean;
   hasPluginHostedMcp?: boolean; lastMcpSignature?: string; eagerMcpServers?: readonly string[]; injectedAgentInstructions?: string; injectedAgentInstructionsHash?: string;
   openCodeInstructions?: string; openCodeSkills?: readonly OpenCodeSkillEntry[]; openCodeSkillsSignature?: string; resolvedOpenCodeSkills?: readonly ResolvedOpenCodeSkill[]; resolvedOpenCodeSkillsGeneration?: number; resolvedOpenCodeSkillsCwd?: string;
   cachedInstructions?: { readonly text?: string; readonly hash: string; readonly baseText?: string; readonly baseHash: string; readonly baseChunkHashes: readonly string[]; readonly bridgeText?: string; readonly bridgeHash: string };
@@ -165,6 +165,7 @@ const MAX_STREAMED_CODE_MODE_INNER_CALLS = 10;
 const SILENT_COMPACTION_MIN_PREV_TOKENS = 64_000;
 const SILENT_COMPACTION_MIN_DROP_TOKENS = 32_000;
 const SILENT_COMPACTION_MAX_RATIO = 0.7;
+const MAX_PATTERN_SECRET_LEN = 128;
 
 const MAX_DEFERRED_DIFF_CHUNKS = 32, MAX_DEFERRED_DIFF_BYTES = 256 * 1024, RESUME_PRECHECK_CONCURRENCY = 4;
 const contentByteSize = (content: readonly unknown[]): number => {
@@ -1868,6 +1869,7 @@ export class AgySessionBridge {
   private lastAuthIdentity?: string;
   private cachedAuth?: { readonly value: ResolvedBridgeAuth; readonly at: number };
   private cooldownLoadPromise?: Promise<void>;
+  private cooldownLoadIdentity?: string;
   private persistedCooldownIdentity?: string;
   private disposed = false;
   private activeProcs = new Set<AcpProcess>();
@@ -2041,14 +2043,25 @@ export class AgySessionBridge {
     ));
   }
 
+  private async revokeHostSessions(host: { readonly revokeSession: (id: string) => Promise<void> }, staleField: "codeModeDesired" | "skillBridgeDesired" | "worktreeBridgeDesired"): Promise<void> {
+    for (const s of this.sessions.values()) s[staleField] = undefined;
+    await Promise.all([...this.sessions.keys()].map((sid) => Promise.resolve(host.revokeSession?.(sid)).catch(() => {})));
+  }
+
   async updateRuntimeConfig(next: { readonly authMethod?: string; readonly codeMode?: CodeModeOptions; readonly mcpForward?: McpForwardOptions; readonly skills?: boolean; readonly worktrees?: boolean }): Promise<void> {
     if (this.bridgeOptions.authMethod !== next.authMethod) { this.lastAuthSummary = undefined; this.lastKnownAccountTier = undefined; this.invalidateAuthCache(); void this.disposeWarmProc(); void this.disposeBtwWarmProc(); }
     if (JSON.stringify(this.bridgeOptions.mcpForward ?? null) !== JSON.stringify(next.mcpForward ?? null)) this.forwardedMcpNames = [];
     this.bridgeOptions = { ...this.bridgeOptions, ...next };
     this.codeModeEnabled = normalizeCodeModeOptions(next.codeMode).enabled;
-    if (this.codeModeEnabled) { const h = this.ensureCodeModeHost(); h.updateOptions(next.codeMode); await h.reconcileProxiedClients().catch(() => {}); }
+    const codeHost = this.codeModeEnabled ? this.ensureCodeModeHost() : this.codeModeHost;
+    if (codeHost) {
+      codeHost.updateOptions(next.codeMode); await Promise.resolve(codeHost.reconcileProxiedClients?.()).catch(() => {});
+      if (!this.codeModeEnabled) await this.revokeHostSessions(codeHost, "codeModeDesired");
+    }
     if ((this.skillsEnabled = next.skills !== false)) this.ensureSkillBridgeHost();
+    else if (this.skillBridgeHost) await this.revokeHostSessions(this.skillBridgeHost, "skillBridgeDesired");
     if ((this.worktreesEnabled = next.worktrees !== false)) this.ensureWorktreeBridgeHost();
+    else if (this.worktreeBridgeHost) await this.revokeHostSessions(this.worktreeBridgeHost, "worktreeBridgeDesired");
   }
 
   refreshCodeModeWebsearchState = (dir = this.defaultCwd) => this.codeModeEnabled && this.codeModeHost ? this.codeModeHost.refreshWebsearchState(dir) : Promise.resolve(false);
@@ -2322,6 +2335,7 @@ export class AgySessionBridge {
     this.tosDisabledState = undefined;
     const effectivePrevId = prevId ?? this.persistedCooldownIdentity;
     if (effectivePrevId !== undefined && auth.identity !== effectivePrevId) this.clearAllBreakers(); else this.clearGlobalBreaker();
+    await this.loadPersistedCooldown();
     this.notifyBlockStateChanged({ force: hadBlock, identity: auth.identity });
     const activeKey = this.activeConnectionKey();
     if (activeKey !== prevKey) {
@@ -2996,11 +3010,11 @@ export class AgySessionBridge {
   private resetSessionProcFields(s: BridgeSession, proc?: AcpProcess): void {
     if (!proc || s.proc === proc) {
       Object.assign(s, {
-        proc: undefined, acpSessionId: undefined, lastModelId: undefined, pendingModelId: undefined, lastAppliedThoughtLevel: undefined,
+        proc: undefined, acpSessionId: undefined, authIdentity: undefined, lastModelId: undefined, pendingModelId: undefined, lastAppliedThoughtLevel: undefined,
         supportsAudio: undefined, supportsSystemPromptAppend: undefined, systemPromptAppendedHash: undefined, systemPromptAppendedBaseHash: undefined, systemPromptAppendedBridgeHash: undefined, systemPromptAppendedBaseChunkHashes: undefined, systemPromptAppendedAgent: undefined, systemPromptAppendedAgentHash: undefined, lastPositiveContextUsed: undefined, lastPositiveContextModelId: undefined,
         hasConfigModelOption: undefined, lastBaseModelId: undefined, lastServerThoughtLevel: undefined, hasConfigThoughtOption: undefined,
         subagentAttached: undefined, subagentOmittedForCatalog: undefined, subagentAgent: undefined,
-        skillBridgeDesired: undefined, skillBridgeAttached: undefined, worktreeBridgeAttached: undefined, hasPluginHostedMcp: undefined, lastMcpSignature: undefined, eagerMcpServers: undefined,
+        skillBridgeDesired: undefined, skillBridgeAttached: undefined, codeModeDesired: undefined, worktreeBridgeDesired: undefined, worktreeBridgeAttached: undefined, hasPluginHostedMcp: undefined, lastMcpSignature: undefined, eagerMcpServers: undefined,
       });
     }
   }
@@ -3039,14 +3053,14 @@ export class AgySessionBridge {
       } catch (err) { setW(scrubSecrets(err instanceof Error ? err.message : String(err))); await host.revokeSession(sessionID).catch(() => {}); return { attached: false }; }
     };
     const [codeRes, skillRes, worktreeRes, subagentRes] = await Promise.all([
-      this.codeModeEnabled && this.codeModeHost
-        ? attach(this.codeModeHost, true, () => this.codeModeHost!.buildMcpServer(sessionID, cwd), (w) => { this.codeModeWarning = w; })
+      this.codeModeHost
+        ? attach(this.codeModeHost, this.codeModeEnabled, () => this.codeModeHost!.buildMcpServer(sessionID, cwd), (w) => { this.codeModeWarning = w; })
         : Promise.resolve<AttachResult>({ attached: false }),
-      this.skillsEnabled && this.skillBridgeHost
-        ? attach(this.skillBridgeHost, includeSkills, () => this.skillBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.skillBridgeWarning = w; })
+      this.skillBridgeHost
+        ? attach(this.skillBridgeHost, this.skillsEnabled && includeSkills, () => this.skillBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.skillBridgeWarning = w; })
         : Promise.resolve<AttachResult>({ attached: false }),
-      this.worktreesEnabled && this.worktreeBridgeHost
-        ? attach(this.worktreeBridgeHost, includeWorktrees, () => this.worktreeBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.worktreeBridgeWarning = w; })
+      this.worktreeBridgeHost
+        ? attach(this.worktreeBridgeHost, this.worktreesEnabled && includeWorktrees, () => this.worktreeBridgeHost!.buildMcpServer(sessionID, cwd), (w) => { this.worktreeBridgeWarning = w; })
         : Promise.resolve<AttachResult>({ attached: false }),
       this.bridgeOptions.subagentBroker
         ? attach(this.bridgeOptions.subagentBroker, includeSubagents, () => this.bridgeOptions.subagentBroker!.buildMcpServer(sessionID, cwd, parentAgent), (w) => { subagentWarning = w; })
@@ -3175,8 +3189,11 @@ export class AgySessionBridge {
     return { summary: formatStatusPlain(snap, opts), markdown: formatStatusMarkdown(snap, opts) };
   };
 
-  private loadPersistedCooldown = (): Promise<void> =>
-    (this.cooldownLoadPromise ??= (async () => {
+  private loadPersistedCooldown = (): Promise<void> => {
+    const identity = this.lastAuthIdentity;
+    if (this.cooldownLoadPromise && this.cooldownLoadIdentity === identity) return this.cooldownLoadPromise;
+    this.cooldownLoadIdentity = identity;
+    return (this.cooldownLoadPromise = (async () => {
       const raw = await this.storeGet<Record<string, any>>(COOLDOWN_STORAGE_KEY);
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
       const persistedId = typeof raw.identity === "string" && raw.identity.trim() ? raw.identity.trim() : undefined;
@@ -3198,6 +3215,7 @@ export class AgySessionBridge {
       const loaded = this.getGlobalBlockState();
       if (loaded.kind !== "none") this.lastEmittedBlockKey = `${loaded.kind}|${loaded.untilMs ?? ""}|${loaded.message ?? ""}`;
     })());
+  };
 
   private persistCooldowns(now = Date.now()): void {
     const snap: Record<string, unknown> = {};
@@ -3261,10 +3279,11 @@ export class AgySessionBridge {
   recordUsageFailure = (err: unknown, auth?: { readonly authMethod?: string; readonly apiKey?: string }) =>
     this.recordUpstreamFailure(err instanceof Error ? err.message : String(err ?? ""), { quotaBucket: "global", secrets: auth?.apiKey ? [auth.apiKey] : undefined });
 
-  private recordUpstreamFailure(errorText: string, options?: { readonly modelID?: string; readonly quotaBucket?: CooldownBucket; readonly secrets?: readonly string[] }): AgyBlockState {
+  private recordUpstreamFailure(errorText: string, options?: { readonly modelID?: string; readonly quotaBucket?: CooldownBucket; readonly secrets?: readonly string[]; readonly identity?: string }): AgyBlockState {
     const text = scrubSecrets(errorText ?? "", options?.secrets).trim();
     if (this.disposed || !text) return this.getGlobalBlockState();
-    if (isTosDisabledError(text)) { this.latchTosDisabled(this.lastAuthIdentity, text); this.tripCircuitBreaker(text, "global"); }
+    if (options?.identity !== undefined && this.lastAuthIdentity !== undefined && options.identity !== this.lastAuthIdentity) return this.getGlobalBlockState();
+    if (isTosDisabledError(text)) { this.latchTosDisabled(options?.identity ?? this.lastAuthIdentity, text); this.tripCircuitBreaker(text, "global"); }
     else if (isGlobalBreakerError(text)) this.tripCircuitBreaker(text, "global");
     else if (isQuotaFailureError(text)) this.tripCircuitBreaker(text, options?.quotaBucket ?? quotaBucketForModel(options?.modelID ?? ""), classifyQuotaError(text));
     else if (isAuthFailureText(text)) { this.reportAuthConnectionStatus(text, options?.secrets); return this.getGlobalBlockState(); }
@@ -3517,9 +3536,10 @@ export class AgySessionBridge {
       const knownChild = s.isChildSession === true || this.isBrokerChildSession(s.sessionID);
       const wantSub = knownChild ? false : knownModelId !== undefined ? this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId) : undefined;
       const wantSk = await this.shouldEnableSkillBridge(s);
+      const wantWt = this.worktreesEnabled && !s.isChildSession;
       assertActive();
       if (s.startLock) continue;
-      if (s.proc && !s.proc.isClosed && s.acpSessionId && s.authIdentity === auth.identity && s.skillBridgeDesired === wantSk && (wantSub === undefined || (s.subagentAttached === wantSub && (!wantSub || s.subagentAgent === s.agent)))) {
+      if (s.proc && !s.proc.isClosed && s.acpSessionId && s.authIdentity === auth.identity && s.codeModeDesired === this.codeModeEnabled && s.worktreeBridgeDesired === wantWt && s.skillBridgeDesired === wantSk && (wantSub === undefined || (s.subagentAttached === wantSub && (!wantSub || s.subagentAgent === s.agent)))) {
         return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState: "live" };
       }
 
@@ -3838,7 +3858,7 @@ export class AgySessionBridge {
             s.systemPromptAppendedHash = s.systemPromptAppendedBaseHash = s.systemPromptAppendedBridgeHash = s.systemPromptAppendedBaseChunkHashes = undefined;
             if (sessionState === "fresh") void this.storeDel(`${KEY_PREFIX.systemPromptInstructions}${s.sessionID}`);
           }
-          Object.assign(s, { subagentAttached: includeSub, subagentAgent: includeSub ? s.agent : undefined, skillBridgeDesired: includeSk, skillBridgeAttached: skillAttached, worktreeBridgeAttached: worktreeAttached, hasPluginHostedMcp: hasPluginMcp, lastMcpSignature: nextMcpSig, eagerMcpServers: [...eagerServerNames], lastActivityAt: Date.now(), lastError: null });
+          Object.assign(s, { subagentAttached: includeSub, subagentAgent: includeSub ? s.agent : undefined, skillBridgeDesired: includeSk, skillBridgeAttached: skillAttached, codeModeDesired: this.codeModeEnabled, worktreeBridgeDesired: this.worktreesEnabled && !s.isChildSession, worktreeBridgeAttached: worktreeAttached, hasPluginHostedMcp: hasPluginMcp, lastMcpSignature: nextMcpSig, eagerMcpServers: [...eagerServerNames], lastActivityAt: Date.now(), lastError: null });
           if (resumeFailed) s.resumeFallbackWarning = "Could not resume the previous Antigravity session. Started a new session.";
           s.lastModelId = typeof res?.models?.currentModelId === "string" && res.models.currentModelId.trim() ? res.models.currentModelId.trim() : undefined;
           s.lastAppliedThoughtLevel = undefined;
@@ -3864,6 +3884,7 @@ export class AgySessionBridge {
       if (!s.proc || !s.acpSessionId) throw new Error("Failed to establish Antigravity ACP session");
       const effectiveWantSub = s.isChildSession ? false : wantSub;
       if (effectiveWantSub !== undefined && (s.subagentAttached !== effectiveWantSub || (effectiveWantSub && s.subagentAgent !== s.agent))) continue;
+      if (s.codeModeDesired !== this.codeModeEnabled || s.worktreeBridgeDesired !== (this.worktreesEnabled && !s.isChildSession)) continue;
       if (s.skillBridgeDesired !== wantSk) continue;
       return { proc: s.proc, acpSessionId: s.acpSessionId, sessionState, computedInstructions };
     }
@@ -4468,7 +4489,7 @@ export class AgySessionBridge {
     await pending.catch(() => {});
   }
 
-  async resetSession(sessionID: string, options?: { readonly cwd?: string; readonly reason?: string; readonly clearTitle?: boolean; readonly preserveRevertCommitAck?: boolean; readonly clearSuppressedBg?: boolean; readonly overlapTeardown?: boolean; readonly preserveSubagentRuns?: boolean }): Promise<void> {
+  async resetSession(sessionID: string, options?: { readonly cwd?: string; readonly reason?: string; readonly clearTitle?: boolean; readonly preserveRevertCommitAck?: boolean; readonly clearSuppressedBg?: boolean; readonly overlapTeardown?: boolean; readonly preserveSubagentRuns?: boolean; readonly preserveBatchBuffer?: boolean }): Promise<void> {
     const existing = this.sessions.get(sessionID);
     if (existing?.activeTurn) existing.activeTurn.skipHistorySave = true;
     await this.flushPendingHistorySave(existing);
@@ -4477,7 +4498,8 @@ export class AgySessionBridge {
     await this.revokeSessionCapabilities(sessionID, { preserveSubagentRuns: options?.preserveSubagentRuns });
     const s = this.sessions.get(sessionID);
     if (s) {
-      this.clearBatchBuffer(s);
+      if (options?.preserveBatchBuffer) { clearTimeout(s.batchFlushTimer); s.batchFlushTimer = undefined; s.pendingBatchFlush = false; }
+      else this.clearBatchBuffer(s);
       this.clearDeferredRestartWaiting(s);
       if (options?.cwd) s.cwd = options.cwd;
       const oldProc = s.proc, oldAcpId = s.acpSessionId;
@@ -4973,6 +4995,7 @@ export class AgySessionBridge {
           .filter((s) => !this.bridgeOptions.subagentBroker?.isChildSession?.(s.sessionID) && (
             (s.activeTurn && !s.activeTurn.abortedOnApiError && !(s.activeTurn.cancelled && !s.activeTurn.steerPivotFired))
             || (s.preparingTurn && !s.preparingTurn.cancelled && !s.preparingTurn.abortSignal?.aborted)
+            || (s.deferredRestartWaiting === true && !s.deleted && !this.explicitlyCancelledIds.has(s.sessionID))
           ))
           .map((s) => s.sessionID);
     for (const rawId of options?.extraSessionIds ?? []) {
@@ -5993,7 +6016,7 @@ export class AgySessionBridge {
           safeEnqueue({ type: "stream-start", warnings: [] });
           let proc: AcpProcess | undefined, acpSessionId: string | undefined, btwOk = false, btwAuthed = false;
           let btwAuthKey = "", btwCwd = "", btwAuthIdentity: string | undefined, secrets: readonly string[] | undefined;
-          let textStarted = false, textCarry = "", carryWindow = 32, prompting = false;
+          let textStarted = false, textCarry = "", carryWindow = MAX_PATTERN_SECRET_LEN + 64, prompting = false;
           const textId = "t_1";
           const emitTextDelta = (delta: string) => {
             if (delta) { if (!textStarted) { textStarted = true; safeEnqueue({ type: "text-start", id: textId }); } safeEnqueue({ type: "text-delta", id: textId, delta }); }
@@ -6029,7 +6052,7 @@ export class AgySessionBridge {
             if (cooldownAfterQueue) throw new Error(formatCircuitOpenMessage(cooldownAfterQueue));
             const auth = await raceAbort(this.resolveAuth());
             secrets = auth.apiKey ? [auth.apiKey] : undefined;
-            carryWindow = (secrets?.reduce((m, s) => Math.max(m, s.length), 0) ?? 0) + 32;
+            carryWindow = Math.max(secrets?.reduce((m, s) => Math.max(m, s.length), 0) ?? 0, MAX_PATTERN_SECRET_LEN) + 64;
             btwAuthIdentity = auth.identity;
             const tosAfterAuth = this.getTosDisabledState(auth.identity ?? this.lastAuthIdentity);
             if (tosAfterAuth) throw new Error(formatTosDisabledMessage(tosAfterAuth.reason));
@@ -6056,8 +6079,11 @@ export class AgySessionBridge {
               const content: any = u.content;
               if (!content || Array.isArray(content) || content.type !== "text" || typeof content.text !== "string" || content.text.length === 0) return;
               textCarry += content.text;
-              const emitLen = textCarry.length - carryWindow;
-              if (emitLen > 0) { const head = textCarry.slice(0, emitLen); textCarry = textCarry.slice(emitLen); emitTextDelta(scrubSecrets(head, secrets)); }
+              if (textCarry.length <= carryWindow) return;
+              const cut = textCarry.length - carryWindow, rawHead = textCarry.slice(0, cut), rawTail = textCarry.slice(cut);
+              const headScrubbed = scrubSecrets(rawHead, secrets);
+              if (scrubSecrets(textCarry, secrets) !== headScrubbed + scrubSecrets(rawTail, secrets)) return;
+              textCarry = rawTail; emitTextDelta(headScrubbed);
             };
             const claimedBtw = await this.claimBtwWarmProc(sessionID, cwd, btwAuthKey);
             if (claimedBtw) {
@@ -6125,7 +6151,7 @@ export class AgySessionBridge {
             const rawMsg = err instanceof Error ? err.message : String(err ?? "");
             const safeMessage = scrubSecrets(timedOut ? `Side question timed out after ${btwTimeoutMs}ms` : rawMsg, secrets) || "Antigravity side question failed";
             if (isTosDisabledError(safeMessage) || isQuotaFailureError(safeMessage) || isGlobalBreakerError(safeMessage)) {
-              try { this.recordUpstreamFailure(safeMessage, { modelID, secrets }); } catch {}
+              try { this.recordUpstreamFailure(safeMessage, { modelID, secrets, identity: btwAuthIdentity }); } catch {}
             }
             flushTextCarry();
             if (textStarted) safeEnqueue({ type: "text-end", id: textId });
@@ -6213,7 +6239,8 @@ export class AgySessionBridge {
 
         await bridge.loadPersistedCooldown();
         if (abortSignal?.aborted) return { stream: bridge.immediateErrorStream(new Error("Aborted"), "error") };
-        const tosDisabled = bridge.getTosDisabledState(bridge.sessions.get(sessionID)?.authIdentity ?? bridge.getLastAuthIdentity());
+        const tosSession = bridge.sessions.get(sessionID), lastAuthId = bridge.getLastAuthIdentity();
+        const tosDisabled = bridge.getTosDisabledState(tosSession?.proc && !tosSession.proc.isClosed && tosSession.authIdentity && (!lastAuthId || tosSession.authIdentity === lastAuthId) ? tosSession.authIdentity : lastAuthId);
         if (tosDisabled) return { stream: bridge.immediateErrorStream(createAcpApiCallError({ message: formatTosDisabledMessage(tosDisabled.reason), statusCode: 403, errorCode: "permission_denied" }), "tos_disabled") };
         const cooldown = await bridge.maybeRecoverBucketCooldown(modelID, { signal: abortSignal });
         if (abortSignal?.aborted) return { stream: bridge.immediateErrorStream(new Error("Aborted"), "error") };
@@ -6364,7 +6391,7 @@ export class AgySessionBridge {
           const hadRev = Boolean(s.revertStaged), carried = permissionContinueTurn ? s.permissionAutoContinuesInUserTurn : undefined;
           historyRebuilt = true; s.revertStaged = false;
           if (hadRev) s.pendingRevertCommitAck = true;
-          await bridge.resetSession(sessionID, { reason: hadRev ? "Session reverted" : "Session history changed", preserveRevertCommitAck: hadRev, clearSuppressedBg: hadRev, overlapTeardown: !hadRev, preserveSubagentRuns: !hadRev });
+          await bridge.resetSession(sessionID, { reason: hadRev ? "Session reverted" : "Session history changed", preserveRevertCommitAck: hadRev, clearSuppressedBg: hadRev, overlapTeardown: !hadRev, preserveSubagentRuns: !hadRev, preserveBatchBuffer: flushBufferedOnly });
           if (permissionContinueTurn) s.permissionAutoContinuesInUserTurn = carried;
           savedHistory = { checkpoints: [], interrupted: false }; historyDecision = { kind: "untracked" };
         }
@@ -6483,6 +6510,7 @@ export class AgySessionBridge {
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed || turn.cancelled) { finishInterruptedTurn(); return; }
                 if (bridge.isPromptTargetStale(s, liveProc, liveAcpSid)) {
                   const revived = await bridge.ensureAcpSession(s, target.acpModelId, turnContext, storedCtx, { preserveActiveTurn: true, signal: abortSignal }).catch(() => undefined);
+                  if (bridge.disposed || turn.cancelled || abortSignal?.aborted || s.activeTurn !== turn) { finishInterruptedTurn(); return; }
                   if (!revived || revived.proc.isClosed) {
                     const msg = "The Antigravity session ended before this turn started. Send your message again."; s.lastError = msg;
                     bridge.finishControllerWithError(s, turn, createAcpApiCallError({ message: msg, statusCode: 500, errorCode: "session_replaced" }), { rawFinish: "session_replaced", local: true, contextUsed: s.lastContextUsed });
