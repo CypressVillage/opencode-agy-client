@@ -6850,3 +6850,36 @@ describe("SubagentBroker Round 1 reliability and helper regressions", () => {
     }
   });
 });
+
+describe("SubagentBroker shell guard attached-option regressions", () => {
+  test.each([
+    ["grep -esecret .env", true],
+    ["grep -Fsecret .env", true],
+    ["grep -iefoo .env", true],
+    ["Select-String -Pattern:secret .env", true],
+    ["grep --pattern:secret .env", true],
+    ["grep -e=secret .env", true],
+    ["rg --hidden -g.env password .", true],
+    ["rg -g*.env password .", true],
+    ["rg --hidden -ig.env password .", true],
+    ["rg --hidden --include=.env password .", true],
+    ["Select-String -Path:.env foo", true],
+    ["grep -esecret README.md", false],
+    ["Select-String -Pattern:secret README.md", false],
+    ["rg -g*.ts secret README.md", false],
+  ])("hasSensitiveShellToken for %s", (command, expected) => {
+    expect(hasSensitiveShellToken(command)).toBe(expected);
+  });
+
+  test.each([
+    ["bash -c'agy status'", true],
+    ["sh -lc'agy'", true],
+    ['bash -c"agy acp"', true],
+    ['env -S"agy acp"', true],
+    ["env -S'echo hi; agy'", true],
+    ["bash -c'echo agy'", false],
+    ['env -S"echo agy"', false],
+  ])("isAgyCommand for %s", (command, expected) => {
+    expect(isAgyCommand(command)).toBe(expected);
+  });
+});

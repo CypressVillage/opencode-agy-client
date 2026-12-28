@@ -125,6 +125,7 @@ const SEARCH_EXECUTABLES = new Set(["rg", "grep", "egrep", "fgrep", "findstr", "
 const PATTERN_OPTION_NAMES = new Set(["--match", "--regexp", "--pattern", "-pattern"]);
 const SEARCH_SHORT_VALUE_FLAGS = new Set(["-g", "-t", "-T", "-A", "-B", "-C", "-m", "-f", "-d"]);
 const SEARCH_LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--type-not", "--max-count", "--include", "--exclude", "--exclude-dir", "--directories", "--file", "-path", "-literalpath"]);
+const SEARCH_SHORT_ARG_FLAG_CHARS = new Set(["e", ...[...SEARCH_SHORT_VALUE_FLAGS].map((flag) => flag.slice(1))]);
 const MAX_SHELL_RECURSION_DEPTH = 4;
 const ANSI_C_ESCAPES: Readonly<Record<string, string>> = {
   a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
@@ -420,10 +421,14 @@ function scanShellWrappers(words: readonly ShellWord[]): ShellWrapperScan {
       const value = option.value;
       if (SHELL_WRAPPER_OPTION_TOKEN_RE.test(value)) {
         const lower = value.toLowerCase();
-        if (wrapper === "env" && (value === "-S" || lower === "--split-string" || lower.startsWith("--split-string="))) {
+        const envAttachedSplit = wrapper === "env" ? /^-S(.+)$/.exec(value)?.[1] : undefined;
+        if (wrapper === "env" && (value === "-S" || lower === "--split-string" || lower.startsWith("--split-string=") || envAttachedSplit !== undefined)) {
           if (lower.startsWith("--split-string=")) {
             const cmd = value.slice("--split-string=".length);
             if (cmd) nestedCommands.push(cmd);
+            i += 1;
+          } else if (envAttachedSplit !== undefined) {
+            nestedCommands.push(envAttachedSplit);
             i += 1;
           } else {
             const next = words[i + 1];
@@ -486,6 +491,11 @@ function nestedShellCommandStrings(words: readonly ShellWord[], execIndex: numbe
     for (let i = 0; i < after.length; i += 1) {
       const value = after[i]!.value;
       if (value.startsWith("--")) continue;
+      const attached = /^-[A-Za-z]*?c(.+)$/i.exec(value);
+      if (attached) {
+        const command = [attached[1], ...after.slice(i + 1).map((token) => token.raw)].join(" ").trim();
+        return command ? [command] : [];
+      }
       if (/^-[A-Za-z]*c$/i.test(value)) {
         const command = joinRemaining(after.slice(i + 1));
         return command ? [command] : [];
@@ -522,6 +532,24 @@ function redactAllowedStepOutputPaths(text: string, isAllowedPath: (candidate: s
     });
 }
 
+function attachedShortSearchOption(value: string): { readonly flag: string; readonly value: string } | undefined {
+  if (!/^-[A-Za-z]/.test(value)) return undefined;
+  for (let i = 1; i < value.length; i += 1) {
+    const flag = value[i]!;
+    if (!/[A-Za-z]/.test(flag)) return undefined;
+    if (!SEARCH_SHORT_ARG_FLAG_CHARS.has(flag)) continue;
+    return i + 1 < value.length ? { flag, value: value.slice(i + 1) } : undefined;
+  }
+  return undefined;
+}
+
+function isSensitiveSearchOptionValue(rawValue: string, isAllowedPath?: (candidate: string) => boolean): boolean {
+  const value = rawValue.replace(/^["'`]+|["'`]+$/g, "");
+  if (!value || isAllowedPath?.(value)) return false;
+  const checked = isAllowedPath ? redactAllowedStepOutputPaths(value, isAllowedPath) : value;
+  return Boolean(checked && (isSensitiveResource(checked) || isSensitiveGlobToken(checked)));
+}
+
 function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string) => boolean): boolean {
   const cleaned = token.replace(/^["'`]+|["'`,;]+$/g, "");
   if (!cleaned) return false;
@@ -540,14 +568,10 @@ function isSensitiveShellToken(token: string, isAllowedPath?: (candidate: string
     }
     const checkedCand = isAllowedPath ? redactAllowedStepOutputPaths(cand, isAllowedPath) : cand;
     if (isSensitiveResource(checkedCand) || isSensitiveGlobToken(checkedCand)) return true;
-    const attachedPatternFile = /^-[A-Za-z]*f(.+)$/.exec(cand);
-    if (attachedPatternFile) {
-      const fileVal = attachedPatternFile[1]!.replace(/^["'`]+|["'`]+$/g, "");
-      if (fileVal && !isAllowedPath?.(fileVal)) {
-        const checkedFileVal = isAllowedPath ? redactAllowedStepOutputPaths(fileVal, isAllowedPath) : fileVal;
-        if (checkedFileVal && (isSensitiveResource(checkedFileVal) || isSensitiveGlobToken(checkedFileVal))) return true;
-      }
-    }
+    const attached = attachedShortSearchOption(cand);
+    if (attached && (attached.flag === "f" || attached.flag === "g") && isSensitiveSearchOptionValue(attached.value, isAllowedPath)) return true;
+    const colonOption = splitOptionColon(cand);
+    if (colonOption && isSearchValueFlag(colonOption.name) && isSensitiveSearchOptionValue(colonOption.value, isAllowedPath)) return true;
   }
   return false;
 }
@@ -558,6 +582,14 @@ function splitOptionEquals(value: string): { readonly name: string; readonly low
   if (eq <= 1) return undefined;
   const name = value.slice(0, eq);
   return { name, lowerName: name.toLowerCase(), value: value.slice(eq + 1) };
+}
+
+function splitOptionColon(value: string): { readonly name: string; readonly lowerName: string; readonly value: string } | undefined {
+  if (!value.startsWith("-")) return undefined;
+  const colon = value.indexOf(":");
+  if (colon <= 1) return undefined;
+  const name = value.slice(0, colon);
+  return { name, lowerName: name.toLowerCase(), value: value.slice(colon + 1) };
 }
 
 function isPatternOptionToken(value: string, isSearch: boolean): boolean {
@@ -613,7 +645,7 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
     if (!optionsEnded && value.startsWith("-") && value.length > 1) {
       const eqOption = splitOptionEquals(value);
       if (eqOption) {
-        if (PATTERN_OPTION_NAMES.has(eqOption.lowerName)) {
+        if (PATTERN_OPTION_NAMES.has(eqOption.lowerName) || (isSearch && eqOption.name === "-e")) {
           exempt.add(i);
           explicitPatternOptionSeen = true;
         } else if (isSearch && (SEARCH_LONG_VALUE_FLAGS.has(eqOption.lowerName) || SEARCH_SHORT_VALUE_FLAGS.has(eqOption.name))) {
@@ -622,10 +654,26 @@ function searchPatternExemptIndices(words: readonly ShellWord[], scanStart: numb
         i += 1;
         continue;
       }
-      if (isSearch && /^-[A-Za-z]*f.+/.test(value)) {
+      const colonOption = splitOptionColon(value);
+      if (colonOption && PATTERN_OPTION_NAMES.has(colonOption.lowerName)) {
+        exempt.add(i);
         explicitPatternOptionSeen = true;
         i += 1;
         continue;
+      }
+      if (isSearch) {
+        const attached = attachedShortSearchOption(value);
+        if (attached?.flag === "e") {
+          exempt.add(i);
+          explicitPatternOptionSeen = true;
+          i += 1;
+          continue;
+        }
+        if (attached?.flag === "f") {
+          explicitPatternOptionSeen = true;
+          i += 1;
+          continue;
+        }
       }
       if (isPatternOptionToken(value, isSearch)) {
         if (i + 1 < words.length) exempt.add(i + 1);
