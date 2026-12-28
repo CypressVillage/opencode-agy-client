@@ -3411,12 +3411,9 @@ export class AgySessionBridge {
     const setupAbort = new AbortController();
     const onDisposeAbort = () => setupAbort.abort(this.disposeAbort.signal.reason);
     const onOptionAbort = () => setupAbort.abort(options?.signal?.reason);
-    if (this.disposeAbort.signal.aborted) onDisposeAbort();
-    else this.disposeAbort.signal.addEventListener("abort", onDisposeAbort, { once: true });
-    if (options?.signal) {
-      if (options.signal.aborted) onOptionAbort();
-      else options.signal.addEventListener("abort", onOptionAbort, { once: true });
-    }
+    const listenAbort = (sig: AbortSignal, fn: () => void) => { if (sig.aborted) fn(); else sig.addEventListener("abort", fn, { once: true }); };
+    listenAbort(this.disposeAbort.signal, onDisposeAbort);
+    if (options?.signal) listenAbort(options.signal, onOptionAbort);
     const assertActive = () => {
       if (this.disposed) throw new Error("opencode-agy-client plugin was disposed");
       if (options?.signal?.aborted) throw abortError(options.signal);
@@ -3451,9 +3448,7 @@ export class AgySessionBridge {
           if (options?.preserveActiveTurn) {
             await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true }).catch(() => {});
             if (s.proc) await this.clearSessionProc(s, s.proc).catch(() => {});
-          } else {
-            await this.disposeSessionProcess(s.sessionID, { preserveSubagentRuns: true }).catch(() => {});
-          }
+          } else await this.disposeSessionProcess(s.sessionID, { preserveSubagentRuns: true }).catch(() => {});
         }
 
         let disposedByBridge = false, subagentAttached = false, skillAttached = false, worktreeAttached = false, hasPluginMcp = false, nextMcpSig = "", proc: AcpProcess | undefined = warmProc, eagerServerNames: readonly string[] = [];
@@ -3507,20 +3502,13 @@ export class AgySessionBridge {
           const isBrokerReadOnlyChild = Boolean(this.bridgeOptions.subagentBroker?.isReadOnlyChildSession?.(s.sessionID));
           s.isReadOnlySubagentChild = Boolean(s.isReadOnlySubagentChild || infoIsReadOnlyChild || isBrokerReadOnlyChild);
           includeSub = !s.isChildSession && this.isSubagentBrokerEnabled() && !isOrchestratorModel(knownModelId ?? infoModelId);
-          const includeWorktrees = !s.isChildSession;
-          const includeMcpForward = !s.isReadOnlySubagentChild;
+          const includeWorktrees = !s.isChildSession, includeMcpForward = !s.isReadOnlySubagentChild;
           includeSk = await this.shouldEnableSkillBridge(s);
           assertActive();
           let mcp: Awaited<ReturnType<AgySessionBridge["buildMcpServers"]>>;
-          try {
-            mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSub, s.agent, includeSk, includeWorktrees, includeMcpForward);
-          } catch (err) {
-            await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true }).catch(() => {});
-            throw err;
-          }
-          if (setupAbort.signal.aborted || this.disposed || s.deleted || this.sessions.get(s.sessionID) !== s) {
-            await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true }).catch(() => {});
-          }
+          try { mcp = await this.buildMcpServers(s.sessionID, s.cwd, includeSub, s.agent, includeSk, includeWorktrees, includeMcpForward); }
+          catch (err) { await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true }).catch(() => {}); throw err; }
+          if (setupAbort.signal.aborted || this.disposed || s.deleted || this.sessions.get(s.sessionID) !== s) await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true }).catch(() => {});
           assertActive();
           s.subagentOmittedForCatalog = includeSub && !mcp.subagentServerAttached && !mcp.subagentWarning;
           subagentAttached = mcp.subagentServerAttached;
@@ -3584,8 +3572,7 @@ export class AgySessionBridge {
             prepRes = await raceAbortWithSignal(runPrep(), setupAbort.signal, true);
             assertActive();
             if (await canonicalPathForCompareAsync(s.cwd) !== claimedWarmCwd) {
-              const stale = claimedWarmProc;
-              proc = undefined; this.intentionallyDisposed.add(stale); this.deleteActiveProc(stale); void stale.dispose(0).catch(() => {});
+              const stale = claimedWarmProc; proc = undefined; this.intentionallyDisposed.add(stale); this.deleteActiveProc(stale); void stale.dispose(0).catch(() => {});
               assertActive();
               authed = (await spawnAndInit(prepRes.mcp.servers)).authed;
             } else {
@@ -3600,8 +3587,7 @@ export class AgySessionBridge {
               const stale = warmProc; warmProc = undefined; proc = undefined;
               if (s.proc === stale) s.proc = undefined;
               s.lastMcpSignature = s.hasPluginHostedMcp = undefined;
-              this.intentionallyDisposed.add(stale); this.deleteActiveProc(stale);
-              await stale.dispose(0).catch(() => {});
+              this.intentionallyDisposed.add(stale); this.deleteActiveProc(stale); await stale.dispose(0).catch(() => {});
               assertActive();
               authed = (await spawnAndInit(prepRes.mcp.servers)).authed;
             } else {
@@ -3646,18 +3632,10 @@ export class AgySessionBridge {
             const resumeRetryDelayMs = Math.max(0, this.bridgeOptions.resumeRetryDelayMs ?? RESUME_RETRY_DELAY_MS);
             for (let attempt = 0; attempt < 2; attempt++) {
               let shouldRetry = false;
-              try {
-                res = await raceAbortWithSignal(proc.withAuthRetry(() => proc!.resumeSession(storedId, s.cwd, resumeSessionMeta, setupAbort.signal), authed), setupAbort.signal, true);
-                if (res?.sessionId) break;
-                shouldRetry = attempt === 0 && !setupAbort.signal.aborted && !proc.isClosed;
-              } catch (err) {
-                res = undefined;
-                shouldRetry = attempt === 0 && !setupAbort.signal.aborted && !proc.isClosed && this.isRetryableResumeError(err);
-              }
-              if (!shouldRetry) break;
-              const waited = resumeRetryDelayMs > 0
-                ? (await awaitAbortableRace(undefined, setupAbort.signal, resumeRetryDelayMs)).status === "timeout"
-                : !this.disposed && !setupAbort.signal.aborted;
+              try { res = await raceAbortWithSignal(proc.withAuthRetry(() => proc!.resumeSession(storedId, s.cwd, resumeSessionMeta, setupAbort.signal), authed), setupAbort.signal, true); if (!res?.sessionId) shouldRetry = true; }
+              catch (err) { res = undefined; shouldRetry = this.isRetryableResumeError(err); }
+              if (!shouldRetry || attempt > 0 || setupAbort.signal.aborted || proc.isClosed) break;
+              const waited = resumeRetryDelayMs > 0 ? (await awaitAbortableRace(undefined, setupAbort.signal, resumeRetryDelayMs)).status === "timeout" : !this.disposed && !setupAbort.signal.aborted;
               if (!waited || setupAbort.signal.aborted || proc.isClosed) break;
             }
             assertActive();
@@ -3699,15 +3677,15 @@ export class AgySessionBridge {
               }
             }
             const remaining: Array<Promise<void>> = [];
-            if (s.injectedAgentInstructions === undefined) { if (prefetchedAgent) s.injectedAgentInstructions = prefetchedAgent; else if (!prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.agent).then((v) => { if (v) s.injectedAgentInstructions = v; })); }
-            if (s.injectedAgentInstructionsHash === undefined) { if (prefetchedAgentHash) s.injectedAgentInstructionsHash = prefetchedAgentHash; else if (!prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.agentHash).then((v) => { if (v) s.injectedAgentInstructionsHash = v; })); }
-            if (s.lastOpenCodeDate === undefined) { if (prefetchedDate) s.lastOpenCodeDate = prefetchedDate; else if (!prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.date).then((v) => { if (v) s.lastOpenCodeDate = v; })); }
-            if (!reusedOwnHashes) {
-              if (s.injectedOpenCodeInstructionsHash === undefined) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.instructions).then((v) => { if (v) s.injectedOpenCodeInstructionsHash = v; }));
-              if (s.injectedBaseInstructionsHash === undefined) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.instructionsBase).then((v) => { if (v) s.injectedBaseInstructionsHash = v; }));
-              if (s.injectedBridgeInstructionsHash === undefined) remaining.push(this.resolveStoredSessionString(s.sessionID, KEY_PREFIX.instructionsBridge).then((v) => { if (v) s.injectedBridgeInstructionsHash = v; }));
-              if (s.injectedBaseChunkHashes === undefined) remaining.push(this.resolveStoredBaseChunkHashes(s.sessionID).then((chunks) => { if (chunks?.length) s.injectedBaseChunkHashes = chunks; }));
+            const prefetchedByField: Record<string, string | undefined> = { injectedAgentInstructions: prefetchedAgent, injectedAgentInstructionsHash: prefetchedAgentHash, lastOpenCodeDate: prefetchedDate };
+            for (const [field, prefix] of SESSION_STRING_FIELDS) {
+              if (field === "systemPromptAppendedAgent" || field === "systemPromptAppendedAgentHash") continue;
+              const pre = prefetchedByField[field], isOwn = field in prefetchedByField;
+              if ((reusedOwnHashes && !isOwn) || s[field] !== undefined) continue;
+              if (pre) s[field] = pre;
+              else if (!isOwn || !prefetchOwnResumeKeys) remaining.push(this.resolveStoredSessionString(s.sessionID, prefix).then((v) => { if (v) s[field] = v; }));
             }
+            if (!reusedOwnHashes && s.injectedBaseChunkHashes === undefined) remaining.push(this.resolveStoredBaseChunkHashes(s.sessionID).then((chunks) => { if (chunks?.length) s.injectedBaseChunkHashes = chunks; }));
             if (remaining.length > 0) await Promise.all(remaining);
             if (forkedFromParentId) await this.inheritForkedSessionState(s.sessionID, forkedFromParentId, s);
           } else if (sessionState === "fresh") {
@@ -3716,36 +3694,20 @@ export class AgySessionBridge {
             void this.storeDel(`${KEY_PREFIX.contextBaseline}${s.sessionID}`);
           }
           const appendedAgentBlock = sessionState === "fresh" ? newAgentAppendBlock : resumeAgentAppendBlock;
-          if (appendedAgentBlock) {
-            this.persistAgentState(s, activeAgent, nextAgentHash, true);
-          } else if (sessionState === "resumed" && s.supportsSystemPromptAppend && storedSourceSysPromptAgent) {
+          if (appendedAgentBlock) this.persistAgentState(s, activeAgent, nextAgentHash, true);
+          else if (sessionState === "resumed" && s.supportsSystemPromptAppend && storedSourceSysPromptAgent) {
             s.systemPromptAppendedAgent = storedSourceSysPromptAgent;
             s.systemPromptAppendedAgentHash = storedSourceSysPromptAgentHash ?? (storedSourceSysPromptAgent === activeAgent ? (storedSourceAgentHash ?? nextAgentHash) : undefined);
-            if (storedSourceSysPromptAgent === activeAgent && s.injectedAgentInstructionsHash === undefined && (storedSourceAgentHash ?? nextAgentHash)) {
-              s.injectedAgentInstructionsHash = storedSourceAgentHash ?? nextAgentHash;
-            }
+            if (storedSourceSysPromptAgent === activeAgent && s.injectedAgentInstructionsHash === undefined && (storedSourceAgentHash ?? nextAgentHash)) s.injectedAgentInstructionsHash = storedSourceAgentHash ?? nextAgentHash;
           } else {
-            s.systemPromptAppendedAgent = undefined;
-            s.systemPromptAppendedAgentHash = undefined;
-            if (sessionState === "fresh") {
-              void this.storeDel(`${KEY_PREFIX.systemPromptAgent}${s.sessionID}`);
-              void this.storeDel(`${KEY_PREFIX.systemPromptAgentHash}${s.sessionID}`);
-            }
+            s.systemPromptAppendedAgent = undefined; s.systemPromptAppendedAgentHash = undefined;
+            if (sessionState === "fresh") { void this.storeDel(`${KEY_PREFIX.systemPromptAgent}${s.sessionID}`); void this.storeDel(`${KEY_PREFIX.systemPromptAgentHash}${s.sessionID}`); }
           }
           if (s.supportsSystemPromptAppend && ins.text) {
-            const baseUnchanged = resumeDelta.baseUnchanged;
-            if (sessionState === "fresh" || Boolean(resumeAppendBody) || !storedSourceSysPromptIns) {
-              s.systemPromptAppendedHash = ins.hash;
-              s.systemPromptAppendedBaseHash = ins.baseHash;
-              s.systemPromptAppendedBridgeHash = ins.bridgeHash;
-              s.systemPromptAppendedBaseChunkHashes = ins.baseChunkHashes;
-              void this.storeSet(`${KEY_PREFIX.systemPromptInstructions}${s.sessionID}`, { hash: ins.hash, ...(ins.baseHash ? { baseHash: ins.baseHash } : {}), ...(ins.bridgeHash ? { bridgeHash: ins.bridgeHash } : {}), ...(ins.baseChunkHashes.length > 0 ? { baseChunkHashes: [...ins.baseChunkHashes] } : {}) });
-            } else {
-              s.systemPromptAppendedHash = storedSourceSysPromptIns.hash;
-              s.systemPromptAppendedBaseHash = storedSourceSysPromptIns.baseHash;
-              s.systemPromptAppendedBridgeHash = storedSourceSysPromptIns.bridgeHash;
-              s.systemPromptAppendedBaseChunkHashes = storedSourceSysPromptIns.baseChunkHashes;
-            }
+            const baseUnchanged = resumeDelta.baseUnchanged, keepStored = sessionState !== "fresh" && !resumeAppendBody && Boolean(storedSourceSysPromptIns);
+            const src = keepStored ? storedSourceSysPromptIns! : ins;
+            s.systemPromptAppendedHash = src.hash; s.systemPromptAppendedBaseHash = src.baseHash; s.systemPromptAppendedBridgeHash = src.bridgeHash; s.systemPromptAppendedBaseChunkHashes = src.baseChunkHashes;
+            if (!keepStored) void this.storeSet(`${KEY_PREFIX.systemPromptInstructions}${s.sessionID}`, { hash: ins.hash, ...(ins.baseHash ? { baseHash: ins.baseHash } : {}), ...(ins.bridgeHash ? { bridgeHash: ins.bridgeHash } : {}), ...(ins.baseChunkHashes.length > 0 ? { baseChunkHashes: [...ins.baseChunkHashes] } : {}) });
             this.persistInstructionHashes(s, ins, !baseUnchanged || !(s.injectedBaseChunkHashes?.length || storedBaseChunkHashes?.length));
           } else {
             s.systemPromptAppendedHash = s.systemPromptAppendedBaseHash = s.systemPromptAppendedBridgeHash = s.systemPromptAppendedBaseChunkHashes = undefined;
@@ -3765,9 +3727,7 @@ export class AgySessionBridge {
           if (!aborted && (err instanceof AgyNotFoundError || acpCode === -32000 || isTosDisabledError(msg) || isGlobalBreakerError(msg) || isQuotaFailureError(msg) || /not found|unauthenticated|sign in|log in|login|gemini_api_key|api key|permission_denied|terms of service/i.test(msg))) {
             const secrets = auth.apiKey ? [auth.apiKey] : undefined;
             this.recordUpstreamFailure(msg, { modelID: knownModelId ?? infoModelId ?? s.lastModelId, secrets, identity: auth.identity });
-            if (!this.lastAuthIdentity || this.lastAuthIdentity === auth.identity) {
-              void this.publishConnectionStatus({ message: msg, url: statusUrlForMessage(msg) }, secrets);
-            }
+            if (!this.lastAuthIdentity || this.lastAuthIdentity === auth.identity) void this.publishConnectionStatus({ message: msg, url: statusUrlForMessage(msg) }, secrets);
           }
           if (!aborted && acpCode === -32000) this.invalidateAuthCache();
           await this.revokeSessionCapabilities(s.sessionID, { preserveSubagentRuns: true });
@@ -4826,16 +4786,17 @@ export class AgySessionBridge {
     this.persistedInterruptedIds.delete(sessionID);
   }
 
+  private cacheStoredInterruptedTurnIds(key: string, ids: Iterable<string>): void {
+    this.storedInterruptedTurnIdsByKey.set(key, new Set(ids));
+    this.loadedInterruptedTurnKeys.add(key);
+  }
+
   private async ensureStoredInterruptedTurnIdsLoaded(): Promise<void> {
     const keys = [this.interruptedTurnsStorageKey(), INTERRUPTED_TURNS_STORAGE_KEY].filter((key) => !this.loadedInterruptedTurnKeys.has(key));
     if (keys.length === 0) return;
     const now = Date.now();
     const raws = await Promise.all(keys.map((key) => this.storeGet(key)));
-    keys.forEach((key, index) => {
-      if (this.loadedInterruptedTurnKeys.has(key)) return;
-      this.storedInterruptedTurnIdsByKey.set(key, new Set(parseInterruptedTurnsRecord(raws[index], now).sessions));
-      this.loadedInterruptedTurnKeys.add(key);
-    });
+    keys.forEach((key, index) => { if (!this.loadedInterruptedTurnKeys.has(key)) this.cacheStoredInterruptedTurnIds(key, parseInterruptedTurnsRecord(raws[index], now).sessions); });
   }
 
   private isStoredInterruptedTurn(sessionID: string): boolean {
@@ -4852,60 +4813,35 @@ export class AgySessionBridge {
       await this.ensureStoredInterruptedTurnIdsLoaded();
       if (!this.isStoredInterruptedTurn(sessionID)) return;
     }
-    const keys = [this.interruptedTurnsStorageKey(), INTERRUPTED_TURNS_STORAGE_KEY];
-    const now = Date.now();
+    const keys = [this.interruptedTurnsStorageKey(), INTERRUPTED_TURNS_STORAGE_KEY], now = Date.now();
     const raws = await Promise.all(keys.map((key) => this.storeGet(key)));
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i], parsed = parseInterruptedTurnsRecord(raws[i], now);
-      if (!parsed.hasSessionsArray) {
-        this.storedInterruptedTurnIdsByKey.set(key, new Set());
-        this.loadedInterruptedTurnKeys.add(key);
-        continue;
-      }
-      if (!parsed.sessions.includes(sessionID)) {
-        this.storedInterruptedTurnIdsByKey.set(key, new Set(parsed.sessions));
-        this.loadedInterruptedTurnKeys.add(key);
-        continue;
-      }
+      if (!parsed.hasSessionsArray) { this.cacheStoredInterruptedTurnIds(key, []); continue; }
+      if (!parsed.sessions.includes(sessionID)) { this.cacheStoredInterruptedTurnIds(key, parsed.sessions); continue; }
       const filtered = parsed.sessions.filter((id) => id !== sessionID);
-      this.storedInterruptedTurnIdsByKey.set(key, new Set(filtered));
-      this.loadedInterruptedTurnKeys.add(key);
+      this.cacheStoredInterruptedTurnIds(key, filtered);
       if (filtered.length === 0) await this.storeDel(key);
-      else await this.storeSet(key, {
-        ...(parsed.savedAt !== undefined ? { savedAt: parsed.savedAt } : {}),
-        ...(parsed.updatedAt !== undefined ? { updatedAt: parsed.updatedAt } : {}),
-        ...(parsed.reason ? { reason: parsed.reason } : {}),
-        sessions: filtered,
-      });
+      else await this.storeSet(key, { ...(parsed.savedAt !== undefined ? { savedAt: parsed.savedAt } : {}), ...(parsed.updatedAt !== undefined ? { updatedAt: parsed.updatedAt } : {}), ...(parsed.reason ? { reason: parsed.reason } : {}), sessions: filtered });
     }
   }
 
   async persistInterruptedTurns(options?: { readonly reason?: "reload" | "shutdown"; readonly extraSessionIds?: readonly string[]; readonly onlyExtra?: boolean }): Promise<void> {
     const onlyExtra = options?.onlyExtra === true;
-    const activeIds = onlyExtra
-      ? []
-      : [...this.sessions.values()]
-          .filter((s) => !this.bridgeOptions.subagentBroker?.isChildSession?.(s.sessionID) && (
-            (s.activeTurn && !s.activeTurn.abortedOnApiError && !(s.activeTurn.cancelled && !s.activeTurn.steerPivotFired))
-            || (s.preparingTurn && !s.preparingTurn.cancelled && !s.preparingTurn.abortSignal?.aborted)
-            || (s.deferredRestartWaiting === true && !s.deleted && !this.explicitlyCancelledIds.has(s.sessionID))
-          ))
-          .map((s) => s.sessionID);
+    const activeIds = onlyExtra ? [] : [...this.sessions.values()]
+      .filter((s) => !this.bridgeOptions.subagentBroker?.isChildSession?.(s.sessionID) && ((s.activeTurn && !s.activeTurn.abortedOnApiError && !(s.activeTurn.cancelled && !s.activeTurn.steerPivotFired)) || (s.preparingTurn && !s.preparingTurn.cancelled && !s.preparingTurn.abortSignal?.aborted) || (s.deferredRestartWaiting === true && !s.deleted && !this.explicitlyCancelledIds.has(s.sessionID))))
+      .map((s) => s.sessionID);
     for (const rawId of options?.extraSessionIds ?? []) {
       const id = typeof rawId === "string" ? rawId.trim() : "";
       if (!id || this.explicitlyCancelledIds.has(id) || this.bridgeOptions.subagentBroker?.isChildSession?.(id)) continue;
-      const local = this.sessions.get(id);
-      if (local?.activeTurn && (local.activeTurn.abortedOnApiError || (local.activeTurn.cancelled && !local.activeTurn.steerPivotFired))) continue;
-      if (local?.preparingTurn?.cancelled) continue;
+      const local = this.sessions.get(id), at = local?.activeTurn;
+      if ((at && (at.abortedOnApiError || (at.cancelled && !at.steerPivotFired))) || local?.preparingTurn?.cancelled) continue;
       activeIds.push(id);
     }
-    const key = this.interruptedTurnsStorageKey();
-    const now = Date.now();
+    const key = this.interruptedTurnsStorageKey(), now = Date.now();
     const existing = parseInterruptedTurnsRecord(await this.storeGet(key), now);
     const existingSessions = existing.valid ? existing.sessions.filter((id) => !this.explicitlyCancelledIds.has(id)) : [];
-    if (!onlyExtra) {
-      for (const id of activeIds) this.persistedInterruptedIds.add(id);
-    }
+    if (!onlyExtra) for (const id of activeIds) this.persistedInterruptedIds.add(id);
     const merged = new Set<string>(onlyExtra ? [...existingSessions, ...activeIds] : [...existingSessions, ...this.persistedInterruptedIds]);
     for (const id of this.explicitlyCancelledIds) merged.delete(id);
     const nextReason: "reload" | "shutdown" = options?.reason === "shutdown" || this.persistedInterruptedReason === "shutdown" || (existing.valid && existing.reason === "shutdown") ? "shutdown" : "reload";
@@ -4916,8 +4852,7 @@ export class AgySessionBridge {
       return;
     }
     const savedAt = existing.valid && existing.savedAt !== undefined ? Math.min(existing.savedAt, now) : now;
-    const payload: Record<string, unknown> = { savedAt, reason: nextReason, sessions: [...merged] };
-    if (existing.valid && existing.savedAt !== undefined && existing.savedAt < now) payload.updatedAt = now;
+    const payload: Record<string, unknown> = { savedAt, reason: nextReason, sessions: [...merged], ...(existing.valid && existing.savedAt !== undefined && existing.savedAt < now ? { updatedAt: now } : {}) };
     await this.storeSet(key, payload);
     if (this.loadedInterruptedTurnKeys.has(key)) this.storedInterruptedTurnIdsByKey.set(key, new Set(merged));
   }
@@ -4930,16 +4865,14 @@ export class AgySessionBridge {
     this.disposed = true; this.pendingCatalogReprobe = false;
     this.bridgeOptions.subagentBroker?.setOnParentRunsDrained?.(undefined);
     if (this.lateResumeCallback) {
-      const { activeBridges } = getReloadCoordinator();
-      const set = activeBridges.get(this.locationKey);
+      const { activeBridges } = getReloadCoordinator(), set = activeBridges.get(this.locationKey);
       set?.delete(this.lateResumeCallback);
-      if (set && set.size === 0) activeBridges.delete(this.locationKey);
+      if (set?.size === 0) activeBridges.delete(this.locationKey);
       this.lateResumeCallback = undefined;
     }
     this.catalogProbeAbort?.abort(new Error("opencode-agy-client plugin was disposed")); this.disposeAbort.abort();
     for (const m of [this.manualOpenCodeSkillsCache, this.pendingForks, this.deletedSessionIds, this.pendingCommandReplies, this.recentAutoTitles, this.recentUserRenames] as const) m.clear();
-    const pendingPermissionSessionIds = new Set<string>();
-    for (const e of this.pendingPermissions.values()) pendingPermissionSessionIds.add(e.sessionID);
+    const pendingPermissionSessionIds = new Set([...this.pendingPermissions.values()].map((e) => e.sessionID));
     this.cancelPendingPermissions(); clearInterval(this.reaperTimer); this.reaperTimer = undefined;
     if (this.orphanSweepTimer) { clearTimeout(this.orphanSweepTimer); this.orphanSweepTimer = undefined; }
     this.cancelStaleCatalogProbeTimer();
@@ -4961,12 +4894,8 @@ export class AgySessionBridge {
         const turn = s.activeTurn;
         if (turn) {
           this.clearToolHeartbeatTimer(turn);
-          if (turn.promptInFlight && !turn.historySaved && !turn.skipHistorySave && !turn.abortedOnApiError && turn.submittedHistory?.checkpoints.length) {
-            turn.historySaved = true; jobs.push(this.saveHistoryCheckpoints(s, turn.submittedHistory, { interrupted: true }));
-          }
-          const notice = turn.abortedOnApiError || (turn.cancelled && !turn.steerPivotFired)
-            ? PLUGIN_UNLOADED_NOTICE
-            : PLUGIN_RELOADING_NOTICE;
+          if (turn.promptInFlight && !turn.historySaved && !turn.skipHistorySave && !turn.abortedOnApiError && turn.submittedHistory?.checkpoints.length) { turn.historySaved = true; jobs.push(this.saveHistoryCheckpoints(s, turn.submittedHistory, { interrupted: true })); }
+          const notice = turn.abortedOnApiError || (turn.cancelled && !turn.steerPivotFired) ? PLUGIN_UNLOADED_NOTICE : PLUGIN_RELOADING_NOTICE;
           if (this.shutdownInterruptedIds.has(s.sessionID)) {
             if (s.activeTurn === turn) s.activeTurn = undefined;
             this.abortTurnController(turn, "Step interrupted");
@@ -4975,17 +4904,13 @@ export class AgySessionBridge {
             const { deferredShutdownClosers } = getReloadCoordinator();
             let set = deferredShutdownClosers.get(this.locationKey);
             if (!set) { set = new Set(); deferredShutdownClosers.set(this.locationKey, set); }
-            let settled = false;
-            let timer: ReturnType<typeof setTimeout> | undefined;
+            let settled = false, timer: ReturnType<typeof setTimeout> | undefined;
             turn.deferredShutdownCloser = true;
             const settle = (after: () => void): void => {
               if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              set?.delete(entry);
-              if (set && set.size === 0) deferredShutdownClosers.delete(this.locationKey);
-              turn.deferredShutdownCloser = false;
-              after();
+              settled = true; clearTimeout(timer);
+              set?.delete(entry); if (set?.size === 0) deferredShutdownClosers.delete(this.locationKey);
+              turn.deferredShutdownCloser = false; after();
             };
             const entry: DeferredShutdownCloser = {
               close: () => settle(() => { this.emitFinishTurn(s, turn, "plugin_unloaded", "stop", true, notice); }),
@@ -5054,8 +4979,7 @@ export class AgySessionBridge {
   private async resumeInterruptedTurnsFrom(storageKey: string, opts: { readonly settleTimeoutMs: number; readonly retryDelaysMs: readonly number[]; readonly jitterMaxMs: number; readonly claimLocationKey?: string }): Promise<void> {
     const raw = await this.storeGet(storageKey);
     const parsed = parseInterruptedTurnsRecord(raw, Date.now());
-    this.storedInterruptedTurnIdsByKey.set(storageKey, new Set(parsed.sessions));
-    this.loadedInterruptedTurnKeys.add(storageKey);
+    this.cacheStoredInterruptedTurnIds(storageKey, parsed.sessions);
     const { reason, ttlMs, updatedAt, ttlAnchor } = parsed;
     if (!parsed.valid || parsed.savedAt === undefined || ttlAnchor === undefined) {
       if (raw || opts.claimLocationKey === undefined) await this.storeDel(storageKey);
@@ -5095,10 +5019,8 @@ export class AgySessionBridge {
       if (this.disposed || ttlExpired()) return;
       const liveAfter = this.sessions.get(sessionID);
       if (liveAfter?.activeTurn || (liveAfter && liveAfter.lastActivityAt > savedAt)) { dropIds.add(sessionID); return; }
-      try {
-        const ctxMsgs = await this.ctx.session.context({ sessionID }, { signal: this.disposeAbort.signal }).catch(() => undefined);
-        if (Array.isArray(ctxMsgs) && ctxMsgs.some((m) => isPostSaveTurnActivity(m, savedAt))) { dropIds.add(sessionID); return; }
-      } catch {}
+      try { const ctxMsgs = await this.ctx.session.context({ sessionID }, { signal: this.disposeAbort.signal }).catch(() => undefined); if (Array.isArray(ctxMsgs) && ctxMsgs.some((m) => isPostSaveTurnActivity(m, savedAt))) { dropIds.add(sessionID); return; } }
+      catch {}
       if (this.bridgeOptions.subagentBroker) {
         await this.bridgeOptions.subagentBroker.reconcileActiveRuns?.(sessionID).catch(() => {});
         if ((this.bridgeOptions.subagentBroker.listActiveRuns?.(sessionID)?.length ?? 0) > 0) {
@@ -5109,9 +5031,7 @@ export class AgySessionBridge {
       readySet.add(sessionID);
     };
     let cursor = 0;
-    await Promise.all(Array.from({ length: Math.min(RESUME_PRECHECK_CONCURRENCY, ids.length) }, async () => {
-      while (!this.disposed && !ttlExpired() && cursor < ids.length) await precheckOne(ids[cursor++]!);
-    }));
+    await Promise.all(Array.from({ length: Math.min(RESUME_PRECHECK_CONCURRENCY, ids.length) }, async () => { while (!this.disposed && !ttlExpired() && cursor < ids.length) await precheckOne(ids[cursor++]!); }));
     for (const id of dropIds) remaining.delete(id);
     if (dropIds.size > 0) await persist();
 
@@ -5122,35 +5042,25 @@ export class AgySessionBridge {
       }
       if (i > 0 && opts.jitterMaxMs > 0) {
         const j = Math.floor(Math.random() * opts.jitterMaxMs);
-        if (j > 0 && !(await this.waitAbortable(j))) {
-          return;
-        }
+        if (j > 0 && !(await this.waitAbortable(j))) return;
       }
-      let lastError = "";
-      let resumed = false;
+      let lastError = "", resumed = false;
       for (let a = 0; a < attempts && !this.disposed && !ttlExpired(); a++) {
         try {
           const payload = reason === "shutdown"
             ? { text: "The server restarted while you were working. Continue from where you left off without repeating completed work.", description: "Continuing after restart" }
             : { text: "[OpenCode plugin reloaded; continue from where you left off.]", description: "opencode-agy-client reload resume" };
           await this.ctx.session.synthetic({ sessionID, ...payload, delivery: "queue", resume: true }, { signal: this.disposeAbort.signal });
-          resumed = true;
-          break;
+          resumed = true; break;
         } catch (err) {
           lastError = scrubSecrets(err instanceof Error ? err.message : String(err));
-          if (a < attempts - 1 && opts.retryDelaysMs[a] > 0 && !(await this.waitAbortable(opts.retryDelaysMs[a]))) {
-            break;
-          }
+          if (a < attempts - 1 && opts.retryDelaysMs[a] > 0 && !(await this.waitAbortable(opts.retryDelaysMs[a]))) break;
         }
       }
-      if (this.disposed || (ttlExpired() && !resumed)) {
-        return;
-      }
+      if (this.disposed || (ttlExpired() && !resumed)) return;
       remaining.delete(sessionID);
       await persist();
-      if (!resumed) {
-        this.addStartupWarning("reload resume", `Failed to resume interrupted session ${sessionID}: ${lastError || "unknown error"}`);
-      }
+      if (!resumed) this.addStartupWarning("reload resume", `Failed to resume interrupted session ${sessionID}: ${lastError || "unknown error"}`);
     }
     await persist();
   }
@@ -5434,28 +5344,19 @@ export class AgySessionBridge {
       if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) { s.lastContextUsed = update.used; if (s.activeTurn) s.activeTurn.contextUsed = update.used; }
       if (typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0) { s.lastContextSize = update.size; this.recordModelContextLimit(s.activeTurn?.modelID ?? s.pendingModelId ?? s.lastModelId, update.size); }
       if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0 && !s.compactCapture) {
-        const usageModelId = s.activeTurn?.modelID ?? s.pendingModelId ?? s.lastModelId;
-        const prevUsed = s.lastPositiveContextUsed;
-        const prevModelId = s.lastPositiveContextModelId;
-        const sameModel = prevModelId === usageModelId;
+        const turn = s.activeTurn, usageModelId = turn?.modelID ?? s.pendingModelId ?? s.lastModelId;
+        const prevUsed = s.lastPositiveContextUsed, prevModelId = s.lastPositiveContextModelId;
         let triggeredSilentCompaction = false;
-        if (prevUsed !== undefined && sameModel) {
-          const drop = prevUsed - update.used;
-          if (prevUsed >= SILENT_COMPACTION_MIN_PREV_TOKENS && drop >= SILENT_COMPACTION_MIN_DROP_TOKENS && update.used <= prevUsed * SILENT_COMPACTION_MAX_RATIO) {
-            triggeredSilentCompaction = true;
-            s.pendingSilentCompactionInstructionReplay = true;
-            void this.rollbackPostCompactionState(s, { preserveContextBaseline: Boolean(usageModelId) }).catch(() => {});
-          }
+        if (prevUsed !== undefined && prevModelId === usageModelId && prevUsed >= SILENT_COMPACTION_MIN_PREV_TOKENS && prevUsed - update.used >= SILENT_COMPACTION_MIN_DROP_TOKENS && update.used <= prevUsed * SILENT_COMPACTION_MAX_RATIO) {
+          triggeredSilentCompaction = true; s.pendingSilentCompactionInstructionReplay = true;
+          void this.rollbackPostCompactionState(s, { preserveContextBaseline: Boolean(usageModelId) }).catch(() => {});
         }
-        s.lastPositiveContextUsed = update.used;
-        s.lastPositiveContextModelId = usageModelId;
-        const turn = s.activeTurn;
+        s.lastPositiveContextUsed = update.used; s.lastPositiveContextModelId = usageModelId;
         if (usageModelId && (prevUsed !== update.used || prevModelId !== usageModelId)) {
-          if (turn) turn.pendingContextBaseline = { used: update.used, modelId: usageModelId };
-          else void this.storeSet(`${KEY_PREFIX.contextBaseline}${s.sessionID}`, { used: update.used, modelId: usageModelId });
+          const baseline = { used: update.used, modelId: usageModelId };
+          if (turn) turn.pendingContextBaseline = baseline; else void this.storeSet(`${KEY_PREFIX.contextBaseline}${s.sessionID}`, baseline);
         } else if (triggeredSilentCompaction && !usageModelId) {
-          if (turn) turn.pendingContextBaseline = null;
-          else void this.storeDel(`${KEY_PREFIX.contextBaseline}${s.sessionID}`);
+          if (turn) turn.pendingContextBaseline = null; else void this.storeDel(`${KEY_PREFIX.contextBaseline}${s.sessionID}`);
         }
       }
       return;
@@ -5593,22 +5494,17 @@ export class AgySessionBridge {
       const tailText = toolState.tailHeadIndex > 0 ? toolState.tailChunks.slice(toolState.tailHeadIndex).join("") : toolState.tailChunks.join("");
       return toolState.droppedChunkChars > 0 ? joinHeadTailWithCap(toolState.chunks.join(""), tailText, toolState.droppedChunkChars) : `${toolState.chunks.join("")}${tailText}`;
     };
+    const fallbackTitle = toolState.title ?? update.title;
     const extracted = hasDirect ? extractToolResult(update) : undefined;
     const directOutput = extracted ? extracted.output : undefined;
-    const rawPayload = directOutput !== null && directOutput !== undefined
-      ? directOutput
-      : (getStreamedOutput() ?? { status, title: toolState.title ?? update.title });
+    const rawPayload = directOutput !== null && directOutput !== undefined ? directOutput : (getStreamedOutput() ?? { status, title: fallbackTitle });
     const exitCode = toolState.displayName === "shell" ? extractToolExitCode(update, rawPayload, extracted) : undefined;
     const isErr = status !== "completed" || (exitCode !== undefined && exitCode !== 0);
     let resultPayload: unknown = rawPayload ?? { status };
     if (isErr && typeof resultPayload === "string" && resultPayload.trim() === "") {
       const streamedOutput = hasDirect ? getStreamedOutput() : undefined;
-      if (streamedOutput !== undefined && streamedOutput.trim() !== "") {
-        resultPayload = streamedOutput;
-      } else {
-        const title = toolState.title ?? update.title;
-        resultPayload = typeof title === "string" && title.trim() !== "" ? `Tool execution ${status}: ${title.trim()}` : `Tool execution ${status}`;
-      }
+      if (streamedOutput !== undefined && streamedOutput.trim() !== "") resultPayload = streamedOutput;
+      else resultPayload = typeof fallbackTitle === "string" && fallbackTitle.trim() !== "" ? `Tool execution ${status}: ${fallbackTitle.trim()}` : `Tool execution ${status}`;
     }
     toolState.rawNonTerminalContents = undefined; toolState.rawNonTerminalBytes = 0;
     if (toolState.isCodeMode) resultPayload = formatCodeModeToolOutput(resultPayload, isErr);
@@ -5691,45 +5587,31 @@ export class AgySessionBridge {
     const flushed = s.bufferedBackgroundResults ? [...s.bufferedBackgroundResults] : [];
     const flushedSet = flushed.length > 0 ? new Set(flushed) : undefined;
     const stripFlushedBackgroundResults = (msgs: readonly any[], set: ReadonlySet<string>): any[] => {
-      const stripText = (text: string): { text: string; stripped: boolean } => {
+      const stripText = (text: string) => {
         if (!text.includes("<background-result")) return { text, stripped: false };
         let stripped = false;
         SUBAGENT_BG_RESULT_RE.lastIndex = 0;
-        const next = text.replace(SUBAGENT_BG_RESULT_RE, (full) => {
-          if (set.has(capSubagentBackgroundResults(full))) {
-            stripped = true;
-            return "";
-          }
-          return full;
-        });
-        return { text: next, stripped };
+        return { text: text.replace(SUBAGENT_BG_RESULT_RE, (full) => (set.has(capSubagentBackgroundResults(full)) ? ((stripped = true), "") : full)), stripped };
       };
       const out: any[] = [];
       for (const msg of msgs) {
         if (msg?.role !== "user") { out.push(msg); continue; }
         if (typeof msg.content === "string") {
-          const r = stripText(msg.content);
-          if (!r.stripped) { out.push(msg); continue; }
-          const cleaned = r.text.trim();
-          if (cleaned) out.push({ ...msg, content: cleaned });
+          const r = stripText(msg.content), cleaned = r.stripped ? r.text.trim() : "";
+          if (!r.stripped) out.push(msg); else if (cleaned) out.push({ ...msg, content: cleaned });
           continue;
         }
         if (!Array.isArray(msg.content)) { out.push(msg); continue; }
         let changed = false;
-        const nextContent: any[] = [];
-        for (const part of msg.content) {
-          if (part?.type === "text" && typeof part.text === "string") {
-            const r = stripText(part.text);
-            if (!r.stripped) { nextContent.push(part); continue; }
-            changed = true;
-            const cleaned = r.text.trim();
-            if (cleaned) nextContent.push({ ...part, text: cleaned });
-          } else {
-            nextContent.push(part);
-          }
-        }
-        if (!changed) out.push(msg);
-        else if (nextContent.length > 0) out.push({ ...msg, content: nextContent });
+        const nextContent = msg.content.flatMap((part: any) => {
+          if (part?.type !== "text" || typeof part.text !== "string") return [part];
+          const r = stripText(part.text);
+          if (!r.stripped) return [part];
+          changed = true;
+          const cleaned = r.text.trim();
+          return cleaned ? [{ ...part, text: cleaned }] : [];
+        });
+        if (!changed) out.push(msg); else if (nextContent.length > 0) out.push({ ...msg, content: nextContent });
       }
       return out;
     };
@@ -5756,10 +5638,7 @@ export class AgySessionBridge {
       const activeRuns = this.bridgeOptions.subagentBroker?.listActiveRuns?.(sessionID) ?? [];
       if (activeRuns.length > 0) {
         const list = activeRuns.map((r) => `- ${r.sessionID} (${r.agent}): ${r.description}`).join("\n");
-        blocks = [{
-          type: "text",
-          text: `[OpenCode active subagents: ${activeRuns.length} running]\nAntigravity server-restart notices apply only to Antigravity native subagents and background tasks. These OpenCode subagents are still running in OpenCode and will notify this session via <background-result kind="subagent"> when idle. Wait for their results and do not launch duplicates; use opencode-subagent cancel only if you need to stop one:\n${list}\n[End OpenCode active subagents]`,
-        }, ...blocks];
+        blocks = [{ type: "text", text: `[OpenCode active subagents: ${activeRuns.length} running]\nAntigravity server-restart notices apply only to Antigravity native subagents and background tasks. These OpenCode subagents are still running in OpenCode and will notify this session via <background-result kind="subagent"> when idle. Wait for their results and do not launch duplicates; use opencode-subagent cancel only if you need to stop one:\n${list}\n[End OpenCode active subagents]` }, ...blocks];
       }
     }
 
@@ -6098,18 +5977,12 @@ export class AgySessionBridge {
             if (proc) {
               let closeOk = !acpSessionId;
               try {
-                if (acpSessionId && !proc.isClosed && proc.supportsCloseSession()) {
-                  const closeRes = await proc.closeSession(acpSessionId);
-                  closeOk = !proc.isClosed && closeRes !== false;
-                } else if (acpSessionId) closeOk = false;
+                if (acpSessionId && !proc.isClosed && proc.supportsCloseSession()) { const closeRes = await proc.closeSession(acpSessionId); closeOk = !proc.isClosed && closeRes !== false; }
+                else if (acpSessionId) closeOk = false;
               } catch { closeOk = false; }
               const canParkBtw = btwOk && closeOk && !this.disposed && !this.disposeAbort.signal.aborted && !combinedAbort.signal.aborted && !proc.isClosed && btwAuthIdentity !== undefined && this.getGlobalBlockState(btwAuthIdentity).kind === "none";
-              if (canParkBtw) {
-                await this.parkBtwWarmProc(proc, sessionID, btwCwd, btwAuthKey, btwAuthed, btwAuthIdentity);
-              } else {
-                this.intentionallyDisposed.add(proc); this.deleteActiveProc(proc);
-                await proc.dispose().catch(() => {});
-              }
+              if (canParkBtw) await this.parkBtwWarmProc(proc, sessionID, btwCwd, btwAuthKey, btwAuthed, btwAuthIdentity);
+              else { this.intentionallyDisposed.add(proc); this.deleteActiveProc(proc); await proc.dispose().catch(() => {}); }
             }
             closed = true;
             try { controller.close(); } catch {}
@@ -6262,36 +6135,31 @@ export class AgySessionBridge {
           if ((cached.summarized === true) !== summarized) return false;
           if (summarized) return true;
           const limit = Math.min(cached.groups.length, prefix.length);
-          for (let i = 0; i < limit; i++) {
-            if (cached.groups[i].hash !== prefix[i].hash || cached.groups[i].role !== prefix[i].role) return false;
-          }
+          for (let i = 0; i < limit; i++) if (cached.groups[i].hash !== prefix[i].hash || cached.groups[i].role !== prefix[i].role) return false;
           return cached.groups.length <= prefix.length || (cached.prefixLength ?? 0) <= prefix.length;
         };
         const evalDecision = (sh: PersistedHistoryCheckpoints) => {
+          const opts = { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages };
           if (!sh.prefixCount && sh.checkpoints.length > 0) {
             let groups = priorGroupsCache.get(sh.checkpoints);
             if (!groups) {
               const cached = s.capturedPriorGroups;
-              groups = cached && canReuseCachedPriorGroups(cached, false, sh.checkpoints)
-                ? extendPromptGroupFingerprints(priorPrompt, cached.prompt, cached.groups, sh.checkpoints)
-                : fingerprintPromptGroups(priorPrompt, sh.checkpoints);
+              groups = cached && canReuseCachedPriorGroups(cached, false, sh.checkpoints) ? extendPromptGroupFingerprints(priorPrompt, cached.prompt, cached.groups, sh.checkpoints) : fingerprintPromptGroups(priorPrompt, sh.checkpoints);
               priorGroupsCache.set(sh.checkpoints, groups);
             }
             capturedPriorGroups = { summarized: false, checkpoints: sh.checkpoints, groups };
-            return decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages, groups });
+            return decideHistorySync(priorPrompt, sh.checkpoints, { ...opts, groups });
           }
           if (posInt(sh.prefixCount) > 0 && sh.checkpoints.length > 0) {
             if (!fullPriorGroups) {
               const cached = s.capturedPriorGroups;
-              fullPriorGroups = cached && canReuseCachedPriorGroups(cached, true, [])
-                ? extendPromptGroupFingerprints(priorPrompt, cached.prompt, cached.groups, [])
-                : fingerprintPromptGroups(priorPrompt, []);
+              fullPriorGroups = cached && canReuseCachedPriorGroups(cached, true, []) ? extendPromptGroupFingerprints(priorPrompt, cached.prompt, cached.groups, []) : fingerprintPromptGroups(priorPrompt, []);
             }
             capturedPriorGroups = { summarized: true, groups: fullPriorGroups };
-            return decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages, fullGroups: fullPriorGroups });
+            return decideHistorySync(priorPrompt, sh.checkpoints, { ...opts, fullGroups: fullPriorGroups });
           }
           capturedPriorGroups = undefined;
-          return decideHistorySync(priorPrompt, sh.checkpoints, { interrupted: sh.interrupted, prefixCount: sh.prefixCount, prefixDigest: sh.prefixDigest, prefixMessages: sh.prefixMessages });
+          return decideHistorySync(priorPrompt, sh.checkpoints, { ...opts });
         };
         await bridge.flushPendingHistorySave(s);
         let savedHistory = await bridge.loadHistoryCheckpoints(s), historyDecision = evalDecision(savedHistory);
@@ -6314,8 +6182,7 @@ export class AgySessionBridge {
             notifyLiveBridgesForLocation(bridge.locationKey);
             return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADING_NOTICE) };
           }
-          if (wasUserCancelled || abortSignal?.aborted) return { stream: errorStream(new Error("Aborted")) };
-          return { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
+          return wasUserCancelled || abortSignal?.aborted ? { stream: errorStream(new Error("Aborted")) } : { stream: bridge.immediateStream("plugin_disposed", PLUGIN_RELOADED_NOTICE) };
         };
         if (s.activeTurn) { await bridge.handleInterrupt(sessionID, "Superseded by new prompt"); historyDecision = evalDecision(savedHistory = await bridge.loadHistoryCheckpoints(s)); }
         let historyRebuilt = false;
@@ -6370,18 +6237,13 @@ export class AgySessionBridge {
           ? (capturedPriorGroups?.summarized ? capturedPriorGroups.groups : undefined)
           : (capturedPriorGroups && !capturedPriorGroups.summarized && capturedPriorGroups.checkpoints === pfxSaved ? capturedPriorGroups.groups : undefined);
         const promptGroups = priorGroupsForEffective ? extendPromptGroupFingerprints(effectivePrompt, priorPrompt, priorGroupsForEffective, pfxSaved) : fingerprintPromptGroups(effectivePrompt, pfxSaved);
-        if (promptGroups.length > 0) {
-          let leadSys = 0;
-          while (leadSys < effectivePrompt.length && effectivePrompt[leadSys]?.role === "system") leadSys++;
-          s.capturedPriorGroups = {
-            prompt: leadSys > 0 ? effectivePrompt.slice(leadSys) : effectivePrompt,
-            groups: leadSys > 0 ? promptGroups.map(({ hash, role, start, end }) => ({ hash, role, start: start - leadSys, end: end - leadSys })) : promptGroups,
-            summarized: isSummarized,
-            prefixLength: pfxSaved.length,
-          };
-        } else {
-          s.capturedPriorGroups = undefined;
-        }
+        let leadSys = 0;
+        while (promptGroups.length > 0 && leadSys < effectivePrompt.length && effectivePrompt[leadSys]?.role === "system") leadSys++;
+        s.capturedPriorGroups = promptGroups.length > 0 ? {
+          prompt: leadSys > 0 ? effectivePrompt.slice(leadSys) : effectivePrompt,
+          groups: leadSys > 0 ? promptGroups.map(({ hash, role, start, end }) => ({ hash, role, start: start - leadSys, end: end - leadSys })) : promptGroups,
+          summarized: isSummarized, prefixLength: pfxSaved.length,
+        } : undefined;
         const rebuilt = buildHistoryCheckpointWindow(effectivePrompt, { savedPrefix: pfxSaved, groups: promptGroups });
         const submittedHistory = flushBufferedOnly ? undefined : historyRebuilt || ensured.sessionState === "fresh" ? capHistoryWindowAtToolBoundary(effectivePrompt, rebuilt, { savedPrefix: pfxSaved, groups: promptGroups }) : rebuilt;
         const turn: ActiveTurn = {
@@ -6414,26 +6276,19 @@ export class AgySessionBridge {
                 turn.controllerCleanup = () => abortSignal.removeEventListener("abort", onA);
               }
               const finishCancelledTurn = (rawFinish = "cancelled") => {
-                if (!turn.hasVisibleOutput && !abortSignal?.aborted) {
-                  bridge.emitFinishTurn(s, turn, rawFinish, "stop", true, "Antigravity stopped before producing a response.");
-                } else {
-                  bridge.emitFinishTurn(s, turn, rawFinish, "stop", false);
-                }
+                const local = !turn.hasVisibleOutput && !abortSignal?.aborted;
+                bridge.emitFinishTurn(s, turn, rawFinish, "stop", local, local ? "Antigravity stopped before producing a response." : undefined);
               };
               const finishInterruptedTurn = () => {
                 if (bridge.shutdownInterruptedIds.has(sessionID)) { bridge.abortTurnController(turn, "Step interrupted"); return; }
                 if (bridge.disposed && bridge.disposedForShutdown) {
-                  if (turn.deferredShutdownCloser) return;
-                  bridge.abortTurnController(turn, "Step interrupted");
+                  if (!turn.deferredShutdownCloser) bridge.abortTurnController(turn, "Step interrupted");
                   return;
                 }
                 if (!turn.controller) return;
                 if (bridge.disposed) {
-                  if (!turn.hasVisibleOutput && !abortSignal?.aborted) {
-                    bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", true, PLUGIN_RELOADING_NOTICE);
-                  } else {
-                    bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", false);
-                  }
+                  const local = !turn.hasVisibleOutput && !abortSignal?.aborted;
+                  bridge.emitFinishTurn(s, turn, "plugin_disposed", "stop", local, local ? PLUGIN_RELOADING_NOTICE : undefined);
                   return;
                 }
                 finishCancelledTurn("cancelled");
@@ -6446,26 +6301,17 @@ export class AgySessionBridge {
                   if (!revived || revived.proc.isClosed) {
                     const msg = "The Antigravity session ended before this turn started. Send your message again."; s.lastError = msg;
                     bridge.finishControllerWithError(s, turn, createAcpApiCallError({ message: msg, statusCode: 500, errorCode: "session_replaced" }), { rawFinish: "session_replaced", local: true, contextUsed: s.lastContextUsed });
-                    if (s.activeTurn === turn) s.activeTurn = undefined;
-                    return;
+                    if (s.activeTurn === turn) s.activeTurn = undefined; return;
                   }
                   liveProc = revived.proc; liveAcpSid = revived.acpSessionId;
                   if (revived.sessionState === "fresh") { const h = buildPlainTextHandoffBlock(priorPrompt, { mode: "full", maxChars: FULL_HANDOFF_MAX_CHARS }); if (h) promptBlocks = [h, ...promptBlocks]; }
                   let modelErr: string | undefined;
-                  try {
-                    modelErr = await bridge.applyModelSelection(s, liveProc, liveAcpSid, target, raceAbort, abortSignal);
-                  } catch (err) {
-                    if (!(turn.cancelled || abortSignal?.aborted)) throw err;
-                  }
-                  if (turn.cancelled || abortSignal?.aborted) {
-                    finishInterruptedTurn();
-                    return;
-                  }
+                  try { modelErr = await bridge.applyModelSelection(s, liveProc, liveAcpSid, target, raceAbort, abortSignal); }
+                  catch (err) { if (!(turn.cancelled || abortSignal?.aborted)) throw err; }
+                  if (turn.cancelled || abortSignal?.aborted) { finishInterruptedTurn(); return; }
                   if (modelErr) {
                     if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { finishInterruptedTurn(); return; }
-                    s.lastError = modelErr;
-                    bridge.emitFinishTurn(s, turn, "model_select_failed", "stop", true, modelErr);
-                    return;
+                    s.lastError = modelErr; bridge.emitFinishTurn(s, turn, "model_select_failed", "stop", true, modelErr); return;
                   }
                 }
                 turn.promptInFlight = true;
@@ -6479,10 +6325,7 @@ export class AgySessionBridge {
                 if (denial && (denial.kind === "blocked" || denial.kind === "corrected") && !turn.hasTextAfterLastPermissionDenial && !turn.cancelled && !turn.abortedOnApiError && !bridge.disposed && (mapped.unified === "stop" || rawFinish === "end_turn")) {
                   if (!bridge.getGlobalBlockReason() && !bridge.cooldownForModel(modelID) && (s.permissionAutoContinuesInUserTurn ?? 0) < 1) {
                     s.permissionAutoContinuesInUserTurn = (s.permissionAutoContinuesInUserTurn ?? 0) + 1;
-                    if (!turn.hasVisibleOutput) {
-                      bridge.closeOpenBlocks(turn);
-                      bridge.emitTextBlock(turn, "Permission request was declined; continuing automatically with another approach.", LOCAL_META);
-                    }
+                    if (!turn.hasVisibleOutput) { bridge.closeOpenBlocks(turn); bridge.emitTextBlock(turn, "Permission request was declined; continuing automatically with another approach.", LOCAL_META); }
                     bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
                     void Promise.resolve().then(() => bridge.ctx.session.synthetic({
                       sessionID, text: buildPermissionContinuationPrompt(denial),
@@ -6490,9 +6333,8 @@ export class AgySessionBridge {
                       delivery: "queue", resume: true,
                     }, { signal: bridge.disposeAbort.signal })).catch(() => {});
                   } else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false, buildPermissionStopNotice(denial));
-                } else if (mapped.raw === "cancelled") {
-                  finishCancelledTurn(mapped.raw);
-                } else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
+                } else if (mapped.raw === "cancelled") finishCancelledTurn(mapped.raw);
+                else bridge.emitFinishTurn(s, turn, mapped.raw, mapped.unified, false);
               })().catch(async (err) => {
                 if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) { finishInterruptedTurn(); return; }
                 const isAcpCancelled = (err as { acpCode?: unknown } | null)?.acpCode === -32800;
