@@ -53,15 +53,11 @@ const invalidGlobCase = gen.oneOf(
     const all = [...parts.slice(0, 1), "..", ...parts.slice(1)];
     return { kind: "throw", raw: all.join("/"), contains: ".." };
   }),
-  gen
-    .array(gen.constantFrom("src", "lib", "*.ts"), { minLength: 1, maxLength: 3 })
-    .map((parts) => ({ kind: "throw", raw: "/" + parts.join("/"), contains: "relative" })),
+  gen.array(gen.constantFrom("src", "lib", "*.ts"), { minLength: 1, maxLength: 3 }).map((parts) => ({ kind: "throw", raw: "/" + parts.join("/"), contains: "relative" })),
   gen
     .tuple(gen.constantFrom("C", "D", "z"), gen.array(gen.constantFrom("src", "*.ts"), { minLength: 1, maxLength: 2 }), gen.constantFrom("/", "\\"))
     .map(([drive, parts, sep]) => ({ kind: "throw", raw: drive + ":" + sep + parts.join(sep), contains: "relative" })),
-  gen
-    .tuple(gen.int({ min: 4097, max: 4097 }), gen.constantFrom("a", "b", "*"))
-    .map(([length, ch]) => ({ kind: "throw", raw: ch.repeat(length), contains: "4096" })),
+  gen.tuple(gen.int({ min: 4097, max: 4097 }), gen.constantFrom("a", "b", "*")).map(([length, ch]) => ({ kind: "throw", raw: ch.repeat(length), contains: "4096" })),
   gen.constantFrom("", "   ", "\t\n").map((raw) => ({ kind: "throw", raw, contains: "non-empty" })),
   gen.oneOf(gen.constant(null), gen.constant(undefined), gen.constant(42), gen.array(gen.constant("a"), { maxLength: 2 })).map((raw) => ({
     kind: "throw",
@@ -269,55 +265,15 @@ propTest(
 
 test("isPrivateAddress classifies known ranges independently and fails closed on non-IP strings", () => {
   const privateAddresses = [
-    "10.0.0.1",
-    "10.255.255.254",
-    "172.16.0.1",
-    "172.31.255.255",
-    "192.168.0.1",
-    "192.168.1.255",
-    "127.0.0.1",
-    "127.1.2.3",
-    "169.254.1.1",
-    "100.64.0.1",
-    "100.127.255.255",
-    "0.0.0.0",
-    "0.1.2.3",
-    "192.0.0.1",
-    "192.0.2.1",
-    "192.88.99.1",
-    "198.18.0.1",
-    "198.19.255.1",
-    "198.51.100.1",
-    "203.0.113.1",
-    "224.0.0.1",
-    "255.255.255.255",
-    "::1",
-    "::",
-    "fe80::1",
-    "fe80::ffff",
-    "fc00::abcd",
-    "fd12:3456::1",
-    "ff02::1",
-    "2001:db8::1",
-    "2001:db8:85a3::8a2e:370:7334",
-    "::ffff:127.0.0.1",
-    "::ffff:10.0.0.1",
-    "::ffff:192.168.1.7",
+    "10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.255", "192.168.0.1", "192.168.1.255", "127.0.0.1", "127.1.2.3",
+    "169.254.1.1", "100.64.0.1", "100.127.255.255", "0.0.0.0", "0.1.2.3", "192.0.0.1", "192.0.2.1", "192.88.99.1",
+    "198.18.0.1", "198.19.255.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "255.255.255.255", "::1", "::",
+    "fe80::1", "fe80::ffff", "fc00::abcd", "fd12:3456::1", "ff02::1", "2001:db8::1", "2001:db8:85a3::8a2e:370:7334",
+    "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:192.168.1.7",
   ];
   const publicAddresses = [
-    "8.8.8.8",
-    "1.1.1.1",
-    "93.184.216.34",
-    "11.0.0.1",
-    "172.32.0.1",
-    "192.169.0.1",
-    "100.128.0.1",
-    "169.253.1.1",
-    "198.20.0.1",
-    "203.1.0.1",
-    "2606:4700:4700::1111",
-    "2001:4860:4860::8888",
-    "::ffff:8.8.8.8",
+    "8.8.8.8", "1.1.1.1", "93.184.216.34", "11.0.0.1", "172.32.0.1", "192.169.0.1", "100.128.0.1",
+    "169.253.1.1", "198.20.0.1", "203.1.0.1", "2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8",
   ];
   const invalidInputs = ["999.1.1.1", "1.2.3", "not-an-ip", "", "12345::1", "fe80::gggg", "example.com", "256.0.0.1"];
   for (const addr of privateAddresses) expect(isPrivateAddress(addr)).toBe(true);
@@ -329,11 +285,7 @@ const resolvedUrlCase = gen.oneOf(
   gen.constantFrom("ftp://example.com/x", "file:///c:/x", "ws://example.com/x").map((raw) => ({ raw, rejection: "protocol" })),
   gen.constantFrom("http://user:pass@example.com/", "https://user@example.com/").map((raw) => ({ raw, rejection: "credentials" })),
   gen
-    .tuple(
-      gen.constantFrom("localhost", "LOCALHOST", "app.localhost", "printer.local", "svc.internal", "API.LOCAL."),
-      gen.constantFrom("http", "https"),
-      gen.constantFrom("", ":8080"),
-    )
+    .tuple(gen.constantFrom("localhost", "LOCALHOST", "app.localhost", "printer.local", "svc.internal", "API.LOCAL."), gen.constantFrom("http", "https"), gen.constantFrom("", ":8080"))
     .map(([host, scheme, port]) => ({ raw: scheme + "://" + host + port + "/path", rejection: "local-host" })),
   gen
     .oneOf(
@@ -373,21 +325,13 @@ const fetchValidationCase = gen.oneOf(
   gen
     .oneOf(gen.constant(""), gen.constant("   "), gen.constant(42), gen.constant(null), gen.array(gen.constant("x"), { maxLength: 1 }))
     .map((rawUrl) => ({ rawUrl, init: undefined, typeError: true, contains: "non-empty string" })),
-  gen
-    .constantFrom("bad", 5, [], null)
-    .map((init) => ({ rawUrl: "http://127.0.0.1:9/", init, typeError: true, contains: "plain object" })),
-  gen
-    .constantFrom(5, null, {}, [])
-    .map((method) => ({ rawUrl: "http://127.0.0.1:9/", init: { method }, typeError: true, contains: "method must be a string" })),
+  gen.constantFrom("bad", 5, [], null).map((init) => ({ rawUrl: "http://127.0.0.1:9/", init, typeError: true, contains: "plain object" })),
+  gen.constantFrom(5, null, {}, []).map((method) => ({ rawUrl: "http://127.0.0.1:9/", init: { method }, typeError: true, contains: "method must be a string" })),
   gen
     .constantFrom("POST", "put", "Delete", "PATCH", "OPTIONS", "TRACE", "CONNECT", "")
     .map((method) => ({ rawUrl: "http://127.0.0.1:9/", init: { method }, typeError: true, contains: "only supports GET and HEAD" })),
-  gen
-    .constantFrom("", "payload", 0, false, {}, [1])
-    .map((body) => ({ rawUrl: "http://127.0.0.1:9/", init: { body }, typeError: true, contains: "request body" })),
-  gen
-    .constantFrom("sometimes", "manual ", 3, null, true)
-    .map((redirect) => ({ rawUrl: "http://127.0.0.1:9/", init: { redirect }, typeError: true, contains: "redirect" })),
+  gen.constantFrom("", "payload", 0, false, {}, [1]).map((body) => ({ rawUrl: "http://127.0.0.1:9/", init: { body }, typeError: true, contains: "request body" })),
+  gen.constantFrom("sometimes", "manual ", 3, null, true).map((redirect) => ({ rawUrl: "http://127.0.0.1:9/", init: { redirect }, typeError: true, contains: "redirect" })),
   gen
     .constantFrom("host", "HOST", "Authorization", "proxy-authorization", "Cookie", "connection", "Content-Length", "transfer-encoding", "Upgrade", "TE")
     .map((header) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers: { [header]: "v" } }, typeError: true, contains: "does not allow" })),
@@ -400,9 +344,7 @@ const fetchValidationCase = gen.oneOf(
   gen
     .constantFrom("a\r\nb", "a\nb", "a\rb")
     .map((value) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers: { "X-Test": value } }, typeError: true, contains: "invalid character" })),
-  gen
-    .constantFrom("string", 5, null, [])
-    .map((headers) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers }, typeError: true, contains: "plain object" })),
+  gen.constantFrom("string", 5, null, []).map((headers) => ({ rawUrl: "http://127.0.0.1:9/", init: { headers }, typeError: true, contains: "plain object" })),
   gen
     .constantFrom("http://127.0.0.1:9/", "http://[::1]:9/", "http://10.0.0.1:9/", "https://192.168.1.1/")
     .map((rawUrl) => ({ rawUrl, init: {}, typeError: false, contains: "blocked a private address" })),
@@ -413,45 +355,10 @@ const fetchValidationCase = gen.oneOf(
 
 const FETCH_LIMITS = { maxFileBytes: 1024, maxOutputBytes: 1024, maxToolCalls: 4, timeoutMs: 5_000 };
 
-async function withWebfetchFixture(
-  body: string | Buffer,
-  contentType: string,
-  run: (url: string, limits: any) => Promise<void>,
-  limitOverrides: Record<string, number> = {},
-): Promise<void> {
-  const server = http.createServer((_req, res) => {
-    res.writeHead(200, { "Content-Type": contentType });
-    res.end(body);
-  });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("expected TCP server address");
-  const origLookup = dns.lookup;
-  const origRequest = http.request;
-  dns.lookup = (async () => [{ address: "93.184.216.34", family: 4 }]) as any;
-  http.request = ((options: any, callback?: any) =>
-    origRequest.call(http, { ...options, host: "127.0.0.1", port: address.port, family: 4 }, callback)) as any;
-  try {
-    await run("http://example.test/page", {
-      maxFileBytes: 1024,
-      maxOutputBytes: 4096,
-      maxToolCalls: 4,
-      timeoutMs: 5_000,
-      ...limitOverrides,
-    });
-  } finally {
-    dns.lookup = origLookup;
-    http.request = origRequest;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-}
-
-async function withCountingFetchFixture(
+async function withFetchServer(
   handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
   run: (url: string, limits: any, hits: () => number) => Promise<void>,
+  limitOverrides: Record<string, number> = {},
 ): Promise<void> {
   let hitCount = 0;
   const server = http.createServer((req, res) => {
@@ -466,17 +373,55 @@ async function withCountingFetchFixture(
   if (!address || typeof address === "string") throw new Error("expected TCP server address");
   const origLookup = dns.lookup;
   const origRequest = http.request;
+  // SAFETY: pin DNS lookups to a public fixture address so webfetch SSRF checks allow the local server.
   dns.lookup = (async () => [{ address: "93.184.216.34", family: 4 }]) as any;
+  // SAFETY: redirect HTTP requests to the loopback fixture server.
   http.request = ((options: any, callback?: any) =>
     origRequest.call(http, { ...options, host: "127.0.0.1", port: address.port, family: 4 }, callback)) as any;
   try {
-    await run("http://example.test/page", { maxFileBytes: 1024, maxOutputBytes: 4096, maxToolCalls: 4, timeoutMs: 5_000 }, () => hitCount);
+    await run(
+      "http://example.test/page",
+      { maxFileBytes: 1024, maxOutputBytes: 4096, maxToolCalls: 4, timeoutMs: 5_000, ...limitOverrides },
+      () => hitCount,
+    );
   } finally {
     dns.lookup = origLookup;
     http.request = origRequest;
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+}
+
+function withWebfetchFixture(
+  body: string | Buffer,
+  contentType: string,
+  run: (url: string, limits: any) => Promise<void>,
+  limitOverrides: Record<string, number> = {},
+): Promise<void> {
+  return withFetchServer(
+    (_req, res) => {
+      res.writeHead(200, { "Content-Type": contentType });
+      res.end(body);
+    },
+    (url, limits) => run(url, limits),
+    limitOverrides,
+  );
+}
+
+const withCountingFetchFixture = withFetchServer;
+
+async function executeFetchRuntime(runtime: any, code: string): Promise<any> {
+  const outcome = await runtime.execute(code);
+  expect(outcome.ok).toBe(true);
+  if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
+  return outcome.value;
+}
+
+function makeFetchRuntime(limits: any, extraGlobals: () => Record<string, any> = () => ({})) {
+  return Runtime.make({
+    limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 }, typescript: true, translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
+    globals: () => ({ fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }), ...extraGlobals() }),
+  });
 }
 
 propTest(
@@ -679,19 +624,9 @@ describe("code-mode-mcp pure helpers", () => {
 
   test("fetch().arrayBuffer() returns a real ArrayBuffer copy of the buffered bytes through psychoscript", async () => {
     await withWebfetchFixture("hello", "text/plain", async (url, limits) => {
-      const runtime = Runtime.make({
-        limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
-        typescript: true,
-        translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
-        globals: () => ({
-          fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
-        }),
-      });
+      const runtime = makeFetchRuntime(limits);
       const code = `const r = await fetch(${JSON.stringify(url)}); const b = await r.arrayBuffer(); const t = await r.text(); return { isArrayBuffer: b instanceof ArrayBuffer, byteLength: b.byteLength, bytes: Array.from(new Uint8Array(b)), text: t };`;
-      const outcome = await runtime.execute(code);
-      expect(outcome.ok).toBe(true);
-      if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
-      expect(outcome.value).toEqual({ isArrayBuffer: true, byteLength: 5, bytes: [104, 101, 108, 108, 111], text: "hello" });
+      expect(await executeFetchRuntime(runtime, code)).toEqual({ isArrayBuffer: true, byteLength: 5, bytes: [104, 101, 108, 108, 111], text: "hello" });
     });
   });
 
@@ -699,19 +634,9 @@ describe("code-mode-mcp pure helpers", () => {
     const secret = "Bearer abcdefghijklmnop";
     const payload = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]), Buffer.from(" " + secret, "utf8")]);
     await withWebfetchFixture(payload, "application/octet-stream", async (url, limits) => {
-      const runtime = Runtime.make({
-        limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
-        typescript: true,
-        translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
-        globals: () => ({
-          fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
-        }),
-      });
+      const runtime = makeFetchRuntime(limits);
       const code = `const r = await fetch(${JSON.stringify(url)}); const b = await r.arrayBuffer(); const t = await r.text(); return { isArrayBuffer: b instanceof ArrayBuffer, bytes: Array.from(new Uint8Array(b)), textHasReplacement: t.includes("\\uFFFD"), textHasSecret: t.includes("abcdefghijklmnop"), textHasRedacted: t.includes("[REDACTED]") };`;
-      const outcome = await runtime.execute(code);
-      expect(outcome.ok).toBe(true);
-      if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
-      expect(outcome.value).toEqual({
+      expect(await executeFetchRuntime(runtime, code)).toEqual({
         isArrayBuffer: true,
         bytes: [...payload],
         textHasReplacement: true,
@@ -736,19 +661,9 @@ describe("code-mode-mcp pure helpers", () => {
   test("fetchTool decodes and scrubs lazily across arrayBuffer(), text(), json(), and HEAD", async () => {
     const jsonPayload = JSON.stringify({ token: "keep-key", api_key: "sk-ant-api03-lazyjson123456", note: "Bearer lazybearer123456" });
     await withWebfetchFixture(jsonPayload, "application/json", async (url, limits) => {
-      const runtime = Runtime.make({
-        limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
-        typescript: true,
-        translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
-        globals: () => ({
-          fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
-        }),
-      });
+      const runtime = makeFetchRuntime(limits);
       const code = `const r = await fetch(${JSON.stringify(url)}, { method: "GET" }); const b = await r.arrayBuffer(); const parsed = await r.json(); const t1 = await r.text(); const t2 = await r.text(); return { status: r.status, ok: r.ok, byteLength: b.byteLength, bytes: Array.from(new Uint8Array(b)), parsed, sameText: t1 === t2, hasKey: t1.includes("sk-ant-api03-lazyjson123456"), hasBearer: t1.includes("lazybearer123456"), hasRedacted: t1.includes("[REDACTED]") };`;
-      const outcome = await runtime.execute(code);
-      expect(outcome.ok).toBe(true);
-      if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
-      expect(outcome.value).toEqual({
+      expect(await executeFetchRuntime(runtime, code)).toEqual({
         status: 200,
         ok: true,
         byteLength: Buffer.byteLength(jsonPayload, "utf8"),
@@ -766,24 +681,14 @@ describe("code-mode-mcp pure helpers", () => {
     });
 
     await withWebfetchFixture("unused", "text/plain", async (url, limits) => {
-      const runtime = Runtime.make({
-        limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
-        typescript: true,
-        translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
-        globals: () => ({
-          fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
-        }),
-      });
+      const runtime = makeFetchRuntime(limits);
       const code = `const r = await fetch(${JSON.stringify(url)}, { method: "HEAD" }); return { status: r.status, text: await r.text(), byteLength: (await r.arrayBuffer()).byteLength };`;
-      const outcome = await runtime.execute(code);
-      expect(outcome.ok).toBe(true);
-      if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
-      expect(outcome.value).toEqual({ status: 200, text: "", byteLength: 0 });
+      expect(await executeFetchRuntime(runtime, code)).toEqual({ status: 200, text: "", byteLength: 0 });
     });
   });
 
   test("fetchTool rejects invalid AbortSignal values and pre-aborted signals before any network request", async () => {
-    await withCountingFetchFixture(
+    await withFetchServer(
       (_req, res) => {
         res.writeHead(200, { "Content-Type": "text/plain" });
         res.end("hello");
@@ -825,21 +730,13 @@ describe("code-mode-mcp pure helpers", () => {
   });
 
   test("psychoscript Runtime rejects invalid AbortSignal values and pre-aborted signals with zero hits", async () => {
-    await withCountingFetchFixture(
+    await withFetchServer(
       (_req, res) => {
         res.writeHead(200, { "Content-Type": "text/plain" });
         res.end("hello");
       },
       async (url, limits, hits) => {
-        const makeRuntime = () =>
-          Runtime.make({
-            limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
-            typescript: true,
-            translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
-            globals: () => ({
-              fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
-            }),
-          });
+        const makeRuntime = () => makeFetchRuntime(limits);
 
         for (const literal of ["123", "{}", '"abort"', "true"]) {
           const outcome = await makeRuntime().execute(`await fetch(${JSON.stringify(url)}, { signal: ${literal} }); return 1;`);
@@ -857,34 +754,25 @@ describe("code-mode-mcp pure helpers", () => {
   });
 
   test("psychoscript Runtime aborts an in-flight fetch when AbortController aborts a held response", async () => {
-    await withCountingFetchFixture(
+    await withFetchServer(
       () => {
         // Held response: never write or end; the abort must tear the request down.
       },
       async (url, limits, hits) => {
-        const runtime = Runtime.make({
-          limits: { timeoutMs: 5_000, maxOutputBytes: 4_096 },
-          typescript: true,
-          translate: { functions: "drop", promises: "await", arrayBuffers: "preserve" },
-          globals: () => ({
-            fetch: Host.fn(async ([rawUrl, init]: any[]) => fetchTool(rawUrl, init, limits), { type: "async" }),
-            waitHit: Host.fn(
-              async () => {
-                for (let i = 0; i < 200; i += 1) {
-                  if (hits() >= 1) return 1;
-                  await new Promise((resolve) => setTimeout(resolve, 10));
-                }
-                return 0;
-              },
-              { type: "async" },
-            ),
-          }),
-        });
+        const runtime = makeFetchRuntime(limits, () => ({
+          waitHit: Host.fn(
+            async () => {
+              for (let i = 0; i < 200; i += 1) {
+                if (hits() >= 1) return 1;
+                await new Promise((resolve) => setTimeout(resolve, 10));
+              }
+              return 0;
+            },
+            { type: "async" },
+          ),
+        }));
         const code = `const c = new AbortController(); const p = fetch(${JSON.stringify(url)}, { signal: c.signal }); const h = await waitHit(); c.abort(); try { await p; return { ok: true, h }; } catch (e) { return { aborted: true, h, name: e && e.name, message: String(e && e.message || e) }; }`;
-        const outcome = await runtime.execute(code);
-        expect(outcome.ok).toBe(true);
-        if (!outcome.ok) throw new Error(JSON.stringify(outcome.error));
-        const value = outcome.value as any;
+        const value = await executeFetchRuntime(runtime, code);
         expect(value.aborted).toBe(true);
         expect(value.h).toBe(1);
         expect(["AbortError", "Error"]).toContain(value.name);
@@ -895,21 +783,14 @@ describe("code-mode-mcp pure helpers", () => {
   });
 
   test("executeCodeModeScript exposes abort globals and maps signal validation and aborts", async () => {
-    const root = createWorkspaceFixture();
-    try {
-      const runExec = async (code: string) =>
-        executeCodeModeScript(
-          { workspaceRoot: root, timeoutMs: 5_000, maxOutputBytes: 1024 * 1024, maxFileBytes: 1024 * 1024, maxToolCalls: 1_000, code, mcpServerNames: [] },
-          { search: async () => [], call: async () => ({}) },
-          undefined,
-        );
-
+    await withWorkspaceFixture(async (root) => {
+      const runExec = (code: string) => runCodeModeScript(root, code);
       const globals = await runExec(
         "const c = new AbortController(); return { ac: typeof AbortController, as: typeof AbortSignal, de: typeof DOMException, inst: c.signal instanceof AbortSignal };",
       );
       expect(globals.output.result).toEqual({ ac: "function", as: "function", de: "function", inst: true });
 
-      await withCountingFetchFixture(
+      await withFetchServer(
         (_req, res) => {
           res.writeHead(200, { "Content-Type": "text/plain" });
           res.end("hello");
@@ -920,8 +801,8 @@ describe("code-mode-mcp pure helpers", () => {
             (err: unknown) => err,
           );
           expect(invalid).toBeInstanceOf(DiagnosticError);
-          expect((invalid as any).diagnostic.kind).toBe("InvalidToolInput");
-          expect(String((invalid as any).diagnostic.message)).toContain("fetch signal must be an AbortSignal");
+          expect(diagnosticOf(invalid).kind).toBe("InvalidToolInput");
+          expect(String(diagnosticOf(invalid).message)).toContain("fetch signal must be an AbortSignal");
           expect(hits()).toBe(0);
 
           const preAborted = await runExec(`await fetch(${JSON.stringify(url)}, { signal: AbortSignal.abort() }); return 1;`).then(
@@ -929,8 +810,8 @@ describe("code-mode-mcp pure helpers", () => {
             (err: unknown) => err,
           );
           expect(preAborted).toBeInstanceOf(DiagnosticError);
-          expect((preAborted as any).diagnostic.kind).toBe("ToolFailure");
-          expect(String((preAborted as any).diagnostic.message)).toContain("operation was aborted");
+          expect(diagnosticOf(preAborted).kind).toBe("ToolFailure");
+          expect(String(diagnosticOf(preAborted).message)).toContain("operation was aborted");
           expect(hits()).toBe(0);
 
           const nullSignal = await runExec(`const r = await fetch(${JSON.stringify(url)}, { signal: null }); return { status: r.status, text: await r.text() };`);
@@ -938,9 +819,7 @@ describe("code-mode-mcp pure helpers", () => {
           expect(hits()).toBe(1);
         },
       );
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    });
   });
 });
 
@@ -950,6 +829,10 @@ const WORKER_MAX_INPUT_BYTES = 4 * 1024 * 1024;
 const WORKER_OVER_LIMIT_EXTRA = 65_536;
 const WORKER_MESSAGE_TIMEOUT_MS = 4_000;
 const WORKER_TEST_TIMEOUT_MS = 15_000;
+const WORKER_64K_ENV: Record<string, string> = {
+  OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
+  OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
+};
 
 const READ_GLOB_GREP_CODE = [
   "const out = {};",
@@ -996,6 +879,59 @@ function createWorkspaceFixture(): string {
     throw error;
   }
   return root;
+}
+
+async function withWorkspaceFixture<T>(fn: (root: string) => T | Promise<T>): Promise<T> {
+  const root = createWorkspaceFixture();
+  try {
+    return await fn(root);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function writeWorkspaceFile(root: string, rel: string, content: string): void {
+  const target = path.join(root, ...rel.split("/"));
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, content, "utf8");
+}
+
+function trySymlink(target: string, linkPath: string, type?: "junction" | "file"): boolean {
+  try {
+    if (type) fs.symlinkSync(target, linkPath, type);
+    else fs.symlinkSync(target, linkPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function removeLink(linkPath: string): void {
+  try {
+    fs.unlinkSync(linkPath);
+  } catch {
+    try {
+      fs.rmdirSync(linkPath);
+    } catch {}
+  }
+}
+
+function runCodeModeScript(root: string, code: string, onPrepared?: () => void): Promise<any> {
+  return executeCodeModeScript(
+    { workspaceRoot: root, timeoutMs: 5_000, maxOutputBytes: 1024 * 1024, maxFileBytes: 1024 * 1024, maxToolCalls: 1_000, code, mcpServerNames: [], onPrepared },
+    { search: async () => [], call: async () => ({}) },
+    undefined,
+  );
+}
+
+interface DiagnosticInfo {
+  readonly kind?: string;
+  readonly message?: string;
+  readonly suggestions?: string[];
+}
+
+function diagnosticOf(error: unknown): DiagnosticInfo {
+  return (error as { readonly diagnostic: DiagnosticInfo }).diagnostic;
 }
 
 function startWorker(root: string, envOverrides: Record<string, string> = {}, binary: string = process.execPath, messageTimeoutMs: number = WORKER_MESSAGE_TIMEOUT_MS): WorkerHandle {
@@ -1104,29 +1040,67 @@ async function withWorkerFixture(run: (worker: WorkerHandle, root: string) => Pr
     worker = startWorker(root, envOverrides, binary, messageTimeoutMs);
     await run(worker, root);
   } finally {
-    if (worker) {
-      try {
-        worker.child.kill("SIGKILL");
-      } catch {}
-      await worker.exited;
-    }
+    try {
+      worker?.child.kill("SIGKILL");
+    } catch {}
+    await worker?.exited;
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
 
+async function nextMessage(worker: WorkerHandle, type: string): Promise<WorkerMessage> {
+  const message = await worker.next((pending) => pending.type === type);
+  expect(message.type).toBe(type);
+  return message;
+}
+
+function expectExit(exit: WorkerExit, code: number): void {
+  expect(exit.timedOut).toBe(false);
+  expect(exit.code).toBe(code);
+  expect(exit.signal).toBeNull();
+}
+
+function expectCleanExit(exit: WorkerExit): void {
+  expectExit(exit, 0);
+}
+
+interface WorkerRunContext {
+  readonly worker: WorkerHandle;
+  readonly root: string;
+  readonly done: WorkerMessage;
+}
+
+interface WorkerRunOptions {
+  readonly env?: Record<string, string>;
+  readonly binary?: string;
+  readonly messageTimeoutMs?: number;
+  readonly extra?: Record<string, unknown>;
+  readonly prepare?: (root: string) => void;
+  readonly ok?: boolean;
+}
+
+async function withWorkerRun(
+  code: string,
+  check: (ctx: WorkerRunContext) => void | Promise<void>,
+  options: WorkerRunOptions = {},
+): Promise<void> {
+  await withWorkerFixture(async (worker, root) => {
+    options.prepare?.(root);
+    worker.send({ type: "run", code, ...options.extra });
+    const done = await nextMessage(worker, "done");
+    expectCleanExit(await worker.exited);
+    expect(done.ok).toBe(options.ok ?? true);
+    await check({ worker, root, done });
+  }, options.env, options.binary, options.messageTimeoutMs);
+}
+
+function workerTest(name: string, code: string, check: (ctx: WorkerRunContext) => void | Promise<void>, options: WorkerRunOptions = {}): void {
+  test(name, () => withWorkerRun(code, check, options), WORKER_TEST_TIMEOUT_MS);
+}
+
 describe("executeCodeModeScript prepared signal", () => {
-  const runDirect = async (code: string, onPrepared: () => void): Promise<any> => {
-    const root = createWorkspaceFixture();
-    try {
-      return await executeCodeModeScript(
-        { workspaceRoot: root, timeoutMs: 5_000, maxOutputBytes: 1024 * 1024, maxFileBytes: 1024 * 1024, maxToolCalls: 1_000, code, mcpServerNames: [], onPrepared },
-        { search: async () => [], call: async () => ({}) },
-        undefined,
-      );
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  };
+  const runDirect = (code: string, onPrepared: () => void): Promise<any> =>
+    withWorkspaceFixture((root) => runCodeModeScript(root, code, onPrepared));
 
   test("invokes onPrepared for valid JavaScript and TypeScript syntax", async () => {
     let jsPrepared = 0;
@@ -1143,33 +1117,25 @@ describe("executeCodeModeScript prepared signal", () => {
     let syntaxPrepared = 0;
     const syntaxErr = await runDirect("const broken = (", () => { syntaxPrepared += 1; }).catch((e: unknown) => e);
     expect(syntaxErr).toBeInstanceOf(DiagnosticError);
-    expect((syntaxErr as any).diagnostic.kind).toBe("ParseError");
+    expect(diagnosticOf(syntaxErr).kind).toBe("ParseError");
     expect(syntaxPrepared).toBe(0);
     let emptyPrepared = 0;
     const emptyErr = await runDirect("   \n\t", () => { emptyPrepared += 1; }).catch((e: unknown) => e);
     expect(emptyErr).toBeInstanceOf(DiagnosticError);
-    expect((emptyErr as any).diagnostic.kind).toBe("ParseError");
+    expect(diagnosticOf(emptyErr).kind).toBe("ParseError");
     expect(emptyPrepared).toBe(0);
   });
 });
 
 describe("warm worker subprocess", () => {
-  test("executes cleanly after startup warmup and exits one-shot", async () => {
-    await withWorkerFixture(async (worker) => {
-      worker.send({ type: "run", code: "const x: number = 6; return { value: x * 7 };" });
-      const done = await worker.next((message) => message.type === "done");
-      expect(done.ok).toBe(true);
-      expect(done.output.result).toEqual({ value: 42 });
-      const exit = await worker.exited;
-      expect(exit.timedOut).toBe(false);
-      expect(exit.code).toBe(0);
-    });
+  workerTest("executes cleanly after startup warmup and exits one-shot", "const x: number = 6; return { value: x * 7 };", ({ done }) => {
+    expect(done.output.result).toEqual({ value: 42 });
   });
 
   test("keepAlive keeps the worker alive for sequential runs and stdin close exits cleanly; omitting keepAlive exits after one run", async () => {
     await withWorkerFixture(async (worker) => {
       worker.send({ type: "run", code: "return 1;", keepAlive: true });
-      const first = await worker.next((message) => message.type === "done");
+      const first = await nextMessage(worker, "done");
       expect(first.ok).toBe(true);
       expect(first.reusable).toBe(true);
       expect(first.output.result).toBe(1);
@@ -1177,28 +1143,20 @@ describe("warm worker subprocess", () => {
       expect(worker.child.signalCode).toBeNull();
 
       worker.send({ type: "run", code: "let secondRunLocal = 2; return secondRunLocal;", keepAlive: true });
-      const second = await worker.next((message) => message.type === "done");
+      const second = await nextMessage(worker, "done");
       expect(second.ok).toBe(true);
       expect(second.reusable).toBe(true);
       expect(second.output.result).toBe(2);
       expect(worker.child.exitCode).toBeNull();
 
       worker.child.stdin.end();
-      const exit = await worker.exited;
-      expect(exit.timedOut).toBe(false);
-      expect(exit.code).toBe(0);
+      expectCleanExit(await worker.exited);
     }, {}, process.execPath, WORKER_TEST_TIMEOUT_MS);
 
-    await withWorkerFixture(async (worker) => {
-      worker.send({ type: "run", code: "return 3;" });
-      const done = await worker.next((message) => message.type === "done");
-      expect(done.ok).toBe(true);
+    await withWorkerRun("return 3;", ({ done }) => {
       expect(done.reusable).toBe(false);
       expect(done.output.result).toBe(3);
-      const exit = await worker.exited;
-      expect(exit.timedOut).toBe(false);
-      expect(exit.code).toBe(0);
-    }, {}, process.execPath, WORKER_TEST_TIMEOUT_MS);
+    }, { binary: process.execPath, messageTimeoutMs: WORKER_TEST_TIMEOUT_MS });
   });
 
   test(
@@ -1212,13 +1170,11 @@ describe("warm worker subprocess", () => {
             type: "run",
             code: "const found = await search({ query: 'w' }); const file = await tools.read({ path: 'notes.txt', offset: 1, limit: 2, lineNumbers: true }); return { found, content: file.content };",
           });
-          const searchCall = await worker.next((message) => message.type === "mcp_search");
+          const searchCall = await nextMessage(worker, "mcp_search");
           expect(searchCall.query).toBe("w");
           worker.send({ type: "mcp_response", id: searchCall.id, ok: true, value: [{ server: "demo", tool: "ping_read" }] });
-          const done = await worker.next((message) => message.type === "done");
-          const exit = await worker.exited;
-          expect(exit.timedOut).toBe(false);
-          expect(exit.code).toBe(0);
+          const done = await nextMessage(worker, "done");
+          expectCleanExit(await worker.exited);
           expect(done.ok).toBe(true);
           expect(done.output.result).toEqual({
             found: [{ server: "demo", tool: "ping_read" }],
@@ -1235,18 +1191,7 @@ describe("warm worker subprocess", () => {
 });
 
 describe("erasable TypeScript annotations in execute scripts", () => {
-  const runScript = async (code: string): Promise<any> => {
-    const root = createWorkspaceFixture();
-    try {
-      return await executeCodeModeScript(
-        { workspaceRoot: root, timeoutMs: 5_000, maxOutputBytes: 1024 * 1024, maxFileBytes: 1024 * 1024, maxToolCalls: 1_000, code, mcpServerNames: [] },
-        { search: async () => [], call: async () => ({}) },
-        undefined,
-      );
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  };
+  const runScript = (code: string): Promise<any> => withWorkspaceFixture((root) => runCodeModeScript(root, code));
 
   test("executes typed variables, function types, assertions, interfaces, and type aliases", async () => {
     const result = await runScript([
@@ -1271,22 +1216,16 @@ describe("erasable TypeScript annotations in execute scripts", () => {
   test("reports a DiagnosticError ParseError for invalid typed syntax", async () => {
     const err = await runScript("const value: = 1; return value;").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DiagnosticError);
-    expect((err as any).diagnostic.kind).toBe("ParseError");
-    expect(String((err as any).diagnostic.message)).toContain("value");
+    expect(diagnosticOf(err).kind).toBe("ParseError");
+    expect(String(diagnosticOf(err).message)).toContain("value");
   });
 });
 
 describe("glob sortBy none early-stop and sandbox diagnostics", () => {
-  const runScript = async (root: string, code: string): Promise<any> =>
-    executeCodeModeScript(
-      { workspaceRoot: root, timeoutMs: 5_000, maxOutputBytes: 1024 * 1024, maxFileBytes: 1024 * 1024, maxToolCalls: 1_000, code, mcpServerNames: [] },
-      { search: async () => [], call: async () => ({}) },
-      undefined,
-    );
+  const runScript = (root: string, code: string): Promise<any> => runCodeModeScript(root, code);
 
-  test("sortBy none stops after limit+1 matches, returns exact limit with truncated true, and invalid sortBy names all three modes", async () => {
-    const root = createWorkspaceFixture();
-    try {
+  test("sortBy none stops after limit+1 matches, returns exact limit with truncated true, and invalid sortBy names all three modes", () =>
+    withWorkspaceFixture(async (root) => {
       for (let i = 0; i < 5; i += 1) fs.writeFileSync(path.join(root, `extra-${i}.txt`), "x", "utf8");
       const limited = await runScript(root, 'return await tools.glob({ pattern: "*.txt", sortBy: "none", limit: 2 });');
       expect(limited.output.result.files).toHaveLength(2);
@@ -1300,15 +1239,11 @@ describe("glob sortBy none early-stop and sandbox diagnostics", () => {
 
       const invalid = await runScript(root, 'return await tools.glob({ pattern: "*.txt", sortBy: "bogus" });').catch((e: unknown) => e);
       expect(invalid).toBeInstanceOf(DiagnosticError);
-      expect(String((invalid as any).diagnostic.message)).toContain("sortBy must be 'path', 'mtime', or 'none'");
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
+      expect(String(diagnosticOf(invalid).message)).toContain("sortBy must be 'path', 'mtime', or 'none'");
+    }));
 
-  test("timer, eval, and Node-global references attach concrete sandbox suggestions", async () => {
-    const root = createWorkspaceFixture();
-    try {
+  test("timer, eval, and Node-global references attach concrete sandbox suggestions", () =>
+    withWorkspaceFixture(async (root) => {
       const cases: Array<{ readonly code: string; readonly suggestion: string }> = [
         { code: "setTimeout(() => {}, 1); return 1;", suggestion: "No timers (setTimeout/setInterval) exist in Code Mode; use tool wait_for/timeout options or return immediately." },
         { code: 'return eval("1 + 1");', suggestion: "Dynamic eval/Function is unavailable in Code Mode; run static JS directly." },
@@ -1317,500 +1252,349 @@ describe("glob sortBy none early-stop and sandbox diagnostics", () => {
       for (const { code, suggestion } of cases) {
         const err = await runScript(root, code).catch((e: unknown) => e);
         expect(err).toBeInstanceOf(DiagnosticError);
-        expect((err as any).diagnostic.suggestions).toContain(suggestion);
+        expect(diagnosticOf(err).suggestions).toContain(suggestion);
       }
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
+    }));
 });
 
 describe("code-mode-mcp worker subprocess", () => {
-  test(
-    "prepared message precedes done for valid code and is absent on syntax error",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", code: "return { ok: true };" });
-        const prepared = await worker.next((message) => message.type === "prepared");
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(prepared.type).toBe("prepared");
-        expect(done.ok).toBe(true);
-        expect(worker.messages.findIndex((m) => m.type === "prepared")).toBeLessThan(worker.messages.findIndex((m) => m.type === "done"));
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-      });
-      await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", code: "const broken = (" });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(done.ok).toBe(false);
-        expect(done.diagnostic.kind).toBe("ParseError");
-        expect(worker.messages.some((m) => m.type === "prepared")).toBe(false);
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+  test("prepared message precedes done for valid code and is absent on syntax error", async () => {
+    await withWorkerFixture(async (worker) => {
+      worker.send({ type: "run", code: "return { ok: true };" });
+      const prepared = await nextMessage(worker, "prepared");
+      const done = await nextMessage(worker, "done");
+      expect(prepared.type).toBe("prepared");
+      expect(worker.messages.findIndex((m) => m.type === "prepared")).toBeLessThan(worker.messages.findIndex((m) => m.type === "done"));
+      expectCleanExit(await worker.exited);
+    });
+    await withWorkerFixture(async (worker) => {
+      worker.send({ type: "run", code: "const broken = (" });
+      const done = await nextMessage(worker, "done");
+      expect(done.ok).toBe(false);
+      expect(done.diagnostic.kind).toBe("ParseError");
+      expect(worker.messages.some((m) => m.type === "prepared")).toBe(false);
+      expectCleanExit(await worker.exited);
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 
-  test(
+  workerTest(
     "read, glob, grep, multiline context, limits, skipped files, and sensitive path denial",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", code: READ_GLOB_GREP_CODE });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        const result = done.output.result;
-        expect(result.read.path).toBe("notes.txt");
-        expect(result.read.content).toBe("1: alpha\n2: needle one\n3: beta");
-        expect(result.read.totalLines).toBe(6);
-        expect(result.read.truncated).toBe(true);
-        expect(result.glob.files).toEqual(["large.txt", "multi.txt", "notes.txt"]);
-        expect(result.grep.matches.length).toBe(1);
-        expect(result.grep.matches[0].path).toBe("notes.txt");
-        expect(result.grep.matches[0].line).toBe(2);
-        expect(result.grep.matches[0].text).toBe("needle one");
-        expect(result.grep.matches[0].before).toEqual(["alpha"]);
-        expect(result.grep.matches[0].after).toEqual(["beta"]);
-        expect(result.grep.skippedFiles).toBe(3);
-        expect(result.multi.matches.length).toBe(1);
-        expect(result.multi.matches[0].path).toBe("multi.txt");
-        expect(result.multi.matches[0].line).toBe(2);
-        expect(result.multi.matches[0].text).toBe("foo\nbar");
-        expect(result.multi.matches[0].before).toEqual(["begin"]);
-        expect(result.multi.matches[0].after).toEqual(["end"]);
-        expect(typeof result.envErr).toBe("string");
-        expect(result.envErr).toContain("sensitive file");
-        expect(result.envErr).toContain(".env");
-        expect(
-          worker.messages.some(
-            (message) => message.type === "tool_event" && message.tool === "read" && message.status === "error",
-          ),
-        ).toBe(true);
-      });
+    READ_GLOB_GREP_CODE,
+    ({ worker, done }) => {
+      const result = done.output.result;
+      expect(result.read.path).toBe("notes.txt");
+      expect(result.read.content).toBe("1: alpha\n2: needle one\n3: beta");
+      expect(result.read.totalLines).toBe(6);
+      expect(result.read.truncated).toBe(true);
+      expect(result.glob.files).toEqual(["large.txt", "multi.txt", "notes.txt"]);
+      expect(result.grep.matches.length).toBe(1);
+      expect(result.grep.matches[0].path).toBe("notes.txt");
+      expect(result.grep.matches[0].line).toBe(2);
+      expect(result.grep.matches[0].text).toBe("needle one");
+      expect(result.grep.matches[0].before).toEqual(["alpha"]);
+      expect(result.grep.matches[0].after).toEqual(["beta"]);
+      expect(result.grep.skippedFiles).toBe(3);
+      expect(result.multi.matches.length).toBe(1);
+      expect(result.multi.matches[0].path).toBe("multi.txt");
+      expect(result.multi.matches[0].line).toBe(2);
+      expect(result.multi.matches[0].text).toBe("foo\nbar");
+      expect(result.multi.matches[0].before).toEqual(["begin"]);
+      expect(result.multi.matches[0].after).toEqual(["end"]);
+      expect(typeof result.envErr).toBe("string");
+      expect(result.envErr).toContain("sensitive file");
+      expect(result.envErr).toContain(".env");
+      expect(
+        worker.messages.some(
+          (message) => message.type === "tool_event" && message.tool === "read" && message.status === "error",
+        ),
+      ).toBe(true);
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
-    "host-proxied MCP success returns the result and call summary",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({
-          type: "run",
-          mcpServerNames: ["mcp"],
-          code: "return await tools.mcp.echo({ value: 7 });",
-        });
-        const call = await worker.next((message) => message.type === "mcp_call");
-        worker.send({ type: "mcp_response", id: call.id, ok: true, value: { echoed: 7 } });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        expect(done.output.result.echoed).toBe(7);
-        expect(Array.isArray(done.toolCalls)).toBe(true);
-        expect(done.toolCalls.length).toBe(1);
-        expect(done.toolCalls[0].tool).toBe("mcp.echo");
-        expect(done.toolCalls[0].status).toBe("completed");
-        const calls = worker.messages.filter((message) => message.type === "mcp_call");
-        expect(calls.length).toBe(1);
-        expect(calls[0].server).toBe("mcp");
-        expect(calls[0].tool).toBe("echo");
-        expect(calls[0].args.value).toBe(7);
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+  test("host-proxied MCP success returns the result and call summary", async () => {
+    await withWorkerFixture(async (worker) => {
+      worker.send({ type: "run", mcpServerNames: ["mcp"], code: "return await tools.mcp.echo({ value: 7 });" });
+      const call = await nextMessage(worker, "mcp_call");
+      worker.send({ type: "mcp_response", id: call.id, ok: true, value: { echoed: 7 } });
+      const done = await nextMessage(worker, "done");
+      expect(done.output.result.echoed).toBe(7);
+      expect(Array.isArray(done.toolCalls)).toBe(true);
+      expect(done.toolCalls.length).toBe(1);
+      expect(done.toolCalls[0].tool).toBe("mcp.echo");
+      expect(done.toolCalls[0].status).toBe("completed");
+      const calls = worker.messages.filter((message) => message.type === "mcp_call");
+      expect(calls.length).toBe(1);
+      expect(calls[0].server).toBe("mcp");
+      expect(calls[0].tool).toBe("echo");
+      expect(calls[0].args.value).toBe(7);
+      expectCleanExit(await worker.exited);
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 
-  test(
-    "host-proxied MCP error surfaces the failure message",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({
-          type: "run",
-          mcpServerNames: ["mcp"],
-          code: "return await tools.mcp.echo({ value: 7 });",
-        });
-        const call = await worker.next((message) => message.type === "mcp_call");
-        worker.send({
-          type: "mcp_response",
-          id: call.id,
-          ok: false,
-          kind: "ToolFailure",
-          error: "host exploded",
-        });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(false);
-        expect(typeof done.error).toBe("string");
-        expect(done.error).toContain("host exploded");
-        const calls = worker.messages.filter((message) => message.type === "mcp_call");
-        expect(calls.length).toBe(1);
-        expect(calls[0].server).toBe("mcp");
-        expect(calls[0].tool).toBe("echo");
-        expect(calls[0].args.value).toBe(7);
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+  test("host-proxied MCP error surfaces the failure message", async () => {
+    await withWorkerFixture(async (worker) => {
+      worker.send({ type: "run", mcpServerNames: ["mcp"], code: "return await tools.mcp.echo({ value: 7 });" });
+      const call = await nextMessage(worker, "mcp_call");
+      worker.send({ type: "mcp_response", id: call.id, ok: false, kind: "ToolFailure", error: "host exploded" });
+      const done = await nextMessage(worker, "done");
+      expect(done.ok).toBe(false);
+      expect(typeof done.error).toBe("string");
+      expect(done.error).toContain("host exploded");
+      const calls = worker.messages.filter((message) => message.type === "mcp_call");
+      expect(calls.length).toBe(1);
+      expect(calls[0].server).toBe("mcp");
+      expect(calls[0].tool).toBe("echo");
+      expect(calls[0].args.value).toBe(7);
+      expectCleanExit(await worker.exited);
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 
-  test(
-    "host-proxied out-of-order MCP responses preserve Promise.all order",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({
-          type: "run",
-          mcpServerNames: ["mcp"],
-          code: "return await Promise.all([tools.mcp.echo({ n: 1 }), tools.mcp.echo({ n: 2 })]);",
-        });
-        const first = await worker.next((message) => message.type === "mcp_call");
-        const second = await worker.next((message) => message.type === "mcp_call");
-        const calls = [first, second].sort((a, b) => Number(a.args?.n) - Number(b.args?.n));
-        const replies: { n?: number; id?: number }[] = [];
-        for (const call of [...calls].reverse()) {
-          replies.push({ n: call.args?.n, id: call.id });
-          worker.send({ type: "mcp_response", id: call.id, ok: true, value: { n: call.args?.n } });
-        }
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(replies.length).toBe(2);
-        expect(replies[0]!.n).toBe(2);
-        expect(replies[1]!.n).toBe(1);
-        expect(done.ok).toBe(true);
-        expect(done.output.result).toEqual([{ n: 1 }, { n: 2 }]);
-        const emittedCalls = worker.messages.filter((message) => message.type === "mcp_call");
-        expect(emittedCalls.length).toBe(2);
-        expect(emittedCalls.every((call) => call.server === "mcp" && call.tool === "echo")).toBe(true);
+  test("host-proxied out-of-order MCP responses preserve Promise.all order", async () => {
+    await withWorkerFixture(async (worker) => {
+      worker.send({
+        type: "run",
+        mcpServerNames: ["mcp"],
+        code: "return await Promise.all([tools.mcp.echo({ n: 1 }), tools.mcp.echo({ n: 2 })]);",
       });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+      const first = await nextMessage(worker, "mcp_call");
+      const second = await nextMessage(worker, "mcp_call");
+      const calls = [first, second].sort((a, b) => Number(a.args?.n) - Number(b.args?.n));
+      const replies: { n?: number; id?: number }[] = [];
+      for (const call of [...calls].reverse()) {
+        replies.push({ n: call.args?.n, id: call.id });
+        worker.send({ type: "mcp_response", id: call.id, ok: true, value: { n: call.args?.n } });
+      }
+      const done = await nextMessage(worker, "done");
+      expect(replies.length).toBe(2);
+      expect(replies[0]!.n).toBe(2);
+      expect(replies[1]!.n).toBe(1);
+      expect(done.output.result).toEqual([{ n: 1 }, { n: 2 }]);
+      const emittedCalls = worker.messages.filter((message) => message.type === "mcp_call");
+      expect(emittedCalls.length).toBe(2);
+      expect(emittedCalls.every((call) => call.server === "mcp" && call.tool === "echo")).toBe(true);
+      expectCleanExit(await worker.exited);
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 
-  test(
-    "tool namespace uses own-property lookups and keeps Object prototype names as MCP servers",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({
-          type: "run",
-          mcpServerNames: ["toString"],
-          code: 'let ctor; try { await tools.constructor({}); ctor = "resolved"; } catch (e) { ctor = String(e && e.message || e); } return { echo: await tools.toString.echo({ value: 3 }), ctor };',
-        });
-        const call = await worker.next((message) => message.type === "mcp_call");
-        worker.send({ type: "mcp_response", id: call.id, ok: true, value: { echoed: call.args.value } });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        expect(done.output.result.echo).toEqual({ echoed: 3 });
-        expect(typeof done.output.result.ctor).toBe("string");
-        expect(done.output.result.ctor).toContain("tools.constructor");
-        expect(call.server).toBe("toString");
-        expect(call.tool).toBe("echo");
-        expect(call.args.value).toBe(3);
+  test("tool namespace uses own-property lookups and keeps Object prototype names as MCP servers", async () => {
+    await withWorkerFixture(async (worker) => {
+      worker.send({
+        type: "run",
+        mcpServerNames: ["toString"],
+        code: 'let ctor; try { await tools.constructor({}); ctor = "resolved"; } catch (e) { ctor = String(e && e.message || e); } return { echo: await tools.toString.echo({ value: 3 }), ctor };',
       });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+      const call = await nextMessage(worker, "mcp_call");
+      worker.send({ type: "mcp_response", id: call.id, ok: true, value: { echoed: call.args.value } });
+      const done = await nextMessage(worker, "done");
+      expect(done.output.result.echo).toEqual({ echoed: 3 });
+      expect(typeof done.output.result.ctor).toBe("string");
+      expect(done.output.result.ctor).toContain("tools.constructor");
+      expect(call.server).toBe("toString");
+      expect(call.tool).toBe("echo");
+      expect(call.args.value).toBe(3);
+      expectCleanExit(await worker.exited);
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 
-  test(
-    "duplicate run message is ignored by the single-run gate",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({
-          type: "run",
-          mcpServerNames: ["mcp"],
-          code: "return await tools.mcp.echo({ first: true });",
-        });
-        const call = await worker.next((message) => message.type === "mcp_call");
-        worker.send({ type: "run", mcpServerNames: ["mcp"], code: "return 'SECOND';" });
-        worker.send({ type: "mcp_response", id: call.id, ok: true, value: { first: true } });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        const doneMessages = worker.messages.filter((message) => message.type === "done");
-        expect(exit.timedOut).toBe(false);
-        expect(doneMessages.length).toBe(1);
-        expect(done.ok).toBe(true);
-        expect(done.output?.result?.first).toBe(true);
-        expect(done.output.result).not.toBe("SECOND");
-        expect(exit.code).toBe(0);
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+  test("duplicate run message is ignored by the single-run gate", async () => {
+    await withWorkerFixture(async (worker) => {
+      worker.send({ type: "run", mcpServerNames: ["mcp"], code: "return await tools.mcp.echo({ first: true });" });
+      const call = await nextMessage(worker, "mcp_call");
+      worker.send({ type: "run", mcpServerNames: ["mcp"], code: "return 'SECOND';" });
+      worker.send({ type: "mcp_response", id: call.id, ok: true, value: { first: true } });
+      const done = await nextMessage(worker, "done");
+      const doneMessages = worker.messages.filter((message) => message.type === "done");
+      expect(doneMessages.length).toBe(1);
+      expect(done.output?.result?.first).toBe(true);
+      expect(done.output.result).not.toBe("SECOND");
+      expectCleanExit(await worker.exited);
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 
-  test(
-    "maxOutputBytes rejects oversized execution output",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", code: "return 'x'.repeat(2048);" });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(done.ok).toBe(false);
-        expect(done.diagnostic.kind).toBe("Truncated");
-        expect(String(done.error ?? "")).toContain("output limit");
-        expect(exit.code).toBe(0);
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+  workerTest("maxOutputBytes rejects oversized execution output", "return 'x'.repeat(2048);", ({ done }) => {
+    expect(done.diagnostic.kind).toBe("Truncated");
+    expect(String(done.error ?? "")).toContain("output limit");
+  }, { ok: false });
 
-  test(
+  workerTest(
     "intermediate tool results above maxOutputBytes but within maxFileBytes succeed when filtered to compact final output",
-    async () => {
-      await withWorkerFixture(
-        async (worker) => {
-          worker.send({
-            type: "run",
-            code: 'const r = await tools.read({ path: "large.txt" }); return { length: r.content.length, truncated: r.truncated };',
-          });
-          const done = await worker.next((message) => message.type === "done");
-          const exit = await worker.exited;
-          expect(exit.timedOut).toBe(false);
-          expect(exit.code).toBe(0);
-          expect(done.ok).toBe(true);
-          expect(done.output.result).toEqual({ length: 1507, truncated: false });
-        },
-        {
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "1024",
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
-        },
-      );
+    'const r = await tools.read({ path: "large.txt" }); return { length: r.content.length, truncated: r.truncated };',
+    ({ done }) => {
+      expect(done.output.result).toEqual({ length: 1507, truncated: false });
     },
-    WORKER_TEST_TIMEOUT_MS,
+    {
+      env: {
+        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "1024",
+        OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
+      },
+    },
   );
 
-  test(
+  workerTest(
     "default unlimited tool calls allow more than 256 calls while tool events stay capped at 256",
-    async () => {
-      await withWorkerFixture(
-        async (worker) => {
-          worker.send({
-            type: "run",
-            code: 'let count = 0; for (let i = 0; i < 300; i += 1) { const r = await tools.glob({ pattern: "notes.txt" }); count += r.files.length; } return { count };',
-          });
-          const done = await worker.next((message) => message.type === "done");
-          const exit = await worker.exited;
-          expect(exit.timedOut).toBe(false);
-          expect(exit.code).toBe(0);
-          expect(done.ok).toBe(true);
-          expect(done.output.result).toEqual({ count: 300 });
-          expect(done.toolCalls.length).toBe(64);
-          const toolEvents = worker.messages.filter((message) => message.type === "tool_event");
-          expect(toolEvents.length).toBe(256);
-        },
-      );
+    'let count = 0; for (let i = 0; i < 300; i += 1) { const r = await tools.glob({ pattern: "notes.txt" }); count += r.files.length; } return { count };',
+    ({ worker, done }) => {
+      expect(done.output.result).toEqual({ count: 300 });
+      expect(done.toolCalls.length).toBe(64);
+      const toolEvents = worker.messages.filter((message) => message.type === "tool_event");
+      expect(toolEvents.length).toBe(256);
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
-    "search allows more than 64 calls with the default unlimited worker settings",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({
-          type: "run",
-          code: 'let count = 0; for (let i = 0; i < 70; i += 1) { const r = await search({ query: "q" + i }); count += r.hits; } return { count };',
-        });
-        for (let i = 0; i < 70; i += 1) {
-          const searchMessage = await worker.next((message) => message.type === "mcp_search");
-          worker.send({ type: "mcp_response", id: searchMessage.id, ok: true, value: { hits: 1 } });
-        }
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        expect(done.output.result).toEqual({ count: 70 });
-        const searchMessages = worker.messages.filter((message) => message.type === "mcp_search");
-        expect(searchMessages.length).toBe(70);
-        expect(done.toolCalls.length).toBe(64);
+  test("search allows more than 64 calls with the default unlimited worker settings", async () => {
+    await withWorkerFixture(async (worker) => {
+      worker.send({
+        type: "run",
+        code: 'let count = 0; for (let i = 0; i < 70; i += 1) { const r = await search({ query: "q" + i }); count += r.hits; } return { count };',
       });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+      for (let i = 0; i < 70; i += 1) {
+        const searchMessage = await nextMessage(worker, "mcp_search");
+        worker.send({ type: "mcp_response", id: searchMessage.id, ok: true, value: { hits: 1 } });
+      }
+      const done = await nextMessage(worker, "done");
+      expect(done.output.result).toEqual({ count: 70 });
+      const searchMessages = worker.messages.filter((message) => message.type === "mcp_search");
+      expect(searchMessages.length).toBe(70);
+      expect(done.toolCalls.length).toBe(64);
+      expectCleanExit(await worker.exited);
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 
-  test(
-    "MAX_INPUT_BYTES oversized line is rejected",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        const prefix = JSON.stringify({ type: "run", code: "return 1;" });
-        const paddingLength =
-          WORKER_MAX_INPUT_BYTES + WORKER_OVER_LIMIT_EXTRA + 1024 - Buffer.byteLength(prefix, "utf8");
-        await worker.sendRaw(prefix + " ".repeat(Math.max(1, paddingLength)));
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(done.ok).toBe(false);
-        expect(typeof done.error).toBe("string");
-        expect(done.error).toContain("exceeded limit");
-        expect(exit.code).toBe(1);
+  test("MAX_INPUT_BYTES oversized line is rejected", async () => {
+    await withWorkerFixture(async (worker) => {
+      const prefix = JSON.stringify({ type: "run", code: "return 1;" });
+      const paddingLength = WORKER_MAX_INPUT_BYTES + WORKER_OVER_LIMIT_EXTRA + 1024 - Buffer.byteLength(prefix, "utf8");
+      await worker.sendRaw(prefix + " ".repeat(Math.max(1, paddingLength)));
+      const done = await nextMessage(worker, "done");
+      expect(done.ok).toBe(false);
+      expect(typeof done.error).toBe("string");
+      expect(done.error).toContain("exceeded limit");
+      expectExit(await worker.exited, 1);
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
+
+  test("stdin close mid-host-call fails the pending run without hanging", async () => {
+    await withWorkerFixture(async (worker) => {
+      worker.send({ type: "run", mcpServerNames: ["mcp"], code: "return await tools.mcp.echo({ value: 1 });" });
+      await nextMessage(worker, "mcp_call");
+      worker.child.stdin.end();
+      const done = await nextMessage(worker, "done");
+      expect(done.ok).toBe(false);
+      expect(typeof done.error).toBe("string");
+      expect(done.error).toMatch(/closed worker stdin/i);
+      expectCleanExit(await worker.exited);
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
+
+  test("requestHost rejects immediately after worker stdin closes without writing another call", async () => {
+    await withWorkerFixture(async (worker) => {
+      worker.send({
+        type: "run",
+        mcpServerNames: ["mcp"],
+        code: 'const errors = []; for (let i = 0; i < 2; i += 1) { try { await tools.mcp.echo({ value: i }); errors.push("resolved"); } catch (e) { errors.push(String(e && e.message || e)); } } return { errors };',
       });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+      const first = await nextMessage(worker, "mcp_call");
+      expect(first.args?.value).toBe(0);
+      worker.child.stdin.end();
+      const done = await nextMessage(worker, "done");
+      const errors = done.output.result.errors as string[];
+      expect(errors.length).toBe(2);
+      expect(errors[0]).toMatch(/closed worker stdin/i);
+      expect(errors[1]).toMatch(/closed worker stdin/i);
+      const calls = worker.messages.filter((message) => message.type === "mcp_call");
+      expect(calls.length).toBe(1);
+      expectCleanExit(await worker.exited);
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 
-  test(
-    "stdin close mid-host-call fails the pending run without hanging",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({
-          type: "run",
-          mcpServerNames: ["mcp"],
-          code: "return await tools.mcp.echo({ value: 1 });",
-        });
-        await worker.next((message) => message.type === "mcp_call");
-        worker.child.stdin.end();
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(done.ok).toBe(false);
-        expect(typeof done.error).toBe("string");
-        expect(done.error).toMatch(/closed worker stdin/i);
-        expect(exit.code).toBe(0);
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
-
-  test(
-    "requestHost rejects immediately after worker stdin closes without writing another call",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({
-          type: "run",
-          mcpServerNames: ["mcp"],
-          code: 'const errors = []; for (let i = 0; i < 2; i += 1) { try { await tools.mcp.echo({ value: i }); errors.push("resolved"); } catch (e) { errors.push(String(e && e.message || e)); } } return { errors };',
-        });
-        const first = await worker.next((message) => message.type === "mcp_call");
-        expect(first.args?.value).toBe(0);
-        worker.child.stdin.end();
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        const errors = done.output.result.errors as string[];
-        expect(errors.length).toBe(2);
-        expect(errors[0]).toMatch(/closed worker stdin/i);
-        expect(errors[1]).toMatch(/closed worker stdin/i);
-        const calls = worker.messages.filter((message) => message.type === "mcp_call");
-        expect(calls.length).toBe(1);
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
-
-  test(
+  workerTest(
     "glob and grep on a single file path respect pattern and include filters",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({
-          type: "run",
-          code: 'return { miss: await tools.glob({ pattern: "*.md", path: "notes.txt" }), hit: await tools.glob({ pattern: "*.txt", path: "notes.txt" }), grepMiss: await tools.grep({ pattern: "needle", path: "notes.txt", include: "*.md" }), grepHit: await tools.grep({ pattern: "needle", path: "notes.txt", include: "*.txt" }) };',
-        });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        const result = done.output.result;
-        expect(result.miss.files).toEqual([]);
-        expect(result.hit.files).toEqual(["notes.txt"]);
-        expect(result.grepMiss.matches).toEqual([]);
-        expect(result.grepHit.matches.length).toBe(2);
-      });
+    'return { miss: await tools.glob({ pattern: "*.md", path: "notes.txt" }), hit: await tools.glob({ pattern: "*.txt", path: "notes.txt" }), grepMiss: await tools.grep({ pattern: "needle", path: "notes.txt", include: "*.md" }), grepHit: await tools.grep({ pattern: "needle", path: "notes.txt", include: "*.txt" }) };',
+    ({ done }) => {
+      const result = done.output.result;
+      expect(result.miss.files).toEqual([]);
+      expect(result.hit.files).toEqual(["notes.txt"]);
+      expect(result.grepMiss.matches).toEqual([]);
+      expect(result.grepHit.matches.length).toBe(2);
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
+  workerTest(
     "read preserves line counts when redacting multiline PEM secrets",
-    async () => {
-      await withWorkerFixture(async (worker, root) => {
+    [
+      'const full = await tools.read({ path: "cert-notes.txt", lineNumbers: true });',
+      'const tail = await tools.read({ path: "cert-notes.txt", offset: 5, lineNumbers: true });',
+      "return { full, tail };",
+    ].join("\n"),
+    ({ done }) => {
+      const { full, tail } = done.output.result;
+      expect(full.totalLines).toBe(5);
+      expect(full.truncated).toBe(false);
+      expect(full.content).toBe("1: [REDACTED]\n2: [REDACTED]\n3: [REDACTED]\n4: [REDACTED]\n5: visible after pem");
+      expect(full.content).not.toContain("MIIEowIBAAKCAQEA");
+      expect(tail.totalLines).toBe(5);
+      expect(tail.truncated).toBe(false);
+      expect(tail.content).toBe("5: visible after pem");
+    },
+    {
+      prepare: (root) => {
         fs.writeFileSync(
           path.join(root, "cert-notes.txt"),
           "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890\nabcdefghijklmnopqrstuvwxyz\n-----END RSA PRIVATE KEY-----\nvisible after pem",
           "utf8",
         );
-        const code = [
-          'const full = await tools.read({ path: "cert-notes.txt", lineNumbers: true });',
-          'const tail = await tools.read({ path: "cert-notes.txt", offset: 5, lineNumbers: true });',
-          "return { full, tail };",
-        ].join("\n");
-        worker.send({ type: "run", code });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        const { full, tail } = done.output.result;
-        expect(full.totalLines).toBe(5);
-        expect(full.truncated).toBe(false);
-        expect(full.content).toBe("1: [REDACTED]\n2: [REDACTED]\n3: [REDACTED]\n4: [REDACTED]\n5: visible after pem");
-        expect(full.content).not.toContain("MIIEowIBAAKCAQEA");
-        expect(tail.totalLines).toBe(5);
-        expect(tail.truncated).toBe(false);
-        expect(tail.content).toBe("5: visible after pem");
-      });
+      },
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
+  workerTest(
     "read preserves line counts and next_line when secret prefixes end at a newline",
-    async () => {
-      await withWorkerFixture(async (worker, root) => {
+    [
+      'const bearer = await tools.read({ path: "bearer-cross.txt", lineNumbers: true });',
+      'const authorization = await tools.read({ path: "authorization-cross.txt", lineNumbers: true });',
+      'const token = await tools.read({ path: "token-cross.txt", lineNumbers: true });',
+      "return { bearer, authorization, token };",
+    ].join("\n"),
+    ({ done }) => {
+      const { bearer, authorization, token } = done.output.result;
+      expect(bearer.totalLines).toBe(3);
+      expect(bearer.truncated).toBe(false);
+      expect(bearer.content.split("\n")).toHaveLength(3);
+      expect(bearer.content).toBe("1: Bearer\n2: next_line_after_bearer\n3: final line");
+      expect(bearer.content).toContain("next_line_after_bearer");
+      expect(authorization.totalLines).toBe(3);
+      expect(authorization.truncated).toBe(false);
+      expect(authorization.content.split("\n")).toHaveLength(3);
+      expect(authorization.content).toBe("1: authorization:\n2: next_line_after_authorization\n3: final line");
+      expect(authorization.content).toContain("next_line_after_authorization");
+      expect(token.totalLines).toBe(3);
+      expect(token.truncated).toBe(false);
+      expect(token.content.split("\n")).toHaveLength(3);
+      expect(token.content).toBe("1: token:\n2: next_line_after_token\n3: final line");
+      expect(token.content).toContain("next_line_after_token");
+    },
+    {
+      prepare: (root) => {
         fs.writeFileSync(path.join(root, "bearer-cross.txt"), "Bearer\nnext_line_after_bearer\nfinal line", "utf8");
         fs.writeFileSync(path.join(root, "authorization-cross.txt"), "authorization:\nnext_line_after_authorization\nfinal line", "utf8");
         fs.writeFileSync(path.join(root, "token-cross.txt"), "token:\nnext_line_after_token\nfinal line", "utf8");
-        const code = [
-          'const bearer = await tools.read({ path: "bearer-cross.txt", lineNumbers: true });',
-          'const authorization = await tools.read({ path: "authorization-cross.txt", lineNumbers: true });',
-          'const token = await tools.read({ path: "token-cross.txt", lineNumbers: true });',
-          "return { bearer, authorization, token };",
-        ].join("\n");
-        worker.send({ type: "run", code });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        const { bearer, authorization, token } = done.output.result;
-        expect(bearer.totalLines).toBe(3);
-        expect(bearer.truncated).toBe(false);
-        expect(bearer.content.split("\n")).toHaveLength(3);
-        expect(bearer.content).toBe("1: Bearer\n2: next_line_after_bearer\n3: final line");
-        expect(bearer.content).toContain("next_line_after_bearer");
-        expect(authorization.totalLines).toBe(3);
-        expect(authorization.truncated).toBe(false);
-        expect(authorization.content.split("\n")).toHaveLength(3);
-        expect(authorization.content).toBe("1: authorization:\n2: next_line_after_authorization\n3: final line");
-        expect(authorization.content).toContain("next_line_after_authorization");
-        expect(token.totalLines).toBe(3);
-        expect(token.truncated).toBe(false);
-        expect(token.content.split("\n")).toHaveLength(3);
-        expect(token.content).toBe("1: token:\n2: next_line_after_token\n3: final line");
-        expect(token.content).toContain("next_line_after_token");
-      });
+      },
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
+  workerTest(
     "read preserves markdown separator tables and redacts lowercase BEGIN PEM blocks",
-    async () => {
-      await withWorkerFixture(async (worker, root) => {
+    'return await tools.read({ path: "mixed-pem.md", lineNumbers: true });',
+    ({ done }) => {
+      const result = done.output.result;
+      expect(result.totalLines).toBe(7);
+      expect(result.content).toBe(
+        "1: | col A | col B |\n2: | ----- | ----- |\n3: | val 1 | val 2 |\n4: [REDACTED]\n5: [REDACTED]\n6: [REDACTED]\n7: after table",
+      );
+      expect(result.content).not.toContain("lowercasepemsecret123456");
+    },
+    {
+      prepare: (root) => {
         fs.writeFileSync(
           path.join(root, "mixed-pem.md"),
           [
@@ -1824,305 +1608,175 @@ describe("code-mode-mcp worker subprocess", () => {
           ].join("\r\n"),
           "utf8",
         );
-        worker.send({ type: "run", code: 'return await tools.read({ path: "mixed-pem.md", lineNumbers: true });' });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        const result = done.output.result;
-        expect(result.totalLines).toBe(7);
-        expect(result.content).toBe(
-          "1: | col A | col B |\n2: | ----- | ----- |\n3: | val 1 | val 2 |\n4: [REDACTED]\n5: [REDACTED]\n6: [REDACTED]\n7: after table",
-        );
-        expect(result.content).not.toContain("lowercasepemsecret123456");
-      });
+      },
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
+  workerTest(
     "read preserves exact line counts and identical redaction across LF and CRLF files",
-    async () => {
-      await withWorkerFixture(async (worker, root) => {
+    [
+      'const lf = await tools.read({ path: "pem-lf.txt", lineNumbers: true });',
+      'const crlf = await tools.read({ path: "pem-crlf.txt", lineNumbers: true });',
+      "return { lf, crlf };",
+    ].join("\n"),
+    ({ done }) => {
+      const { lf, crlf } = done.output.result;
+      const expected =
+        "1: visible before\n2: key [REDACTED] end\n3: Authorization: [REDACTED]\n4: api_key=[REDACTED]\n5: [REDACTED]\n6: [REDACTED]\n7: [REDACTED]\n8: [REDACTED]\n9: visible after pem";
+      expect(lf.totalLines).toBe(9);
+      expect(crlf.totalLines).toBe(9);
+      expect(lf.truncated).toBe(false);
+      expect(crlf.truncated).toBe(false);
+      expect(lf.content.split("\n")).toHaveLength(9);
+      expect(crlf.content.split("\n")).toHaveLength(9);
+      expect(lf.content).toBe(expected);
+      expect(crlf.content).toBe(expected);
+      for (const text of [lf.content, crlf.content]) {
+        expect(text).not.toContain("sk-1234567890abcdef");
+        expect(text).not.toContain("supersecretvalue123");
+        expect(text).not.toContain("MIIEowIBAAKCAQEA1234567890secret");
+        expect(text).not.toContain("-----BEGIN");
+        expect(text).not.toContain("-----END");
+      }
+    },
+    {
+      prepare: (root) => {
         const lines = [
-          "visible before",
-          "key sk-1234567890abcdef end",
-          "Authorization: supersecretvalue123",
-          "api_key=supersecretvalue123",
-          "-----BEGIN RSA PRIVATE KEY-----",
-          "MIIEowIBAAKCAQEA1234567890secret",
-          "abcdefghijklmnopqrstuvwxyz",
-          "-----END RSA PRIVATE KEY-----",
-          "visible after pem",
+          "visible before", "key sk-1234567890abcdef end", "Authorization: supersecretvalue123",
+          "api_key=supersecretvalue123", "-----BEGIN RSA PRIVATE KEY-----", "MIIEowIBAAKCAQEA1234567890secret",
+          "abcdefghijklmnopqrstuvwxyz", "-----END RSA PRIVATE KEY-----", "visible after pem",
         ];
         fs.writeFileSync(path.join(root, "pem-lf.txt"), lines.join("\n"), "utf8");
         fs.writeFileSync(path.join(root, "pem-crlf.txt"), lines.join("\r\n"), "utf8");
-        const code = [
-          'const lf = await tools.read({ path: "pem-lf.txt", lineNumbers: true });',
-          'const crlf = await tools.read({ path: "pem-crlf.txt", lineNumbers: true });',
-          "return { lf, crlf };",
-        ].join("\n");
-        worker.send({ type: "run", code });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        const { lf, crlf } = done.output.result;
-        const expected =
-          "1: visible before\n2: key [REDACTED] end\n3: Authorization: [REDACTED]\n4: api_key=[REDACTED]\n5: [REDACTED]\n6: [REDACTED]\n7: [REDACTED]\n8: [REDACTED]\n9: visible after pem";
-        expect(lf.totalLines).toBe(9);
-        expect(crlf.totalLines).toBe(9);
-        expect(lf.truncated).toBe(false);
-        expect(crlf.truncated).toBe(false);
-        expect(lf.content.split("\n")).toHaveLength(9);
-        expect(crlf.content.split("\n")).toHaveLength(9);
-        expect(lf.content).toBe(expected);
-        expect(crlf.content).toBe(expected);
-        for (const text of [lf.content, crlf.content]) {
-          expect(text).not.toContain("sk-1234567890abcdef");
-          expect(text).not.toContain("supersecretvalue123");
-          expect(text).not.toContain("MIIEowIBAAKCAQEA1234567890secret");
-          expect(text).not.toContain("-----BEGIN");
-          expect(text).not.toContain("-----END");
-        }
-      });
+      },
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
+  workerTest(
     "read preserves exact line counts on clean CRLF/LF files via fast path and on newline-split secret triggers",
-    async () => {
-      await withWorkerFixture(async (worker, root) => {
+    [
+      'const cleanLf = await tools.read({ path: "clean-lf.txt", lineNumbers: true });',
+      'const cleanCrlf = await tools.read({ path: "clean-crlf.txt", lineNumbers: true });',
+      'const edge = await tools.read({ path: "edge.txt", lineNumbers: true });',
+      "return { cleanLf, cleanCrlf, edge };",
+    ].join("\n"),
+    ({ done }) => {
+      const { cleanLf, cleanCrlf, edge } = done.output.result;
+      expect(cleanLf.totalLines).toBe(5);
+      expect(cleanCrlf.totalLines).toBe(5);
+      expect(cleanCrlf.content).toBe(cleanLf.content);
+      expect(cleanCrlf.content).not.toContain("\r");
+      expect(edge.totalLines).toBe(8);
+      expect(edge.content.split("\n")).toHaveLength(8);
+      expect(edge.content.split("\n")[2]).toBe("3: next-line-after-bearer");
+      expect(edge.content.split("\n")[4]).toBe("5: next-line-after-auth");
+      expect(edge.content.split("\n")[6]).toBe("7: next-line-after-pw");
+    },
+    {
+      prepare: (root) => {
         const cleanLines = ["alpha line", "beta line", "gamma line", "| col1 | col2 |", "| ----- | ----- |"];
         const secretEdgeLines = [
-          "before",
-          "Bearer",
-          "next-line-after-bearer",
-          "Authorization:",
-          "next-line-after-auth",
-          "password=",
-          "next-line-after-pw",
-          "after",
+          "before", "Bearer", "next-line-after-bearer", "Authorization:",
+          "next-line-after-auth", "password=", "next-line-after-pw", "after",
         ];
         fs.writeFileSync(path.join(root, "clean-lf.txt"), cleanLines.join("\n"), "utf8");
         fs.writeFileSync(path.join(root, "clean-crlf.txt"), cleanLines.join("\r\n"), "utf8");
         fs.writeFileSync(path.join(root, "edge.txt"), secretEdgeLines.join("\r\n"), "utf8");
-        const code = [
-          'const cleanLf = await tools.read({ path: "clean-lf.txt", lineNumbers: true });',
-          'const cleanCrlf = await tools.read({ path: "clean-crlf.txt", lineNumbers: true });',
-          'const edge = await tools.read({ path: "edge.txt", lineNumbers: true });',
-          "return { cleanLf, cleanCrlf, edge };",
-        ].join("\n");
-        worker.send({ type: "run", code });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        const { cleanLf, cleanCrlf, edge } = done.output.result;
-        expect(cleanLf.totalLines).toBe(5);
-        expect(cleanCrlf.totalLines).toBe(5);
-        expect(cleanCrlf.content).toBe(cleanLf.content);
-        expect(cleanCrlf.content).not.toContain("\r");
-        expect(edge.totalLines).toBe(8);
-        expect(edge.content.split("\n")).toHaveLength(8);
-        expect(edge.content.split("\n")[2]).toBe("3: next-line-after-bearer");
-        expect(edge.content.split("\n")[4]).toBe("5: next-line-after-auth");
-        expect(edge.content.split("\n")[6]).toBe("7: next-line-after-pw");
-      });
+      },
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
-    "erasable TypeScript syntax executes",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", code: "const n: number = 2; return n + 3;" });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        expect(done.output.result).toBe(5);
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+  workerTest("erasable TypeScript syntax executes", "const n: number = 2; return n + 3;", ({ done }) => {
+    expect(done.output.result).toBe(5);
+  });
 
-  test(
-    "non-erasable TypeScript syntax is rejected",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", code: "enum E { A } return 1;" });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(false);
-        expect(done.diagnostic.kind).toBe("UnsupportedSyntax");
-        expect(String(done.error ?? "")).toContain("enum");
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+  workerTest("non-erasable TypeScript syntax is rejected", "enum E { A } return 1;", ({ done }) => {
+    expect(done.diagnostic.kind).toBe("UnsupportedSyntax");
+    expect(String(done.error ?? "")).toContain("enum");
+  }, { ok: false });
 
-  test(
+  workerTest(
     "ArrayBuffer and typed arrays execute inside the worker",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        const code = "const a = new ArrayBuffer(4); const v = new Uint16Array(a); v[0] = 513; const dv = new DataView(a); return { isArrayBuffer: a instanceof ArrayBuffer, byteLength: a.byteLength, v0: v[0], dv: dv.getUint16(0, true), bytes: Array.from(new Uint8Array(a)) };";
-        worker.send({ type: "run", code });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        expect(done.output.result).toEqual({ isArrayBuffer: true, byteLength: 4, v0: 513, dv: 513, bytes: [1, 2, 0, 0] });
-      });
+    "const a = new ArrayBuffer(4); const v = new Uint16Array(a); v[0] = 513; const dv = new DataView(a); return { isArrayBuffer: a instanceof ArrayBuffer, byteLength: a.byteLength, v0: v[0], dv: dv.getUint16(0, true), bytes: Array.from(new Uint8Array(a)) };",
+    ({ done }) => {
+      expect(done.output.result).toEqual({ isArrayBuffer: true, byteLength: 4, v0: 513, dv: 513, bytes: [1, 2, 0, 0] });
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
+  workerTest(
     "console.log beyond 100 calls sets logsTruncated and retains exactly the first 100 scrubbed logs",
-    async () => {
-      await withWorkerFixture(
-        async (worker) => {
-          worker.send({
-            type: "run",
-            code: 'for (let i = 0; i < 150; i += 1) console.log(i + " token=logsecret" + i); return "done";',
-          });
-          const done = await worker.next((message) => message.type === "done");
-          const exit = await worker.exited;
-          expect(exit.timedOut).toBe(false);
-          expect(exit.code).toBe(0);
-          expect(done.ok).toBe(true);
-          expect(done.output.result).toBe("done");
-          expect(done.output.logsTruncated).toBe(true);
-          expect(done.output.logs).toHaveLength(100);
-          expect(done.output.logs[0]).toBe("0 token=[REDACTED]");
-          expect(done.output.logs[99]).toBe("99 token=[REDACTED]");
-          for (const log of done.output.logs) expect(log).not.toContain("logsecret");
-        },
-        {
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
-        },
-      );
+    'for (let i = 0; i < 150; i += 1) console.log(i + " token=logsecret" + i); return "done";',
+    ({ done }) => {
+      expect(done.output.result).toBe("done");
+      expect(done.output.logsTruncated).toBe(true);
+      expect(done.output.logs).toHaveLength(100);
+      expect(done.output.logs[0]).toBe("0 token=[REDACTED]");
+      expect(done.output.logs[99]).toBe("99 token=[REDACTED]");
+      for (const log of done.output.logs) expect(log).not.toContain("logsecret");
     },
-    WORKER_TEST_TIMEOUT_MS,
+    { env: WORKER_64K_ENV },
   );
 
-  test(
+  workerTest(
     "default **/* glob and grep match runtime path.matchesGlob semantics on normal and dot paths",
-    async () => {
-      await withWorkerFixture(
-        async (worker, root) => {
-          const write = (rel: string, content: string) => {
-            const target = path.join(root, ...rel.split("/"));
-            fs.mkdirSync(path.dirname(target), { recursive: true });
-            fs.writeFileSync(target, content, "utf8");
-          };
-          write("probe/visible.txt", "needle visible\n");
-          write("probe/.hidden", "needle hidden\n");
-          write("probe/sub/visible.txt", "needle sub\n");
-          write("probe/sub/.hidden", "needle subhidden\n");
-          worker.send({
-            type: "run",
-            code: [
-              'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
-              'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
-              "return {",
-              '  glob: paths(await tools.glob({ pattern: "**/*", path: "probe" })),',
-              '  grep: mpaths(await tools.grep({ pattern: "needle", path: "probe" })),',
-              "};",
-            ].join("\n"),
-          });
-          const done = await worker.next((message) => message.type === "done");
-          const exit = await worker.exited;
-          expect(exit.timedOut).toBe(false);
-          expect(exit.code).toBe(0);
-          expect(done.ok).toBe(true);
-          const rels = ["visible.txt", ".hidden", "sub/visible.txt", "sub/.hidden"];
-          const expected = rels.filter((rel) => path.matchesGlob(rel, "**/*")).map((rel) => `probe/${rel}`).sort();
-          expect(done.output.result.glob).toEqual(expected);
-          expect(done.output.result.grep).toEqual(expected);
-        },
-        {
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
-        },
-      );
+    [
+      'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
+      'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
+      "return {",
+      '  glob: paths(await tools.glob({ pattern: "**/*", path: "probe" })),',
+      '  grep: mpaths(await tools.grep({ pattern: "needle", path: "probe" })),',
+      "};",
+    ].join("\n"),
+    ({ done }) => {
+      const rels = ["visible.txt", ".hidden", "sub/visible.txt", "sub/.hidden"];
+      const expected = rels.filter((rel) => path.matchesGlob(rel, "**/*")).map((rel) => `probe/${rel}`).sort();
+      expect(done.output.result.glob).toEqual(expected);
+      expect(done.output.result.grep).toEqual(expected);
     },
-    WORKER_TEST_TIMEOUT_MS,
+    {
+      env: WORKER_64K_ENV,
+      prepare: (root) => {
+        writeWorkspaceFile(root, "probe/visible.txt", "needle visible\n");
+        writeWorkspaceFile(root, "probe/.hidden", "needle hidden\n");
+        writeWorkspaceFile(root, "probe/sub/visible.txt", "needle sub\n");
+        writeWorkspaceFile(root, "probe/sub/.hidden", "needle subhidden\n");
+      },
+    },
   );
 
-  test(
-    "sessionID global is visible only when supplied in the run payload",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", code: "return sessionID;", sessionID: "ses_worker_test_1" });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        expect(done.output.result).toBe("ses_worker_test_1");
-      });
-      await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", code: "return typeof sessionID;" });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        expect(done.output.result).toBe("undefined");
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+  test("sessionID global is visible only when supplied in the run payload", async () => {
+    await withWorkerRun("return sessionID;", ({ done }) => {
+      expect(done.output.result).toBe("ses_worker_test_1");
+    }, { extra: { sessionID: "ses_worker_test_1" } });
+    await withWorkerRun("return typeof sessionID;", ({ done }) => {
+      expect(done.output.result).toBe("undefined");
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 });
 
 describe("iterateSafeFiles fast path parity for glob and grep", () => {
-  test(
-    "glob and grep match matchesGlob semantics across starts, case, dot segments, sensitive paths, and symlinked dirs",
-    async () => {
+  test("glob and grep match matchesGlob semantics across starts, case, dot segments, sensitive paths, and symlinked dirs", async () => {
+    await withTempDir("code-mode-escape-", async (outsideDir) => {
       await withWorkerFixture(
         async (worker, root) => {
-          const write = (rel: string, content: string) => {
-            const target = path.join(root, ...rel.split("/"));
-            fs.mkdirSync(path.dirname(target), { recursive: true });
-            fs.writeFileSync(target, content, "utf8");
-          };
-          write("top.ts", "needle top\n");
-          write("sub/lower.ts", "needle lower\n");
-          write("sub/Upper.TS", "needle upper\n");
-          write("sub/nested/deep.Ts", "needle deep\n");
-          write("sub/.hidden.ts", "needle hiddenfile\n");
-          write(".hidden.ts", "needle roothidden\n");
-          write(".ts", "needle dotonly\n");
-          write(".hiddenDir/inside.ts", "needle hiddendir\n");
-          write("sub/.hiddenDir/inner.ts", "needle subhiddendir\n");
-          write("sub/.env.ts", "needle envts\n");
-          write(".git/config.ts", "needle gitconfig\n");
-          write("sub/secret.key", "needle keyfile\n");
-          write("sub/ExactName", "needle exact\n");
-          write("ExactName", "needle rootexact\n");
-          write("other/exactname", "needle exactlower\n");
-          const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-escape-"));
-          let linked = false;
+          writeWorkspaceFile(root, "top.ts", "needle top\n");
+          writeWorkspaceFile(root, "sub/lower.ts", "needle lower\n");
+          writeWorkspaceFile(root, "sub/Upper.TS", "needle upper\n");
+          writeWorkspaceFile(root, "sub/nested/deep.Ts", "needle deep\n");
+          writeWorkspaceFile(root, "sub/.hidden.ts", "needle hiddenfile\n");
+          writeWorkspaceFile(root, ".hidden.ts", "needle roothidden\n");
+          writeWorkspaceFile(root, ".ts", "needle dotonly\n");
+          writeWorkspaceFile(root, ".hiddenDir/inside.ts", "needle hiddendir\n");
+          writeWorkspaceFile(root, "sub/.hiddenDir/inner.ts", "needle subhiddendir\n");
+          writeWorkspaceFile(root, "sub/.env.ts", "needle envts\n");
+          writeWorkspaceFile(root, ".git/config.ts", "needle gitconfig\n");
+          writeWorkspaceFile(root, "sub/secret.key", "needle keyfile\n");
+          writeWorkspaceFile(root, "sub/ExactName", "needle exact\n");
+          writeWorkspaceFile(root, "ExactName", "needle rootexact\n");
+          writeWorkspaceFile(root, "other/exactname", "needle exactlower\n");
           const linkPath = path.join(root, "linkout");
-          try {
-            fs.writeFileSync(path.join(outsideDir, "escape.ts"), "needle escape\n", "utf8");
-            fs.symlinkSync(outsideDir, linkPath, "junction");
-            linked = true;
-          } catch {
-            linked = false;
-          }
+          fs.writeFileSync(path.join(outsideDir, "escape.ts"), "needle escape\n", "utf8");
+          const linked = trySymlink(outsideDir, linkPath, "junction");
           try {
             const code = [
               "const paths = (r) => r.files.map((f) => (typeof f === 'string' ? f : f.path));",
@@ -2144,10 +1798,7 @@ describe("iterateSafeFiles fast path parity for glob and grep", () => {
               "};",
             ].join("\n");
             worker.send({ type: "run", code });
-            const done = await worker.next((message) => message.type === "done");
-            const exit = await worker.exited;
-            expect(exit.timedOut).toBe(false);
-            expect(exit.code).toBe(0);
+            const done = await nextMessage(worker, "done");
             expect(done.ok).toBe(true);
             const result = done.output.result;
             const sorted = (values: string[]) => [...values].sort();
@@ -2158,680 +1809,512 @@ describe("iterateSafeFiles fast path parity for glob and grep", () => {
             const rootTs = tsCandidates.filter((rel) => path.matchesGlob(rel, "**/*.ts"));
             const rootTsUpper = tsCandidates.filter((rel) => path.matchesGlob(rel, "**/*.TS"));
             const nestedTs = tsCandidates.filter((rel) => rel.startsWith("sub/") && path.matchesGlob(rel.slice("sub/".length), "**/*.ts"));
-            expect(sorted(result.rootTs)).toEqual(sorted(rootTs));
-            expect(sorted(result.rootTsUpperPattern)).toEqual(sorted(rootTsUpper));
-            expect(sorted(result.nestedTs)).toEqual(sorted(nestedTs));
-            expect(result.hiddenStartTs).toEqual([".hiddenDir/inside.ts"]);
-            expect(sorted(result.exactRoot)).toEqual(sorted(["ExactName", "sub/ExactName"]));
-            expect(result.exactNested).toEqual(["sub/ExactName"]);
-            expect(result.exactLowerOnSub).toEqual([]);
-            expect(result.exactLowerOnOther).toEqual(["other/exactname"]);
-            expect(result.keyGlob).toEqual([]);
-            expect(sorted(result.grepRootTs)).toEqual(sorted(rootTs));
-            expect(sorted(result.grepNestedTs)).toEqual(sorted(nestedTs));
-            expect(result.grepExact).toEqual(["sub/ExactName"]);
-            expect(result.grepKey).toEqual([]);
+            const sortedCases: Array<[string, string[]]> = [["rootTs", rootTs], ["rootTsUpperPattern", rootTsUpper], ["nestedTs", nestedTs], ["exactRoot", ["ExactName", "sub/ExactName"]], ["exactLowerOnOther", ["other/exactname"]], ["grepRootTs", rootTs], ["grepNestedTs", nestedTs]];
+            const exactCases: Record<string, string[]> = { hiddenStartTs: [".hiddenDir/inside.ts"], exactNested: ["sub/ExactName"], exactLowerOnSub: [], keyGlob: [], grepExact: ["sub/ExactName"], grepKey: [] };
+            for (const [key, expected] of sortedCases) expect(sorted(result[key])).toEqual(sorted(expected));
+            for (const [key, expected] of Object.entries(exactCases)) expect(result[key]).toEqual(expected);
             if (linked) {
               expect(result.rootTs.some((p: string) => p.includes("linkout"))).toBe(false);
               expect(result.grepRootTs.some((p: string) => p.includes("linkout"))).toBe(false);
             }
+            expectCleanExit(await worker.exited);
           } finally {
-            if (linked) {
-              try {
-                fs.unlinkSync(linkPath);
-              } catch {
-                try {
-                  fs.rmdirSync(linkPath);
-                } catch {}
-              }
-            }
-            fs.rmSync(outsideDir, { recursive: true, force: true });
+            if (linked) removeLink(linkPath);
           }
         },
-        {
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
-        },
+        WORKER_64K_ENV,
       );
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 
-  test(
+  workerTest(
     "glob and grep under nested canonical directories block sensitive files and directories while returning safe siblings",
-    async () => {
-      await withWorkerFixture(
-        async (worker, root) => {
-          const write = (rel: string, content: string) => {
-            const target = path.join(root, ...rel.split("/"));
-            fs.mkdirSync(path.dirname(target), { recursive: true });
-            fs.writeFileSync(target, content, "utf8");
-          };
-          write("nested/proj/keep.ts", "needle keep\n");
-          write("nested/proj/nested/deep/util.ts", "needle deep\n");
-          write("nested/proj/.env.example", "needle envexample\n");
-          write("nested/proj/.env", "needle env\n");
-          write("nested/proj/.env.local", "needle envlocal\n");
-          write("nested/proj/.git/config", "needle gitconfig\n");
-          write("nested/proj/.ssh/id_rsa", "needle sshkey\n");
-          write("nested/proj/.aws/credentials", "needle awscreds\n");
-          write("nested/proj/service-account-prod.json", "needle sacct\n");
-          write("nested/proj/token.json", "needle token\n");
-          write("nested/proj/terraform.tfstate", "needle tfstate\n");
-          write("nested/proj/cert.pem", "needle pem\n");
-          write("nested/proj/nested/deep/.env", "needle deepenv\n");
-          write("nested/proj/nested/deep/server.pem", "needle deeppem\n");
-          write("nested/proj/nested/deep/token.json", "needle deeptoken\n");
-          const code = [
-            'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
-            'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
-            "return {",
-            '  tsFromRoot: paths(await tools.glob({ pattern: "**/*.ts" })),',
-            '  tsFromNested: paths(await tools.glob({ pattern: "*.ts", path: "nested/proj" })),',
-            '  env: paths(await tools.glob({ pattern: ".env" })),',
-            '  envLocal: paths(await tools.glob({ pattern: ".env.local" })),',
-            '  envExample: paths(await tools.glob({ pattern: ".env.example" })),',
-            '  gitConfig: paths(await tools.glob({ pattern: "config" })),',
-            '  sshKey: paths(await tools.glob({ pattern: "id_rsa" })),',
-            '  awsCreds: paths(await tools.glob({ pattern: "credentials" })),',
-            '  serviceAccount: paths(await tools.glob({ pattern: "service-account-prod.json" })),',
-            '  tokenJson: paths(await tools.glob({ pattern: "token.json" })),',
-            '  tfstate: paths(await tools.glob({ pattern: "terraform.tfstate" })),',
-            '  pem: paths(await tools.glob({ pattern: "*.pem" })),',
-            '  grepTs: mpaths(await tools.grep({ pattern: "needle", include: "*.ts" })),',
-            '  grepNestedTs: mpaths(await tools.grep({ pattern: "needle", path: "nested/proj", include: "*.ts" })),',
-            '  grepEnvExample: mpaths(await tools.grep({ pattern: "needle", include: ".env.example" })),',
-            '  grepEnv: mpaths(await tools.grep({ pattern: "needle", include: ".env" })),',
-            '  grepEnvLocal: mpaths(await tools.grep({ pattern: "needle", include: ".env.local" })),',
-            '  grepGitConfig: mpaths(await tools.grep({ pattern: "needle", include: "config" })),',
-            '  grepSshKey: mpaths(await tools.grep({ pattern: "needle", include: "id_rsa" })),',
-            '  grepAwsCreds: mpaths(await tools.grep({ pattern: "needle", include: "credentials" })),',
-            '  grepJson: mpaths(await tools.grep({ pattern: "needle", include: "*.json" })),',
-            '  grepTfstate: mpaths(await tools.grep({ pattern: "needle", include: "terraform.tfstate" })),',
-            '  grepPem: mpaths(await tools.grep({ pattern: "needle", include: "*.pem" })),',
-            "};",
-          ].join("\n");
-          worker.send({ type: "run", code });
-          const done = await worker.next((message) => message.type === "done");
-          const exit = await worker.exited;
-          expect(exit.timedOut).toBe(false);
-          expect(exit.code).toBe(0);
-          expect(done.ok).toBe(true);
-          const result = done.output.result;
-          const expectedTs = ["nested/proj/keep.ts", "nested/proj/nested/deep/util.ts"];
-          expect(result.tsFromRoot).toEqual(expectedTs);
-          expect(result.tsFromNested).toEqual(expectedTs);
-          expect(result.env).toEqual([]);
-          expect(result.envLocal).toEqual([]);
-          expect(result.envExample).toEqual(["nested/proj/.env.example"]);
-          expect(result.gitConfig).toEqual([]);
-          expect(result.sshKey).toEqual([]);
-          expect(result.awsCreds).toEqual([]);
-          expect(result.serviceAccount).toEqual([]);
-          expect(result.tokenJson).toEqual([]);
-          expect(result.tfstate).toEqual([]);
-          expect(result.pem).toEqual([]);
-          expect(result.grepTs).toEqual(expectedTs);
-          expect(result.grepNestedTs).toEqual(expectedTs);
-          expect(result.grepEnvExample).toEqual(["nested/proj/.env.example"]);
-          expect(result.grepEnv).toEqual([]);
-          expect(result.grepEnvLocal).toEqual([]);
-          expect(result.grepGitConfig).toEqual([]);
-          expect(result.grepSshKey).toEqual([]);
-          expect(result.grepAwsCreds).toEqual([]);
-          expect(result.grepJson).toEqual([]);
-          expect(result.grepTfstate).toEqual([]);
-          expect(result.grepPem).toEqual([]);
-        },
-        {
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
-        },
-      );
+    [
+      'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
+      'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
+      "return {",
+      '  tsFromRoot: paths(await tools.glob({ pattern: "**/*.ts" })),',
+      '  tsFromNested: paths(await tools.glob({ pattern: "*.ts", path: "nested/proj" })),',
+      '  env: paths(await tools.glob({ pattern: ".env" })),',
+      '  envLocal: paths(await tools.glob({ pattern: ".env.local" })),',
+      '  envExample: paths(await tools.glob({ pattern: ".env.example" })),',
+      '  gitConfig: paths(await tools.glob({ pattern: "config" })),',
+      '  sshKey: paths(await tools.glob({ pattern: "id_rsa" })),',
+      '  awsCreds: paths(await tools.glob({ pattern: "credentials" })),',
+      '  serviceAccount: paths(await tools.glob({ pattern: "service-account-prod.json" })),',
+      '  tokenJson: paths(await tools.glob({ pattern: "token.json" })),',
+      '  tfstate: paths(await tools.glob({ pattern: "terraform.tfstate" })),',
+      '  pem: paths(await tools.glob({ pattern: "*.pem" })),',
+      '  grepTs: mpaths(await tools.grep({ pattern: "needle", include: "*.ts" })),',
+      '  grepNestedTs: mpaths(await tools.grep({ pattern: "needle", path: "nested/proj", include: "*.ts" })),',
+      '  grepEnvExample: mpaths(await tools.grep({ pattern: "needle", include: ".env.example" })),',
+      '  grepEnv: mpaths(await tools.grep({ pattern: "needle", include: ".env" })),',
+      '  grepEnvLocal: mpaths(await tools.grep({ pattern: "needle", include: ".env.local" })),',
+      '  grepGitConfig: mpaths(await tools.grep({ pattern: "needle", include: "config" })),',
+      '  grepSshKey: mpaths(await tools.grep({ pattern: "needle", include: "id_rsa" })),',
+      '  grepAwsCreds: mpaths(await tools.grep({ pattern: "needle", include: "credentials" })),',
+      '  grepJson: mpaths(await tools.grep({ pattern: "needle", include: "*.json" })),',
+      '  grepTfstate: mpaths(await tools.grep({ pattern: "needle", include: "terraform.tfstate" })),',
+      '  grepPem: mpaths(await tools.grep({ pattern: "needle", include: "*.pem" })),',
+      "};",
+    ].join("\n"),
+    ({ done }) => {
+      const result = done.output.result;
+      const expectedTs = ["nested/proj/keep.ts", "nested/proj/nested/deep/util.ts"];
+      const envExample = ["nested/proj/.env.example"];
+      const expected: Record<string, unknown> = {
+        tsFromRoot: expectedTs, tsFromNested: expectedTs, env: [], envLocal: [], envExample, gitConfig: [], sshKey: [], awsCreds: [], serviceAccount: [], tokenJson: [], tfstate: [], pem: [],
+        grepTs: expectedTs, grepNestedTs: expectedTs, grepEnvExample: envExample, grepEnv: [], grepEnvLocal: [], grepGitConfig: [], grepSshKey: [], grepAwsCreds: [], grepJson: [], grepTfstate: [], grepPem: [],
+      };
+      for (const [key, value] of Object.entries(expected)) expect(result[key]).toEqual(value);
     },
-    WORKER_TEST_TIMEOUT_MS,
+    {
+      env: WORKER_64K_ENV,
+      prepare: (root) => {
+        writeWorkspaceFile(root, "nested/proj/keep.ts", "needle keep\n");
+        writeWorkspaceFile(root, "nested/proj/nested/deep/util.ts", "needle deep\n");
+        writeWorkspaceFile(root, "nested/proj/.env.example", "needle envexample\n");
+        writeWorkspaceFile(root, "nested/proj/.env", "needle env\n");
+        writeWorkspaceFile(root, "nested/proj/.env.local", "needle envlocal\n");
+        writeWorkspaceFile(root, "nested/proj/.git/config", "needle gitconfig\n");
+        writeWorkspaceFile(root, "nested/proj/.ssh/id_rsa", "needle sshkey\n");
+        writeWorkspaceFile(root, "nested/proj/.aws/credentials", "needle awscreds\n");
+        writeWorkspaceFile(root, "nested/proj/service-account-prod.json", "needle sacct\n");
+        writeWorkspaceFile(root, "nested/proj/token.json", "needle token\n");
+        writeWorkspaceFile(root, "nested/proj/terraform.tfstate", "needle tfstate\n");
+        writeWorkspaceFile(root, "nested/proj/cert.pem", "needle pem\n");
+        writeWorkspaceFile(root, "nested/proj/nested/deep/.env", "needle deepenv\n");
+        writeWorkspaceFile(root, "nested/proj/nested/deep/server.pem", "needle deeppem\n");
+        writeWorkspaceFile(root, "nested/proj/nested/deep/token.json", "needle deeptoken\n");
+      },
+    },
   );
 
-  test(
+  workerTest(
     "the .gemini/config/skills exception works from explicit starts and nested walks while blocking sensitive entries",
-    async () => {
-      await withWorkerFixture(
-        async (worker, root) => {
-          const write = (rel: string, content: string) => {
-            const target = path.join(root, ...rel.split("/"));
-            fs.mkdirSync(path.dirname(target), { recursive: true });
-            fs.writeFileSync(target, content, "utf8");
-          };
-          write(".gemini/config/skills/keep.ts", "needle keep\n");
-          write(".gemini/config/skills/notes.md", "needle notes\n");
-          write(".gemini/config/skills/.env.example", "needle envexample\n");
-          write(".gemini/config/skills/.env", "needle env\n");
-          write(".gemini/config/skills/token.json", "needle token\n");
-          write(".gemini/config/skills/cert.pem", "needle pem\n");
-          write(".gemini/config/skills/nested/inner.ts", "needle inner\n");
-          write(".gemini/config/skills/nested/.env", "needle nestedenv\n");
-          write(".gemini/config/skills/nested/credentials", "needle creds\n");
-          write(".gemini/config/other.ts", "needle other\n");
-          const code = [
-            'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
-            'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
-            "const out = {};",
-            'out.skillsTs = paths(await tools.glob({ pattern: "**/*.ts", path: ".gemini/config/skills" }));',
-            'out.nestedTs = paths(await tools.glob({ pattern: "*.ts", path: ".gemini/config/skills/nested" }));',
-            'out.fileStart = paths(await tools.glob({ pattern: "*.ts", path: ".gemini/config/skills/keep.ts" }));',
-            'out.rootTs = paths(await tools.glob({ pattern: "**/*.ts" }));',
-            'out.env = paths(await tools.glob({ pattern: ".env", path: ".gemini/config/skills" }));',
-            'out.tokenJson = paths(await tools.glob({ pattern: "token.json", path: ".gemini/config/skills" }));',
-            'out.pem = paths(await tools.glob({ pattern: "*.pem", path: ".gemini/config/skills" }));',
-            'out.envExample = paths(await tools.glob({ pattern: ".env.example", path: ".gemini/config/skills" }));',
-            'out.nestedCreds = paths(await tools.glob({ pattern: "credentials", path: ".gemini/config/skills/nested" }));',
-            'out.grepTs = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: "*.ts" }));',
-            'out.grepEnv = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: ".env" }));',
-            'out.grepToken = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: "token.json" }));',
-            'out.grepPem = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: "*.pem" }));',
-            'out.grepEnvExample = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: ".env.example" }));',
-            'out.configDenied = null;',
-            'try { await tools.glob({ pattern: "**/*.ts", path: ".gemini/config" }); out.configDenied = "resolved"; } catch (e) { out.configDenied = String(e && e.message || e); }',
-            'out.skillEnvDenied = null;',
-            'try { await tools.glob({ pattern: "*.env", path: ".gemini/config/skills/.env" }); out.skillEnvDenied = "resolved"; } catch (e) { out.skillEnvDenied = String(e && e.message || e); }',
-            "return out;",
-          ].join("\n");
-          worker.send({ type: "run", code });
-          const done = await worker.next((message) => message.type === "done");
-          const exit = await worker.exited;
-          expect(exit.timedOut).toBe(false);
-          expect(exit.code).toBe(0);
-          expect(done.ok).toBe(true);
-          const result = done.output.result;
-          const expectedTs = [".gemini/config/skills/keep.ts", ".gemini/config/skills/nested/inner.ts"];
-          expect(result.skillsTs).toEqual(expectedTs);
-          expect(result.nestedTs).toEqual([".gemini/config/skills/nested/inner.ts"]);
-          expect(result.fileStart).toEqual([".gemini/config/skills/keep.ts"]);
-          expect(result.rootTs).toEqual([]);
-          expect(result.env).toEqual([]);
-          expect(result.tokenJson).toEqual([]);
-          expect(result.pem).toEqual([]);
-          expect(result.envExample).toEqual([".gemini/config/skills/.env.example"]);
-          expect(result.nestedCreds).toEqual([]);
-          expect(result.grepTs).toEqual(expectedTs);
-          expect(result.grepEnv).toEqual([]);
-          expect(result.grepToken).toEqual([]);
-          expect(result.grepPem).toEqual([]);
-          expect(result.grepEnvExample).toEqual([".gemini/config/skills/.env.example"]);
-          expect(result.configDenied).toContain("sensitive");
-          expect(result.skillEnvDenied).toContain("sensitive");
-        },
-        {
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
-        },
-      );
+    [
+      'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
+      'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
+      "const out = {};",
+      'out.skillsTs = paths(await tools.glob({ pattern: "**/*.ts", path: ".gemini/config/skills" }));',
+      'out.nestedTs = paths(await tools.glob({ pattern: "*.ts", path: ".gemini/config/skills/nested" }));',
+      'out.fileStart = paths(await tools.glob({ pattern: "*.ts", path: ".gemini/config/skills/keep.ts" }));',
+      'out.rootTs = paths(await tools.glob({ pattern: "**/*.ts" }));',
+      'out.env = paths(await tools.glob({ pattern: ".env", path: ".gemini/config/skills" }));',
+      'out.tokenJson = paths(await tools.glob({ pattern: "token.json", path: ".gemini/config/skills" }));',
+      'out.pem = paths(await tools.glob({ pattern: "*.pem", path: ".gemini/config/skills" }));',
+      'out.envExample = paths(await tools.glob({ pattern: ".env.example", path: ".gemini/config/skills" }));',
+      'out.nestedCreds = paths(await tools.glob({ pattern: "credentials", path: ".gemini/config/skills/nested" }));',
+      'out.grepTs = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: "*.ts" }));',
+      'out.grepEnv = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: ".env" }));',
+      'out.grepToken = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: "token.json" }));',
+      'out.grepPem = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: "*.pem" }));',
+      'out.grepEnvExample = mpaths(await tools.grep({ pattern: "needle", path: ".gemini/config/skills", include: ".env.example" }));',
+      'out.configDenied = null;',
+      'try { await tools.glob({ pattern: "**/*.ts", path: ".gemini/config" }); out.configDenied = "resolved"; } catch (e) { out.configDenied = String(e && e.message || e); }',
+      'out.skillEnvDenied = null;',
+      'try { await tools.glob({ pattern: "*.env", path: ".gemini/config/skills/.env" }); out.skillEnvDenied = "resolved"; } catch (e) { out.skillEnvDenied = String(e && e.message || e); }',
+      "return out;",
+    ].join("\n"),
+    ({ done }) => {
+      const result = done.output.result;
+      const expectedTs = [".gemini/config/skills/keep.ts", ".gemini/config/skills/nested/inner.ts"];
+      const innerTs = [".gemini/config/skills/nested/inner.ts"];
+      const envExample = [".gemini/config/skills/.env.example"];
+      const expected: Record<string, unknown> = {
+        skillsTs: expectedTs, nestedTs: innerTs, fileStart: [".gemini/config/skills/keep.ts"], rootTs: [], env: [], tokenJson: [], pem: [],
+        envExample, nestedCreds: [], grepTs: expectedTs, grepEnv: [], grepToken: [], grepPem: [], grepEnvExample: envExample,
+      };
+      for (const [key, value] of Object.entries(expected)) expect(result[key]).toEqual(value);
+      expect(result.configDenied).toContain("sensitive");
+      expect(result.skillEnvDenied).toContain("sensitive");
     },
-    WORKER_TEST_TIMEOUT_MS,
+    {
+      env: WORKER_64K_ENV,
+      prepare: (root) => {
+        writeWorkspaceFile(root, ".gemini/config/skills/keep.ts", "needle keep\n");
+        writeWorkspaceFile(root, ".gemini/config/skills/notes.md", "needle notes\n");
+        writeWorkspaceFile(root, ".gemini/config/skills/.env.example", "needle envexample\n");
+        writeWorkspaceFile(root, ".gemini/config/skills/.env", "needle env\n");
+        writeWorkspaceFile(root, ".gemini/config/skills/token.json", "needle token\n");
+        writeWorkspaceFile(root, ".gemini/config/skills/cert.pem", "needle pem\n");
+        writeWorkspaceFile(root, ".gemini/config/skills/nested/inner.ts", "needle inner\n");
+        writeWorkspaceFile(root, ".gemini/config/skills/nested/.env", "needle nestedenv\n");
+        writeWorkspaceFile(root, ".gemini/config/skills/nested/credentials", "needle creds\n");
+        writeWorkspaceFile(root, ".gemini/config/other.ts", "needle other\n");
+      },
+    },
   );
 
-  test(
-    "symlinked directories and files remain skipped in walks and validated when used as explicit starts",
-    async () => {
-      const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-link-"));
-      let dirLinkCreated = false;
-      let outsideLinkCreated = false;
-      let fileLinkCreated = false;
-      let sensitiveLinkCreated = false;
-      try {
-        await withWorkerFixture(
-          async (worker, root) => {
-            const write = (rel: string, content: string) => {
-              const target = path.join(root, ...rel.split("/"));
-              fs.mkdirSync(path.dirname(target), { recursive: true });
-              fs.writeFileSync(target, content, "utf8");
-            };
-            write("real/sub/keep.ts", "needle keep\n");
-            write("real/sub/nested/inner.ts", "needle inner\n");
-            write("real/sub/.env", "needle env\n");
-            write("real/sub/token.json", "needle token\n");
-            write("sensitive/.env", "needle rootenv\n");
-            write("sensitive/token.json", "needle roottoken\n");
-            fs.writeFileSync(path.join(outsideDir, "escape.ts"), "needle escape\n", "utf8");
-            const linkdir = path.join(root, "linkdir");
-            const linkout = path.join(root, "linkout");
-            const linkFile = path.join(root, "link.ts");
-            const linkEnv = path.join(root, "link.env");
-            try { fs.symlinkSync(path.join(root, "real", "sub"), linkdir, "junction"); dirLinkCreated = true; } catch {}
-            try { fs.symlinkSync(outsideDir, linkout, "junction"); outsideLinkCreated = true; } catch {}
-            try { fs.symlinkSync(path.join(root, "real", "sub", "keep.ts"), linkFile); fileLinkCreated = true; } catch {}
-            try { fs.symlinkSync(path.join(root, "sensitive", ".env"), linkEnv); sensitiveLinkCreated = true; } catch {}
-            try {
-              const code = [
-                'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
-                'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
-                "const out = {};",
-                'out.walkTs = paths(await tools.glob({ pattern: "**/*.ts" }));',
-                'out.grepTs = mpaths(await tools.grep({ pattern: "needle", include: "*.ts" }));',
-                'out.dirLinkStart = paths(await tools.glob({ pattern: "*.ts", path: "linkdir" }));',
-                'out.dirLinkGrep = mpaths(await tools.grep({ pattern: "needle", path: "linkdir", include: "*.ts" }));',
-                'out.dirLinkEnv = paths(await tools.glob({ pattern: ".env", path: "linkdir" }));',
-                'out.outsideStart = null;',
-                'try { await tools.glob({ pattern: "**/*.ts", path: "linkout" }); out.outsideStart = "resolved"; } catch (e) { out.outsideStart = String(e && e.message || e); }',
-                ...(fileLinkCreated ? ['out.fileStart = paths(await tools.glob({ pattern: "*.ts", path: "link.ts" }));'] : []),
-                ...(sensitiveLinkCreated
-                  ? [
-                      'out.sensitiveStart = null;',
-                      'try { await tools.glob({ pattern: "**/*.ts", path: "link.env" }); out.sensitiveStart = "resolved"; } catch (e) { out.sensitiveStart = String(e && e.message || e); }',
-                    ]
-                  : []),
-                "return out;",
-              ].join("\n");
-              worker.send({ type: "run", code });
-              const done = await worker.next((message) => message.type === "done");
-              const exit = await worker.exited;
-              expect(exit.timedOut).toBe(false);
-              expect(exit.code).toBe(0);
-              expect(done.ok).toBe(true);
-              expect(dirLinkCreated).toBe(true);
-              expect(outsideLinkCreated).toBe(true);
-              const result = done.output.result;
-              const expectedTs = ["real/sub/keep.ts", "real/sub/nested/inner.ts"];
-              expect(result.walkTs).toEqual(expectedTs);
-              expect(result.grepTs).toEqual(expectedTs);
-              expect(result.dirLinkStart).toEqual(expectedTs);
-              expect(result.dirLinkGrep).toEqual(expectedTs);
-              expect(result.dirLinkEnv).toEqual([]);
-              expect(result.outsideStart).toContain("outside the workspace");
-              if (fileLinkCreated) expect(result.fileStart).toEqual(["real/sub/keep.ts"]);
-              if (sensitiveLinkCreated) expect(result.sensitiveStart).toContain("sensitive");
-            } finally {
-              for (const link of [linkdir, linkout, linkFile, linkEnv]) {
-                try { fs.unlinkSync(link); } catch { try { fs.rmdirSync(link); } catch {} }
-              }
-            }
-          },
-          {
-            OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
-            OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
-          },
-        );
-      } finally {
-        fs.rmSync(outsideDir, { recursive: true, force: true });
-      }
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
-
-  test(
-    "prefix-rooted glob and grep honor static prefixes, braces, missing dirs, symlinks, sensitive and ignored dirs",
-    async () => {
+  test("symlinked directories and files remain skipped in walks and validated when used as explicit starts", async () => {
+    await withTempDir("code-mode-link-", async (outsideDir) => {
       await withWorkerFixture(
         async (worker, root) => {
-          const write = (rel: string, content: string) => {
-            const target = path.join(root, ...rel.split("/"));
-            fs.mkdirSync(path.dirname(target), { recursive: true });
-            fs.writeFileSync(target, content, "utf8");
-          };
-          write("src/a.ts", "needle a\n");
-          write("src/b.mjs", "needle b\n");
-          write("src/nested/c.ts", "needle c\n");
-          write("src/nested/d.txt", "needle d\n");
-          write("other/e.ts", "needle e\n");
-          write("src/.env.ts", "needle envts\n");
-          write("src/.git/hidden.ts", "needle githidden\n");
-          write("node_modules/pkg/index.ts", "needle pkg\n");
-          const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "code-mode-prefix-link-"));
-          let linked = false;
-          const linkPath = path.join(root, "src", "linkout");
+          writeWorkspaceFile(root, "real/sub/keep.ts", "needle keep\n");
+          writeWorkspaceFile(root, "real/sub/nested/inner.ts", "needle inner\n");
+          writeWorkspaceFile(root, "real/sub/.env", "needle env\n");
+          writeWorkspaceFile(root, "real/sub/token.json", "needle token\n");
+          writeWorkspaceFile(root, "sensitive/.env", "needle rootenv\n");
+          writeWorkspaceFile(root, "sensitive/token.json", "needle roottoken\n");
+          fs.writeFileSync(path.join(outsideDir, "escape.ts"), "needle escape\n", "utf8");
+          const linkdir = path.join(root, "linkdir");
+          const linkout = path.join(root, "linkout");
+          const linkFile = path.join(root, "link.ts");
+          const linkEnv = path.join(root, "link.env");
+          const dirLinkCreated = trySymlink(path.join(root, "real", "sub"), linkdir, "junction");
+          const outsideLinkCreated = trySymlink(outsideDir, linkout, "junction");
+          const fileLinkCreated = trySymlink(path.join(root, "real", "sub", "keep.ts"), linkFile);
+          const sensitiveLinkCreated = trySymlink(path.join(root, "sensitive", ".env"), linkEnv);
           try {
-            fs.writeFileSync(path.join(outsideDir, "escape.ts"), "needle escape\n", "utf8");
-            try { fs.symlinkSync(outsideDir, linkPath, "junction"); linked = true; } catch { linked = false; }
-            try {
-              const code = [
-                'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
-                'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
-                "return {",
-                '  srcTs: paths(await tools.glob({ pattern: "src/**/*.ts" })),',
-                '  srcTopTs: paths(await tools.glob({ pattern: "src/*.ts" })),',
-                '  srcBrace: paths(await tools.glob({ pattern: "src/**/*.{ts,mjs}" })),',
-                '  braceAll: paths(await tools.glob({ pattern: "**/*.{ts,mjs}" })),',
-                '  nestedFromSrcPath: paths(await tools.glob({ pattern: "nested/**/*.ts", path: "src" })),',
-                '  missingPrefix: await tools.glob({ pattern: "missing/**/*.ts" }),',
-                '  gitPrefix: paths(await tools.glob({ pattern: ".git/**/*.ts" })),',
-                '  srcGitPrefix: paths(await tools.glob({ pattern: "src/.git/**/*.ts" })),',
-                '  ignoredPrefix: paths(await tools.glob({ pattern: "node_modules/**/*.ts" })),',
-                '  linkPrefix: paths(await tools.glob({ pattern: "src/linkout/**/*.ts" })),',
-                '  grepSrcTs: mpaths(await tools.grep({ pattern: "needle", include: "src/**/*.ts" })),',
-                '  grepMissing: await tools.grep({ pattern: "needle", include: "missing/**/*.ts" }),',
-                '  grepBrace: mpaths(await tools.grep({ pattern: "needle", include: "src/**/*.{ts,mjs}" })),',
-                "};",
-              ].join("\n");
-              worker.send({ type: "run", code });
-              const done = await worker.next((message) => message.type === "done");
-              const exit = await worker.exited;
-              expect(exit.timedOut).toBe(false);
-              expect(exit.code).toBe(0);
-              expect(done.ok).toBe(true);
-              const result = done.output.result;
-              expect(result.srcTs).toEqual(["src/a.ts", "src/nested/c.ts"]);
-              expect(result.srcTopTs).toEqual(["src/a.ts"]);
-              expect(result.srcBrace).toEqual(["src/a.ts", "src/b.mjs", "src/nested/c.ts"]);
-              expect(result.braceAll).toEqual(["other/e.ts", "src/a.ts", "src/b.mjs", "src/nested/c.ts"]);
-              expect(result.nestedFromSrcPath).toEqual(["src/nested/c.ts"]);
-              expect(result.missingPrefix).toEqual({ files: [], truncated: false });
-              expect(result.gitPrefix).toEqual([]);
-              expect(result.srcGitPrefix).toEqual([]);
-              expect(result.ignoredPrefix).toEqual([]);
-              expect(result.linkPrefix).toEqual([]);
-              expect(result.grepSrcTs).toEqual(["src/a.ts", "src/nested/c.ts"]);
-              expect(result.grepMissing).toEqual({ matches: [], truncated: false, skippedFiles: 0 });
-              expect(result.grepBrace).toEqual(["src/a.ts", "src/b.mjs", "src/nested/c.ts"]);
-              if (linked) {
-                expect(result.srcTs.some((p: string) => p.includes("linkout"))).toBe(false);
-                expect(result.braceAll.some((p: string) => p.includes("linkout"))).toBe(false);
-              }
-            } finally {
-              if (linked) {
-                try { fs.unlinkSync(linkPath); } catch { try { fs.rmdirSync(linkPath); } catch {} }
-              }
-            }
+            const code = [
+              'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
+              'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
+              "const out = {};",
+              'out.walkTs = paths(await tools.glob({ pattern: "**/*.ts" }));',
+              'out.grepTs = mpaths(await tools.grep({ pattern: "needle", include: "*.ts" }));',
+              'out.dirLinkStart = paths(await tools.glob({ pattern: "*.ts", path: "linkdir" }));',
+              'out.dirLinkGrep = mpaths(await tools.grep({ pattern: "needle", path: "linkdir", include: "*.ts" }));',
+              'out.dirLinkEnv = paths(await tools.glob({ pattern: ".env", path: "linkdir" }));',
+              'out.outsideStart = null;',
+              'try { await tools.glob({ pattern: "**/*.ts", path: "linkout" }); out.outsideStart = "resolved"; } catch (e) { out.outsideStart = String(e && e.message || e); }',
+              ...(fileLinkCreated ? ['out.fileStart = paths(await tools.glob({ pattern: "*.ts", path: "link.ts" }));'] : []),
+              ...(sensitiveLinkCreated
+                ? [
+                    'out.sensitiveStart = null;',
+                    'try { await tools.glob({ pattern: "**/*.ts", path: "link.env" }); out.sensitiveStart = "resolved"; } catch (e) { out.sensitiveStart = String(e && e.message || e); }',
+                  ]
+                : []),
+              "return out;",
+            ].join("\n");
+            worker.send({ type: "run", code });
+            const done = await nextMessage(worker, "done");
+            expect(done.ok).toBe(true);
+            expect(dirLinkCreated).toBe(true);
+            expect(outsideLinkCreated).toBe(true);
+            const result = done.output.result;
+            const expectedTs = ["real/sub/keep.ts", "real/sub/nested/inner.ts"];
+            for (const key of ["walkTs", "grepTs", "dirLinkStart", "dirLinkGrep"]) expect(result[key]).toEqual(expectedTs);
+            expect(result.dirLinkEnv).toEqual([]);
+            expect(result.outsideStart).toContain("outside the workspace");
+            if (fileLinkCreated) expect(result.fileStart).toEqual(["real/sub/keep.ts"]);
+            if (sensitiveLinkCreated) expect(result.sensitiveStart).toContain("sensitive");
+            expectCleanExit(await worker.exited);
           } finally {
-            fs.rmSync(outsideDir, { recursive: true, force: true });
+            for (const link of [linkdir, linkout, linkFile, linkEnv]) removeLink(link);
           }
         },
-        {
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_OUTPUT_BYTES: "65536",
-          OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096",
-        },
+        WORKER_64K_ENV,
       );
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
+
+  test("prefix-rooted glob and grep honor static prefixes, braces, missing dirs, symlinks, sensitive and ignored dirs", async () => {
+    await withTempDir("code-mode-prefix-link-", async (outsideDir) => {
+      await withWorkerFixture(
+        async (worker, root) => {
+          writeWorkspaceFile(root, "src/a.ts", "needle a\n");
+          writeWorkspaceFile(root, "src/b.mjs", "needle b\n");
+          writeWorkspaceFile(root, "src/nested/c.ts", "needle c\n");
+          writeWorkspaceFile(root, "src/nested/d.txt", "needle d\n");
+          writeWorkspaceFile(root, "other/e.ts", "needle e\n");
+          writeWorkspaceFile(root, "src/.env.ts", "needle envts\n");
+          writeWorkspaceFile(root, "src/.git/hidden.ts", "needle githidden\n");
+          writeWorkspaceFile(root, "node_modules/pkg/index.ts", "needle pkg\n");
+          const linkPath = path.join(root, "src", "linkout");
+          fs.writeFileSync(path.join(outsideDir, "escape.ts"), "needle escape\n", "utf8");
+          const linked = trySymlink(outsideDir, linkPath, "junction");
+          try {
+            const code = [
+              'const paths = (r) => r.files.map((f) => (typeof f === "string" ? f : f.path)).sort();',
+              'const mpaths = (r) => r.matches.map((m) => m.path).sort();',
+              "return {",
+              '  srcTs: paths(await tools.glob({ pattern: "src/**/*.ts" })),',
+              '  srcTopTs: paths(await tools.glob({ pattern: "src/*.ts" })),',
+              '  srcBrace: paths(await tools.glob({ pattern: "src/**/*.{ts,mjs}" })),',
+              '  braceAll: paths(await tools.glob({ pattern: "**/*.{ts,mjs}" })),',
+              '  nestedFromSrcPath: paths(await tools.glob({ pattern: "nested/**/*.ts", path: "src" })),',
+              '  missingPrefix: await tools.glob({ pattern: "missing/**/*.ts" }),',
+              '  gitPrefix: paths(await tools.glob({ pattern: ".git/**/*.ts" })),',
+              '  srcGitPrefix: paths(await tools.glob({ pattern: "src/.git/**/*.ts" })),',
+              '  ignoredPrefix: paths(await tools.glob({ pattern: "node_modules/**/*.ts" })),',
+              '  linkPrefix: paths(await tools.glob({ pattern: "src/linkout/**/*.ts" })),',
+              '  grepSrcTs: mpaths(await tools.grep({ pattern: "needle", include: "src/**/*.ts" })),',
+              '  grepMissing: await tools.grep({ pattern: "needle", include: "missing/**/*.ts" }),',
+              '  grepBrace: mpaths(await tools.grep({ pattern: "needle", include: "src/**/*.{ts,mjs}" })),',
+              "};",
+            ].join("\n");
+            worker.send({ type: "run", code });
+            const done = await nextMessage(worker, "done");
+            expect(done.ok).toBe(true);
+            const result = done.output.result;
+            const srcTs = ["src/a.ts", "src/nested/c.ts"];
+            const braceTs = ["src/a.ts", "src/b.mjs", "src/nested/c.ts"];
+            const expected: Record<string, unknown> = {
+              srcTs, srcTopTs: ["src/a.ts"], srcBrace: braceTs, braceAll: ["other/e.ts", ...braceTs], nestedFromSrcPath: ["src/nested/c.ts"], missingPrefix: { files: [], truncated: false },
+              gitPrefix: [], srcGitPrefix: [], ignoredPrefix: [], linkPrefix: [], grepSrcTs: srcTs, grepMissing: { matches: [], truncated: false, skippedFiles: 0 }, grepBrace: braceTs,
+            };
+            for (const [key, value] of Object.entries(expected)) expect(result[key]).toEqual(value);
+            if (linked) {
+              expect(result.srcTs.some((p: string) => p.includes("linkout"))).toBe(false);
+              expect(result.braceAll.some((p: string) => p.includes("linkout"))).toBe(false);
+            }
+            expectCleanExit(await worker.exited);
+          } finally {
+            if (linked) removeLink(linkPath);
+          }
+        },
+        WORKER_64K_ENV,
+      );
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 });
 
 describe("code-mode-mcp polish: search shorthand, read/glob/grep, and warnings", () => {
-  test(
-    "search(string) shorthand and tools.search alias forward a query object to the host",
-    async () => {
+  test("search(string) shorthand and tools.search alias forward a query object to the host", async () => {
+    for (const [code, value] of [
+      ['return await search("weather tools");', [{ server: "builtin", tool: "read" }]],
+      ['return await tools.search("weather tools");', [{ server: "fake", tool: "get_weather" }]],
+    ] as const) {
       await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", code: 'return await search("weather tools");' });
-        const searchMessage = await worker.next((message) => message.type === "mcp_search");
+        worker.send({ type: "run", code });
+        const searchMessage = await nextMessage(worker, "mcp_search");
         expect(searchMessage.query).toBe("weather tools");
-        worker.send({ type: "mcp_response", id: searchMessage.id, ok: true, value: [{ server: "builtin", tool: "read" }] });
-        const done = await worker.next((message) => message.type === "done");
+        worker.send({ type: "mcp_response", id: searchMessage.id, ok: true, value });
+        const done = await nextMessage(worker, "done");
         expect(done.ok).toBe(true);
-        expect(done.output.result).toEqual([{ server: "builtin", tool: "read" }]);
+        expect(done.output.result).toEqual(value);
       });
-      await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", code: 'return await tools.search("weather tools");' });
-        const searchMessage = await worker.next((message) => message.type === "mcp_search");
-        expect(searchMessage.query).toBe("weather tools");
-        worker.send({ type: "mcp_response", id: searchMessage.id, ok: true, value: [{ server: "fake", tool: "get_weather" }] });
-        const done = await worker.next((message) => message.type === "done");
-        expect(done.ok).toBe(true);
-        expect(done.output.result).toEqual([{ server: "fake", tool: "get_weather" }]);
-      });
-      await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", mcpServerNames: ["search"], code: 'return await tools.search.echo({ value: 9 });' });
-        const call = await worker.next((message) => message.type === "mcp_call");
-        expect(call.server).toBe("search");
-        expect(call.tool).toBe("echo");
-        worker.send({ type: "mcp_response", id: call.id, ok: true, value: { echoed: 9 } });
-        const done = await worker.next((message) => message.type === "done");
-        expect(done.ok).toBe(true);
-        expect(done.output.result).toEqual({ echoed: 9 });
-      });
-    },
-    WORKER_TEST_TIMEOUT_MS,
-  );
+    }
+    await withWorkerFixture(async (worker) => {
+      worker.send({ type: "run", mcpServerNames: ["search"], code: 'return await tools.search.echo({ value: 9 });' });
+      const call = await nextMessage(worker, "mcp_call");
+      expect(call.server).toBe("search");
+      expect(call.tool).toBe("echo");
+      worker.send({ type: "mcp_response", id: call.id, ok: true, value: { echoed: 9 } });
+      const done = await nextMessage(worker, "done");
+      expect(done.output.result).toEqual({ echoed: 9 });
+    });
+  }, WORKER_TEST_TIMEOUT_MS);
 
-  test(
+  workerTest(
     "unknown tools namespace misses rank closest matches and list a bounded available set",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        const code = [
-          "const out = {};",
-          'try { await tools.reed({}); out.reed = "resolved"; } catch (e) { out.reed = String(e && e.message || e); }',
-          'try { await tools.nope.some_tool({}); out.missedMember = "resolved"; } catch (e) { out.missedMember = String(e && e.message || e); }',
-          'try { await tools.read.extra({}); out.builtinMember = "resolved"; } catch (e) { out.builtinMember = String(e && e.message || e); }',
-          "return out;",
-        ].join("\n");
-        worker.send({ type: "run", code });
-        const done = await worker.next((message) => message.type === "done");
-        expect(done.ok).toBe(true);
-        const result = done.output.result;
-        expect(result.reed).toContain("Unknown tool: tools.reed");
-        expect(result.reed).toContain("Did you mean tools.read");
-        expect(result.reed).toContain("Available:");
-        expect(result.reed).toContain("more");
-        expect(result.missedMember).toContain("Unknown tool: tools.nope.some_tool");
-        expect(result.missedMember).toContain("Did you mean");
-        expect(result.missedMember).toContain("Available:");
-        expect(result.builtinMember).toContain("Unknown tool: tools.read.extra");
-        expect(done.diagnostic).toBeUndefined();
-      });
+    [
+      "const out = {};",
+      'try { await tools.reed({}); out.reed = "resolved"; } catch (e) { out.reed = String(e && e.message || e); }',
+      'try { await tools.nope.some_tool({}); out.missedMember = "resolved"; } catch (e) { out.missedMember = String(e && e.message || e); }',
+      'try { await tools.read.extra({}); out.builtinMember = "resolved"; } catch (e) { out.builtinMember = String(e && e.message || e); }',
+      "return out;",
+    ].join("\n"),
+    ({ done }) => {
+      const result = done.output.result;
+      expect(result.reed).toContain("Unknown tool: tools.reed");
+      expect(result.reed).toContain("Did you mean tools.read");
+      expect(result.reed).toContain("Available:");
+      expect(result.reed).toContain("more");
+      expect(result.missedMember).toContain("Unknown tool: tools.nope.some_tool");
+      expect(result.missedMember).toContain("Did you mean");
+      expect(result.missedMember).toContain("Available:");
+      expect(result.builtinMember).toContain("Unknown tool: tools.read.extra");
+      expect(done.diagnostic).toBeUndefined();
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
+  workerTest(
     "tools.read lists directories without sensitive entries, pages with next, and adds next for truncated files",
-    async () => {
-      await withWorkerFixture(async (worker, root) => {
+    [
+      'const first = await tools.read({ path: "sub", limit: 2 });',
+      'const second = await tools.read({ path: "sub", offset: first.next, limit: 2 });',
+      'const file = await tools.read({ path: "notes.txt", offset: 1, limit: 2 });',
+      "return { first, second, file };",
+    ].join("\n"),
+    ({ done }) => {
+      const { first, second, file } = done.output.result;
+      expect(first.path).toBe("sub");
+      expect(first.entries).toEqual(["a.txt", "b.txt"]);
+      expect(first.totalEntries).toBe(3);
+      expect(first.truncated).toBe(true);
+      expect(first.next).toBe(3);
+      expect(JSON.stringify(first.entries)).not.toContain(".env");
+      expect(second.entries).toEqual(["nested"]);
+      expect(second.totalEntries).toBe(3);
+      expect(second.truncated).toBe(false);
+      expect(second.next).toBeUndefined();
+      expect(file.content).toBe("alpha\nneedle one");
+      expect(file.truncated).toBe(true);
+      expect(file.next).toBe(3);
+    },
+    {
+      prepare: (root) => {
         fs.mkdirSync(path.join(root, "sub", "nested"), { recursive: true });
-        fs.writeFileSync(path.join(root, "sub", "a.txt"), "a", "utf8");
-        fs.writeFileSync(path.join(root, "sub", "b.txt"), "b", "utf8");
-        fs.writeFileSync(path.join(root, "sub", ".env"), "SECRET=1", "utf8");
-        const code = [
-          'const first = await tools.read({ path: "sub", limit: 2 });',
-          'const second = await tools.read({ path: "sub", offset: first.next, limit: 2 });',
-          'const file = await tools.read({ path: "notes.txt", offset: 1, limit: 2 });',
-          "return { first, second, file };",
-        ].join("\n");
-        worker.send({ type: "run", code });
-        const done = await worker.next((message) => message.type === "done");
-        expect(done.ok).toBe(true);
-        const { first, second, file } = done.output.result;
-        expect(first.path).toBe("sub");
-        expect(first.entries).toEqual(["a.txt", "b.txt"]);
-        expect(first.totalEntries).toBe(3);
-        expect(first.truncated).toBe(true);
-        expect(first.next).toBe(3);
-        expect(JSON.stringify(first.entries)).not.toContain(".env");
-        expect(second.entries).toEqual(["nested"]);
-        expect(second.totalEntries).toBe(3);
-        expect(second.truncated).toBe(false);
-        expect(second.next).toBeUndefined();
-        expect(file.content).toBe("alpha\nneedle one");
-        expect(file.truncated).toBe(true);
-        expect(file.next).toBe(3);
-      });
+        writeWorkspaceFile(root, "sub/a.txt", "a");
+        writeWorkspaceFile(root, "sub/b.txt", "b");
+        writeWorkspaceFile(root, "sub/.env", "SECRET=1");
+      },
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
+  workerTest(
     "tools.read missing paths offer tiered did-you-mean suggestions and the nearest existing parent",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        const code = [
-          "const out = {};",
-          'try { out.case = (await tools.read({ path: "NOTES.TXT" })).path; } catch (e) { out.case = String(e && e.message || e); }',
-          'for (const [key, p] of [["stem", "notes.md"], ["substring", "otes.txt"], ["edit", "notez.txt"]]) { try { await tools.read({ path: p }); out[key] = "resolved"; } catch (e) { out[key] = String(e && e.message || e); } }',
-          'try { await tools.read({ path: "missingDir/notes.txt" }); out.parent = "resolved"; } catch (e) { out.parent = String(e && e.message || e); }',
-          "return out;",
-        ].join("\n");
-        worker.send({ type: "run", code });
-        const done = await worker.next((message) => message.type === "done");
-        expect(done.ok).toBe(true);
-        const result = done.output.result;
-        if (process.platform === "linux") {
-          expect(result.case).toBe("Path not found: NOTES.TXT. Did you mean notes.txt?");
-        } else {
-          expect(result.case).toBe("notes.txt");
-        }
-        for (const key of ["stem", "substring", "edit"]) {
-          expect(result[key]).toContain("Path not found:");
-          expect(result[key]).toContain("Did you mean");
-          expect(result[key]).toContain("notes.txt");
-        }
-        expect(result.parent).toContain("Path not found: missingDir/notes.txt");
-        expect(result.parent).toContain("Nearest existing parent:");
-        expect(result.parent).toContain("contains:");
-      });
+    [
+      "const out = {};",
+      'try { out.case = (await tools.read({ path: "NOTES.TXT" })).path; } catch (e) { out.case = String(e && e.message || e); }',
+      'for (const [key, p] of [["stem", "notes.md"], ["substring", "otes.txt"], ["edit", "notez.txt"]]) { try { await tools.read({ path: p }); out[key] = "resolved"; } catch (e) { out[key] = String(e && e.message || e); } }',
+      'try { await tools.read({ path: "missingDir/notes.txt" }); out.parent = "resolved"; } catch (e) { out.parent = String(e && e.message || e); }',
+      "return out;",
+    ].join("\n"),
+    ({ done }) => {
+      const result = done.output.result;
+      if (process.platform === "linux") {
+        expect(result.case).toBe("Path not found: NOTES.TXT. Did you mean notes.txt?");
+      } else {
+        expect(result.case).toBe("notes.txt");
+      }
+      for (const key of ["stem", "substring", "edit"]) {
+        expect(result[key]).toContain("Path not found:");
+        expect(result[key]).toContain("Did you mean");
+        expect(result[key]).toContain("notes.txt");
+      }
+      expect(result.parent).toContain("Path not found: missingDir/notes.txt");
+      expect(result.parent).toContain("Nearest existing parent:");
+      expect(result.parent).toContain("contains:");
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
+  workerTest(
     "tools.glob and tools.grep missing paths match read recovery, reject sensitive paths, and keep workspace escapes fail-closed",
-    async () => {
-      await withWorkerFixture(async (worker, root) => {
-        fs.writeFileSync(path.join(root, "don\u2019t.txt"), "needle curly content\n", "utf8");
-        fs.mkdirSync(path.join(root, ".git"), { recursive: true });
-        fs.writeFileSync(path.join(root, ".git", "config"), "needle gitconfig\n", "utf8");
-        const code = [
-          "const out = {};",
-          'try { await tools.glob({ pattern: "*.txt", path: "notes.md" }); out.globMissing = "resolved"; } catch (e) { out.globMissing = String(e && e.message || e); }',
-          'try { await tools.grep({ pattern: "needle", path: "missingDir/notes.txt" }); out.grepMissing = "resolved"; } catch (e) { out.grepMissing = String(e && e.message || e); }',
-          `try { out.globCanonical = (await tools.glob({ pattern: "*.txt", path: "don't.txt" })).files; } catch (e) { out.globCanonical = String(e && e.message || e); }`,
-          `try { out.grepCanonical = (await tools.grep({ pattern: "needle", path: "don't.txt" })).matches.map((m) => m.path); } catch (e) { out.grepCanonical = String(e && e.message || e); }`,
-          'out.globEnv = null;',
-          'try { await tools.glob({ pattern: "*", path: ".env" }); out.globEnv = "resolved"; } catch (e) { out.globEnv = String(e && e.message || e); }',
-          'out.grepEnv = null;',
-          'try { await tools.grep({ pattern: "needle", path: ".env" }); out.grepEnv = "resolved"; } catch (e) { out.grepEnv = String(e && e.message || e); }',
-          'out.globGit = null;',
-          'try { await tools.glob({ pattern: "*", path: ".git" }); out.globGit = "resolved"; } catch (e) { out.globGit = String(e && e.message || e); }',
-          'out.grepGit = null;',
-          'try { await tools.grep({ pattern: "needle", path: ".git/config" }); out.grepGit = "resolved"; } catch (e) { out.grepGit = String(e && e.message || e); }',
-          'out.globEscape = null;',
-          'try { await tools.glob({ pattern: "*.txt", path: "../outside.txt" }); out.globEscape = "resolved"; } catch (e) { out.globEscape = String(e && e.message || e); }',
-          'out.grepEscape = null;',
-          'try { await tools.grep({ pattern: "needle", path: "../outside.txt" }); out.grepEscape = "resolved"; } catch (e) { out.grepEscape = String(e && e.message || e); }',
-          "return out;",
-        ].join("\n");
-        worker.send({ type: "run", code });
-        const done = await worker.next((message) => message.type === "done");
-        expect(done.ok).toBe(true);
-        const result = done.output.result;
-        expect(result.globMissing).toContain("Path not found: notes.md");
-        expect(result.globMissing).toContain("Did you mean");
-        expect(result.globMissing).toContain("notes.txt");
-        expect(result.grepMissing).toContain("Path not found: missingDir/notes.txt");
-        expect(result.grepMissing).toContain("Nearest existing parent:");
-        expect(result.globCanonical).toEqual(["don\u2019t.txt"]);
-        expect(result.grepCanonical).toEqual(["don\u2019t.txt"]);
-        expect(result.globEnv).toContain("sensitive");
-        expect(result.grepEnv).toContain("sensitive");
-        expect(result.globGit).toContain("sensitive");
-        expect(result.grepGit).toContain("sensitive");
-        expect(result.globEscape).toContain("outside the workspace");
-        expect(result.grepEscape).toContain("outside the workspace");
-        expect(result.globEnv).not.toBe("resolved");
-        expect(result.grepEnv).not.toBe("resolved");
-        expect(result.globGit).not.toBe("resolved");
-        expect(result.grepGit).not.toBe("resolved");
-        expect(result.globEscape).not.toBe("resolved");
-        expect(result.grepEscape).not.toBe("resolved");
-      });
+    [
+      "const out = {};",
+      'try { await tools.glob({ pattern: "*.txt", path: "notes.md" }); out.globMissing = "resolved"; } catch (e) { out.globMissing = String(e && e.message || e); }',
+      'try { await tools.grep({ pattern: "needle", path: "missingDir/notes.txt" }); out.grepMissing = "resolved"; } catch (e) { out.grepMissing = String(e && e.message || e); }',
+      `try { out.globCanonical = (await tools.glob({ pattern: "*.txt", path: "don't.txt" })).files; } catch (e) { out.globCanonical = String(e && e.message || e); }`,
+      `try { out.grepCanonical = (await tools.grep({ pattern: "needle", path: "don't.txt" })).matches.map((m) => m.path); } catch (e) { out.grepCanonical = String(e && e.message || e); }`,
+      'out.globEnv = null;',
+      'try { await tools.glob({ pattern: "*", path: ".env" }); out.globEnv = "resolved"; } catch (e) { out.globEnv = String(e && e.message || e); }',
+      'out.grepEnv = null;',
+      'try { await tools.grep({ pattern: "needle", path: ".env" }); out.grepEnv = "resolved"; } catch (e) { out.grepEnv = String(e && e.message || e); }',
+      'out.globGit = null;',
+      'try { await tools.glob({ pattern: "*", path: ".git" }); out.globGit = "resolved"; } catch (e) { out.globGit = String(e && e.message || e); }',
+      'out.grepGit = null;',
+      'try { await tools.grep({ pattern: "needle", path: ".git/config" }); out.grepGit = "resolved"; } catch (e) { out.grepGit = String(e && e.message || e); }',
+      'out.globEscape = null;',
+      'try { await tools.glob({ pattern: "*.txt", path: "../outside.txt" }); out.globEscape = "resolved"; } catch (e) { out.globEscape = String(e && e.message || e); }',
+      'out.grepEscape = null;',
+      'try { await tools.grep({ pattern: "needle", path: "../outside.txt" }); out.grepEscape = "resolved"; } catch (e) { out.grepEscape = String(e && e.message || e); }',
+      "return out;",
+    ].join("\n"),
+    ({ done }) => {
+      const result = done.output.result;
+      expect(result.globMissing).toContain("Path not found: notes.md");
+      expect(result.globMissing).toContain("Did you mean");
+      expect(result.globMissing).toContain("notes.txt");
+      expect(result.grepMissing).toContain("Path not found: missingDir/notes.txt");
+      expect(result.grepMissing).toContain("Nearest existing parent:");
+      expect(result.globCanonical).toEqual(["don\u2019t.txt"]);
+      expect(result.grepCanonical).toEqual(["don\u2019t.txt"]);
+      expect(result.globEnv).toContain("sensitive");
+      expect(result.grepEnv).toContain("sensitive");
+      expect(result.globGit).toContain("sensitive");
+      expect(result.grepGit).toContain("sensitive");
+      expect(result.globEscape).toContain("outside the workspace");
+      expect(result.grepEscape).toContain("outside the workspace");
+      expect(result.globEnv).not.toBe("resolved");
+      expect(result.grepEnv).not.toBe("resolved");
+      expect(result.globGit).not.toBe("resolved");
+      expect(result.grepGit).not.toBe("resolved");
+      expect(result.globEscape).not.toBe("resolved");
+      expect(result.grepEscape).not.toBe("resolved");
     },
-    WORKER_TEST_TIMEOUT_MS,
+    {
+      prepare: (root) => {
+        writeWorkspaceFile(root, "don\u2019t.txt", "needle curly content\n");
+        writeWorkspaceFile(root, ".git/config", "needle gitconfig\n");
+      },
+    },
   );
 
-  test(
+  workerTest(
     "tools.glob honours limit, tools.grep windows long lines, and psychoscript warnings are forwarded",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        const code = [
-          'const limited = await tools.glob({ pattern: "*.txt", limit: 2 });',
-          'const clamped = await tools.glob({ pattern: "*.txt", limit: 0 });',
-          'const longGrep = await tools.grep({ pattern: "needle", path: "large.txt" });',
-          'const shortGrep = await tools.grep({ pattern: "needle", path: "notes.txt", maxMatchesPerFile: 1 });',
-          "Promise.reject(new Error(\"warn-boom-secret\"));",
-          'const longMatch = longGrep.matches[0] || {};',
-          'const shortMatch = shortGrep.matches[0] || {};',
-          "return { limited, clamped, longCount: longGrep.matches.length, longTruncatedLine: longMatch.truncatedLine || null, longMatchesInLine: longMatch.matchesInLine || 0, longTextLength: longMatch.text ? longMatch.text.length : -1, longHasNeedle: longMatch.text ? longMatch.text.includes(\"needle\") : false, shortText: shortMatch.text || null, shortTruncatedLine: shortMatch.truncatedLine || null };",
-        ].join("\n");
-        worker.send({ type: "run", code });
-        const done = await worker.next((message) => message.type === "done");
-        expect(done.ok).toBe(true);
-        const result = done.output.result;
-        expect(result.limited.files).toEqual(["large.txt", "multi.txt"]);
-        expect(result.limited.truncated).toBe(true);
-        expect(result.clamped.files).toHaveLength(1);
-        expect(result.clamped.truncated).toBe(true);
-        expect(result.longCount).toBe(1);
-        expect(result.longTruncatedLine).toBe(true);
-        expect(result.longMatchesInLine).toBe(1);
-        expect(result.longHasNeedle).toBe(true);
-        expect(result.longTextLength).toBeLessThanOrEqual(1006);
-        expect(result.shortText).toBe("needle one");
-        expect(result.shortTruncatedLine).toBeNull();
-        expect(Array.isArray(done.output.warnings)).toBe(true);
-        expect(done.output.warnings.length).toBeGreaterThan(0);
-        expect(JSON.stringify(done.output.warnings)).toContain("warn-boom-secret");
-      }, { OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096" });
+    [
+      'const limited = await tools.glob({ pattern: "*.txt", limit: 2 });',
+      'const clamped = await tools.glob({ pattern: "*.txt", limit: 0 });',
+      'const longGrep = await tools.grep({ pattern: "needle", path: "large.txt" });',
+      'const shortGrep = await tools.grep({ pattern: "needle", path: "notes.txt", maxMatchesPerFile: 1 });',
+      "Promise.reject(new Error(\"warn-boom-secret\"));",
+      'const longMatch = longGrep.matches[0] || {};',
+      'const shortMatch = shortGrep.matches[0] || {};',
+      "return { limited, clamped, longCount: longGrep.matches.length, longTruncatedLine: longMatch.truncatedLine || null, longMatchesInLine: longMatch.matchesInLine || 0, longTextLength: longMatch.text ? longMatch.text.length : -1, longHasNeedle: longMatch.text ? longMatch.text.includes(\"needle\") : false, shortText: shortMatch.text || null, shortTruncatedLine: shortMatch.truncatedLine || null };",
+    ].join("\n"),
+    ({ done }) => {
+      const result = done.output.result;
+      expect(result.limited.files).toEqual(["large.txt", "multi.txt"]);
+      expect(result.limited.truncated).toBe(true);
+      expect(result.clamped.files).toHaveLength(1);
+      expect(result.clamped.truncated).toBe(true);
+      expect(result.longCount).toBe(1);
+      expect(result.longTruncatedLine).toBe(true);
+      expect(result.longMatchesInLine).toBe(1);
+      expect(result.longHasNeedle).toBe(true);
+      expect(result.longTextLength).toBeLessThanOrEqual(1006);
+      expect(result.shortText).toBe("needle one");
+      expect(result.shortTruncatedLine).toBeNull();
+      expect(Array.isArray(done.output.warnings)).toBe(true);
+      expect(done.output.warnings.length).toBeGreaterThan(0);
+      expect(JSON.stringify(done.output.warnings)).toContain("warn-boom-secret");
     },
-    WORKER_TEST_TIMEOUT_MS,
+    { env: { OPENCODE_AGY_CLIENT_CODE_MODE_MAX_FILE_BYTES: "4096" } },
   );
 });
 
 describe("code-mode-mcp polish2: depth, fetch bytes, read paging, canonical recovery, typo tiers", () => {
-  test(
+  workerTest(
     "deep values beyond 40 nesting levels execute under maxValueDepth 256",
-    async () => {
-      await withWorkerFixture(async (worker) => {
-        worker.send({ type: "run", code: "let v = { leaf: 1 }; for (let i = 0; i < 80; i += 1) { v = { next: v }; } return v;" });
-        const done = await worker.next((message) => message.type === "done");
-        const exit = await worker.exited;
-        expect(exit.timedOut).toBe(false);
-        expect(exit.code).toBe(0);
-        expect(done.ok).toBe(true);
-        let depth = 0;
-        let current: any = done.output.result;
-        while (current && typeof current === "object") {
-          depth += 1;
-          if ("leaf" in current) break;
-          current = current.next;
-        }
-        expect(depth).toBeGreaterThan(40);
-        expect(current.leaf).toBe(1);
-      });
+    "let v = { leaf: 1 }; for (let i = 0; i < 80; i += 1) { v = { next: v }; } return v;",
+    ({ done }) => {
+      let depth = 0;
+      let current: any = done.output.result;
+      while (current && typeof current === "object") {
+        depth += 1;
+        if ("leaf" in current) break;
+        current = current.next;
+      }
+      expect(depth).toBeGreaterThan(40);
+      expect(current.leaf).toBe(1);
     },
-    WORKER_TEST_TIMEOUT_MS,
   );
 
-  test(
+  workerTest(
     "read strips BOM, supports negative offset tail and positive past-end tail",
-    async () => {
-      await withWorkerFixture(async (worker, root) => {
-        fs.writeFileSync(path.join(root, "bom.txt"), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("bomline\nsecond line\nthird\n", "utf8")]));
-        const code = [
-          'const bom = await tools.read({ path: "bom.txt" });',
-          'const tail = await tools.read({ path: "notes.txt", offset: -2 });',
-          'const tailClamped = await tools.read({ path: "notes.txt", offset: -100, limit: 2 });',
-          'const pastEnd = await tools.read({ path: "notes.txt", offset: 999, limit: 2 });',
-          'const head = await tools.read({ path: "notes.txt", offset: 1, limit: 2 });',
-          "return { bom, tail, tailClamped, pastEnd, head };",
-        ].join("\n");
-        worker.send({ type: "run", code });
-        const done = await worker.next((message) => message.type === "done");
-        expect(done.ok).toBe(true);
-        const { bom, tail, tailClamped, pastEnd, head } = done.output.result;
-        expect(bom.content.startsWith("\uFEFF")).toBe(false);
-        expect(bom.content).toBe("bomline\nsecond line\nthird\n");
-        expect(tail.tail).toBe(true);
-        expect(tail.content).toBe("gamma\n");
-        expect(tail.totalLines).toBe(6);
-        expect(tail.truncated).toBe(false);
-        expect(tailClamped.tail).toBe(true);
-        expect(tailClamped.content).toBe("alpha\nneedle one");
-        expect(tailClamped.truncated).toBe(true);
-        expect(tailClamped.next).toBe(3);
-        expect(pastEnd.tail).toBe(true);
-        expect(pastEnd.content).toBe("gamma\n");
-        expect(pastEnd.truncated).toBe(false);
-        expect(head.tail).toBeUndefined();
-        expect(head.content).toBe("alpha\nneedle one");
-      });
+    [
+      'const bom = await tools.read({ path: "bom.txt" });',
+      'const tail = await tools.read({ path: "notes.txt", offset: -2 });',
+      'const tailClamped = await tools.read({ path: "notes.txt", offset: -100, limit: 2 });',
+      'const pastEnd = await tools.read({ path: "notes.txt", offset: 999, limit: 2 });',
+      'const head = await tools.read({ path: "notes.txt", offset: 1, limit: 2 });',
+      "return { bom, tail, tailClamped, pastEnd, head };",
+    ].join("\n"),
+    ({ done }) => {
+      const { bom, tail, tailClamped, pastEnd, head } = done.output.result;
+      expect(bom.content.startsWith("\uFEFF")).toBe(false);
+      expect(bom.content).toBe("bomline\nsecond line\nthird\n");
+      expect(tail.tail).toBe(true);
+      expect(tail.content).toBe("gamma\n");
+      expect(tail.totalLines).toBe(6);
+      expect(tail.truncated).toBe(false);
+      expect(tailClamped.tail).toBe(true);
+      expect(tailClamped.content).toBe("alpha\nneedle one");
+      expect(tailClamped.truncated).toBe(true);
+      expect(tailClamped.next).toBe(3);
+      expect(pastEnd.tail).toBe(true);
+      expect(pastEnd.content).toBe("gamma\n");
+      expect(pastEnd.truncated).toBe(false);
+      expect(head.tail).toBeUndefined();
+      expect(head.content).toBe("alpha\nneedle one");
     },
-    WORKER_TEST_TIMEOUT_MS,
+    {
+      prepare: (root) => {
+        fs.writeFileSync(path.join(root, "bom.txt"), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("bomline\nsecond line\nthird\n", "utf8")]));
+      },
+    },
   );
 
   test(
