@@ -8436,6 +8436,70 @@ propTest(
     ]),
 );
 
+function makeDisabledBridge(directory: string, ctx: Record<string, any> = {}, options: Record<string, any> = {}) {
+  const { projectID = "proj_test", storage = createReloadTestStorage(), ...rest } = ctx;
+  return new AgySessionBridge({
+    location: { directory, project: { id: projectID } },
+    storage,
+    permission: { assert: async () => {} },
+    provider: { reload: async () => {} },
+    session: { get: async () => ({}) },
+    ...rest,
+  } as Loose, directory, { ...DISABLED_BRIDGE_OPTIONS, ...options } as unknown as NonNullable<ConstructorParameters<typeof AgySessionBridge>[2]>);
+}
+
+function createSettingsStorage(): ReloadTestStorage {
+  const storage = createReloadTestStorage();
+  storage.data.set(SETTINGS_STORAGE_KEY, { codeMode: { enabled: false }, skills: false, worktrees: false, quotaBridge: { enabled: false } });
+  storage.data.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: 0, version: 1 });
+  return storage;
+}
+
+function makeCapturedTurn(modelID = "gemini-4-hydrogen-low") {
+  const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
+  return { captured, turn: makeFakeTurn(modelID, captured) };
+}
+
+function sessionModels(id: string, name: string, modelValue = id) {
+  return {
+    models: { currentModelId: `${id}-medium`, availableModels: [{ modelId: `${id}-low`, name }, { modelId: `${id}-medium`, name }] },
+    configOptions: [
+      { id: "model", currentValue: modelValue, options: [{ value: modelValue, name }] },
+      { id: "thought_level", currentValue: "medium", options: [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }] },
+    ],
+  };
+}
+
+function createRuntimePluginCtx(directory: string, projectID: string, overrides: Record<string, any> = {}, storage = createReloadTestStorage()) {
+  const ok = async () => ({ dispose: async () => {} });
+  return {
+    location: { directory, project: { id: projectID } },
+    options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
+    storage,
+    command: { transform: ok },
+    integration: { transform: ok, connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} } },
+    provider: { transform: ok, reload: async () => {} },
+    aisdk: { hook: ok },
+    mcp: { transform: ok, list: async () => [] },
+    websearch: { transform: ok },
+    tool: { transform: ok },
+    permission: { assert: async () => {} },
+    event: { subscribe: () => ({ async *[Symbol.asyncIterator]() {} }) },
+    rpc: { register: async () => ({ dispose: async () => {}, events: { emit: async () => {} } }) },
+    agent: { get: async () => undefined },
+    model: { default: async () => ({ data: { providerID: "agy-client", modelID: "gemini-4-neon" } }) },
+    session: { hook: ok, get: async () => ({}), synthetic: async () => {}, prompt: async () => {}, message: { create: async () => {} } },
+    ...overrides,
+  };
+}
+
+function restoreEnv(key: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}
+
+type BridgeStreamInput = Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0];
+
 describe("OpenCode v2 permission rejection continuation", () => {
   function createPermissionBridge(options: {
     readonly directory: string;
@@ -8443,15 +8507,9 @@ describe("OpenCode v2 permission rejection continuation", () => {
     readonly syntheticCalls: any[];
     readonly syntheticError?: Error;
   }): AgySessionBridge {
-    const ctx = {
-      location: { directory: options.directory, project: { id: "proj_permission" } },
-      storage: createReloadTestStorage(),
-      permission: {
-        assert: async () => {
-          throw options.rejection;
-        },
-      },
-      provider: { reload: async () => {} },
+    return makeDisabledBridge(options.directory, {
+      projectID: "proj_permission",
+      permission: { assert: async () => { throw options.rejection; } },
       session: {
         get: async () => ({}),
         synthetic: async (input: any) => {
@@ -8459,13 +8517,7 @@ describe("OpenCode v2 permission rejection continuation", () => {
           if (options.syntheticError) throw options.syntheticError;
         },
       },
-    } as any;
-    return new AgySessionBridge(ctx, options.directory, {
-      disableHandover: true,
-      codeMode: { enabled: false },
-      skills: false,
-      worktrees: false,
-    } as any);
+    });
   }
 
   function installFakeAcpSession(
@@ -8526,28 +8578,34 @@ describe("OpenCode v2 permission rejection continuation", () => {
     };
   }
 
-  const userMsg = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+  const BLOCKED_REJECTION = {
+    _tag: "Tool.Error",
+    message: "Permission denied: edit",
+    error: { _tag: "Permission.BlockedError", message: "Permission denied: edit" },
+  };
 
-
-
+  async function withPermissionBridge(
+    prefix: string,
+    rejection: unknown,
+    fn: (h: { root: string; bridge: AgySessionBridge; syntheticCalls: any[]; model: ReturnType<AgySessionBridge["createLanguageModel"]> }) => Promise<void>,
+    syntheticError?: Error,
+  ) {
+    await withTempDir(prefix, async (root) => {
+      const syntheticCalls: any[] = [];
+      const bridge = createPermissionBridge({ directory: root, syntheticCalls, rejection, syntheticError });
+      try {
+        await fn({ root, bridge, syntheticCalls, model: bridge.createLanguageModel("gemini-4-neon") });
+      } finally {
+        await bridge.disposeAll({ allowHandover: false });
+      }
+    });
+  }
 
   test("auto-continues once after a silent policy denial, stops with a notice at the per-turn cap, and resets for a new user turn", async () => {
-    await withTempDir("agy-perm-blocked-", async (root) => {
-      const syntheticCalls: any[] = [];
-      const bridge = createPermissionBridge({
-        directory: root,
-        syntheticCalls,
-        rejection: {
-          _tag: "Tool.Error",
-          message: "Permission denied: edit",
-          error: { _tag: "Permission.BlockedError", message: "Permission denied: edit" },
-        },
-      });
-      try {
+    await withPermissionBridge("agy-perm-blocked-", BLOCKED_REJECTION, async ({ root, bridge, syntheticCalls, model }) => {
         const sessionID = "ses_permission_blocked";
         const harness = installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
+        const headers = headersFor(sessionID);
         const firstPrompt = "Fix the failing test";
 
         const r1 = await drainStream((await model.doStream({ prompt: [userMsg(firstPrompt)], headers } as any)).stream);
@@ -8582,121 +8640,65 @@ describe("OpenCode v2 permission rejection continuation", () => {
         expect(syntheticCalls).toHaveLength(2);
         expect(syntheticCalls[1].text).toContain("denied edit");
         expect(r3.rawFinish).toBe("end_turn");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("auto-continues with the corrected feedback after a silent user correction", async () => {
-    await withTempDir("agy-perm-corrected-", async (root) => {
-      const syntheticCalls: any[] = [];
-      const bridge = createPermissionBridge({
-        directory: root,
-        syntheticCalls,
-        rejection: {
-          _tag: "Tool.Error",
-          message: "Use staging",
-          error: { _tag: "Permission.CorrectedError", feedback: "Use staging" },
-        },
-      });
-      try {
-        const sessionID = "ses_permission_corrected";
-        installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
-        const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Deploy the change")], headers } as any)).stream);
-        expect(r1.rawFinish).toBe("end_turn");
-        expect(r1.text).toBe("Permission request was declined; continuing automatically with another approach.");
-        expect(syntheticCalls).toHaveLength(1);
-        expect(syntheticCalls[0].description).toBe("opencode-agy-client permission feedback");
-        expect(syntheticCalls[0].text).toContain("The user rejected permission for action edit");
-        expect(syntheticCalls[0].text).toContain("Use staging");
-        expect(syntheticCalls[0].text).toContain("without performing the rejected action");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+    await withPermissionBridge("agy-perm-corrected-", {
+      _tag: "Tool.Error",
+      message: "Use staging",
+      error: { _tag: "Permission.CorrectedError", feedback: "Use staging" },
+    }, async ({ root, bridge, syntheticCalls, model }) => {
+      const sessionID = "ses_permission_corrected";
+      installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
+      const headers = headersFor(sessionID);
+      const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Deploy the change")], headers } as unknown as BridgeStreamInput)).stream);
+      expect(r1.rawFinish).toBe("end_turn");
+      expect(r1.text).toBe("Permission request was declined; continuing automatically with another approach.");
+      expect(syntheticCalls).toHaveLength(1);
+      expect(syntheticCalls[0].description).toBe("opencode-agy-client permission feedback");
+      expect(syntheticCalls[0].text).toContain("The user rejected permission for action edit");
+      expect(syntheticCalls[0].text).toContain("Use staging");
+      expect(syntheticCalls[0].text).toContain("without performing the rejected action");
     });
   });
 
   test("declined rejections stop silently without a synthetic continuation or fallback notice", async () => {
-    await withTempDir("agy-perm-declined-", async (root) => {
-      const syntheticCalls: any[] = [];
-      const bridge = createPermissionBridge({
-        directory: root,
-        syntheticCalls,
-        rejection: { _tag: "Permission.DeclinedError" },
-      });
-      try {
-        const sessionID = "ses_permission_declined";
-        installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
-        const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Deploy the change")], headers } as any)).stream);
-        expect(r1.rawFinish).toBe("end_turn");
-        expect(r1.text).toBe("");
-        expect(syntheticCalls).toHaveLength(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+    await withPermissionBridge("agy-perm-declined-", { _tag: "Permission.DeclinedError" }, async ({ root, bridge, syntheticCalls, model }) => {
+      const sessionID = "ses_permission_declined";
+      installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
+      const headers = headersFor(sessionID);
+      const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Deploy the change")], headers } as unknown as BridgeStreamInput)).stream);
+      expect(r1.rawFinish).toBe("end_turn");
+      expect(r1.text).toBe("");
+      expect(syntheticCalls).toHaveLength(0);
     });
   });
 
   test("skips the synthetic continuation when the assistant emitted text after the denial", async () => {
-    await withTempDir("agy-perm-text-", async (root) => {
-      const syntheticCalls: any[] = [];
-      const bridge = createPermissionBridge({
-        directory: root,
-        syntheticCalls,
-        rejection: {
-          _tag: "Tool.Error",
-          message: "Permission denied: edit",
-          error: { _tag: "Permission.BlockedError", message: "Permission denied: edit" },
-        },
-      });
-      try {
-        const sessionID = "ses_permission_text";
-        const harness = installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
-        harness.setAssistantText("Proceeding with a read-only check.");
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
-        const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Fix the failing test")], headers } as any)).stream);
-        expect(r1.rawFinish).toBe("end_turn");
-        expect(r1.text).toContain("Proceeding with a read-only check.");
-        expect(syntheticCalls).toHaveLength(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+    await withPermissionBridge("agy-perm-text-", BLOCKED_REJECTION, async ({ root, bridge, syntheticCalls, model }) => {
+      const sessionID = "ses_permission_text";
+      const harness = installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
+      harness.setAssistantText("Proceeding with a read-only check.");
+      const headers = headersFor(sessionID);
+      const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Fix the failing test")], headers } as unknown as BridgeStreamInput)).stream);
+      expect(r1.rawFinish).toBe("end_turn");
+      expect(r1.text).toContain("Proceeding with a read-only check.");
+      expect(syntheticCalls).toHaveLength(0);
     });
   });
 
   test("swallows a failing synthetic continuation without crashing the turn or retrying it", async () => {
-    await withTempDir("agy-perm-synthetic-fail-", async (root) => {
-      const syntheticCalls: any[] = [];
-      const bridge = createPermissionBridge({
-        directory: root,
-        syntheticCalls,
-        syntheticError: new Error("synthetic unavailable"),
-        rejection: {
-          _tag: "Tool.Error",
-          message: "Permission denied: edit",
-          error: { _tag: "Permission.BlockedError", message: "Permission denied: edit" },
-        },
-      });
-      try {
-        const sessionID = "ses_permission_synthetic_fail";
-        installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
-        const model = bridge.createLanguageModel("gemini-4-neon");
-        const headers = { "x-opencode-request-kind": "primary", "x-opencode-session-id": sessionID };
-        const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Fix the failing test")], headers } as any)).stream);
-        await new Promise((resolve) => setTimeout(resolve, 10));
-        expect(r1.rawFinish).toBe("end_turn");
-        expect(syntheticCalls).toHaveLength(1);
-        expect(bridge.hasSession(sessionID)).toBe(true);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
-    });
+    await withPermissionBridge("agy-perm-synthetic-fail-", BLOCKED_REJECTION, async ({ root, bridge, syntheticCalls, model }) => {
+      const sessionID = "ses_permission_synthetic_fail";
+      installFakeAcpSession(bridge, sessionID, { permissionRequest: true, directory: root });
+      const headers = headersFor(sessionID);
+      const r1 = await drainStream((await model.doStream({ prompt: [userMsg("Fix the failing test")], headers } as unknown as BridgeStreamInput)).stream);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(r1.rawFinish).toBe("end_turn");
+      expect(syntheticCalls).toHaveLength(1);
+      expect(bridge.hasSession(sessionID)).toBe(true);
+    }, new Error("synthetic unavailable"));
   });
 
 });
@@ -9230,26 +9232,11 @@ describe("quota bridge standalone scenarios", () => {
 describe("ACP core bugfix regressions", () => {
   test("title hook sets empty result after stripping a local-status-only report", async () => {
     await withTempDir("agy-title-local-report-", async (root) => {
-      const storage = createReloadTestStorage();
-      storage.data.set(SETTINGS_STORAGE_KEY, {
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        quotaBridge: { enabled: false },
-      });
-      storage.data.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: 0, version: 1 });
       const titleHooks: Array<(input: any) => any> = [];
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_title_local_report" } },
+      const storage = createSettingsStorage();
+      const ctx: any = createRuntimePluginCtx(root, "proj_title_local_report", {
         options: {},
-        storage,
-        provider: {
-          transform: async (fn: (editor: any) => void) => {
-            fn({ get: () => undefined, remove: () => {}, add: () => {} });
-          },
-          reload: async () => {},
-        },
-        aisdk: { hook: async () => ({ dispose: async () => {} }) },
+        provider: { reload: async () => {}, transform: async (fn: (editor: any) => void) => { fn({ get: () => undefined, remove: () => {}, add: () => {} }); } },
         session: {
           get: async () => ({}),
           hook: async (name: string, fn: (input: any) => any) => {
@@ -9257,7 +9244,7 @@ describe("ACP core bugfix regressions", () => {
             return { dispose: async () => {} };
           },
         },
-      };
+      }, storage);
       const cleanup = (await plugin.setup(withPluginServices(ctx))) as (() => Promise<void>) | undefined;
       try {
         expect(titleHooks.length).toBe(2);
@@ -9301,14 +9288,7 @@ describe("ACP core bugfix regressions", () => {
       };
       const quotaQuery = { authMethod: "oauth-personal", apiKey: "cache-invalidation-key" };
       const lastSeen = () => getLastSeenAgyQuota({ ...quotaQuery, maxAgeMs: 60_000 });
-      const storage = createReloadTestStorage();
-      storage.data.set(SETTINGS_STORAGE_KEY, {
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        quotaBridge: { enabled: false },
-      });
-      storage.data.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: 0, version: 1 });
+      const storage = createSettingsStorage();
       let cleanup: (() => Promise<void>) | undefined;
       try {
         await fetchAgyQuotaStructured({
@@ -9318,21 +9298,10 @@ describe("ACP core bugfix regressions", () => {
         });
         expect(lastSeen()).toBeDefined();
 
-        const ctx: any = {
-          location: { directory: root, project: { id: "proj_credential_quota_cache" } },
+        const ctx: any = createRuntimePluginCtx(root, "proj_credential_quota_cache", {
           options: {},
-          storage,
-          provider: {
-            transform: async (fn: (editor: any) => void) => {
-              fn({ get: () => undefined, remove: () => {}, add: () => {} });
-            },
-            reload: async () => {},
-          },
-          aisdk: { hook: async () => ({ dispose: async () => {} }) },
-          session: {
-            get: async () => ({}),
-            hook: async () => ({ dispose: async () => {} }),
-          },
+          provider: { reload: async () => {}, transform: async (fn: (editor: any) => void) => { fn({ get: () => undefined, remove: () => {}, add: () => {} }); } },
+          session: { get: async () => ({}), hook: async () => ({ dispose: async () => {} }) },
           event: {
             subscribe: ({ signal }: { signal?: AbortSignal } = {}) => {
               signal?.addEventListener("abort", stopEvents, { once: true });
@@ -9351,7 +9320,7 @@ describe("ACP core bugfix regressions", () => {
               };
             },
           },
-        };
+        }, storage);
         cleanup = (await plugin.setup(withPluginServices(ctx))) as (() => Promise<void>) | undefined;
 
         pushEvent({ type: "credential.switched", data: { integrationID: "anthropic" } });
@@ -9368,34 +9337,17 @@ describe("ACP core bugfix regressions", () => {
         stopEvents();
         if (cleanup) await cleanup();
         clearAgyQuotaCache();
-        if (prevAgyBin === undefined) delete process.env.AGY_BIN;
-        else process.env.AGY_BIN = prevAgyBin;
+        restoreEnv("AGY_BIN", prevAgyBin);
       }
     });
   });
 
   test("late permission assertion rejection after settlement does not overwrite lastPermissionDenial", async () => {
-    const directory = process.cwd();
     let rejectAssert!: (err: unknown) => void;
     const assertPromise = new Promise<void>((_resolve, reject) => {
       rejectAssert = reject;
     });
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_late_permission" } },
-        storage: createReloadTestStorage(),
-        permission: {
-          assert: () => assertPromise,
-          list: async () => [],
-          reply: async () => {},
-        },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({ data: { id: "ses_late_permission" } }) },
-      } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-    );
-    try {
+    await withReloadBridge("proj_late_permission", async (bridge, directory) => {
       markInterruptedTurn(bridge, "ses_late_permission");
       const s = (bridge as any).getOrCreateSession("ses_late_permission");
       s.cwd = directory;
@@ -9422,9 +9374,12 @@ describe("ACP core bugfix regressions", () => {
       rejectAssert(new Error("Permission denied for edit"));
       await new Promise((resolve) => setTimeout(resolve, 10));
       expect(s.activeTurn.lastPermissionDenial).toBeUndefined();
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, {
+      ctx: {
+        permission: { assert: () => assertPromise, list: async () => [], reply: async () => {} },
+        session: { get: async () => ({ data: { id: "ses_late_permission" } }) },
+      },
+    });
   });
 });
 
@@ -9464,25 +9419,19 @@ describe("parallel permissions and restart resume safety", () => {
     const assertResolvers = new Map<string, () => void>();
     const replies: Array<{ sessionID: string; requestID: string; decision: string; message?: string }> = [];
     let requestSeq = 0;
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_permission_timeout" } },
-        storage: createReloadTestStorage(),
-        permission: {
-          assert: (req: any) => new Promise<void>((resolve) => {
-            const acpPermissionId = req.metadata.acpPermissionId as string;
-            assertResolvers.set(acpPermissionId, resolve);
-            pendingRequests.push({ id: `req_${++requestSeq}`, metadata: req.metadata });
-          }),
-          list: async () => pendingRequests,
-          reply: async (input: any) => { replies.push(input); },
-        },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({ data: { id: "ses_permission_timeout" } }) },
-      } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-    );
+    const bridge = makeDisabledBridge(directory, {
+      projectID: "proj_permission_timeout",
+      permission: {
+        assert: (req: any) => new Promise<void>((resolve) => {
+          const acpPermissionId = req.metadata.acpPermissionId as string;
+          assertResolvers.set(acpPermissionId, resolve);
+          pendingRequests.push({ id: `req_${++requestSeq}`, metadata: req.metadata });
+        }),
+        list: async () => pendingRequests,
+        reply: async (input: any) => { replies.push(input); },
+      },
+      session: { get: async () => ({ data: { id: "ses_permission_timeout" } }) },
+    });
     try {
       const s = (bridge as any).getOrCreateSession("ses_permission_timeout");
       s.cwd = directory;
@@ -9528,30 +9477,20 @@ describe("parallel permissions and restart resume safety", () => {
     const rejects = new Map<string, (err: unknown) => void>();
     const replies: any[] = [];
     let seq = 0;
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_perm_cancel" } },
-        storage: createReloadTestStorage(),
-        permission: {
-          assert: (req: any) => new Promise<void>((_resolve, reject) => {
-            const id = req.metadata.acpPermissionId as string;
-            rejects.set(id, reject);
-            pending.push({ id: `req_${++seq}`, metadata: req.metadata });
-          }),
-          list: async () => pending,
-          reply: async (input: any) => {
-            replies.push(input);
-            const target = pending.find((p) => p.id === input.requestID);
-            if (target && input.decision === "reject") rejects.get(target.metadata.acpPermissionId as string)?.(new Error("Permission denied"));
-          },
-        },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({ data: { id: "ses_perm_cancel" } }) },
-      } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-    );
-    try {
+    const permission = {
+      assert: (req: any) => new Promise<void>((_resolve, reject) => {
+        const id = req.metadata.acpPermissionId as string;
+        rejects.set(id, reject);
+        pending.push({ id: `req_${++seq}`, metadata: req.metadata });
+      }),
+      list: async () => pending,
+      reply: async (input: any) => {
+        replies.push(input);
+        const target = pending.find((p) => p.id === input.requestID);
+        if (target && input.decision === "reject") rejects.get(target.metadata.acpPermissionId as string)?.(new Error("Permission denied"));
+      },
+    };
+    await withReloadBridge("proj_perm_cancel", async (bridge, directory) => {
       const sessionID = "ses_perm_cancel";
       markInterruptedTurn(bridge, sessionID);
       const s = (bridge as any).getOrCreateSession(sessionID);
@@ -9571,9 +9510,7 @@ describe("parallel permissions and restart resume safety", () => {
       expect(replies.map((r) => r.decision)).toEqual(["reject", "reject"]);
       expect(turn.lastPermissionDenial).toBeUndefined();
       expect(s.activeTurn).toBeUndefined();
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { ctx: { permission, session: { get: async () => ({ data: { id: "ses_perm_cancel" } }) } } });
   });
 
   test("parallel blocked denial followed by a concurrent plain decline preserves the blocked denial", async () => {
@@ -9581,26 +9518,16 @@ describe("parallel permissions and restart resume safety", () => {
     const pending: Array<{ id: string; metadata: Record<string, unknown> }> = [];
     const assertSettlers = new Map<string, { resolve: () => void; reject: (err: unknown) => void }>();
     let seq = 0;
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_perm_parallel_denial" } },
-        storage: createReloadTestStorage(),
-        permission: {
-          assert: (req: any) => new Promise<void>((resolve, reject) => {
-            const id = req.metadata.acpPermissionId as string;
-            assertSettlers.set(id, { resolve, reject });
-            pending.push({ id: `req_${++seq}`, metadata: req.metadata });
-          }),
-          list: async () => pending,
-          reply: async () => {},
-        },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({ data: { id: "ses_parallel_denial" } }) },
-      } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-    );
-    try {
+    const permission = {
+      assert: (req: any) => new Promise<void>((resolve, reject) => {
+        const id = req.metadata.acpPermissionId as string;
+        assertSettlers.set(id, { resolve, reject });
+        pending.push({ id: `req_${++seq}`, metadata: req.metadata });
+      }),
+      list: async () => pending,
+      reply: async () => {},
+    };
+    await withReloadBridge("proj_perm_parallel_denial", async (bridge, directory) => {
       const sessionID = "ses_parallel_denial";
       markInterruptedTurn(bridge, sessionID);
       const s = (bridge as any).getOrCreateSession(sessionID);
@@ -9635,9 +9562,7 @@ describe("parallel permissions and restart resume safety", () => {
       expect(await second).toEqual({ outcome: "selected", optionId: "reject-once" });
       expect(s.activeTurn.lastPermissionDenial).toEqual(expect.objectContaining({ kind: "blocked", action: "edit", message: "Policy rejected edit" }));
       expect(s.activeTurn.hasTextAfterLastPermissionDenial).toBe(false);
-    } finally {
-      await bridge.disposeAll({ allowHandover: false });
-    }
+    }, { ctx: { permission, session: { get: async () => ({ data: { id: "ses_parallel_denial" } }) } } });
   });
 });
 
@@ -9647,17 +9572,9 @@ describe("server polish shell and push hooks", () => {
     let shellHook: ((input: any) => Promise<void> | void) | undefined;
     let pushHook: ((input: any) => Promise<void> | void) | undefined;
     const sessionHooks = new Map<string, Array<(input: any) => Promise<void> | void>>();
-    const ctx: any = {
-      location: { directory: root, project: { id: "proj_polish_hooks" } },
+    const ctx: any = createRuntimePluginCtx(root, "proj_polish_hooks", {
       options: {},
-      storage,
-      provider: {
-        transform: async (fn: (editor: any) => void) => {
-          fn({ get: () => undefined, remove: () => {}, add: () => {} });
-        },
-        reload: async () => {},
-      },
-      aisdk: { hook: async () => ({ dispose: async () => {} }) },
+      provider: { reload: async () => {}, transform: async (fn: (editor: any) => void) => { fn({ get: () => undefined, remove: () => {}, add: () => {} }); } },
       session: {
         get: async () => ({}),
         hook: async (name: string, fn: (input: any) => Promise<void> | void) => {
@@ -9667,58 +9584,32 @@ describe("server polish shell and push hooks", () => {
           return { dispose: async () => {} };
         },
       },
-      shell: {
-        hook: async (name: string, fn: (input: any) => Promise<void> | void) => {
-          if (name === "create.before") shellHook = fn;
-          return { dispose: async () => {} };
-        },
-      },
-      experimental: {
-        push: {
-          hook: async (name: string, fn: (input: any) => Promise<void> | void) => {
-            if (name === "send") pushHook = fn;
-            return { dispose: async () => {} };
-          },
-        },
-      },
-      agent: { get: async () => undefined },
-      rpc: {
-        register: async () => ({ dispose: async () => {}, events: { emit: async () => {} } }),
-      },
-      event: {
-        subscribe: ({ signal }: { signal?: AbortSignal } = {}) => ({
-          async *[Symbol.asyncIterator]() {
-            await new Promise<void>((resolve) => {
-              if (signal?.aborted) return resolve();
-              signal?.addEventListener("abort", () => resolve(), { once: true });
-            });
-          },
-        }),
-      },
-    };
-    return {
-      ctx,
-      getShellHook: () => shellHook,
-      getPushHook: () => pushHook,
-      getSessionHook: (name: string) => sessionHooks.get(name)?.[0],
-    };
+      shell: { hook: async (name: string, fn: (input: any) => Promise<void> | void) => { if (name === "create.before") shellHook = fn; return { dispose: async () => {} }; } },
+      experimental: { push: { hook: async (name: string, fn: (input: any) => Promise<void> | void) => { if (name === "send") pushHook = fn; return { dispose: async () => {} }; } } },
+      event: { subscribe: ({ signal }: { signal?: AbortSignal } = {}) => ({ async *[Symbol.asyncIterator]() { await new Promise<void>((resolve) => { if (signal?.aborted) return resolve(); signal?.addEventListener("abort", () => resolve(), { once: true }); }); } }) },
+    }, storage);
+    return { ctx, getShellHook: () => shellHook, getPushHook: () => pushHook, getSessionHook: (name: string) => sessionHooks.get(name)?.[0] };
   }
 
-  function restoreEnvValue(key: string, value: string | undefined): void {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
+  async function withPolishPlugin(
+    prefix: string,
+    fn: (harness: ReturnType<typeof createPolishPluginCtx>, root: string) => Promise<void>,
+    storage = createReloadTestStorage(),
+  ) {
+    await withTempDir(prefix, async (root) => {
+      const harness = createPolishPluginCtx(root, storage);
+      const cleanup = (await plugin.setup(withPluginServices(harness.ctx))) as (() => Promise<void>) | undefined;
+      try { await fn(harness, root); } finally { await cleanup?.().catch(() => {}); }
+    });
   }
 
   test("shell create.before strips the plugin-generated quota token while preserving user-supplied values and process.env", async () => {
-    await withTempDir("agy-shell-token-", async (root) => {
-      const prevTokenEnv = process.env[QUOTA_BRIDGE_TOKEN_ENV];
-      const prevPortEnv = process.env[QUOTA_BRIDGE_PORT_ENV];
-      delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
-      delete process.env[QUOTA_BRIDGE_PORT_ENV];
-      const storage = createReloadTestStorage();
-      const harness = createPolishPluginCtx(root, storage);
-      const cleanup = (await plugin.setup(withPluginServices(harness.ctx))) as (() => Promise<void>) | undefined;
-      try {
+    const prevTokenEnv = process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const prevPortEnv = process.env[QUOTA_BRIDGE_PORT_ENV];
+    delete process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
+    try {
+      await withPolishPlugin("agy-shell-token-", async (harness, root) => {
         const shellHook = harness.getShellHook();
         expect(shellHook).toBeDefined();
         const generated = process.env[QUOTA_BRIDGE_TOKEN_ENV];
@@ -9739,105 +9630,86 @@ describe("server polish shell and push hooks", () => {
         await shellHook!({ command: "echo hi", cwd: root, timeout: 1_000, shell: "pwsh", env: lowerEnv });
         if (process.platform === "win32") expect(lowerEnv[lowerKey]).toBeUndefined();
         else expect(lowerEnv[lowerKey]).toBe(generated);
-      } finally {
-        await cleanup?.().catch(() => {});
-        restoreEnvValue(QUOTA_BRIDGE_TOKEN_ENV, prevTokenEnv);
-        restoreEnvValue(QUOTA_BRIDGE_PORT_ENV, prevPortEnv);
-      }
-    });
+      });
+    } finally {
+      restoreEnv(QUOTA_BRIDGE_TOKEN_ENV, prevTokenEnv);
+      restoreEnv(QUOTA_BRIDGE_PORT_ENV, prevPortEnv);
+    }
   });
 
   test("shell create.before leaves env untouched when the quota token is user-supplied (wroteEnvToken false)", async () => {
-    await withTempDir("agy-shell-token-user-", async (root) => {
-      const prevTokenEnv = process.env[QUOTA_BRIDGE_TOKEN_ENV];
-      const prevPortEnv = process.env[QUOTA_BRIDGE_PORT_ENV];
-      const userToken = "user-fixed-token-0123456789abcdef012345";
-      process.env[QUOTA_BRIDGE_TOKEN_ENV] = userToken;
-      delete process.env[QUOTA_BRIDGE_PORT_ENV];
-      const storage = createReloadTestStorage();
-      const harness = createPolishPluginCtx(root, storage);
-      const cleanup = (await plugin.setup(withPluginServices(harness.ctx))) as (() => Promise<void>) | undefined;
-      try {
+    const prevTokenEnv = process.env[QUOTA_BRIDGE_TOKEN_ENV];
+    const prevPortEnv = process.env[QUOTA_BRIDGE_PORT_ENV];
+    const userToken = "user-fixed-token-0123456789abcdef012345";
+    process.env[QUOTA_BRIDGE_TOKEN_ENV] = userToken;
+    delete process.env[QUOTA_BRIDGE_PORT_ENV];
+    try {
+      await withPolishPlugin("agy-shell-token-user-", async (harness, root) => {
         const shellHook = harness.getShellHook();
         expect(shellHook).toBeDefined();
         const env: Record<string, string | undefined> = { [QUOTA_BRIDGE_TOKEN_ENV]: userToken };
         await shellHook!({ command: "echo hi", cwd: root, timeout: 1_000, shell: "pwsh", env });
         expect(env[QUOTA_BRIDGE_TOKEN_ENV]).toBe(userToken);
         expect(process.env[QUOTA_BRIDGE_TOKEN_ENV]).toBe(userToken);
-      } finally {
-        await cleanup?.().catch(() => {});
-        restoreEnvValue(QUOTA_BRIDGE_TOKEN_ENV, prevTokenEnv);
-        restoreEnvValue(QUOTA_BRIDGE_PORT_ENV, prevPortEnv);
-      }
-    });
+      });
+    } finally {
+      restoreEnv(QUOTA_BRIDGE_TOKEN_ENV, prevTokenEnv);
+      restoreEnv(QUOTA_BRIDGE_PORT_ENV, prevPortEnv);
+    }
   });
 
   test("push send elevates attention only for failed agy-client turns with 401 or 403", async () => {
-    await withTempDir("agy-push-attention-", async (root) => {
-      const storage = createReloadTestStorage();
-      storage.data.set(SETTINGS_STORAGE_KEY, {
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        quotaBridge: { enabled: false },
+    await withPolishPlugin("agy-push-attention-", async (harness, root) => {
+      const pushHook = harness.getPushHook();
+      expect(pushHook).toBeDefined();
+      const contextHook = harness.getSessionHook("context");
+      expect(contextHook).toBeDefined();
+      await contextHook!({
+        sessionID: "ses_push_agy",
+        agent: "build",
+        model: { providerID: "agy-client" },
+        messages: [],
+        system: [],
+        options: {},
+        tools: {},
       });
-      storage.data.set(SETTINGS_MIGRATED_STORAGE_KEY, { migratedAt: 0, version: 1 });
-      const harness = createPolishPluginCtx(root, storage);
-      const cleanup = (await plugin.setup(withPluginServices(harness.ctx))) as (() => Promise<void>) | undefined;
-      try {
-        const pushHook = harness.getPushHook();
-        expect(pushHook).toBeDefined();
-        const contextHook = harness.getSessionHook("context");
-        expect(contextHook).toBeDefined();
-        await contextHook!({
-          sessionID: "ses_push_agy",
-          agent: "build",
-          model: { providerID: "agy-client" },
-          messages: [],
-          system: [],
-          options: {},
-          tools: {},
-        });
 
-        const makePayload = (overrides: Record<string, unknown> = {}) => ({
-          id: "push-1",
-          type: "turn",
-          sessionID: "ses_push_agy",
-          directory: root,
-          time: Date.now(),
-          attention: false,
-          data: { outcome: "failed", error: { type: "api", status: 401 } },
-          title: "Turn failed",
-          body: "body",
-          skip: false,
-          ...overrides,
-        });
+      const makePayload = (overrides: Record<string, unknown> = {}) => ({
+        id: "push-1",
+        type: "turn",
+        sessionID: "ses_push_agy",
+        directory: root,
+        time: Date.now(),
+        attention: false,
+        data: { outcome: "failed", error: { type: "api", status: 401 } },
+        title: "Turn failed",
+        body: "body",
+        skip: false,
+        ...overrides,
+      });
 
-        const unauthorized = makePayload();
-        await pushHook!(unauthorized);
-        expect(unauthorized.attention).toBe(true);
+      const unauthorized = makePayload();
+      await pushHook!(unauthorized);
+      expect(unauthorized.attention).toBe(true);
 
-        const forbidden = makePayload({ data: { outcome: "failed", error: { type: "api", status: 403 } } });
-        await pushHook!(forbidden);
-        expect(forbidden.attention).toBe(true);
+      const forbidden = makePayload({ data: { outcome: "failed", error: { type: "api", status: 403 } } });
+      await pushHook!(forbidden);
+      expect(forbidden.attention).toBe(true);
 
-        for (const status of [429, 503]) {
-          const payload = makePayload({ data: { outcome: "failed", error: { type: "api", status } } });
-          await pushHook!(payload);
-          expect(payload.attention).toBe(false);
-        }
-
-        const succeeded = makePayload({ data: { outcome: "succeeded", error: { type: "api", status: 401 } } });
-        await pushHook!(succeeded);
-        expect(succeeded.attention).toBe(false);
-
-        const foreign = makePayload({ sessionID: "ses_not_agy_client" });
-        await pushHook!(foreign);
-        expect(foreign.attention).toBe(false);
-      } finally {
-        await cleanup?.();
+      for (const status of [429, 503]) {
+        const payload = makePayload({ data: { outcome: "failed", error: { type: "api", status } } });
+        await pushHook!(payload);
+        expect(payload.attention).toBe(false);
       }
-    });
+
+      const succeeded = makePayload({ data: { outcome: "succeeded", error: { type: "api", status: 401 } } });
+      await pushHook!(succeeded);
+      expect(succeeded.attention).toBe(false);
+
+      const foreign = makePayload({ sessionID: "ses_not_agy_client" });
+      await pushHook!(foreign);
+      expect(foreign.attention).toBe(false);
+    }, createSettingsStorage());
   });
 
   test("model.request caches fork.sessionID across primary turns and invalidates on session.deleted", async () => {
@@ -9850,14 +9722,7 @@ describe("server polish shell and push hooks", () => {
       const eventQueue: any[] = [];
       let waiter: (() => void) | undefined;
 
-      const ctx: any = {
-        options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
-        location: { directory: root, project: { id: "proj_fork_cache" } },
-        storage: createReloadTestStorage(),
-        integration: {
-          transform: async () => {},
-          connection: { active: async () => undefined, resolve: async () => undefined, status: async () => {} },
-        },
+      const ctx: any = createRuntimePluginCtx(root, "proj_fork_cache", {
         provider: { reload: async () => {}, transform: async () => {} },
         aisdk: { hook: async () => {} },
         session: {
@@ -9878,23 +9743,10 @@ describe("server polish shell and push hooks", () => {
           subscribe: ({ signal }: { readonly signal?: AbortSignal }) => ({
             async *[Symbol.asyncIterator]() {
               let done = false;
-              const wake = () => {
-                const w = waiter;
-                waiter = undefined;
-                w?.();
-              };
-              pushEvent = (evt) => {
-                eventQueue.push(evt);
-                wake();
-              };
-              closeEvents = () => {
-                done = true;
-                wake();
-              };
-              signal?.addEventListener("abort", () => {
-                done = true;
-                wake();
-              }, { once: true });
+              const wake = () => { const w = waiter; waiter = undefined; w?.(); };
+              pushEvent = (evt) => { eventQueue.push(evt); wake(); };
+              closeEvents = () => { done = true; wake(); };
+              signal?.addEventListener("abort", () => { done = true; wake(); }, { once: true });
               while (!done) {
                 while (eventQueue.length > 0) yield eventQueue.shift();
                 if (done) break;
@@ -9903,7 +9755,7 @@ describe("server polish shell and push hooks", () => {
             },
           }),
         },
-      };
+      });
 
       const dispose = await (plugin as any).setup(withPluginServices(ctx));
       try {
@@ -10021,37 +9873,15 @@ describe("Track A startup and session performance", () => {
     const maybeProbeSpy = spyOn(AgySessionBridge.prototype, "maybeStartEmptyCatalogProbe").mockImplementation(async () => ({ status: "skipped", reason: "stubbed" }));
     const blockSpy = spyOn(AgySessionBridge.prototype, "getGlobalBlockState");
 
-    const ctx: any = {
-      location: { directory: process.cwd(), project: { id: "proj_a1_swr" } },
-      storage: createReloadTestStorage(),
-      options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: false, worktrees: false },
-      command: { transform: async () => ({ dispose: async () => {} }) },
-      integration: {
-        transform: async () => ({ dispose: async () => {} }),
-        connection: { active: async () => undefined },
-      },
-      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
-      aisdk: { hook: async () => ({ dispose: async () => {} }) },
-      mcp: { transform: async () => ({ dispose: async () => {} }), list: async () => [] },
-      websearch: { transform: async () => ({ dispose: async () => {} }) },
-      tool: { transform: async () => ({ dispose: async () => {} }) },
-      event: { subscribe: () => ({ async *[Symbol.asyncIterator]() {} }) },
+    const ctx: any = createRuntimePluginCtx(process.cwd(), "proj_a1_swr", {
+      integration: { transform: async () => ({ dispose: async () => {} }), connection: { active: async () => undefined } },
       rpc: {
         register: async (_def: any, handlers: any) => {
           rpcHandlers = handlers;
           return { events: { emit: async () => {} }, dispose: async () => {} };
         },
       },
-      agent: { get: async () => undefined },
-      model: { default: async () => ({ data: { providerID: "agy-client", modelID: "gemini-4-neon" } }) },
-      session: {
-        hook: async () => ({ dispose: async () => {} }),
-        get: async () => ({}),
-        synthetic: async () => {},
-        prompt: async () => {},
-        message: { create: async () => {} },
-      },
-    };
+    });
 
     let dispose: (() => Promise<void>) | undefined;
     try {
@@ -10089,18 +9919,9 @@ describe("Track A startup and session performance", () => {
     let websearchTransformFn: ((editor: any) => void) | undefined;
     let websearchProvidersCalls = 0;
     let rpcHandlers: Record<string, (input: any) => Promise<any>> | undefined;
-    const ctx: any = {
-      location: { directory: process.cwd(), project: { id: "proj_a2_lazy_ws" } },
-      storage: createReloadTestStorage(),
+    const ctx: any = createRuntimePluginCtx(process.cwd(), "proj_a2_lazy_ws", {
       options: { quotaBridge: { enabled: false }, codeMode: { enabled: true }, skills: false, worktrees: false },
-      command: { transform: async () => ({ dispose: async () => {} }) },
-      integration: {
-        transform: async () => ({ dispose: async () => {} }),
-        connection: { active: async () => undefined },
-      },
-      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
-      aisdk: { hook: async () => ({ dispose: async () => {} }) },
-      mcp: { transform: async () => ({ dispose: async () => {} }), list: async () => [] },
+      integration: { transform: async () => ({ dispose: async () => {} }), connection: { active: async () => undefined } },
       websearch: {
         transform: async (fn: any) => {
           websearchTransformFn = fn;
@@ -10113,25 +9934,13 @@ describe("Track A startup and session performance", () => {
         },
         query: async () => ({ data: { providerID: "tavily", results: [] } }),
       },
-      permission: { assert: async () => {} },
-      tool: { transform: async () => ({ dispose: async () => {} }) },
-      event: { subscribe: () => ({ async *[Symbol.asyncIterator]() {} }) },
       rpc: {
         register: async (_def: any, handlers: any) => {
           rpcHandlers = handlers;
           return { events: { emit: async () => {} }, dispose: async () => {} };
         },
       },
-      agent: { get: async () => undefined },
-      model: { default: async () => ({ data: { providerID: "agy-client", modelID: "gemini-4-neon" } }) },
-      session: {
-        hook: async () => ({ dispose: async () => {} }),
-        get: async () => ({}),
-        synthetic: async () => {},
-        prompt: async () => {},
-        message: { create: async () => {} },
-      },
-    };
+    });
     let dispose: (() => Promise<void>) | undefined;
     try {
       dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
@@ -10173,16 +9982,7 @@ describe("Track A startup and session performance", () => {
         fakeProc.isClosed = true;
       },
     };
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory: process.cwd(), project: { id: "proj_a3_overlap" } },
-        storage: createReloadTestStorage(),
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
-      } as any,
-      process.cwd(),
-      { codeMode: { enabled: false }, skills: false, worktrees: false, disableHandover: true },
-    );
+    const bridge = makeDisabledBridge(process.cwd(), { projectID: "proj_a3_overlap" });
     try {
       const s = (bridge as any).getOrCreateSession("ses_a3");
       s.proc = fakeProc;
@@ -10208,26 +10008,6 @@ describe("Track A startup and session performance", () => {
 
   test("A4: scheduleStaleCatalogProbe defers stale catalog probe and cancels on catalog refresh or dispose", async () => {
     const staleTimestamp = Date.now() - CATALOG_REFRESH_TTL_MS - 1_000;
-    const sampleModels = (id: string, name: string) => ({
-      models: {
-        currentModelId: `${id}-medium`,
-        availableModels: [
-          { modelId: `${id}-low`, name },
-          { modelId: `${id}-medium`, name },
-        ],
-      },
-      configOptions: [
-        { id: "model", currentValue: id, options: [{ value: id, name }] },
-        {
-          id: "thought_level",
-          currentValue: "medium",
-          options: [
-            { value: "low", name: "Low" },
-            { value: "medium", name: "Medium" },
-          ],
-        },
-      ],
-    });
     const storage = createReloadTestStorage();
     await storage.set("opencode-agy-client:catalog:v1", {
       version: 1,
@@ -10237,33 +10017,23 @@ describe("Track A startup and session performance", () => {
       updatedAt: staleTimestamp,
     });
     let probeCalls = 0;
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory: process.cwd(), project: { id: "proj_a4_defer" } },
-        storage,
-        provider: { reload: async () => {} },
-        integration: {
-          connection: {
-            active: async () => ({ id: "conn_oauth-personal", label: "oauth-personal" }),
-            resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
-            status: async () => {},
-          },
-        },
-        session: { get: async () => ({}) },
-      } as any,
-      process.cwd(),
-      {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
-        probeRunner: async () => {
-          probeCalls += 1;
-          return sampleModels("gemini-fresh", "Gemini Fresh");
+    const bridge = makeDisabledBridge(process.cwd(), {
+      projectID: "proj_a4_defer",
+      storage,
+      integration: {
+        connection: {
+          active: async () => ({ id: "conn_oauth-personal", label: "oauth-personal" }),
+          resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+          status: async () => {},
         },
       },
-    );
+    }, {
+      resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+      probeRunner: async () => {
+        probeCalls += 1;
+        return sessionModels("gemini-fresh", "Gemini Fresh");
+      },
+    });
     try {
       await bridge.hydrateCatalog();
       await bridge.resolveAuth();
@@ -10274,7 +10044,7 @@ describe("Track A startup and session performance", () => {
       expect(probeCalls).toBe(0);
 
       // Refreshing catalog from a session turn cancels the deferred stale probe timer.
-      (bridge as any).updateCatalogFromSessionData(sampleModels("gemini-turn", "Gemini Turn"));
+      (bridge as Loose).updateCatalogFromSessionData(sessionModels("gemini-turn", "Gemini Turn"));
       await new Promise((r) => setTimeout(r, 90));
       expect(probeCalls).toBe(0);
       expect(bridge.isCatalogStale()).toBe(false);
@@ -10343,17 +10113,11 @@ describe("bridge interaction gaps: read-only child enforcement, retire hardening
       ses_child_explore: { parentID: "p1", agent: "explore", location: { directory } },
       ses_plain: { agent: "build", location: { directory } },
     };
-    const bridge = new AgySessionBridge({
-      location: { directory, project: { id: "proj_gap_child" } },
-      storage: createReloadTestStorage(),
+    const bridge = makeDisabledBridge(directory, {
+      projectID: "proj_gap_child",
       permission: { assert: async () => {}, list: async () => [] },
-      provider: { reload: async () => {} },
       session: { get: async ({ sessionID }: any) => infos[sessionID] },
-    } as any, directory, {
-      disableHandover: true,
-      codeMode: { enabled: false },
-      skills: false,
-      worktrees: false,
+    }, {
       mcpForward: { enabled: true, allow: ["fwd-srv"] },
       getOpenCodeMcpServers: () => [["fwd-srv", { type: "local", command: ["fwd-srv-bin"] }]],
       subagentBroker: {
@@ -10366,7 +10130,7 @@ describe("bridge interaction gaps: read-only child enforcement, retire hardening
         dispose: async () => {},
       },
       createProc: makeProc,
-    } as any);
+    });
     try {
       const sessions: Record<string, any> = {};
       for (const sid of ["ses_child_meta", "ses_child_explore", "ses_plain"]) {
@@ -10394,24 +10158,17 @@ describe("bridge interaction gaps: read-only child enforcement, retire hardening
     const directory = process.cwd();
     let revokeCalls = 0;
     let getHook: (() => void) | undefined;
-    const bridge = new AgySessionBridge({
-      location: { directory, project: { id: "proj_gap_retire" } },
-      storage: createReloadTestStorage(),
-      permission: { assert: async () => {} },
-      provider: { reload: async () => {} },
+    const bridge = makeDisabledBridge(directory, {
+      projectID: "proj_gap_retire",
       session: {
         get: async ({ sessionID }: any) => {
           if (sessionID === "ses_race") getHook?.();
           return { parentID: "p1" };
         },
       },
-    } as any, directory, {
-      disableHandover: true,
-      codeMode: { enabled: false },
-      skills: false,
-      worktrees: false,
+    }, {
       subagentBroker: { hasActiveRuns: () => false, revokeSession: async () => { revokeCalls += 1; }, dispose: async () => {} },
-    } as any);
+    });
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     try {
       const makeSession = (sid: string) => {
@@ -10467,17 +10224,15 @@ describe("bridge interaction gaps: read-only child enforcement, retire hardening
   });
 
   function makeCredBridge(options: { storedCooldowns?: unknown; storedCatalog?: unknown; connId: string; connMethod: string }) {
-    const directory = process.cwd();
     const storage = createReloadTestStorage();
     if (options.storedCooldowns !== undefined) void storage.set("opencode-agy-client:cooldowns:v1", options.storedCooldowns);
     if (options.storedCatalog !== undefined) void storage.set("opencode-agy-client:catalog:v1", options.storedCatalog);
     let active = true;
     let probeCalls = 0;
     const probeId = "gemini-probed";
-    const bridge = new AgySessionBridge({
-      location: { directory, project: { id: "proj_gap_cred" } },
+    const bridge = makeDisabledBridge(process.cwd(), {
+      projectID: "proj_gap_cred",
       storage,
-      provider: { reload: async () => {} },
       integration: {
         connection: {
           active: async () => active ? { id: options.connId, label: options.connMethod } : undefined,
@@ -10485,30 +10240,13 @@ describe("bridge interaction gaps: read-only child enforcement, retire hardening
           status: async () => {},
         },
       },
-      session: { get: async () => ({}) },
-    } as any, directory, {
-      disableHandover: true,
-      codeMode: { enabled: false },
-      skills: false,
-      worktrees: false,
+    }, {
       resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
       probeRunner: async () => {
         probeCalls += 1;
-        return {
-          models: {
-            currentModelId: `${probeId}-medium`,
-            availableModels: [
-              { modelId: `${probeId}-low`, name: "Gemini Probed" },
-              { modelId: `${probeId}-medium`, name: "Gemini Probed" },
-            ],
-          },
-          configOptions: [
-            { id: "model", currentValue: `${probeId}-medium`, options: [{ value: `${probeId}-medium`, name: "Gemini Probed" }] },
-            { id: "thought_level", currentValue: "medium", options: [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }] },
-          ],
-        };
+        return sessionModels(probeId, "Gemini Probed", `${probeId}-medium`);
       },
-    } as any);
+    });
     return {
       bridge,
       storage,
@@ -10577,109 +10315,49 @@ describe("bridge interaction gaps: read-only child enforcement, retire hardening
   test("handlePermissionRequest maps grep/glob structurally and flags baseTitle fallbacks with resourceIsTitle", async () => {
     const asserted: any[] = [];
     const directory = process.cwd();
-    const bridge = new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_search_title" } },
-        storage: createReloadTestStorage(),
-        permission: {
-          assert: async (req: any) => {
-            asserted.push(req);
-          },
-        },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({ data: { id: "ses_search_title" } }) },
-      } as any,
-      directory,
-      { disableHandover: true, codeMode: { enabled: false }, skills: false, worktrees: false },
-    );
-
+    const bridge = makeDisabledBridge(directory, {
+      projectID: "proj_search_title",
+      permission: { assert: async (req: any) => { asserted.push(req); } },
+      session: { get: async () => ({ data: { id: "ses_search_title" } }) },
+    });
     try {
-      const s = (bridge as any).getOrCreateSession("ses_search_title");
+      const s = (bridge as Loose).getOrCreateSession("ses_search_title");
       s.cwd = directory;
       s.agent = "build";
       const allowOpts = [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }];
-
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-st",
-        options: allowOpts,
-        toolCall: {
-          toolCallId: "grep-1",
-          kind: "search",
-          name: "grep_search",
-          title: "Search process\\.env",
-          rawInput: { Query: "process\\.env", SearchPath: "src", Includes: "*.ts" },
-          locations: [],
-        },
+      const run = async (toolCall: Record<string, unknown>, check: (req: any) => void) => {
+        await (bridge as Loose).handlePermissionRequest(s, { sessionId: "acp-st", options: allowOpts, toolCall });
+        check(asserted.at(-1));
+      };
+      await run({ toolCallId: "grep-1", kind: "search", name: "grep_search", title: "Search process\\.env", rawInput: { Query: "process\\.env", SearchPath: "src", Includes: "*.ts" }, locations: [] }, (req) => {
+        expect(req.action).toBe("grep");
+        expect(req.resources).toEqual(["process\\.env"]);
+        expect(req.metadata.path).toBe("src");
+        expect(req.metadata.include).toBe("*.ts");
+        expect(req.metadata.resourceIsTitle).toBeUndefined();
       });
-      expect(asserted.at(-1).action).toBe("grep");
-      expect(asserted.at(-1).resources).toEqual(["process\\.env"]);
-      expect(asserted.at(-1).metadata.path).toBe("src");
-      expect(asserted.at(-1).metadata.include).toBe("*.ts");
-      expect(asserted.at(-1).metadata.resourceIsTitle).toBeUndefined();
-
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-st",
-        options: allowOpts,
-        toolCall: {
-          toolCallId: "grep-2",
-          kind: "search",
-          name: "grep_search",
-          rawInput: { Query: "foo", SearchPath: "src", Includes: [".env", "*.ts"] },
-          locations: [],
-        },
+      await run({ toolCallId: "grep-2", kind: "search", name: "grep_search", rawInput: { Query: "foo", SearchPath: "src", Includes: [".env", "*.ts"] }, locations: [] }, (req) => {
+        expect(req.action).toBe("grep");
+        expect(req.resources).toEqual(["foo"]);
+        expect(req.metadata.path).toBe("src");
+        expect(req.metadata.include).toEqual([".env", "*.ts"]);
       });
-      expect(asserted.at(-1).action).toBe("grep");
-      expect(asserted.at(-1).resources).toEqual(["foo"]);
-      expect(asserted.at(-1).metadata.path).toBe("src");
-      expect(asserted.at(-1).metadata.include).toEqual([".env", "*.ts"]);
-
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-st",
-        options: allowOpts,
-        toolCall: {
-          toolCallId: "glob-1",
-          kind: "search",
-          name: "find_by_name",
-          rawInput: { Pattern: "*.env", SearchDirectory: "src" },
-          locations: [],
-        },
+      await run({ toolCallId: "glob-1", kind: "search", name: "find_by_name", rawInput: { Pattern: "*.env", SearchDirectory: "src" }, locations: [] }, (req) => {
+        expect(req.action).toBe("glob");
+        expect(req.resources).toEqual(["*.env"]);
+        expect(req.metadata.path).toBe("src");
+        expect(req.metadata.resourceIsTitle).toBeUndefined();
       });
-      expect(asserted.at(-1).action).toBe("glob");
-      expect(asserted.at(-1).resources).toEqual(["*.env"]);
-      expect(asserted.at(-1).metadata.path).toBe("src");
-      expect(asserted.at(-1).metadata.resourceIsTitle).toBeUndefined();
-
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-st",
-        options: allowOpts,
-        toolCall: {
-          toolCallId: "read-fallback-1",
-          kind: "read",
-          name: "custom_reader",
-          title: "Inspect process\\.env",
-          rawInput: {},
-          locations: [],
-        },
+      await run({ toolCallId: "read-fallback-1", kind: "read", name: "custom_reader", title: "Inspect process\\.env", rawInput: {}, locations: [] }, (req) => {
+        expect(req.action).toBe("read");
+        expect(req.resources).toEqual(["Inspect process\\.env"]);
+        expect(req.metadata.resourceIsTitle).toBe(true);
       });
-      expect(asserted.at(-1).action).toBe("read");
-      expect(asserted.at(-1).resources).toEqual(["Inspect process\\.env"]);
-      expect(asserted.at(-1).metadata.resourceIsTitle).toBe(true);
-
-      await (bridge as any).handlePermissionRequest(s, {
-        sessionId: "acp-st",
-        options: allowOpts,
-        toolCall: {
-          toolCallId: "read-input-1",
-          kind: "read",
-          name: "read_file",
-          title: "Read .env",
-          rawInput: { Path: ".env" },
-          locations: [],
-        },
+      await run({ toolCallId: "read-input-1", kind: "read", name: "read_file", title: "Read .env", rawInput: { Path: ".env" }, locations: [] }, (req) => {
+        expect(req.action).toBe("read");
+        expect(req.resources).toEqual([".env"]);
+        expect(req.metadata.resourceIsTitle).toBeUndefined();
       });
-      expect(asserted.at(-1).action).toBe("read");
-      expect(asserted.at(-1).resources).toEqual([".env"]);
-      expect(asserted.at(-1).metadata.resourceIsTitle).toBeUndefined();
     } finally {
       await bridge.disposeAll({ allowHandover: false });
     }
@@ -10687,24 +10365,17 @@ describe("bridge interaction gaps: read-only child enforcement, retire hardening
 });
 
 describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
-  const makeQuotaBridge = (root: string, storage: ReloadTestStorage, extra?: Record<string, unknown>) => {
-    const ctx: any = {
-      location: { directory: root, project: { id: "proj_issue3" } },
+  const makeQuotaBridge = (root: string, storage: ReloadTestStorage, extra?: Record<string, unknown>) =>
+    makeDisabledBridge(root, {
+      projectID: "proj_issue3",
       storage,
       permission: { assert: async () => {} },
-      provider: { reload: async () => {} },
       session: { get: async ({ sessionID }: any) => ({ id: sessionID, location: { directory: root } }) },
-    };
-    return new AgySessionBridge(ctx, root, {
-      disableHandover: true,
-      codeMode: { enabled: false },
-      skills: false,
-      worktrees: false,
-      ...extra,
-    } as any);
-  };
+    }, extra);
+  const setCooldown = (bridge: AgySessionBridge, overrides: Record<string, unknown> = {}, bucket = "gemini") =>
+    (bridge as Loose).cooldownsByBucket.set(bucket, { until: Date.now() + 3_600_000, reason: "5h limit", kind: "allowance", startedAt: Date.now() - 65_000, ...overrides });
 
-  const makeBasicProc = (handlersRef: { current?: any }) => (makeFakeAcpProc({
+  const makeBasicProc = (handlersRef: { current?: any }): any => (makeFakeAcpProc({
     newSession: async () => ({ sessionId: "acp-issue3-1", models: { currentModelId: "gemini-4-hydrogen-low" } }),
     prompt: async () => {
       handlersRef.current?.onUpdate?.("acp-issue3-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered ok" } });
@@ -10714,19 +10385,11 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
   }));
 
   test("reconcileCooldownsFromQuota enforces 60s floor, fresh fetchedAtMs, all-windows > 0, and matching group", async () => {
-    await withTempDir("agy-issue3-reconcile-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = makeQuotaBridge(root, storage);
-      try {
+    const storage = createReloadTestStorage();
+    await withBridge("agy-issue3-reconcile-", (root) => makeQuotaBridge(root, storage), async (bridge) => {
         const t0 = Date.now();
         const until = t0 + 5 * 60 * 60_000;
-        (bridge as any).cooldownsByBucket.set("gemini", {
-          until,
-          reason: "5h limit",
-          kind: "allowance",
-          retrySeconds: 18_000,
-          startedAt: t0,
-        });
+        setCooldown(bridge, { until, retrySeconds: 18_000, startedAt: t0 });
 
         // Inside 60s floor: kept active even with healthy rows
         expect(bridge.reconcileCooldownsFromQuota(
@@ -10777,23 +10440,18 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
         expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(false);
         const persisted = await storage.get("opencode-agy-client:cooldowns:v1") as Record<string, unknown>;
         expect(persisted.gemini).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("global cooldown and ToS latch are never cleared by quota fetch and skip recovery probes", async () => {
-    await withTempDir("agy-issue3-global-", async (root) => {
-      const storage = createReloadTestStorage();
-      let probeCalls = 0;
-      const bridge = makeQuotaBridge(root, storage, {
-        fetchQuotaForRecovery: async () => {
-          probeCalls += 1;
-          return { buckets: [{ group: "Gemini", window: "5h", percentRemaining: 99 }], fetchedAtMs: Date.now() };
-        },
-      });
-      try {
+    const storage = createReloadTestStorage();
+    let probeCalls = 0;
+    await withBridge("agy-issue3-global-", (root) => makeQuotaBridge(root, storage, {
+      fetchQuotaForRecovery: async () => {
+        probeCalls += 1;
+        return { buckets: [{ group: "Gemini", window: "5h", percentRemaining: 99 }], fetchedAtMs: Date.now() };
+      },
+    }), async (bridge) => {
         const t0 = Date.now();
         (bridge as any).cooldownsByBucket.set("global", { until: t0 + 120_000, reason: "PERMISSION_DENIED", startedAt: t0 - 90_000 });
         (bridge as any).cooldownsByBucket.set("gemini", { until: t0 + 3_600_000, reason: "5h limit", kind: "allowance", startedAt: t0 - 90_000 });
@@ -10817,19 +10475,15 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
         const tosRes = await (bridge as any).maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
         expect(tosRes?.bucket).toBe("gemini");
         expect(probeCalls).toBe(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("throttled recovery probe clears bucket on doStream and /btw, respects interval, persists lastQuotaCheckAt, and handles legacy entries", async () => {
-    await withTempDir("agy-issue3-probe-", async (root) => {
-      const storage = createReloadTestStorage();
-      let probeCalls = 0;
-      let nextBuckets: readonly AgyQuotaBucket[] = [{ group: "Gemini", window: "5h", percentRemaining: 0 }];
-      const handlersRef: { current?: any } = {};
-      const bridge = makeQuotaBridge(root, storage, {
+    const storage = createReloadTestStorage();
+    let probeCalls = 0;
+    let nextBuckets: readonly AgyQuotaBucket[] = [{ group: "Gemini", window: "5h", percentRemaining: 0 }];
+    const handlersRef: { current?: any } = {};
+    await withBridge("agy-issue3-probe-", (root) => makeQuotaBridge(root, storage, {
         quotaRecoveryCheckIntervalMs: 60_000,
         fetchQuotaForRecovery: async () => {
           probeCalls += 1;
@@ -10837,23 +10491,13 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
         },
         createProc: (options: any) => {
           handlersRef.current = { onUpdate: options?.onUpdate, onExit: options?.onExit };
-          return makeBasicProc(handlersRef) as any;
+          return makeBasicProc(handlersRef);
         },
-      });
-      try {
+      }), async (bridge, root) => {
         const t0 = Date.now();
         // Probe sees 0% -> refuses and persists lastQuotaCheckAt
-        (bridge as any).cooldownsByBucket.set("gemini", {
-          until: t0 + 3_600_000,
-          reason: "5h limit",
-          kind: "allowance",
-          retrySeconds: 3_600,
-          startedAt: t0 - 65_000,
-        });
-        const refused1 = await drainStream((await bridge.createLanguageModel("gemini-4-hydrogen-low").doStream({
-          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-          headers: { "x-opencode-session-id": "ses_p1", "x-opencode-request-kind": "primary" },
-        } as any)).stream);
+        setCooldown(bridge, { until: t0 + 3_600_000, retrySeconds: 3_600, startedAt: t0 - 65_000 });
+        const refused1 = await runModelStream(bridge, "gemini-4-hydrogen-low", "ses_p1", "hi");
         expect(refused1.rawFinish).toBe("circuit_open");
         expect(probeCalls).toBe(1);
         const persisted = await storage.get("opencode-agy-client:cooldowns:v1") as Record<string, any>;
@@ -10862,31 +10506,20 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
 
         // Retry within throttle interval -> no second probe
         nextBuckets = [{ group: "Gemini", window: "5h", percentRemaining: 95 }];
-        const refused2 = await drainStream((await bridge.createLanguageModel("gemini-4-hydrogen-low").doStream({
-          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-          headers: { "x-opencode-session-id": "ses_p1", "x-opencode-request-kind": "primary" },
-        } as any)).stream);
+        const refused2 = await runModelStream(bridge, "gemini-4-hydrogen-low", "ses_p1", "hi");
         expect(refused2.rawFinish).toBe("circuit_open");
         expect(probeCalls).toBe(1);
 
         // Retry after interval -> probes again, clears cooldown, and turn proceeds
         const cur = (bridge as any).cooldownsByBucket.get("gemini");
         (bridge as any).cooldownsByBucket.set("gemini", { ...cur, lastQuotaCheckAt: Date.now() - 61_000 });
-        const recovered = await drainStream((await bridge.createLanguageModel("gemini-4-hydrogen-low").doStream({
-          prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-          headers: { "x-opencode-session-id": "ses_p1", "x-opencode-request-kind": "primary" },
-        } as any)).stream);
+        const recovered = await runModelStream(bridge, "gemini-4-hydrogen-low", "ses_p1", "hi");
         expect(probeCalls).toBe(2);
         expect(recovered.text).toBe("recovered ok");
         expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(false);
 
         // /btw (runEphemeralGenerate) also recovers on a healthy probe
-        (bridge as any).cooldownsByBucket.set("gemini", {
-          until: Date.now() + 3_600_000,
-          reason: "5h limit",
-          kind: "allowance",
-          startedAt: Date.now() - 65_000,
-        });
+        setCooldown(bridge);
         const btw = await drainStream((await (bridge as any).runEphemeralGenerate({
           sessionID: "ses_btw_rec",
           modelID: "gemini-4-hydrogen-low",
@@ -10913,41 +10546,31 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
         } finally {
           await legacyBridge.disposeAll({ allowHandover: false });
         }
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("dedupes concurrent recovery probes, skips unavailable, fails closed on probe error, and exposes default interval", async () => {
-    await withTempDir("agy-issue3-edge-", async (root) => {
-      expect(QUOTA_RECOVERY_PROBE_INTERVAL_MS).toBe(5 * 60_000);
-      const storage = createReloadTestStorage();
-      let probeCalls = 0;
-      let releaseProbe!: () => void;
-      let probeMode: "hold" | "throw" = "hold";
-      const handlersRef: { current?: any } = {};
-      const bridge = makeQuotaBridge(root, storage, {
-        quotaRecoveryCheckIntervalMs: 60_000,
-        fetchQuotaForRecovery: async () => {
-          probeCalls += 1;
-          if (probeMode === "throw") throw new Error("PERMISSION_DENIED (code 403): quota backend blocked");
-          await new Promise<void>((r) => { releaseProbe = r; });
-          return { buckets: [{ group: "Gemini", window: "5h", percentRemaining: 90 }], fetchedAtMs: Date.now() };
-        },
-        createProc: (options: any) => {
-          handlersRef.current = { onUpdate: options?.onUpdate, onExit: options?.onExit };
-          return makeBasicProc(handlersRef) as any;
-        },
-      });
-      try {
+    expect(QUOTA_RECOVERY_PROBE_INTERVAL_MS).toBe(5 * 60_000);
+    const storage = createReloadTestStorage();
+    let probeCalls = 0;
+    let releaseProbe!: () => void;
+    let probeMode: "hold" | "throw" = "hold";
+    const handlersRef: { current?: any } = {};
+    await withBridge("agy-issue3-edge-", (root) => makeQuotaBridge(root, storage, {
+      quotaRecoveryCheckIntervalMs: 60_000,
+      fetchQuotaForRecovery: async () => {
+        probeCalls += 1;
+        if (probeMode === "throw") throw new Error("PERMISSION_DENIED (code 403): quota backend blocked");
+        await new Promise<void>((r) => { releaseProbe = r; });
+        return { buckets: [{ group: "Gemini", window: "5h", percentRemaining: 90 }], fetchedAtMs: Date.now() };
+      },
+      createProc: (options: any) => {
+        handlersRef.current = { onUpdate: options?.onUpdate, onExit: options?.onExit };
+        return makeBasicProc(handlersRef);
+      },
+    }), async (bridge) => {
         // Concurrent probes deduped to 1 call
-        (bridge as any).cooldownsByBucket.set("gemini", {
-          until: Date.now() + 3_600_000,
-          reason: "5h limit",
-          kind: "allowance",
-          startedAt: Date.now() - 65_000,
-        });
+        setCooldown(bridge);
         const p1 = (bridge as any).maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
         const p2 = (bridge as any).maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
         await new Promise((r) => setTimeout(r, 15));
@@ -10958,24 +10581,14 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
         expect(r2).toBeUndefined();
 
         // unavailable skips recovery probe
-        (bridge as any).cooldownsByBucket.set("gemini", {
-          until: Date.now() + 3_600_000,
-          reason: "limit: 0",
-          kind: "unavailable",
-          startedAt: Date.now() - 65_000,
-        });
+        setCooldown(bridge, { reason: "limit: 0", kind: "unavailable" });
         const unavailRes = await (bridge as any).maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
         expect(unavailRes?.kind).toBe("unavailable");
         expect(probeCalls).toBe(1);
 
         // Probe error fails closed, persists lastQuotaCheckAt, and invokes recordUsageFailure (setting global block)
         probeMode = "throw";
-        (bridge as any).cooldownsByBucket.set("gemini", {
-          until: Date.now() + 3_600_000,
-          reason: "5h limit",
-          kind: "allowance",
-          startedAt: Date.now() - 65_000,
-        });
+        setCooldown(bridge);
         const errRes = await (bridge as any).maybeRecoverBucketCooldown("gemini-4-hydrogen-low");
         expect(probeCalls).toBe(2);
         expect(errRes?.bucket).toBe("global");
@@ -10983,9 +10596,6 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
         const persisted = await storage.get("opencode-agy-client:cooldowns:v1") as Record<string, any>;
         expect(typeof persisted.gemini?.lastQuotaCheckAt).toBe("number");
         expect(bridge.getGlobalBlockState().kind).toBe("cooldown");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -11032,36 +10642,28 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
   });
 
   test("aborting one concurrent doStream unblocks with abort without cancelling shared recovery probe for sibling caller", async () => {
-    await withTempDir("agy-issue3-abort-isolation-", async (root) => {
-      const storage = createReloadTestStorage();
-      let probeCalls = 0;
-      let probeSignal: AbortSignal | undefined;
-      let markProbeStarted!: () => void;
-      const probeStarted = new Promise<void>((resolve) => { markProbeStarted = resolve; });
-      let releaseProbe!: () => void;
-      const handlersRef: { current?: any } = {};
-      const bridge = makeQuotaBridge(root, storage, {
-        quotaRecoveryCheckIntervalMs: 60_000,
-        fetchQuotaForRecovery: async ({ signal }: { signal?: AbortSignal }) => {
-          probeCalls += 1;
-          probeSignal = signal;
-          markProbeStarted();
-          await new Promise<void>((resolve) => { releaseProbe = resolve; });
-          return { buckets: [{ group: "Gemini", window: "5h", percentRemaining: 95 }], fetchedAtMs: Date.now() };
-        },
-        createProc: (options: any) => {
-          handlersRef.current = { onUpdate: options?.onUpdate, onExit: options?.onExit };
-          return makeBasicProc(handlersRef) as any;
-        },
-      });
-      try {
-        (bridge as any).cooldownsByBucket.set("gemini", {
-          until: Date.now() + 3_600_000,
-          reason: "5h limit",
-          kind: "allowance",
-          retrySeconds: 3_600,
-          startedAt: Date.now() - 65_000,
-        });
+    const storage = createReloadTestStorage();
+    let probeCalls = 0;
+    let probeSignal: AbortSignal | undefined;
+    let markProbeStarted!: () => void;
+    const probeStarted = new Promise<void>((resolve) => { markProbeStarted = resolve; });
+    let releaseProbe!: () => void;
+    const handlersRef: { current?: any } = {};
+    await withBridge("agy-issue3-abort-isolation-", (root) => makeQuotaBridge(root, storage, {
+      quotaRecoveryCheckIntervalMs: 60_000,
+      fetchQuotaForRecovery: async ({ signal }: { signal?: AbortSignal }) => {
+        probeCalls += 1;
+        probeSignal = signal;
+        markProbeStarted();
+        await new Promise<void>((resolve) => { releaseProbe = resolve; });
+        return { buckets: [{ group: "Gemini", window: "5h", percentRemaining: 95 }], fetchedAtMs: Date.now() };
+      },
+      createProc: (options: any) => {
+        handlersRef.current = { onUpdate: options?.onUpdate, onExit: options?.onExit };
+        return makeBasicProc(handlersRef);
+      },
+    }), async (bridge) => {
+        setCooldown(bridge, { retrySeconds: 3_600 });
         const model = bridge.createLanguageModel("gemini-4-hydrogen-low");
         const ac1 = new AbortController();
         const call1Promise = model.doStream({
@@ -11088,64 +10690,36 @@ describe("quota cooldown reconciliation and recovery probes (Issue #3)", () => {
         expect(call2Result.text).toBe("recovered ok");
         expect((bridge as any).cooldownsByBucket.has("gemini")).toBe(false);
         expect((bridge as any).quotaRecoveryProbeByBucket.has("gemini")).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
 
-describe("429 stream notice cancel-settle drain and recycle", () => {
-  const makeTestProc = (opts: {
-    readonly onCancel?: () => void;
-    readonly onDispose?: () => void;
-  }) => {
-    let disposeCalls = 0;
-    let cancelCalls = 0;
-    const proc: any = {
-      isClosed: false,
-      supportsCloseSession: () => false,
-      notifyCancel: () => {
-        cancelCalls += 1;
-        opts.onCancel?.();
-      },
-      dispose: async () => {
-        disposeCalls += 1;
-        proc.isClosed = true;
-        opts.onDispose?.();
-      },
-    };
-    return {
-      proc,
-      get disposeCalls() {
-        return disposeCalls;
-      },
-      get cancelCalls() {
-        return cancelCalls;
-      },
-    };
+function makeTestProc(opts: { readonly onCancel?: () => void; readonly onDispose?: () => void } = {}) {
+  let disposeCalls = 0;
+  let cancelCalls = 0;
+  const proc: any = {
+    isClosed: false,
+    supportsCloseSession: () => false,
+    notifyCancel: () => { cancelCalls += 1; opts.onCancel?.(); },
+    dispose: async () => { disposeCalls += 1; proc.isClosed = true; opts.onDispose?.(); },
   };
+  return { proc, get disposeCalls() { return disposeCalls; }, get cancelCalls() { return cancelCalls; } };
+}
 
+function make429Bridge(root: string, cancelSettleTimeoutMs: number) {
+  return createReloadTestBridge({ directory: root, storage: createReloadTestStorage(), cancelSettleTimeoutMs, session: { get: async () => ({}) } } as unknown as Parameters<typeof createReloadTestBridge>[0]);
+}
+
+describe("429 stream notice cancel-settle drain and recycle", () => {
   test("keeps s.proc attached when promptPromise settles before cancelSettleTimeoutMs", async () => {
-    await withTempDir("agy-429-settle-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({
-        directory: root,
-        storage,
-        cancelSettleTimeoutMs: 25,
-        session: { get: async () => ({}) },
-      } as any);
-      try {
+    await withBridge("agy-429-settle-", (root) => make429Bridge(root, 25), async (bridge) => {
         const session = (bridge as any).getOrCreateSession("ses_429_settle");
         let settlePrompt!: () => void;
-        const promptPromise = new Promise<void>((resolve) => {
-          settlePrompt = resolve;
-        });
+        const promptPromise = new Promise<void>((resolve) => { settlePrompt = resolve; });
         const fake = makeTestProc({ onCancel: () => settlePrompt() });
         session.proc = fake.proc;
         session.acpSessionId = "acp-settle-1";
-        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
-        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+        const { captured, turn } = makeCapturedTurn();
         turn.promptPromise = promptPromise;
         session.activeTurn = turn;
 
@@ -11166,29 +10740,17 @@ describe("429 stream notice cancel-settle drain and recycle", () => {
         expect(session.proc).toBe(fake.proc);
         expect(session.acpSessionId).toBe("acp-settle-1");
         expect(session.cancelWaitLock).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("holds cancelWaitLock and recycles s.proc when promptPromise hangs past cancelSettleTimeoutMs", async () => {
-    await withTempDir("agy-429-hang-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({
-        directory: root,
-        storage,
-        cancelSettleTimeoutMs: 25,
-        session: { get: async () => ({}) },
-      } as any);
-      try {
+    await withBridge("agy-429-hang-", (root) => make429Bridge(root, 25), async (bridge) => {
         const session = (bridge as any).getOrCreateSession("ses_429_hang");
         const hangingPrompt = new Promise<void>(() => {});
         const fake = makeTestProc({});
         session.proc = fake.proc;
         session.acpSessionId = "acp-hang-1";
-        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
-        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+        const { captured, turn } = makeCapturedTurn();
         turn.promptPromise = hangingPrompt;
         session.activeTurn = turn;
 
@@ -11210,28 +10772,18 @@ describe("429 stream notice cancel-settle drain and recycle", () => {
         expect(session.proc).toBeUndefined();
         expect(session.acpSessionId).toBeUndefined();
         expect(session.cancelWaitLock).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("wakes immediately on disposeAll without waiting for cancelSettleTimeoutMs and clears cancelWaitLock", async () => {
     await withTempDir("agy-429-dispose-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({
-        directory: root,
-        storage,
-        cancelSettleTimeoutMs: 5_000,
-        session: { get: async () => ({}) },
-      } as any);
+      const bridge = make429Bridge(root, 5_000);
       const session = (bridge as any).getOrCreateSession("ses_429_dispose");
       const hangingPrompt = new Promise<void>(() => {});
       const fake = makeTestProc({});
       session.proc = fake.proc;
       session.acpSessionId = "acp-dispose-1";
-      const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
-      const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+      const { captured, turn } = makeCapturedTurn();
       turn.promptPromise = hangingPrompt;
       session.activeTurn = turn;
 
@@ -11256,22 +10808,13 @@ describe("429 stream notice cancel-settle drain and recycle", () => {
   });
 
   test("skips cancelWaitLock and keeps s.proc attached when fromStreamNotice is false", async () => {
-    await withTempDir("agy-429-non-notice-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({
-        directory: root,
-        storage,
-        cancelSettleTimeoutMs: 25,
-        session: { get: async () => ({}) },
-      } as any);
-      try {
+    await withBridge("agy-429-non-notice-", (root) => make429Bridge(root, 25), async (bridge) => {
         const session = (bridge as any).getOrCreateSession("ses_429_non_notice");
         const hangingPrompt = new Promise<void>(() => {});
         const fake = makeTestProc({});
         session.proc = fake.proc;
         session.acpSessionId = "acp-non-notice-1";
-        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
-        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
+        const { captured, turn } = makeCapturedTurn();
         turn.promptPromise = hangingPrompt;
         session.activeTurn = turn;
 
@@ -11290,144 +10833,91 @@ describe("429 stream notice cancel-settle drain and recycle", () => {
         expect(fake.disposeCalls).toBe(0);
         expect(session.proc).toBe(fake.proc);
         expect(session.acpSessionId).toBe("acp-non-notice-1");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 });
 
 describe("handleAcpUpdate stream error notice false-positive guard", () => {
   const warning429 = "⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).";
-  const makeTestProc = () => {
-    const state = { cancelCalls: 0, disposeCalls: 0 };
-    const proc: any = {
-      isClosed: false,
-      supportsCloseSession: () => false,
-      notifyCancel: () => { state.cancelCalls += 1; },
-      dispose: async () => { state.disposeCalls += 1; proc.isClosed = true; },
-    };
-    return Object.assign(state, { proc });
-  };
+
+  async function withGuardSession(
+    prefix: string,
+    sessionID: string,
+    acpSessionId: string,
+    fn: (env: { bridge: AgySessionBridge; session: any; fake: ReturnType<typeof makeTestProc>; captured: any; turn: any }) => Promise<void> | void,
+  ) {
+    await withBridge(prefix, (root) => createReloadTestBridge({ directory: root, storage: createReloadTestStorage(), session: { get: async () => ({}) } } as unknown as Parameters<typeof createReloadTestBridge>[0]), async (bridge) => {
+      const session = (bridge as Loose).getOrCreateSession(sessionID);
+      const fake = makeTestProc();
+      session.proc = fake.proc;
+      session.acpSessionId = acpSessionId;
+      const { captured, turn } = makeCapturedTurn();
+      session.activeTurn = turn;
+      await fn({ bridge, session, fake, captured, turn });
+    });
+  }
 
   test("streams fenced code block and prose quotes containing exact warning line without tripping cooldown", async () => {
-    await withTempDir("agy-stream-quote-fenced-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({ directory: root, storage, session: { get: async () => ({}) } } as any);
-      try {
-        const session = (bridge as any).getOrCreateSession("ses_quote_fenced");
-        const fake = makeTestProc();
-        session.proc = fake.proc;
-        session.acpSessionId = "acp-quote-fenced";
-        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
-        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
-        session.activeTurn = turn;
-        const apiErrorSpy = spyOn(bridge as any, "handleUpstreamApiError");
-
-        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Example:\n```text\n" } });
-        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: warning429 } });
-        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n```" } });
-        (bridge as any).flushStreamDelta(turn);
-
-        expect(apiErrorSpy).not.toHaveBeenCalled();
-        expect(turn.abortedOnApiError).toBeUndefined();
-        expect(fake.cancelCalls).toBe(0);
-        expect(captured.error).toBeUndefined();
-        expect(captured.text).toContain(warning429);
-        expect((bridge as any).cooldownForModel("gemini-4-hydrogen-low")).toBeUndefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+    await withGuardSession("agy-stream-quote-fenced-", "ses_quote_fenced", "acp-quote-fenced", async ({ bridge, session, fake, captured, turn }) => {
+      const apiErrorSpy = spyOn(bridge as Loose, "handleUpstreamApiError");
+      (bridge as Loose).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Example:\n```text\n" } });
+      (bridge as Loose).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: warning429 } });
+      (bridge as Loose).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n```" } });
+      (bridge as Loose).flushStreamDelta(turn);
+      expect(apiErrorSpy).not.toHaveBeenCalled();
+      expect(turn.abortedOnApiError).toBeUndefined();
+      expect(fake.cancelCalls).toBe(0);
+      expect(captured.error).toBeUndefined();
+      expect(captured.text).toContain(warning429);
+      expect((bridge as Loose).cooldownForModel("gemini-4-hydrogen-low")).toBeUndefined();
     });
   });
 
   test("streams inline markdown backtick-terminated warning quote without tripping cooldown", async () => {
-    await withTempDir("agy-stream-quote-inline-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({ directory: root, storage, session: { get: async () => ({}) } } as any);
-      try {
-        const session = (bridge as any).getOrCreateSession("ses_quote_inline");
-        const fake = makeTestProc();
-        session.proc = fake.proc;
-        session.acpSessionId = "acp-quote-inline";
-        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
-        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
-        session.activeTurn = turn;
-        const apiErrorSpy = spyOn(bridge as any, "handleUpstreamApiError");
-
-        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Error string: `" } });
-        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${warning429}\`` } });
-        (bridge as any).flushStreamDelta(turn);
-
-        expect(apiErrorSpy).not.toHaveBeenCalled();
-        expect(turn.abortedOnApiError).toBeUndefined();
-        expect(fake.cancelCalls).toBe(0);
-        expect(captured.error).toBeUndefined();
-        expect(captured.text).toBe(`Error string: \`${warning429}\``);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+    await withGuardSession("agy-stream-quote-inline-", "ses_quote_inline", "acp-quote-inline", async ({ bridge, session, fake, captured, turn }) => {
+      const apiErrorSpy = spyOn(bridge as Loose, "handleUpstreamApiError");
+      (bridge as Loose).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Error string: `" } });
+      (bridge as Loose).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${warning429}\`` } });
+      (bridge as Loose).flushStreamDelta(turn);
+      expect(apiErrorSpy).not.toHaveBeenCalled();
+      expect(turn.abortedOnApiError).toBeUndefined();
+      expect(fake.cancelCalls).toBe(0);
+      expect(captured.error).toBeUndefined();
+      expect(captured.text).toBe(`Error string: \`${warning429}\``);
     });
   });
 
   test("trips quota_cooldown when warning arrives after tool_call closes open text block", async () => {
-    await withTempDir("agy-stream-after-tool-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({ directory: root, storage, session: { get: async () => ({}) } } as any);
-      try {
-        const session = (bridge as any).getOrCreateSession("ses_after_tool");
-        const fake = makeTestProc();
-        session.proc = fake.proc;
-        session.acpSessionId = "acp-after-tool";
-        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
-        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
-        session.activeTurn = turn;
-
-        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Checking file." } });
-        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "tool_call", toolCallId: "tc_after_1", name: "read_file", rawInput: { path: "a.ts" } });
-        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "tool_call_update", toolCallId: "tc_after_1", status: "completed", rawOutput: "ok" });
-        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: warning429 } });
-
-        expect(turn.abortedOnApiError).toBe(true);
-        expect(fake.cancelCalls).toBe(1);
-        expect(captured.error).toBeDefined();
-        expect(captured.rawFinish).toBe("quota_cooldown");
-        expect((bridge as any).cooldownForModel("gemini-4-hydrogen-low")).toBeDefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+    await withGuardSession("agy-stream-after-tool-", "ses_after_tool", "acp-after-tool", async ({ bridge, session, fake, captured, turn }) => {
+      (bridge as Loose).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Checking file." } });
+      (bridge as Loose).handleAcpUpdate(session, { sessionUpdate: "tool_call", toolCallId: "tc_after_1", name: "read_file", rawInput: { path: "a.ts" } });
+      (bridge as Loose).handleAcpUpdate(session, { sessionUpdate: "tool_call_update", toolCallId: "tc_after_1", status: "completed", rawOutput: "ok" });
+      (bridge as Loose).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: warning429 } });
+      expect(turn.abortedOnApiError).toBe(true);
+      expect(fake.cancelCalls).toBe(1);
+      expect(captured.error).toBeDefined();
+      expect(captured.rawFinish).toBe("quota_cooldown");
+      expect((bridge as Loose).cooldownForModel("gemini-4-hydrogen-low")).toBeDefined();
     });
   });
 
   test("trips quota_cooldown when warning arrives after agent_thought_chunk", async () => {
-    await withTempDir("agy-stream-after-thought-", async (root) => {
-      const storage = createReloadTestStorage();
-      const bridge = createReloadTestBridge({ directory: root, storage, session: { get: async () => ({}) } } as any);
-      try {
-        const session = (bridge as any).getOrCreateSession("ses_after_thought");
-        const fake = makeTestProc();
-        session.proc = fake.proc;
-        session.acpSessionId = "acp-after-thought";
-        const captured = { text: "", rawFinish: undefined as string | undefined, unifiedFinish: undefined as string | undefined, error: undefined as unknown };
-        const turn = makeFakeTurn("gemini-4-hydrogen-low", captured);
-        session.activeTurn = turn;
-
-        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking..." } });
-        (bridge as any).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: warning429 } });
-
-        expect(turn.abortedOnApiError).toBe(true);
-        expect(fake.cancelCalls).toBe(1);
-        expect(captured.error).toBeDefined();
-        expect(captured.rawFinish).toBe("quota_cooldown");
-        expect((bridge as any).cooldownForModel("gemini-4-hydrogen-low")).toBeDefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+    await withGuardSession("agy-stream-after-thought-", "ses_after_thought", "acp-after-thought", async ({ bridge, session, fake, captured, turn }) => {
+      (bridge as Loose).handleAcpUpdate(session, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking..." } });
+      (bridge as Loose).handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: warning429 } });
+      expect(turn.abortedOnApiError).toBe(true);
+      expect(fake.cancelCalls).toBe(1);
+      expect(captured.error).toBeDefined();
+      expect(captured.rawFinish).toBe("quota_cooldown");
+      expect((bridge as Loose).cooldownForModel("gemini-4-hydrogen-low")).toBeDefined();
     });
   });
 });
 
 describe("core parity regressions", () => {
+  const coreBridge = (root: string, ctx: Record<string, any> = {}, opts: Record<string, any> = {}) =>
+    makeDisabledBridge(root, ctx, { resolveBinaryDiagnostic: () => ({ path: "agy", error: null }), ...opts });
+
   test("maps bare NON_RETRYABLE_QUOTA_EXCEEDED error to 429 insufficient_quota", () => {
     const err = toUpstreamApiCallError(new Error("NON_RETRYABLE_QUOTA_EXCEEDED"));
     expect(err.statusCode).toBe(429);
@@ -11548,25 +11038,20 @@ describe("core parity regressions", () => {
   });
 
   test("clearPersistedInterruptedTurn marks loadedInterruptedTurnKeys on empty storage so repeated cancels skip storage", async () => {
-    await withTempDir("agy-clear-interrupted-empty-", async (root) => {
-      let gets = 0;
-      const kv = new Map<string, unknown>();
-      const storage = {
-        get: async (key: string) => { gets += 1; return kv.get(key); },
-        set: async (key: string, value: unknown) => { kv.set(key, value); },
-        remove: async (key: string) => { kv.delete(key); },
-      };
-      const bridge = createReloadTestBridge({ directory: root, storage, session: { get: async () => undefined } } as any);
-      try {
-        (bridge as any).getOrCreateSession("ses_active_cancel");
-        await bridge.clearPersistedInterruptedTurn("ses_active_cancel");
-        expect(gets).toBe(2);
-        gets = 0;
-        await bridge.clearPersistedInterruptedTurn("ses_followup_cancel");
-        expect(gets).toBe(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+    let gets = 0;
+    const kv = new Map<string, unknown>();
+    const storage = {
+      get: async (key: string) => { gets += 1; return kv.get(key); },
+      set: async (key: string, value: unknown) => { kv.set(key, value); },
+      remove: async (key: string) => { kv.delete(key); },
+    };
+    await withBridge("agy-clear-interrupted-empty-", (root) => createReloadTestBridge({ directory: root, storage, session: { get: async () => undefined } } as unknown as Parameters<typeof createReloadTestBridge>[0]), async (bridge) => {
+      (bridge as Loose).getOrCreateSession("ses_active_cancel");
+      await bridge.clearPersistedInterruptedTurn("ses_active_cancel");
+      expect(gets).toBe(2);
+      gets = 0;
+      await bridge.clearPersistedInterruptedTurn("ses_followup_cancel");
+      expect(gets).toBe(0);
     });
   });
 
@@ -11582,23 +11067,14 @@ describe("core parity regressions", () => {
     const authSpy = spyOn(AgySessionBridge.prototype, "invalidateAuthCache").mockImplementation(() => {
       if (armed) configAuthInvalidated();
     });
-    const ctx: any = {
-      location: { directory: process.cwd(), project: { id: "proj_cfg_single_skill_inv" } },
-      storage: createReloadTestStorage(),
+    const ctx: any = createRuntimePluginCtx(process.cwd(), "proj_cfg_single_skill_inv", {
       options: { quotaBridge: { enabled: false }, codeMode: { enabled: false }, skills: true, worktrees: false },
-      command: { transform: async () => ({ dispose: async () => {} }) },
       integration: {
         transform: async () => ({ dispose: async () => {} }),
         connection: { active: async () => undefined, list: async () => [], resolve: async () => undefined, status: async () => {} },
       },
-      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
-      aisdk: { hook: async () => ({ dispose: async () => {} }) },
-      websearch: { transform: async () => ({ dispose: async () => {} }) },
-      mcp: { list: async () => [], transform: async () => ({ dispose: async () => {} }) },
-      permission: { assert: async () => {} },
       tool: { list: async () => [], transform: async () => ({ dispose: async () => {} }) },
       skill: { list: async () => [] },
-      rpc: { register: async () => ({ dispose: async () => {}, events: { emit: async () => {} } }) },
       event: {
         subscribe: ({ signal }: { signal?: AbortSignal }) => ({
           async *[Symbol.asyncIterator]() {
@@ -11612,16 +11088,7 @@ describe("core parity regressions", () => {
           },
         }),
       },
-      agent: { get: async () => undefined },
-      model: { default: async () => ({ data: { providerID: "agy-client", modelID: "gemini-4-neon" } }) },
-      session: {
-        hook: async () => ({ dispose: async () => {} }),
-        get: async () => ({}),
-        synthetic: async () => {},
-        prompt: async () => {},
-        message: { create: async () => {} },
-      },
-    };
+    });
     let dispose: (() => Promise<void>) | undefined;
     try {
       dispose = (await plugin.setup(withPluginServices(ctx))) as () => Promise<void>;
@@ -11645,46 +11112,24 @@ describe("core parity regressions", () => {
   });
 
   test("compactSession blocks persisted per-bucket cooldown when modelID is passed and lastModelId is unset", async () => {
-    await withTempDir("agy-compact-cooldown-arg-", async (root) => {
-      const storage = createReloadTestStorage();
-      const now = Date.now();
-      await storage.set("opencode-agy-client:cooldowns:v1", {
-        gemini: { until: now + 600_000, startedAt: now, reason: "RESOURCE_EXHAUSTED (code 429)", kind: "allowance" },
-      });
-      await storage.set("opencode-agy-client:session:ses_compact_cd_arg", "acp_compact_cd_arg");
-      let spawnCount = 0;
-      let promptCount = 0;
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_compact_cd_arg" } },
-        storage,
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({}) },
-      };
-      const bridge = new AgySessionBridge(ctx, root, {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
-        createProc: () => {
-          spawnCount += 1;
-          return makeFakeAcpProc({
-            prompt: async () => {
-              promptCount += 1;
-              return { stopReason: "end_turn" };
-            },
-          });
-        },
-      } as any);
-      try {
-        const res = await bridge.compactSession("ses_compact_cd_arg", { modelID: "gemini-4-neon" });
-        expect(res).toEqual({ compacted: false, summary: "" });
-        expect(spawnCount).toBe(0);
-        expect(promptCount).toBe(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
+    const storage = createReloadTestStorage();
+    const now = Date.now();
+    await storage.set("opencode-agy-client:cooldowns:v1", {
+      gemini: { until: now + 600_000, startedAt: now, reason: "RESOURCE_EXHAUSTED (code 429)", kind: "allowance" },
+    });
+    await storage.set("opencode-agy-client:session:ses_compact_cd_arg", "acp_compact_cd_arg");
+    let spawnCount = 0;
+    let promptCount = 0;
+    await withBridge("agy-compact-cooldown-arg-", (root) => coreBridge(root, { projectID: "proj_compact_cd_arg", storage }, {
+      createProc: () => {
+        spawnCount += 1;
+        return makeFakeAcpProc({ prompt: async () => { promptCount += 1; return { stopReason: "end_turn" }; } });
+      },
+    }), async (bridge) => {
+      const res = await bridge.compactSession("ses_compact_cd_arg", { modelID: "gemini-4-neon" });
+      expect(res).toEqual({ compacted: false, summary: "" });
+      expect(spawnCount).toBe(0);
+      expect(promptCount).toBe(0);
     });
   });
 
@@ -11697,19 +11142,7 @@ describe("core parity regressions", () => {
       });
       await storage.set("opencode-agy-client:session:ses_compact_cd_resume", "acp_compact_cd_resume");
       let promptCount = 0;
-      const ctxBlocked: any = {
-        location: { directory: root, project: { id: "proj_compact_cd_resume" } },
-        storage,
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({}) },
-      };
-      const bridge = new AgySessionBridge(ctxBlocked, root, {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+      const bridge = coreBridge(root, { projectID: "proj_compact_cd_resume", storage }, {
         createProc: () =>
           makeFakeAcpProc({
             supportsResumeSession: () => true,
@@ -11722,7 +11155,7 @@ describe("core parity regressions", () => {
               return { stopReason: "end_turn" };
             },
           }),
-      } as any);
+      });
       try {
         const blockedRes = await bridge.compactSession("ses_compact_cd_resume");
         expect(blockedRes).toEqual({ compacted: false, summary: "" });
@@ -11737,19 +11170,7 @@ describe("core parity regressions", () => {
       });
       await storageAllowed.set("opencode-agy-client:session:ses_compact_cd_allowed", "acp_compact_cd_allowed");
       let allowedPrompts = 0;
-      const ctxAllowed: any = {
-        location: { directory: root, project: { id: "proj_compact_cd_allowed" } },
-        storage: storageAllowed,
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({}) },
-      };
-      const allowedBridge = new AgySessionBridge(ctxAllowed, root, {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+      const allowedBridge = coreBridge(root, { projectID: "proj_compact_cd_allowed", storage: storageAllowed }, {
         createProc: () =>
           makeFakeAcpProc({
             supportsResumeSession: () => true,
@@ -11762,7 +11183,7 @@ describe("core parity regressions", () => {
               return { stopReason: "end_turn" };
             },
           }),
-      } as any);
+      });
       try {
         const allowedRes = await allowedBridge.compactSession("ses_compact_cd_allowed");
         expect(allowedRes.compacted).toBe(true);
@@ -11775,24 +11196,11 @@ describe("core parity regressions", () => {
 
   test("doStream revives a stale proc whose isClosed flipped before onExit without self-wait deadlock", async () => {
     await withTempDir("agy-stale-revival-", async (root) => {
-      const storage = createReloadTestStorage();
       let spawnCount = 0;
       let firstProcPrompts = 0;
       let secondProcPrompts = 0;
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_stale_revival" } },
-        storage,
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({}) },
-      };
-      const bridge = new AgySessionBridge(ctx, root, {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
+      const bridge = coreBridge(root, { projectID: "proj_stale_revival" }, {
         cancelSettleTimeoutMs: 2_500,
-        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
         createProc: (options: any) => {
           spawnCount += 1;
           const idx = spawnCount;
@@ -11824,7 +11232,7 @@ describe("core parity regressions", () => {
           });
           return proc;
         },
-      } as any);
+      });
       try {
         const startedAt = Date.now();
         const streamRes = await bridge.createLanguageModel("gemini-4-neon").doStream({
@@ -11834,26 +11242,12 @@ describe("core parity regressions", () => {
             "x-opencode-session-id": "ses_stale_revival",
           },
         } as any);
-        const reader = streamRes.stream.getReader();
-        let text = "";
-        let finishUnified = "";
-        let finishRaw = "";
-        let errorSeen: unknown;
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value?.type === "text-delta") text += String(value.delta ?? "");
-          if (value?.type === "finish") {
-            finishUnified = String(value.finishReason?.unified ?? "");
-            finishRaw = String(value.finishReason?.raw ?? "");
-          }
-          if (value?.type === "error") errorSeen = value.error;
-        }
+        const summary = await drainStream(streamRes.stream);
         const elapsedMs = Date.now() - startedAt;
-        expect(errorSeen).toBeUndefined();
-        expect(text).toBe("revived response");
-        expect(finishUnified).toBe("stop");
-        expect(finishRaw).not.toBe("cancelled");
+        expect(summary.error).toBeUndefined();
+        expect(summary.text).toBe("revived response");
+        expect(summary.unifiedFinish).toBe("stop");
+        expect(summary.rawFinish).not.toBe("cancelled");
         expect(spawnCount).toBe(2);
         expect(firstProcPrompts).toBe(0);
         expect(secondProcPrompts).toBe(1);
@@ -11920,22 +11314,9 @@ describe("core parity regressions", () => {
         ["non-retryable-quota", "NON_RETRYABLE_QUOTA_EXCEEDED"],
         ["http-429", "HTTP 429: Too Many Requests"],
       ] as const) {
-        const storage = createReloadTestStorage();
         let promptCalls = 0;
         let spawnCalls = 0;
-        const ctx: any = {
-          location: { directory: root, project: { id: `proj_pq_${label}` } },
-          storage,
-          permission: { assert: async () => {} },
-          provider: { reload: async () => {} },
-          session: { get: async () => ({}) },
-        };
-        const bridge = new AgySessionBridge(ctx, root, {
-          disableHandover: true,
-          codeMode: { enabled: false },
-          skills: false,
-          worktrees: false,
-          resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+        const bridge = coreBridge(root, { projectID: `proj_pq_${label}` }, {
           createProc: () => {
             spawnCalls += 1;
             return makeFakeAcpProc({
@@ -11949,7 +11330,7 @@ describe("core parity regressions", () => {
               },
             });
           },
-        } as any);
+        });
         try {
           const startedAt = Date.now();
           const first = await bridge.createLanguageModel("gemini-4-neon").doStream({
@@ -11959,18 +11340,11 @@ describe("core parity regressions", () => {
               "x-opencode-session-id": `ses_pq_${label}`,
             },
           } as any);
-          const firstReader = first.stream.getReader();
-          let firstError: any;
-          let firstRawFinish = "";
-          for (;;) {
-            const { done, value } = await firstReader.read();
-            if (done) break;
-            if (value?.type === "error") firstError = value.error;
-            if (value?.type === "finish") firstRawFinish = String(value.finishReason?.raw ?? "");
-          }
+          const firstSummary = await drainStream(first.stream);
+          const firstError = firstSummary.error as APICallError | undefined;
           expect(firstError?.statusCode).toBe(429);
           expect(firstError?.isRetryable).toBe(false);
-          expect(firstRawFinish).toBe("quota_cooldown");
+          expect(firstSummary.rawFinish).toBe("quota_cooldown");
           const cooldowns = bridge.getActiveCooldowns(startedAt);
           const geminiCd = cooldowns.find((c) => c.bucket === "gemini");
           expect(geminiCd).toBeDefined();
@@ -11983,16 +11357,9 @@ describe("core parity regressions", () => {
               "x-opencode-session-id": `ses_pq_${label}`,
             },
           } as any);
-          const secondReader = second.stream.getReader();
-          let secondError: any;
-          let secondRawFinish = "";
-          for (;;) {
-            const { done, value } = await secondReader.read();
-            if (done) break;
-            if (value?.type === "error") secondError = value.error;
-            if (value?.type === "finish") secondRawFinish = String(value.finishReason?.raw ?? "");
-          }
-          expect(secondRawFinish).toBe("circuit_open");
+          const secondSummary = await drainStream(second.stream);
+          const secondError = secondSummary.error as APICallError | undefined;
+          expect(secondSummary.rawFinish).toBe("circuit_open");
           expect(secondError?.statusCode).toBe(429);
           expect(secondError?.isRetryable).toBe(false);
           expect(promptCalls).toBe(1);
@@ -12006,23 +11373,10 @@ describe("core parity regressions", () => {
 
   test("doStream emits model_select_failed and skips prompt when model selection fails on stale proc revival", async () => {
     await withTempDir("agy-revival-model-fail-", async (root) => {
-      const storage = createReloadTestStorage();
       let spawnCount = 0;
       let firstProcPrompts = 0;
       let secondProcPrompts = 0;
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_revival_model_fail" } },
-        storage,
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({}) },
-      };
-      const bridge = new AgySessionBridge(ctx, root, {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
+      const bridge = coreBridge(root, { projectID: "proj_revival_model_fail" }, {
         createProc: () => {
           spawnCount += 1;
           const idx = spawnCount;
@@ -12050,7 +11404,7 @@ describe("core parity regressions", () => {
           });
           return proc;
         },
-      } as any);
+      });
       try {
         const streamRes = await bridge.createLanguageModel("gemini-4-neon").doStream({
           prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
@@ -12059,29 +11413,15 @@ describe("core parity regressions", () => {
             "x-opencode-session-id": "ses_revival_model_fail",
           },
         } as any);
-        const reader = streamRes.stream.getReader();
-        let text = "";
-        let finishUnified = "";
-        let finishRaw = "";
-        let errorSeen: unknown;
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value?.type === "text-delta") text += String(value.delta ?? "");
-          if (value?.type === "finish") {
-            finishUnified = String(value.finishReason?.unified ?? "");
-            finishRaw = String(value.finishReason?.raw ?? "");
-          }
-          if (value?.type === "error") errorSeen = value.error;
-        }
-        expect(errorSeen).toBeUndefined();
+        const summary = await drainStream(streamRes.stream);
+        expect(summary.error).toBeUndefined();
         expect(spawnCount).toBe(2);
         expect(firstProcPrompts).toBe(0);
         expect(secondProcPrompts).toBe(0);
-        expect(finishUnified).toBe("stop");
-        expect(finishRaw).toBe("model_select_failed");
-        expect(text).toContain("Failed to select Antigravity model");
-        expect(text).toContain("model unavailable on revival");
+        expect(summary.unifiedFinish).toBe("stop");
+        expect(summary.rawFinish).toBe("model_select_failed");
+        expect(summary.text).toContain("Failed to select Antigravity model");
+        expect(summary.text).toContain("model unavailable on revival");
         const sess = (bridge as any).sessions.get("ses_revival_model_fail");
         expect(sess?.activeTurn).toBeUndefined();
         expect(sess?.lastError).toContain("model unavailable on revival");
@@ -12093,7 +11433,6 @@ describe("core parity regressions", () => {
 
   test("disposeAll immediately disposes a claimed warmProc while runPrep is suspended", async () => {
     await withTempDir("agy-claimed-warm-dispose-", async (root) => {
-      const storage = createReloadTestStorage();
       let spawnCount = 0;
       let disposeCount = 0;
       let markEntered!: () => void;
@@ -12101,11 +11440,8 @@ describe("core parity regressions", () => {
       let releaseRunPrep!: () => void;
       const runPrepGate = new Promise<void>((resolve) => { releaseRunPrep = resolve; });
       const procs: any[] = [];
-      const ctx: any = {
-        location: { directory: root, project: { id: "proj_claimed_warm_dispose" } },
-        storage,
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
+      const bridge = coreBridge(root, {
+        projectID: "proj_claimed_warm_dispose",
         session: {
           get: async () => {
             markEntered();
@@ -12113,14 +11449,8 @@ describe("core parity regressions", () => {
             return {};
           },
         },
-      };
-      const bridge = new AgySessionBridge(ctx, root, {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
+      }, {
         warmProcIdleMs: 5_000,
-        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }),
         createProc: () => {
           spawnCount += 1;
           const proc: any = makeFakeAcpProc({
@@ -12138,7 +11468,7 @@ describe("core parity regressions", () => {
           procs.push(proc);
           return proc;
         },
-      } as any);
+      });
       try {
         const probeRes = await bridge.probeCatalogAndHealth({ force: true });
         expect(probeRes.status).toBe("ok");
@@ -12296,25 +11626,32 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
   type StreamOptions = Parameters<ReturnType<AgySessionBridge["createLanguageModel"]>["doStream"]>[0];
   type Loose = Record<string, any>;
   const makeRegressionBridge = (directory: string, contextOverrides: Loose = {}, optionOverrides: Loose = {}) =>
-    new AgySessionBridge(
-      {
-        location: { directory, project: { id: "proj_session_fixes" } },
-        storage: createReloadTestStorage(),
-        permission: { assert: async () => {} },
-        provider: { reload: async () => {} },
-        session: { get: async () => ({}) },
-        ...contextOverrides,
-      } as unknown as BridgeCtx,
-      directory,
-      {
-        disableHandover: true,
-        codeMode: { enabled: false },
-        skills: false,
-        worktrees: false,
-        resolveBinaryDiagnostic: () => ({ path: null, error: null }),
-        ...optionOverrides,
-      } as unknown as BridgeOpts,
-    );
+    makeDisabledBridge(directory, {
+      projectID: "proj_session_fixes",
+      session: { get: async () => ({}) },
+      ...contextOverrides,
+    }, {
+      resolveBinaryDiagnostic: () => ({ path: null, error: null }),
+      ...optionOverrides,
+    });
+  const oauthIntegration = (active: () => any, status?: () => void) => ({
+    connection: {
+      active: async () => active(),
+      resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
+      status: async () => { status?.(); },
+    },
+  });
+  const withTempRegressionBridge = async (
+    prefix: string,
+    contextOverrides: Loose,
+    optionOverrides: Loose,
+    fn: (bridge: AgySessionBridge, root: string) => Promise<void>,
+  ) => {
+    await withTempDir(prefix, async (root) => {
+      const bridge = makeRegressionBridge(root, contextOverrides, optionOverrides);
+      try { await fn(bridge, root); } finally { await bridge.disposeAll({ allowHandover: false }); }
+    });
+  };
   const makeBtwBridge = (
     directory: string,
     options: {
@@ -12371,20 +11708,22 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
       headers: {},
       prompt: [{ role: "user", content: [{ type: "text", text: "quick question" }] }],
     })).stream);
+  const withBtwBridge = async (
+    root: string,
+    options: Parameters<typeof makeBtwBridge>[1],
+    fn: (bridge: AgySessionBridge) => Promise<void>,
+  ) => {
+    const bridge = makeBtwBridge(root, options);
+    try { await fn(bridge); } finally { await bridge.disposeAll({ allowHandover: false }); }
+  };
 
   test("#3 disabling settings updates codeModeHost options and revokes stale host capabilities", async () => {
-    await withTempDir("agy-fix3-runtime-", async (root) => {
-      const bridge = makeRegressionBridge(
-        root,
-        { location: { directory: root, project: { id: "proj_fix3_runtime" } } },
-        {
-          codeMode: { enabled: true },
-          skills: true,
-          worktrees: true,
-          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
-        },
-      );
-      try {
+    await withTempRegressionBridge("agy-fix3-runtime-", {}, {
+      codeMode: { enabled: true },
+      skills: true,
+      worktrees: true,
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+    }, async (bridge, root) => {
         const b = bridge as unknown as Loose;
         const hosts = [
           ["code", b.codeModeHost],
@@ -12410,9 +11749,6 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         revoked.length = 0;
         await b.buildMcpServers(sid, root, false, undefined, false, false, false);
         for (const host of ["code", "skills", "worktrees"]) expect(revoked).toContainEqual({ host, sid });
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -12482,28 +11818,23 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         { name: "sk", text: "p".repeat(49) + " " + "sk-a1b2c3d4e5f6g7h8i9j0" + "!" + "s".repeat(20), expected: "p".repeat(49) + " [REDACTED]!" + "s".repeat(20), secret: "sk-a1b2c3d4e5f6g7h8i9j0" },
       ];
       for (const tc of cases) {
-        const bridge = makeBtwBridge(root, { ...(tc.apiKey ? { apiKey: tc.apiKey } : {}), chunks: [tc.text] });
-        try {
+        await withBtwBridge(root, { ...(tc.apiKey ? { apiKey: tc.apiKey } : {}), chunks: [tc.text] }, async (bridge) => {
           const summary = await runBtw(bridge, `ses_fix7_${tc.name}`);
           expect(summary.rawFinish).toBe("end_turn");
           expect(summary.text).toBe(tc.expected);
           expect(summary.text).not.toContain(tc.secret);
-        } finally {
-          await bridge.disposeAll({ allowHandover: false });
-        }
+        });
       }
     });
   });
 
   test("#17 proc reset clears authIdentity and doStream ToS gate ignores stale session identity", async () => {
-    await withTempDir("agy-fix17-", async (root) => {
-      const bridge = createReloadTestBridge({
-        directory: root,
-        storage: createReloadTestStorage(),
-        session: { get: async () => ({}) },
-      } as unknown as Parameters<typeof createReloadTestBridge>[0]);
+    await withBridge("agy-fix17-", (root) => createReloadTestBridge({
+      directory: root,
+      storage: createReloadTestStorage(),
+      session: { get: async () => ({}) },
+    } as unknown as Parameters<typeof createReloadTestBridge>[0]), async (bridge) => {
       const ensureCalls: string[] = [];
-      try {
         const b = bridge as unknown as Loose;
         const s = b.getOrCreateSession("ses_fix17_reset");
         s.proc = makeFakeAcpProc();
@@ -12533,9 +11864,6 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
           expect(summary.unifiedFinish).toBe("error");
         }
         expect(ensureCalls).toEqual([]);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
@@ -12543,13 +11871,11 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
     await withTempDir("agy-fix18-", async (root) => {
       const tosMessage = "Antigravity is disabled in this account for violation of Terms of Service.";
       for (const switched of [true, false]) {
-        let bridge!: AgySessionBridge;
-        bridge = makeBtwBridge(root, {
+        await withBtwBridge(root, {
           identity: "btw-acct-a",
           promptError: tosMessage,
-          onPromptStart: () => { if (switched) (bridge as unknown as Loose).lastAuthIdentity = "btw-acct-b"; },
-        });
-        try {
+          onPromptStart: (bridge) => { if (switched) (bridge as unknown as Loose).lastAuthIdentity = "btw-acct-b"; },
+        }, async (bridge) => {
           const summary = await runBtw(bridge, switched ? "ses_fix18_switched" : "ses_fix18_match");
           expect(summary.unifiedFinish).toBe("error");
           if (switched) {
@@ -12563,40 +11889,25 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
             expect(globalCooldown).toBeDefined();
             expect(globalCooldown!.untilMs - Date.now()).toBeGreaterThanOrEqual(COOLDOWN_MIN_MS - 1_000);
           }
-        } finally {
-          await bridge.disposeAll({ allowHandover: false });
-        }
+        });
       }
     });
   });
 
   test("#19 loadPersistedCooldown loads unexpired cooldown when identity changes back to persisted owner", async () => {
-    await withTempDir("agy-fix19-", async (root) => {
-      const storage = createReloadTestStorage();
-      await storage.set("opencode-agy-client:cooldowns:v1", {
-        identity: "conn:acct-a:oauth-personal",
-        gemini: { until: Date.now() + 120_000, reason: "RESOURCE_EXHAUSTED test" },
-      });
-      let connId = "acct-b";
-      const bridge = makeRegressionBridge(
-        root,
-        {
-          location: { directory: root, project: { id: "proj_fix19" } },
-          storage,
-          integration: {
-            connection: {
-              active: async () => ({ id: connId, label: connId }),
-              resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
-              status: async () => {},
-            },
-          },
-        },
-        {
-          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
-          probeRunner: async () => undefined,
-        },
-      );
-      try {
+    const storage = createReloadTestStorage();
+    await storage.set("opencode-agy-client:cooldowns:v1", {
+      identity: "conn:acct-a:oauth-personal",
+      gemini: { until: Date.now() + 120_000, reason: "RESOURCE_EXHAUSTED test" },
+    });
+    let connId = "acct-b";
+    await withTempRegressionBridge("agy-fix19-", {
+      storage,
+      integration: oauthIntegration(() => ({ id: connId, label: connId })),
+    }, {
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+      probeRunner: async () => undefined,
+    }, async (bridge) => {
         const b = bridge as unknown as Loose;
         await bridge.resolveAuth();
         expect(b.lastAuthIdentity).toBe("conn:acct-b:oauth-personal");
@@ -12610,46 +11921,36 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         expect(b.lastAuthIdentity).toBe("conn:acct-a:oauth-personal");
         expect(bridge.getModelBlockReason("gemini-4-neon")).toContain("gemini");
         expect((await storage.get("opencode-agy-client:cooldowns:v1") as { gemini?: unknown } | undefined)?.gemini).toBeDefined();
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("B19 stale resolveAuth does not overwrite auth cache or identity fields after invalidation", async () => {
-    await withTempDir("agy-fix-b19-", async (root) => {
-      const makeGate = () => {
-        let release!: () => void;
-        const promise = new Promise<void>((resolve) => { release = resolve; });
-        return { promise, release };
-      };
-      let activeConn: any = { id: "acct-a", label: "Account A" };
-      let gate: ReturnType<typeof makeGate> | undefined;
-      let onResolveStart: (() => void) | undefined;
-      const bridge = makeRegressionBridge(
-        root,
-        {
-          location: { directory: root, project: { id: "proj_fix_b19" } },
-          integration: {
-            connection: {
-              active: async () => activeConn,
-              resolve: async () => {
-                const started = onResolveStart, hold = gate;
-                onResolveStart = undefined; gate = undefined;
-                started?.();
-                if (hold) await hold.promise;
-                return { credential: { type: "external", methodID: "oauth-personal" } };
-              },
-              status: async () => {},
-            },
+    const makeGate = () => {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => { release = resolve; });
+      return { promise, release };
+    };
+    let activeConn: any = { id: "acct-a", label: "Account A" };
+    let gate: ReturnType<typeof makeGate> | undefined;
+    let onResolveStart: (() => void) | undefined;
+    await withTempRegressionBridge("agy-fix-b19-", {
+      integration: {
+        connection: {
+          active: async () => activeConn,
+          resolve: async () => {
+            const started = onResolveStart, hold = gate;
+            onResolveStart = undefined; gate = undefined;
+            started?.();
+            if (hold) await hold.promise;
+            return { credential: { type: "external", methodID: "oauth-personal" } };
           },
+          status: async () => {},
         },
-        {
-          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
-          probeRunner: async () => undefined,
-        },
-      );
-      try {
+      },
+    }, {
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+      probeRunner: async () => undefined,
+    }, async (bridge) => {
         const b = bridge as unknown as Loose;
         const gate1 = makeGate();
         gate = gate1;
@@ -12681,38 +11982,22 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         expect(b.lastAuthIdentity).toBe("conn:acct-b:oauth-personal");
         expect(b.lastAuthSummary?.connectionLabel).toBe("Account B");
         expect((bridge.getSourceConnection() as { id?: string } | undefined)?.id).toBe("acct-b");
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("B20a quota recovery probe error after credential switch does not record failure for new identity", async () => {
-    await withTempDir("agy-fix-b20a-", async (root) => {
-      let activeConn: any = { id: "acct-old", label: "Old" };
-      const bridge = makeRegressionBridge(
-        root,
-        {
-          location: { directory: root, project: { id: "proj_fix_b20a" } },
-          integration: {
-            connection: {
-              active: async () => activeConn,
-              resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
-              status: async () => {},
-            },
-          },
-        },
-        {
-          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
-          quotaRecoveryCheckIntervalMs: 60_000,
-          fetchQuotaForRecovery: async () => {
-            activeConn = { id: "acct-new", label: "New" };
-            await bridge.resolveAuth({ bypassCache: true });
-            throw new Error("RESOURCE_EXHAUSTED (code 429): Retry in 30s.");
-          },
-        },
-      );
-      try {
+    let activeConn: any = { id: "acct-old", label: "Old" };
+    let bridge!: AgySessionBridge;
+    await withTempRegressionBridge("agy-fix-b20a-", { integration: oauthIntegration(() => activeConn) }, {
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+      quotaRecoveryCheckIntervalMs: 60_000,
+      fetchQuotaForRecovery: async () => {
+        activeConn = { id: "acct-new", label: "New" };
+        await bridge.resolveAuth({ bypassCache: true });
+        throw new Error("RESOURCE_EXHAUSTED (code 429): Retry in 30s.");
+      },
+    }, async (regBridge) => {
+      bridge = regBridge;
         const b = bridge as unknown as Loose;
         await bridge.resolveAuth();
         b.cooldownsByBucket.set("gemini", {
@@ -12727,40 +12012,26 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         expect(bridge.getGlobalBlockState("conn:acct-new:oauth-personal")).toEqual({ kind: "none" });
         expect(b.cooldownsByBucket.has("global")).toBe(false);
         expect(bridge.getActiveCooldowns().some((c) => c.bucket === "global")).toBe(false);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("B20b session setup failure after credential switch skips stale attribution and status publish", async () => {
-    await withTempDir("agy-fix-b20b-", async (root) => {
-      let activeConn: any = { id: "acct-old", label: "Old" };
-      let statusCalls = 0;
-      const bridge = makeRegressionBridge(
-        root,
-        {
-          location: { directory: root, project: { id: "proj_fix_b20b" } },
-          integration: {
-            connection: {
-              active: async () => activeConn,
-              resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
-              status: async () => { statusCalls += 1; },
-            },
-          },
+    let activeConn: any = { id: "acct-old", label: "Old" };
+    let statusCalls = 0;
+    let bridge!: AgySessionBridge;
+    await withTempRegressionBridge("agy-fix-b20b-", {
+      integration: oauthIntegration(() => activeConn, () => { statusCalls += 1; }),
+    }, {
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+      createProc: () => makeFakeAcpProc({
+        newSession: async () => {
+          activeConn = { id: "acct-new", label: "New" };
+          await bridge.resolveAuth({ bypassCache: true });
+          throw new Error("Antigravity is disabled in this account for violation of Terms of Service.");
         },
-        {
-          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
-          createProc: () => makeFakeAcpProc({
-            newSession: async () => {
-              activeConn = { id: "acct-new", label: "New" };
-              await bridge.resolveAuth({ bypassCache: true });
-              throw new Error("Antigravity is disabled in this account for violation of Terms of Service.");
-            },
-          }),
-        },
-      );
-      try {
+      }),
+    }, async (regBridge) => {
+      bridge = regBridge;
         const b = bridge as unknown as Loose;
         const oldAuth = await bridge.resolveAuth();
         expect(oldAuth.identity).toBe("conn:acct-old:oauth-personal");
@@ -12772,31 +12043,15 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         expect(bridge.getGlobalBlockState("conn:acct-new:oauth-personal")).toEqual({ kind: "none" });
         expect(bridge.getActiveCooldowns()).toEqual([]);
         expect(statusCalls).toBe(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("B20c handleUpstreamApiError after credential switch does not latch, trip, or publish for new identity", async () => {
-    await withTempDir("agy-fix-b20c-", async (root) => {
-      let activeConn: any = { id: "acct-old", label: "Old" };
-      let statusCalls = 0;
-      const bridge = makeRegressionBridge(
-        root,
-        {
-          location: { directory: root, project: { id: "proj_fix_b20c" } },
-          integration: {
-            connection: {
-              active: async () => activeConn,
-              resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
-              status: async () => { statusCalls += 1; },
-            },
-          },
-        },
-        { resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }) },
-      );
-      try {
+    let activeConn: any = { id: "acct-old", label: "Old" };
+    let statusCalls = 0;
+    await withTempRegressionBridge("agy-fix-b20c-", {
+      integration: oauthIntegration(() => activeConn, () => { statusCalls += 1; }),
+    }, { resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }) }, async (bridge) => {
         const b = bridge as unknown as Loose;
         const oldAuth = await bridge.resolveAuth();
         activeConn = { id: "acct-new", label: "New" };
@@ -12824,33 +12079,15 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         }
         await new Promise((resolve) => setTimeout(resolve, 0));
         expect(statusCalls).toBe(0);
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
   test("B21 handleCredentialChanged preserves ToS latch on same identity and clears it on identity switch", async () => {
-    await withTempDir("agy-fix-b21-", async (root) => {
-      let activeConn: any = { id: "acct-a", label: "Account A" };
-      const bridge = makeRegressionBridge(
-        root,
-        {
-          location: { directory: root, project: { id: "proj_fix_b21" } },
-          integration: {
-            connection: {
-              active: async () => activeConn,
-              resolve: async () => ({ credential: { type: "external", methodID: "oauth-personal" } }),
-              status: async () => {},
-            },
-          },
-        },
-        {
-          resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
-          probeRunner: async () => undefined,
-        },
-      );
-      try {
+    let activeConn: any = { id: "acct-a", label: "Account A" };
+    await withTempRegressionBridge("agy-fix-b21-", { integration: oauthIntegration(() => activeConn) }, {
+      resolveBinaryDiagnostic: () => ({ path: "/mock/bin/agy", error: null }),
+      probeRunner: async () => undefined,
+    }, async (bridge) => {
         const b = bridge as unknown as Loose;
         const auth = await bridge.resolveAuth();
         expect(auth.identity).toBe("conn:acct-a:oauth-personal");
@@ -12873,9 +12110,6 @@ describe("session bridge regression fixes (#3 #7 #17 #18 #19)", () => {
         expect(switched.identity).toBe("conn:acct-b:oauth-personal");
         expect(bridge.getTosDisabledState(switched.identity)).toBeUndefined();
         expect(bridge.getGlobalBlockState(switched.identity)).toEqual({ kind: "none" });
-      } finally {
-        await bridge.disposeAll({ allowHandover: false });
-      }
     });
   });
 
