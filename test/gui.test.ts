@@ -43,6 +43,35 @@ const NOW_MS = Date.parse("2026-12-12T04:15:00.000Z");
 
 const BRAND_ICON = "opencode-agy-client:antigravity" as IconName;
 
+type CapsuleInput = Parameters<typeof computeComposerPillCapsule>[0];
+const capsuleBase: CapsuleInput = {
+  providerID: GUI_PROVIDER_ID,
+  modelID: "gemini-3-pro",
+  entries: SAMPLE_ENTRIES,
+  loading: false,
+  hasError: false,
+  nowMs: NOW_MS,
+};
+const capsuleFor = (overrides: Partial<CapsuleInput> = {}) => computeComposerPillCapsule({ ...capsuleBase, ...overrides });
+
+type McpServer = Parameters<typeof buildMcpServerRows>[0][number];
+const mcpServer = (name: string, type: McpServer["type"] = "local", extra: Partial<McpServer> = {}): McpServer => ({
+  name,
+  type,
+  status: "connected",
+  codeModeEligible: type === "local",
+  forwardEligible: true,
+  ...extra,
+});
+const quotaEntry = (name: string, label: string, percentRemaining: number, extra: Partial<QuotaEntryLike> = {}): QuotaEntryLike => ({
+  name,
+  label,
+  percentRemaining,
+  ...extra,
+});
+const modelRef = (modelId: string, providerId = "agy-client") => ({ providerId, modelId });
+const quotaBadgeFor = (modelId: string, label: string, critical = false) => ({ providerId: "agy-client", modelId, label, critical });
+
 describe("GUI pure helpers", () => {
   test("parseStatusResponse and parseQuotaResponse handle summary, markdown, block, and malformed payloads", () => {
     expect(
@@ -75,25 +104,9 @@ describe("GUI pure helpers", () => {
   });
 
   test("computeComposerPillCapsule formats quota labels and escalates cooldown/ToS alerts over stale quota", () => {
-    expect(
-      computeComposerPillCapsule({
-        providerID: "anthropic",
-        modelID: "claude-sonnet-4-5",
-        entries: SAMPLE_ENTRIES,
-        loading: false,
-        hasError: false,
-        nowMs: NOW_MS,
-      }),
-    ).toBeUndefined();
+    expect(capsuleFor({ providerID: "anthropic" })).toBeUndefined();
 
-    const geminiCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: SAMPLE_ENTRIES,
-      loading: false,
-      hasError: false,
-      nowMs: NOW_MS,
-    });
+    const geminiCapsule = capsuleFor();
     expect(geminiCapsule).toBeDefined();
     expect(geminiCapsule!.label).toBe("AGY 85% · 2h15m");
     expect(geminiCapsule!.icon).toBe("status");
@@ -104,11 +117,7 @@ describe("GUI pure helpers", () => {
     expect(geminiCapsule!.activeBlock).toBeUndefined();
 
     // Cooldown alert overrides stale 85% green quota on the capsule
-    const cooldownCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: SAMPLE_ENTRIES,
-      loading: false,
+    const cooldownCapsule = capsuleFor({
       hasError: true,
       block: {
         kind: "cooldown",
@@ -116,7 +125,6 @@ describe("GUI pure helpers", () => {
         message: "Antigravity global cooldown active (5m remaining).",
       },
       alert: "Antigravity global cooldown active (5m remaining).",
-      nowMs: NOW_MS,
     });
     expect(cooldownCapsule!.label).toBe("AGY paused · 5m");
     expect(cooldownCapsule!.tone).toBe("warning");
@@ -129,17 +137,12 @@ describe("GUI pure helpers", () => {
     expect(cooldownCapsule!.activeBlock).toEqual({ kind: "cooldown", untilMs: NOW_MS + 5 * 60_000 });
 
     // ToS disable alert overrides stale 85% green quota with danger tone
-    const tosCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: SAMPLE_ENTRIES,
-      loading: false,
+    const tosCapsule = capsuleFor({
       hasError: true,
       block: {
         kind: "tos_disabled",
         message: "Antigravity access is disabled on this account for a Terms of Service violation.",
       },
-      nowMs: NOW_MS,
     });
     expect(tosCapsule!.label).toBe("AGY disabled");
     expect(tosCapsule!.tone).toBe("danger");
@@ -152,47 +155,21 @@ describe("GUI pure helpers", () => {
     expect(tosCapsule!.activeBlock).toEqual({ kind: "tos_disabled" });
 
     // Alert text alone also takes priority over stale quota
-    const alertCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: SAMPLE_ENTRIES,
-      loading: false,
-      hasError: false,
-      alert: "Antigravity global cooldown active.",
-      nowMs: NOW_MS,
-    });
+    const alertCapsule = capsuleFor({ alert: "Antigravity global cooldown active." });
     expect(alertCapsule!.label).toBe("AGY paused");
     expect(alertCapsule!.tone).toBe("warning");
     expect(alertCapsule!.icon).toBe("warning");
     expect(alertCapsule!.activeBlock).toEqual({ kind: "cooldown" });
 
-    const alertTosCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: SAMPLE_ENTRIES,
-      loading: false,
-      hasError: false,
-      alert: "Antigravity access is disabled for a Terms of Service violation.",
-      nowMs: NOW_MS,
-    });
+    const alertTosCapsule = capsuleFor({ alert: "Antigravity access is disabled for a Terms of Service violation." });
     expect(alertTosCapsule!.label).toBe("AGY disabled");
     expect(alertTosCapsule!.tone).toBe("danger");
     expect(alertTosCapsule!.icon).toBe("circle-exclamation");
     expect(alertTosCapsule!.activeBlock).toEqual({ kind: "tos_disabled" });
 
     // Expired cooldown does not mask quota
-    const expiredCooldownCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: SAMPLE_ENTRIES,
-      loading: false,
-      hasError: false,
-      block: {
-        kind: "cooldown",
-        untilMs: NOW_MS - 1_000,
-        message: "Old cooldown",
-      },
-      nowMs: NOW_MS,
+    const expiredCooldownCapsule = capsuleFor({
+      block: { kind: "cooldown", untilMs: NOW_MS - 1_000, message: "Old cooldown" },
     });
     expect(expiredCooldownCapsule!.label).toBe("AGY 85% · 2h15m");
     expect(expiredCooldownCapsule!.tone).toBeUndefined();
@@ -200,26 +177,12 @@ describe("GUI pure helpers", () => {
     expect(expiredCooldownCapsule!.sidebarAlert).toBeUndefined();
     expect(expiredCooldownCapsule!.activeBlock).toBeUndefined();
 
-    const claudeCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "claude-sonnet-4-5",
-      entries: SAMPLE_ENTRIES,
-      loading: false,
-      hasError: false,
-      nowMs: NOW_MS,
-    });
+    const claudeCapsule = capsuleFor({ modelID: "claude-sonnet-4-5" });
     expect(claudeCapsule!.label).toBe("AGY 28% · 30m");
     expect(claudeCapsule!.tone).toBeUndefined();
     expect(claudeCapsule!.icon).toBe("status");
 
-    const lowCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: [{ name: "gemini", label: "Gemini", percentRemaining: 10 }],
-      loading: false,
-      hasError: false,
-      nowMs: NOW_MS,
-    });
+    const lowCapsule = capsuleFor({ entries: [{ name: "gemini", label: "Gemini", percentRemaining: 10 }] });
     expect(lowCapsule!.label).toBe("AGY 10%");
     expect(lowCapsule!.tone).toBeUndefined();
     expect(lowCapsule!.icon).toBe("status");
@@ -229,15 +192,7 @@ describe("GUI pure helpers", () => {
       title: "Antigravity",
       quotaBadge: { prefix: "AGY ", filled: "█", empty: "░░░░", pctText: " 10%", resetText: "", level: "low" },
     });
-    const brandedCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: SAMPLE_ENTRIES,
-      loading: false,
-      hasError: false,
-      idleIcon: BRAND_ICON,
-      nowMs: NOW_MS,
-    });
+    const brandedCapsule = capsuleFor({ idleIcon: BRAND_ICON });
     expect(brandedCapsule).toEqual({
       label: "AGY 85% · 2h15m",
       icon: BRAND_ICON,
@@ -245,196 +200,89 @@ describe("GUI pure helpers", () => {
       quotaBadge: { prefix: "AGY ", filled: "████", empty: "░", pctText: " 85%", resetText: " · 2h15m", level: "ok" },
     });
 
-    const loadingCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: [],
-      loading: true,
-      hasError: false,
-      nowMs: NOW_MS,
-    });
+    const loadingCapsule = capsuleFor({ entries: [], loading: true });
     expect(loadingCapsule!.label).toBe("AGY …");
     expect(loadingCapsule!.icon).toBe("status");
     expect(loadingCapsule!.tone).toBeUndefined();
 
-    const errorCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: [],
-      loading: false,
-      hasError: true,
-      nowMs: NOW_MS,
-    });
+    const errorCapsule = capsuleFor({ entries: [], hasError: true });
     expect(errorCapsule!.label).toBe("AGY");
     expect(errorCapsule!.tone).toBe("warning");
     expect(errorCapsule!.icon).toBe("warning");
 
-    const idleCapsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      entries: [],
-      loading: false,
-      hasError: false,
-      nowMs: NOW_MS,
-    });
+    const idleCapsule = capsuleFor({ entries: [] });
     expect(idleCapsule!.label).toBe("AGY");
     expect(idleCapsule!.icon).toBe("status");
     expect(idleCapsule!.tone).toBeUndefined();
   });
 
   test("computeComposerPillCapsule honors idle icon and quotaPillMode across providers while keeping alert semantics", () => {
-    const base = {
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      nowMs: NOW_MS,
-    };
-
-    const healthy = computeComposerPillCapsule({
-      ...base,
-      entries: SAMPLE_ENTRIES,
-      loading: false,
-      hasError: false,
-      idleIcon: BRAND_ICON,
-    });
+    const healthy = capsuleFor({ idleIcon: BRAND_ICON });
     expect(healthy!.icon).toBe(BRAND_ICON);
     expect(healthy!.tone).toBeUndefined();
     expect(healthy!.label).toBe("AGY 85% · 2h15m");
 
-    const fallback = computeComposerPillCapsule({
-      ...base,
-      entries: SAMPLE_ENTRIES,
-      loading: false,
-      hasError: false,
-    });
+    const fallback = capsuleFor();
     expect(fallback!.icon).toBe("status");
 
-    const loadingCapsule = computeComposerPillCapsule({
-      ...base,
-      entries: [],
-      loading: true,
-      hasError: false,
-      idleIcon: BRAND_ICON,
-    });
+    const loadingCapsule = capsuleFor({ entries: [], loading: true, idleIcon: BRAND_ICON });
     expect(loadingCapsule!.icon).toBe(BRAND_ICON);
     expect(loadingCapsule!.label).toBe("AGY …");
 
-    const idleCapsule = computeComposerPillCapsule({
-      ...base,
-      entries: [],
-      loading: false,
-      hasError: false,
-      idleIcon: BRAND_ICON,
-    });
+    const idleCapsule = capsuleFor({ entries: [], idleIcon: BRAND_ICON });
     expect(idleCapsule!.icon).toBe(BRAND_ICON);
     expect(idleCapsule!.label).toBe("AGY");
 
-    const warnCapsule = computeComposerPillCapsule({
-      ...base,
-      modelID: "claude-sonnet-4-5",
-      entries: SAMPLE_ENTRIES,
-      loading: false,
-      hasError: false,
-      idleIcon: BRAND_ICON,
-    });
+    const warnCapsule = capsuleFor({ modelID: "claude-sonnet-4-5", idleIcon: BRAND_ICON });
     expect(warnCapsule!.icon).toBe(BRAND_ICON);
     expect(warnCapsule!.tone).toBeUndefined();
     expect(warnCapsule!.label).toBe("AGY 28% · 30m");
 
-    const lowCapsule = computeComposerPillCapsule({
-      ...base,
-      entries: [{ name: "gemini", label: "Gemini", percentRemaining: 10 }],
-      loading: false,
-      hasError: false,
-      idleIcon: BRAND_ICON,
-    });
+    const lowCapsule = capsuleFor({ entries: [{ name: "gemini", label: "Gemini", percentRemaining: 10 }], idleIcon: BRAND_ICON });
     expect(lowCapsule!.icon).toBe(BRAND_ICON);
     expect(lowCapsule!.tone).toBeUndefined();
     expect(lowCapsule!.label).toBe("AGY 10%");
 
-    const errorCapsule = computeComposerPillCapsule({
-      ...base,
-      entries: [],
-      loading: false,
-      hasError: true,
-      idleIcon: BRAND_ICON,
-    });
+    const errorCapsule = capsuleFor({ entries: [], hasError: true, idleIcon: BRAND_ICON });
     expect(errorCapsule!.icon).toBe("warning");
     expect(errorCapsule!.tone).toBe("warning");
-    expect(normalizeGuiQuotaPillSetting("always")).toBe("always");
-    expect(normalizeGuiQuotaPillSetting("off")).toBe("off");
-    expect(normalizeGuiQuotaPillSetting(false)).toBe("off");
-    expect(normalizeGuiQuotaPillSetting(true)).toBe("auto");
-    expect(normalizeGuiQuotaPillSetting("auto")).toBe("auto");
-    expect(normalizeGuiQuotaPillSetting(undefined)).toBe("auto");
+
+    const normalizeCases = [
+      ["always", "always"],
+      ["off", "off"],
+      [false, "off"],
+      [true, "auto"],
+      ["auto", "auto"],
+      [undefined, "auto"],
+    ] as const;
+    for (const [input, expected] of normalizeCases) expect(normalizeGuiQuotaPillSetting(input)).toBe(expected);
 
     const mixedEntries: readonly QuotaEntryLike[] = [
       { name: "gemini-3-pro", label: "Gemini 3 Pro", percentRemaining: 84 },
       { name: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", percentRemaining: 32 },
     ];
 
-    expect(
-      computeComposerPillCapsule({
-        providerID: GUI_PROVIDER_ID,
-        modelID: "gemini-3-pro",
-        quotaPillMode: "off",
-        entries: mixedEntries,
-        loading: false,
-        hasError: false,
-        nowMs: NOW_MS,
-      }),
-    ).toBeUndefined();
-
-    expect(
-      computeComposerPillCapsule({
-        providerID: "google-ai-plan",
-        modelID: "gemini-3-pro",
-        quotaPillMode: "off",
-        entries: mixedEntries,
-        loading: false,
-        hasError: false,
-        nowMs: NOW_MS,
-      }),
-    ).toBeUndefined();
+    expect(capsuleFor({ quotaPillMode: "off", entries: mixedEntries })).toBeUndefined();
+    expect(capsuleFor({ providerID: "google-ai-plan", quotaPillMode: "off", entries: mixedEntries })).toBeUndefined();
 
     // In "always" mode on a non-AGY provider, modelID is ignored so the lowest AGY bucket wins.
-    const alwaysNonAgy = computeComposerPillCapsule({
-      providerID: "google-ai-plan",
-      modelID: "gemini-3-pro",
-      quotaPillMode: "always",
-      entries: mixedEntries,
-      loading: false,
-      hasError: false,
-      nowMs: NOW_MS,
-    });
+    const alwaysNonAgy = capsuleFor({ providerID: "google-ai-plan", quotaPillMode: "always", entries: mixedEntries });
     expect(alwaysNonAgy?.label).toBe("AGY 32%");
     expect(alwaysNonAgy?.title).toBe("Antigravity");
 
     // In "always" mode on a non-AGY provider, active block state still takes precedence.
-    const alwaysBlocked = computeComposerPillCapsule({
+    const alwaysBlocked = capsuleFor({
       providerID: "google-ai-plan",
-      modelID: "gemini-3-pro",
       quotaPillMode: "always",
       entries: mixedEntries,
-      loading: false,
-      hasError: false,
       block: { kind: "cooldown", untilMs: NOW_MS + 60_000, message: "Cooldown active." },
-      nowMs: NOW_MS,
     });
-    expect(alwaysBlocked?.label).toBe("AGY paused \u00b7 1m");
+    expect(alwaysBlocked?.label).toBe("AGY paused · 1m");
     expect(alwaysBlocked?.tone).toBe("warning");
 
     // In "always" mode on agy-client, model-specific matching still applies.
-    const alwaysAgy = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID,
-      modelID: "gemini-3-pro",
-      quotaPillMode: "always",
-      entries: mixedEntries,
-      loading: false,
-      hasError: false,
-      nowMs: NOW_MS,
-    });
+    const alwaysAgy = capsuleFor({ quotaPillMode: "always", entries: mixedEntries });
     expect(alwaysAgy?.label).toBe("AGY 84%");
-
   });
 
   test("countSettingsOverrides counts each persisted override once across all settings", () => {
@@ -456,75 +304,23 @@ describe("GUI pure helpers", () => {
 
   test("buildMcpServerRows handles available, ineligible, and orphaned configured servers", () => {
     const available = [
-      {
-        name: "docs",
-        type: "local" as const,
-        status: "connected" as const,
-        codeModeEligible: true,
-        forwardEligible: true,
-      },
-      {
-        name: "remote-api",
-        type: "remote" as const,
-        status: "connected" as const,
-        codeModeEligible: false,
-        forwardEligible: true,
-      },
-      {
-        name: "excluded",
-        type: "local" as const,
-        status: "disabled" as const,
-        disabled: true,
-        codemode: false,
-        codeModeEligible: false,
-        forwardEligible: false,
-      },
+      mcpServer("docs"),
+      mcpServer("remote-api", "remote"),
+      mcpServer("excluded", "local", { status: "disabled", disabled: true, codemode: false, codeModeEligible: false, forwardEligible: false }),
     ];
 
     const codeRows = buildMcpServerRows(available, ["docs", "stale-server"], ["excluded"], "codeMode");
     expect(codeRows).toEqual([
-      {
-        name: "docs",
-        enabled: true,
-        available: true,
-        eligible: true,
-        description: "local · connected",
-      },
-      {
-        name: "remote-api",
-        enabled: false,
-        available: true,
-        eligible: false,
-        description: "remote · connected · cannot run in Code Mode",
-      },
-      {
-        name: "excluded",
-        enabled: false,
-        available: true,
-        eligible: false,
-        description: "local · disabled · disabled in OpenCode config · turned off for Code Mode in OpenCode settings",
-      },
-      {
-        name: "stale-server",
-        enabled: false,
-        available: false,
-        eligible: false,
-        description: "Not in OpenCode MCP settings",
-      },
+      { name: "docs", enabled: true, available: true, eligible: true, description: "local · connected" },
+      { name: "remote-api", enabled: false, available: true, eligible: false, description: "remote · connected · cannot run in Code Mode" },
+      { name: "excluded", enabled: false, available: true, eligible: false, description: "local · disabled · disabled in OpenCode config · turned off for Code Mode in OpenCode settings" },
+      { name: "stale-server", enabled: false, available: false, eligible: false, description: "Not in OpenCode MCP settings" },
     ]);
     expect(codeRows.every((row) => !("mode" in row))).toBe(true);
 
     const fwdRows = buildMcpServerRows(available, ["remote-api"], ["old-deny"], "mcpForward");
-    expect(fwdRows.find((r) => r.name === "remote-api")).toMatchObject({
-      enabled: true,
-      available: true,
-      eligible: true,
-    });
-    expect(fwdRows.find((r) => r.name === "old-deny")).toMatchObject({
-      enabled: false,
-      available: false,
-      eligible: false,
-    });
+    expect(fwdRows.find((r) => r.name === "remote-api")).toMatchObject({ enabled: true, available: true, eligible: true });
+    expect(fwdRows.find((r) => r.name === "old-deny")).toMatchObject({ enabled: false, available: false, eligible: false });
 
     // Deny wins over allow, and normal Code Mode (empty allow) enables every eligible server.
     expect(buildMcpServerRows(available, ["docs"], ["docs"], "codeMode").find((r) => r.name === "docs")?.enabled).toBe(false);
@@ -558,153 +354,110 @@ describe("GUI pure helpers", () => {
   });
 
   test("GUI quota bridge descriptions render each source state exactly", () => {
-    expect(
-      formatQuotaBridgeTokenDescription({
-        configured: true,
-        source: "env",
-        readOnly: true,
-        masked: "env1\u20269999",
-      }),
-    ).toBe("Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN (env1\u20269999). Remove that variable to edit it here.");
-    expect(
-      formatQuotaBridgeTokenDescription({
-        configured: true,
-        source: "storage",
-        readOnly: false,
-        masked: "abcd\u2026wxyz",
-      }),
-    ).toBe("Using a saved token (abcd\u2026wxyz). Enter 32+ characters to replace it, or click Clear.");
-    expect(
-      formatQuotaBridgeTokenDescription({
-        configured: false,
-        source: "none",
-        readOnly: false,
-      }),
-    ).toBe("Using a temporary session token. Enter 32+ characters to set a fixed token.");
-    expect(formatQuotaBridgePortDescription({ port: 0, source: "default", readOnly: false })).toBe(
-      "Using an automatic localhost port. Enter 1 to 65535 to set a fixed port.",
-    );
-    expect(formatQuotaBridgePortDescription({ port: 47921, source: "storage", readOnly: false })).toBe(
-      "Using fixed localhost port 47921. Enter 1 to 65535 to change it, or save an empty box for an automatic port.",
-    );
-    expect(formatQuotaBridgePortDescription({ port: 47922, source: "env", readOnly: true })).toBe(
-      "Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (47922). Remove that variable to edit it here.",
-    );
+    const cases: Array<[string, () => string]> = [
+      ["Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_TOKEN (env1…9999). Remove that variable to edit it here.", () => formatQuotaBridgeTokenDescription({ configured: true, source: "env", readOnly: true, masked: "env1…9999" })],
+      ["Using a saved token (abcd…wxyz). Enter 32+ characters to replace it, or click Clear.", () => formatQuotaBridgeTokenDescription({ configured: true, source: "storage", readOnly: false, masked: "abcd…wxyz" })],
+      ["Using a temporary session token. Enter 32+ characters to set a fixed token.", () => formatQuotaBridgeTokenDescription({ configured: false, source: "none", readOnly: false })],
+      ["Using an automatic localhost port. Enter 1 to 65535 to set a fixed port.", () => formatQuotaBridgePortDescription({ port: 0, source: "default", readOnly: false })],
+      ["Using fixed localhost port 47921. Enter 1 to 65535 to change it, or save an empty box for an automatic port.", () => formatQuotaBridgePortDescription({ port: 47921, source: "storage", readOnly: false })],
+      ["Read-only. Set by OPENCODE_AGY_QUOTA_BRIDGE_PORT (47922). Remove that variable to edit it here.", () => formatQuotaBridgePortDescription({ port: 47922, source: "env", readOnly: true })],
+    ];
+    for (const [expected, render] of cases) expect(render()).toBe(expected);
   });
 
-
   test("buildModelQuotaBadges maps agy-client models through the quota-badge heuristic", () => {
-    const models = [
-      { providerId: "agy-client", modelId: "gemini-3-pro" },
-      { providerId: "agy-client", modelId: "claude-sonnet-4-5" },
-      { providerId: "opencode", modelId: "gpt-5" },
-      { providerId: "agy-client", modelId: "" },
-    ];
+    const models = [modelRef("gemini-3-pro"), modelRef("claude-sonnet-4-5"), modelRef("gpt-5", "opencode"), modelRef("")];
 
     expect(buildModelQuotaBadges(models, SAMPLE_ENTRIES, undefined, NOW_MS)).toEqual([
-      { providerId: "agy-client", modelId: "gemini-3-pro", label: "85% · 2h15m", critical: false },
-      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "28% · 30m", critical: false },
+      quotaBadgeFor("gemini-3-pro", "85% · 2h15m"),
+      quotaBadgeFor("claude-sonnet-4-5", "28% · 30m"),
     ]);
 
     expect(
-      buildModelQuotaBadges(
-        [{ providerId: "agy-client", modelId: "gemini-3-pro" }],
-        [{ name: "gemini", label: "Gemini", percentRemaining: 10 }],
-        undefined,
-        NOW_MS,
-      ),
-    ).toEqual([{ providerId: "agy-client", modelId: "gemini-3-pro", label: "10%", critical: true }]);
+      buildModelQuotaBadges([modelRef("gemini-3-pro")], [quotaEntry("gemini", "Gemini", 10)], undefined, NOW_MS),
+    ).toEqual([quotaBadgeFor("gemini-3-pro", "10%", true)]);
 
     expect(
       buildModelQuotaBadges(models, SAMPLE_ENTRIES, { kind: "tos_disabled", message: "Disabled." }, NOW_MS),
-    ).toEqual([
-      { providerId: "agy-client", modelId: "gemini-3-pro", label: "disabled", critical: true },
-      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "disabled", critical: true },
-    ]);
+    ).toEqual([quotaBadgeFor("gemini-3-pro", "disabled", true), quotaBadgeFor("claude-sonnet-4-5", "disabled", true)]);
 
     expect(
       buildModelQuotaBadges(models, SAMPLE_ENTRIES, { kind: "cooldown", untilMs: NOW_MS + 5 * 60_000 }, NOW_MS),
-    ).toEqual([
-      { providerId: "agy-client", modelId: "gemini-3-pro", label: "paused · 5m", critical: true },
-      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "paused · 5m", critical: true },
-    ]);
+    ).toEqual([quotaBadgeFor("gemini-3-pro", "paused · 5m", true), quotaBadgeFor("claude-sonnet-4-5", "paused · 5m", true)]);
 
     // Expired cooldown falls back to quota labels.
     expect(buildModelQuotaBadges(models.slice(0, 1), SAMPLE_ENTRIES, { kind: "cooldown", untilMs: NOW_MS - 1_000 }, NOW_MS)).toEqual([
-      { providerId: "agy-client", modelId: "gemini-3-pro", label: "85% · 2h15m", critical: false },
+      quotaBadgeFor("gemini-3-pro", "85% · 2h15m"),
     ]);
 
     // Block info alone still produces badges with no quota entries.
     expect(buildModelQuotaBadges(models.slice(0, 1), [], { kind: "tos_disabled" }, NOW_MS)).toEqual([
-      { providerId: "agy-client", modelId: "gemini-3-pro", label: "disabled", critical: true },
+      quotaBadgeFor("gemini-3-pro", "disabled", true),
     ]);
 
     expect(buildModelQuotaBadges(models, [], undefined, NOW_MS)).toEqual([]);
     expect(buildModelQuotaBadges([], SAMPLE_ENTRIES, undefined, NOW_MS)).toEqual([]);
     expect(buildModelQuotaBadges(undefined, SAMPLE_ENTRIES, undefined, NOW_MS)).toEqual([]);
     expect(buildModelQuotaBadges(null, null, undefined, NOW_MS)).toEqual([]);
-    for (const badge of buildModelQuotaBadges(models, SAMPLE_ENTRIES, undefined, NOW_MS)) {
-      expect("left" in badge).toBe(false);
+    for (const b of buildModelQuotaBadges(models, SAMPLE_ENTRIES, undefined, NOW_MS)) {
+      expect("left" in b).toBe(false);
     }
   });
 
   test("buildModelQuotaBadges matches the per-class lowest quota entry with claude/gpt precedence and fallbacks", () => {
     const classEntries: QuotaEntryLike[] = [
-      { name: "gemini-main", label: "Gemini Main", percentRemaining: 80 },
-      { name: "gemini-alt", label: "Gemini Alt", percentRemaining: 60 },
-      { name: "claude-main", label: "Claude Main", percentRemaining: 28 },
-      { name: "gpt-main", label: "GPT Main", percentRemaining: 10 },
-      { name: "other-main", label: "Other Main", percentRemaining: 50 },
+      quotaEntry("gemini-main", "Gemini Main", 80),
+      quotaEntry("gemini-alt", "Gemini Alt", 60),
+      quotaEntry("claude-main", "Claude Main", 28),
+      quotaEntry("gpt-main", "GPT Main", 10),
+      quotaEntry("other-main", "Other Main", 50),
     ];
     const classModels = [
-      { providerId: "agy-client", modelId: "gemini-3-pro" },
-      { providerId: "agy-client", modelId: "claude-sonnet-4-5" },
-      { providerId: "agy-client", modelId: "gpt-5-agy" },
-      { providerId: "agy-client", modelId: "agy-orchestrator" },
-      { providerId: "agy-client", modelId: "unknown-model" },
-      { providerId: "agy-client", modelId: "gemini-gpt-hybrid" },
+      modelRef("gemini-3-pro"),
+      modelRef("claude-sonnet-4-5"),
+      modelRef("gpt-5-agy"),
+      modelRef("agy-orchestrator"),
+      modelRef("unknown-model"),
+      modelRef("gemini-gpt-hybrid"),
     ];
 
     expect(buildModelQuotaBadges(classModels, classEntries, undefined, NOW_MS)).toEqual([
-      { providerId: "agy-client", modelId: "gemini-3-pro", label: "60%", critical: false },
-      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "10%", critical: true },
-      { providerId: "agy-client", modelId: "gpt-5-agy", label: "10%", critical: true },
-      { providerId: "agy-client", modelId: "agy-orchestrator", label: "60%", critical: false },
-      { providerId: "agy-client", modelId: "unknown-model", label: "10%", critical: true },
-      { providerId: "agy-client", modelId: "gemini-gpt-hybrid", label: "10%", critical: true },
+      quotaBadgeFor("gemini-3-pro", "60%"),
+      quotaBadgeFor("claude-sonnet-4-5", "10%", true),
+      quotaBadgeFor("gpt-5-agy", "10%", true),
+      quotaBadgeFor("agy-orchestrator", "60%"),
+      quotaBadgeFor("unknown-model", "10%", true),
+      quotaBadgeFor("gemini-gpt-hybrid", "10%", true),
     ]);
 
     // A class filter with no matching entries falls back to the overall lowest entry.
     expect(
       buildModelQuotaBadges(
-        [{ providerId: "agy-client", modelId: "claude-sonnet-4-5" }],
-        [
-          { name: "gemini-main", label: "Gemini Main", percentRemaining: 80 },
-          { name: "gemini-alt", label: "Gemini Alt", percentRemaining: 60 },
-        ],
+        [modelRef("claude-sonnet-4-5")],
+        [quotaEntry("gemini-main", "Gemini Main", 80), quotaEntry("gemini-alt", "Gemini Alt", 60)],
         undefined,
         NOW_MS,
       ),
-    ).toEqual([{ providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "60%", critical: false }]);
+    ).toEqual([quotaBadgeFor("claude-sonnet-4-5", "60%")]);
 
     // Ties keep the first lowest entry, and non-finite percents are ignored.
     expect(
       buildModelQuotaBadges(
-        [{ providerId: "agy-client", modelId: "gemini-3-pro" }],
+        [modelRef("gemini-3-pro")],
         [
-          { name: "gemini-bad", label: "Gemini Bad", percentRemaining: Number.NaN },
-          { name: "gemini-first", label: "Gemini First", percentRemaining: 60, resetTimeIso: new Date(NOW_MS + 30 * 60_000).toISOString() },
-          { name: "gemini-second", label: "Gemini Second", percentRemaining: 60, resetTimeIso: new Date(NOW_MS + 2 * 60 * 60_000).toISOString() },
+          quotaEntry("gemini-bad", "Gemini Bad", Number.NaN),
+          quotaEntry("gemini-first", "Gemini First", 60, { resetTimeIso: new Date(NOW_MS + 30 * 60_000).toISOString() }),
+          quotaEntry("gemini-second", "Gemini Second", 60, { resetTimeIso: new Date(NOW_MS + 2 * 60 * 60_000).toISOString() }),
         ],
         undefined,
         NOW_MS,
       ),
-    ).toEqual([{ providerId: "agy-client", modelId: "gemini-3-pro", label: "60% · 30m", critical: false }]);
+    ).toEqual([quotaBadgeFor("gemini-3-pro", "60% · 30m")]);
 
     // An active block from alert text overrides every model class.
     expect(buildModelQuotaBadges(classModels.slice(0, 2), classEntries, { alert: "Antigravity cooldown active." }, NOW_MS)).toEqual([
-      { providerId: "agy-client", modelId: "gemini-3-pro", label: "paused", critical: true },
-      { providerId: "agy-client", modelId: "claude-sonnet-4-5", label: "paused", critical: true },
+      quotaBadgeFor("gemini-3-pro", "paused", true),
+      quotaBadgeFor("claude-sonnet-4-5", "paused", true),
     ]);
   });
 
@@ -735,39 +488,36 @@ const pbtGuiPercentGen = gen.oneOf(
   gen.constantFrom(0, 15, 16, 35, 36, 100, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY),
 );
 
-const pbtGuiEntryGen = gen
-  .tuple(
-    gen.constantFrom("gemini-main", "claude-main", "gpt-main", "other-main", ""),
-    gen.constantFrom("Gemini Main", "Claude Main", "GPT Main", "Other Main", "   "),
-    pbtGuiPercentGen,
-    gen.oneOf(
-      gen.constant(undefined),
-      gen.constant("not-a-date"),
-      gen.int({ min: -120, max: 600 }).map((mins) => new Date(NOW_MS + mins * 60_000).toISOString()),
-    ),
-  )
-  .map(
-    ([name, label, percentRemaining, resetTimeIso]): QuotaEntryLike => ({
-      name,
-      label,
-      percentRemaining,
-      ...(resetTimeIso !== undefined ? { resetTimeIso } : {}),
-    }),
-  );
+const makeGuiEntryGen = (percentGen: () => typeof pbtGuiPercentGen) =>
+  gen
+    .tuple(
+      gen.constantFrom("gemini-main", "claude-main", "gpt-main", "other-main", ""),
+      gen.constantFrom("Gemini Main", "Claude Main", "GPT Main", "Other Main", "   "),
+      percentGen(),
+      gen.oneOf(
+        gen.constant(undefined),
+        gen.constant("not-a-date"),
+        gen.int({ min: -120, max: 600 }).map((mins) => new Date(NOW_MS + mins * 60_000).toISOString()),
+      ),
+    )
+    .map(
+      ([name, label, percentRemaining, resetTimeIso]): QuotaEntryLike => ({
+        name,
+        label,
+        percentRemaining,
+        ...(resetTimeIso !== undefined ? { resetTimeIso } : {}),
+      }),
+    );
+
+const pbtGuiEntryGen = makeGuiEntryGen(() => pbtGuiPercentGen);
 
 const pbtGuiBlockKindGen = gen.constantFrom("none", "cooldownFuture", "cooldownPast", "tos");
 
 const pbtGuiBlockFromKind = (kind: "none" | "cooldownFuture" | "cooldownPast" | "tos"): AgyBlockState => {
-  switch (kind) {
-    case "cooldownFuture":
-      return { kind: "cooldown", untilMs: NOW_MS + 5 * 60_000, message: "Antigravity cooldown active." };
-    case "cooldownPast":
-      return { kind: "cooldown", untilMs: NOW_MS - 1_000, message: "Antigravity cooldown active." };
-    case "tos":
-      return { kind: "tos_disabled", message: "Account disabled for a Terms of Service violation." };
-    default:
-      return { kind: "none" };
-  }
+  if (kind === "cooldownFuture") return { kind: "cooldown", untilMs: NOW_MS + 5 * 60_000, message: "Antigravity cooldown active." };
+  if (kind === "cooldownPast") return { kind: "cooldown", untilMs: NOW_MS - 1_000, message: "Antigravity cooldown active." };
+  if (kind === "tos") return { kind: "tos_disabled", message: "Account disabled for a Terms of Service violation." };
+  return { kind: "none" };
 };
 
 propTest(
@@ -863,25 +613,7 @@ propTest(
   ).example([{ blockKind: "tos", percent: 90 }]).example([{ blockKind: "cooldownFuture", percent: 90 }]).example([{ blockKind: "none", percent: 10 }]),
 );
 
-const pbtGuiFiniteEntryGen = gen
-  .tuple(
-    gen.constantFrom("gemini-main", "claude-main", "gpt-main", "other-main", ""),
-    gen.constantFrom("Gemini Main", "Claude Main", "GPT Main", "Other Main", "   "),
-    gen.int({ min: -20, max: 120 }),
-    gen.oneOf(
-      gen.constant(undefined),
-      gen.constant("not-a-date"),
-      gen.int({ min: -120, max: 600 }).map((mins) => new Date(NOW_MS + mins * 60_000).toISOString()),
-    ),
-  )
-  .map(
-    ([name, label, percentRemaining, resetTimeIso]): QuotaEntryLike => ({
-      name,
-      label,
-      percentRemaining,
-      ...(resetTimeIso !== undefined ? { resetTimeIso } : {}),
-    }),
-  );
+const pbtGuiFiniteEntryGen = makeGuiEntryGen(() => gen.int({ min: -20, max: 120 }));
 
 const pbtGuiModelGen = gen
   .tuple(
@@ -975,16 +707,11 @@ propTest(
 
 describe("GUI/TUI MCP detail parity", () => {
   test("capsules never expose dead quotaDetail and share MCP and quota-bridge row mappers with TUI", () => {
-    const capsule = computeComposerPillCapsule({
-      providerID: GUI_PROVIDER_ID, modelID: "gemini-3-pro", entries: SAMPLE_ENTRIES, loading: false, hasError: false, nowMs: NOW_MS,
-    });
+    const capsule = capsuleFor();
     expect(capsule).toBeDefined();
     expect("quotaDetail" in capsule!).toBe(false);
 
-    const servers = [
-      { name: "docs", type: "local" as const, status: "connected" as const, codeModeEligible: true, forwardEligible: true },
-      { name: "api", type: "remote" as const, status: "connected" as const, codeModeEligible: false, forwardEligible: true },
-    ];
+    const servers = [mcpServer("docs"), mcpServer("api", "remote")];
     for (const scope of ["codeMode", "mcpForward"] as const) {
       const guiRows = buildMcpServerRows(servers, ["docs", "ghost"], [], scope);
       const pickerItems = buildMcpServerPickerItems(servers, ["docs", "ghost"], [], scope);
@@ -1007,9 +734,9 @@ describe("GUI/TUI MCP detail parity", () => {
 
   test("buildMcpServerRows delegates descriptions to formatMcpServerDetail", () => {
     const servers = [
-      { name: "docs", type: "local" as const, status: "connected" as const, codeModeEligible: true, forwardEligible: true },
-      { name: "remote", type: "remote" as const, status: "connected" as const, codeModeEligible: false, forwardEligible: true },
-      { name: "off", type: "local" as const, status: "disabled" as const, disabled: true, codemode: false, codeModeEligible: false, forwardEligible: false },
+      mcpServer("docs"),
+      mcpServer("remote", "remote"),
+      mcpServer("off", "local", { status: "disabled", disabled: true, codemode: false, codeModeEligible: false, forwardEligible: false }),
     ];
     for (const scope of ["codeMode", "mcpForward"] as const) {
       const allow = ["docs"];

@@ -25,6 +25,29 @@ import {
 } from "../scripts/check-rune-visual.mjs";
 
 const repoRoot = path.resolve(import.meta.dir, "..");
+const spec = JSON.parse(readFileSync(path.join(repoRoot, "scripts/rune-visual-checks.json"), "utf8"));
+
+const makeDriftPair = (overrides: Record<string, unknown> = {}) => ({
+  id: "agy-test",
+  tuiFile: "src/tui-helpers.ts",
+  tuiLine: 10,
+  tuiTitle: "Title",
+  tuiDescription: "Desc",
+  tomlFile: "src/rune/plugin.toml",
+  tomlLine: 20,
+  tomlTitle: "Title",
+  tomlDescription: "Desc",
+  missingInToml: false,
+  ...overrides,
+});
+
+const fakeGeminiExec = (responses: Record<string, string>) => (_cmd: string, args: string[]) => {
+  if (args[0] in responses) return responses[args[0]];
+  throw new Error("unexpected");
+};
+
+const noul = (noul: number, confidence: number) => ({ type: "noul" as const, noul, confidence });
+const score = (score: number, confidence: number) => ({ type: "score" as const, score, confidence });
 
 describe("check-copy string extraction and diff parsing", () => {
   test("excludes generated src/rune/helpers.js even if passed directly", () => {
@@ -68,15 +91,9 @@ describe("check-copy string extraction and diff parsing", () => {
     expect(items).toEqual([
       { file: "src/rune/plugin.toml", line: 2, text: "Antigravity settings, quota pill, and commands", kind: "toml.description" },
       { file: "src/rune/plugin.toml", line: 7, text: "Desktop quota pill", kind: "toml.settings_search.title" },
-      {
-        file: "src/rune/plugin.toml",
-        line: 8,
-        text: "Show the Antigravity quota pill above the input box",
-        kind: "toml.settings_search.description",
-      },
+      { file: "src/rune/plugin.toml", line: 8, text: "Show the Antigravity quota pill above the input box", kind: "toml.settings_search.description" },
     ]);
   });
-
 
   test("parses git diff -U0 hunks for single-line edits, multi-line additions, and pure deletions", () => {
     const diff = [
@@ -115,20 +132,7 @@ describe("check-copy string extraction and diff parsing", () => {
     expect(batches[0].stdinText.trim().split("\n")).toHaveLength(30);
     expect(batches[0].stdinText).toContain("4. [unused slot]");
 
-    const driftBatches = packDriftBatches([
-      {
-        id: "agy-test",
-        tuiFile: "src/tui-helpers.ts",
-        tuiLine: 10,
-        tuiTitle: "Title",
-        tuiDescription: "Desc",
-        tomlFile: "src/rune/plugin.toml",
-        tomlLine: 20,
-        tomlTitle: "Title",
-        tomlDescription: "Desc",
-        missingInToml: false,
-      },
-    ]);
+    const driftBatches = packDriftBatches([makeDriftPair()]);
     expect(driftBatches).toHaveLength(1);
     expect(Object.keys(driftBatches[0].body.questions)).toHaveLength(16);
     expect(driftBatches[0].stdinText.trim().split("\n")).toHaveLength(16);
@@ -139,62 +143,35 @@ describe("check-copy threshold and confidence gating", () => {
   const item = { file: "src/tui.tsx", line: 12, text: "Sample message." };
 
   test("passes cleanly when jargon < 0.5, clarity >= 1.5, and confidence >= 0.7", () => {
-    const res = evaluateCopyItem(
-      item,
-      { type: "noul", noul: 0.49, confidence: 0.7 },
-      { type: "score", score: 1.5, confidence: 0.7 },
-    );
+    const res = evaluateCopyItem(item, noul(0.49, 0.7), score(1.5, 0.7));
     expect(res.failed).toBe(false);
     expect(res.uncertain).toBe(false);
     expect(res.shouldPrint).toBe(false);
   });
 
   test("fails high-confidence jargon >= 0.5 or clarity < 1.5", () => {
-    const jargonFail = evaluateCopyItem(
-      item,
-      { type: "noul", noul: 0.5, confidence: 0.7 },
-      { type: "score", score: 1.8, confidence: 0.9 },
-    );
+    const jargonFail = evaluateCopyItem(item, noul(0.5, 0.7), score(1.8, 0.9));
     expect(jargonFail.jargonFlag).toBe(true);
     expect(jargonFail.failed).toBe(true);
     expect(jargonFail.shouldPrint).toBe(true);
 
-    const clarityFail = evaluateCopyItem(
-      item,
-      { type: "noul", noul: 0.1, confidence: 0.95 },
-      { type: "score", score: 1.49, confidence: 0.7 },
-    );
+    const clarityFail = evaluateCopyItem(item, noul(0.1, 0.95), score(1.49, 0.7));
     expect(clarityFail.clarityFlag).toBe(true);
     expect(clarityFail.failed).toBe(true);
     expect(clarityFail.shouldPrint).toBe(true);
   });
 
   test("prints low-confidence items without counting them as high-confidence failures", () => {
-    const uncertain = evaluateCopyItem(
-      item,
-      { type: "noul", noul: 0.6, confidence: 0.69 },
-      { type: "score", score: 1.2, confidence: 0.69 },
-    );
+    const uncertain = evaluateCopyItem(item, noul(0.6, 0.69), score(1.2, 0.69));
     expect(uncertain.uncertain).toBe(true);
     expect(uncertain.shouldPrint).toBe(true);
     expect(uncertain.failed).toBe(false);
   });
 
   test("gates drift pairs with >= 0.5 and confidence >= 0.7", () => {
-    const pair = {
-      id: "agy-x",
-      tuiFile: "src/tui-helpers.ts",
-      tuiLine: 1,
-      tuiTitle: "A",
-      tuiDescription: "B",
-      tomlFile: "src/rune/plugin.toml",
-      tomlLine: 2,
-      tomlTitle: "C",
-      tomlDescription: "D",
-      missingInToml: false,
-    };
-    expect(evaluateDriftPair(pair, { type: "noul", noul: 0.5, confidence: 0.7 }).failed).toBe(true);
-    const lowConf = evaluateDriftPair(pair, { type: "noul", noul: 0.75, confidence: 0.65 });
+    const pair = makeDriftPair({ id: "agy-x", tuiLine: 1, tuiTitle: "A", tuiDescription: "B", tomlLine: 2, tomlTitle: "C", tomlDescription: "D" });
+    expect(evaluateDriftPair(pair, noul(0.5, 0.7)).failed).toBe(true);
+    const lowConf = evaluateDriftPair(pair, noul(0.75, 0.65));
     expect(lowConf.uncertain).toBe(true);
     expect(lowConf.shouldPrint).toBe(true);
     expect(lowConf.failed).toBe(false);
@@ -211,38 +188,32 @@ describe("gemini-api preflight checks", () => {
   });
 
   test("preflight passes with keyring auth and rejects < 0.8.0 or unset auth", () => {
-    const ok = preflightGeminiApi((_cmd, args) => {
-      if (args[0] === "--version") return "gemini-api 0.8.0\n";
-      if (args[0] === "decide") return "Usage: gemini-api decide\n";
-      if (args[0] === "whoami") {
-        return JSON.stringify({
+    const ok = preflightGeminiApi(
+      fakeGeminiExec({
+        "--version": "gemini-api 0.8.0\n",
+        "decide": "Usage: gemini-api decide\n",
+        "whoami": JSON.stringify({
           credentials: { "api-key": { source: "keyring", value: "AI******iw" }, "access-token": { source: "unset", value: "(not set)" } },
-        });
-      }
-      throw new Error("unexpected");
-    });
+        }),
+      }),
+    );
     expect(ok).toEqual({ version: "0.8.0", authSource: "api-key:keyring" });
 
-    expect(() =>
-      preflightGeminiApi((_cmd, args) => {
-        if (args[0] === "--version") return "gemini-api 0.7.5\n";
-        return "";
-      }),
-    ).toThrow(/0\.8\.0/);
+    expect(() => preflightGeminiApi(fakeGeminiExec({ "--version": "gemini-api 0.7.5\n" }))).toThrow(/0\.8\.0/);
 
     expect(() =>
-      preflightGeminiApi((_cmd, args) => {
-        if (args[0] === "--version") return "gemini-api 0.8.0\n";
-        if (args[0] === "decide") return "Usage";
-        return JSON.stringify({ credentials: { "api-key": { source: "unset" }, "access-token": { source: "unset" } } });
-      }),
+      preflightGeminiApi(
+        fakeGeminiExec({
+          "--version": "gemini-api 0.8.0\n",
+          "decide": "Usage",
+          "whoami": JSON.stringify({ credentials: { "api-key": { source: "unset" }, "access-token": { source: "unset" } } }),
+        }),
+      ),
     ).toThrow(/no active credentials/i);
   });
 });
 
 describe("check-rune-visual spec, argument forwarding, and gates", () => {
-  const spec = JSON.parse(readFileSync(path.join(repoRoot, "scripts/rune-visual-checks.json"), "utf8"));
-
   test("ships schema-clean fixed visual spec", () => {
     expect(spec.model).toBe("gemini-decision-2");
     expect(spec.input).toBeUndefined();
@@ -260,20 +231,7 @@ describe("check-rune-visual spec, argument forwarding, and gates", () => {
 
   test("forwards required and optional pass-through flags to verify-rune-gui.ps1", () => {
     const opts = parseVisualArgs(
-      [
-        "-ServerUrl",
-        "http://127.0.0.1:18499",
-        "-Scene",
-        "session",
-        "-Realtime",
-        "-At",
-        "2.0",
-        "-Script",
-        "C:\\temp\\popover.json",
-        "-Surface",
-        "popover",
-        "-SkipServiceStatus",
-      ],
+      ["-ServerUrl", "http://127.0.0.1:18499", "-Scene", "session", "-Realtime", "-At", "2.0", "-Script", "C:\\temp\\popover.json", "-Surface", "popover", "-SkipServiceStatus"],
       { USERPROFILE: "C:\\Users\\tester", TEMP: "C:\\Temp" },
       "D:\\repo",
     );
@@ -355,8 +313,6 @@ describe("check-rune-visual spec, argument forwarding, and gates", () => {
 });
 
 describe("B62 harness regression checks", () => {
-  const spec = JSON.parse(readFileSync(path.join(repoRoot, "scripts/rune-visual-checks.json"), "utf8"));
-
   test("evaluateVisualDecision fails when a required question is missing from spec", () => {
     const partialSpec = {
       ...spec,
@@ -409,33 +365,11 @@ describe("B62 harness regression checks", () => {
     const pairs = buildSettingsDriftPairs(rows, []);
     expect(pairs[0].tuiEndLine).toBe(13);
 
-    const rowSecondLineChanged = new Set([12]);
-    expect(
-      shouldCheckSettingsDrift({
-        tuiChanged: rowSecondLineChanged,
-        tomlChanged: undefined,
-        controlRows: rows,
-        driftPairs: pairs,
-      }),
-    ).toBe(true);
-    const metaSecondLineChanged = new Set([3]);
-    expect(
-      shouldCheckSettingsDrift({
-        tuiChanged: metaSecondLineChanged,
-        tomlChanged: undefined,
-        controlRows: rows,
-        driftPairs: pairs,
-      }),
-    ).toBe(true);
-    const unrelatedLineChanged = new Set([1]);
-    expect(
-      shouldCheckSettingsDrift({
-        tuiChanged: unrelatedLineChanged,
-        tomlChanged: undefined,
-        controlRows: rows,
-        driftPairs: pairs,
-      }),
-    ).toBe(false);
+    const driftCheck = (tuiChanged: Set<number>) =>
+      shouldCheckSettingsDrift({ tuiChanged, tomlChanged: undefined, controlRows: rows, driftPairs: pairs });
+    expect(driftCheck(new Set([12]))).toBe(true);
+    expect(driftCheck(new Set([3]))).toBe(true);
+    expect(driftCheck(new Set([1]))).toBe(false);
   });
 
   test("child process helpers set windowsHide: true", () => {
