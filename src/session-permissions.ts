@@ -55,9 +55,9 @@ const SHELL_COMMAND_ARITY: Readonly<Record<string, number>> = Object.fromEntries
 ]);
 
 const UNSAFE_SHELL_SAVE_COMMANDS = new Set([
-  "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash", "cmd", "powershell", "pwsh", "wsl",
+  "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash", "cmd", "powershell", "pwsh", "wsl", "cscript", "wscript", "mshta",
   "env", "sudo", "su", "doas", "runas", "exec", "eval", "source", "xargs", "nohup", "timeout", "watch", "time", "nice", "ionice", "chroot", "strace", "ltrace",
-  "node", "python", "python3", "py", "ruby", "perl", "php", "lua", "awk", "gawk", "sed", "npx", "pnpx", "bunx", "uvx", "pipx", "agy", "antigravity",
+  "node", "nodejs", "python", "python3", "pythonw", "py", "ruby", "perl", "php", "lua", "awk", "gawk", "sed", "npx", "pnpx", "bunx", "uvx", "pipx", "agy", "antigravity",
   "rm", "rmdir", "rd", "del", "erase", "mv", "move", "dd", "mkfs", "fdisk", "parted", "mount", "umount", "chmod", "chown", "chgrp", "icacls", "takeown", "attrib",
   "kill", "pkill", "killall", "taskkill", "shutdown", "reboot", "halt", "poweroff", "reg", "regedit", "setx", "net", "netsh", "sc", "schtasks", "crontab", "at",
   "systemctl", "service", "launchctl", "diskpart", "format", "cipher", "find", "tar", "zip", "unzip", "7z",
@@ -96,10 +96,40 @@ export function isUnsafeWorkspacePath(rawPath: string, resolvedSessionCwd: strin
   return isOutsideOrSensitiveRoot(resolvedSessionCwd, resolvePermissionDirectory(rawPath, resolvedSessionCwd));
 }
 
+const SENSITIVE_GLOB_TARGETS = ".env .env.production .envrc .git .git-credentials .htpasswd .my.cnf .netrc .npmrc .pgpass .pypirc .vault-token .agy .antigravity .aws .azure .docker .gemini .gnupg .kube .secrets .ssh credentials credential secrets gcloud application_default_credentials.json auth.json credentials.json id_dsa id_ecdsa id_ed25519 id_rsa known_hosts ntuser.dat oauth_creds.json secrets.json service-account.json service_account.json token.json terraform.tfstate a.jks a.kdbx a.key a.keystore a.mobileconfig a.ovpn a.p12 a.p8 a.pem a.pfx a.ppk a.tfvars".split(" ");
+
+function globSegmentRegExp(segment: string): RegExp {
+  let pattern = "";
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (ch === "*") pattern += ".*";
+    else if (ch === "?") pattern += ".";
+    else if (ch === "[") {
+      const end = segment.indexOf("]", i + 1);
+      if (end > i + 1) {
+        const body = segment.slice(i + 1, end);
+        pattern += `[${body.startsWith("!") ? `^${body.slice(1)}` : body}]`;
+        i = end;
+      } else pattern += "\\[";
+    } else pattern += ch.replace(/[.+^${}()|\\]/g, "\\$&");
+  }
+  return new RegExp(`^${pattern}$`, "i");
+}
+
+function tokenHasSensitiveGlob(raw: string): boolean {
+  if (!/[*?[\]]/.test(raw)) return false;
+  for (const segment of raw.replaceAll("\\", "/").split("/")) {
+    if (!/[*?[\]]/.test(segment)) continue;
+    const re = globSegmentRegExp(segment);
+    if (SENSITIVE_GLOB_TARGETS.some((target) => re.test(target))) return true;
+  }
+  return false;
+}
+
 function isExternalOrUnsafeShellPathToken(raw: string, cwd?: string): boolean {
   const cleaned = raw.replace(/^["']+|[",;']+$/g, "");
   if (!cleaned) return false;
-  if (PARENT_TRAVERSAL_RE.test(cleaned) || cleaned === "~" || cleaned.startsWith("~/") || cleaned.startsWith("~\\") || /^\\\\/.test(cleaned)) return true;
+  if (PARENT_TRAVERSAL_RE.test(cleaned) || cleaned === "~" || cleaned.startsWith("~/") || cleaned.startsWith("~\\") || /^\\\\/.test(cleaned) || tokenHasSensitiveGlob(cleaned)) return true;
   const isWinDrive = /^[A-Za-z]:[\\/]/.test(cleaned);
   const isPosixAbs = cleaned.startsWith("/") && (process.platform !== "win32" || cleaned.indexOf("/", 1) !== -1 || UNIX_ABS_ROOT_RE.test(cleaned));
   if (isWinDrive || isPosixAbs) {
@@ -121,7 +151,7 @@ function tokenizeCleanShellCommand(trimmed: string): string[] | undefined {
       if (ch === '"') quote = undefined; else current += ch;
       continue;
     }
-    if (/[;&|<>(){}$]/.test(ch) || (ch === "#" && !inToken)) return undefined;
+    if (/[;&|<>(){}$^]/.test(ch) || (ch === "#" && !inToken)) return undefined;
     if (ch === '"' || ch === "'") { quote = ch; inToken = true; }
     else if (ch === " " || ch === "\t") { if (inToken) { tokens.push(current); current = ""; inToken = false; } }
     else { current += ch; inToken = true; }
@@ -136,7 +166,7 @@ const SEARCH_SAVE_PATTERN_OPTIONS = new Set(["--match", "--regexp", "--pattern",
 const SEARCH_SAVE_SHORT_VALUE_FLAGS = new Set(["-g", "-t", "-T", "-A", "-B", "-C", "-m", "-f", "-d"]);
 const SEARCH_SAVE_LONG_VALUE_FLAGS = new Set(["--glob", "--iglob", "--type", "--type-not", "--max-count", "--include", "--exclude", "--exclude-dir", "--directories", "--file"]);
 
-function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: string): Set<number> {
+function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: string, cwd?: string): Set<number> | undefined {
   const exempt = new Set<number>();
   let scanStart: number;
   if (SEARCH_SAVE_EXECUTABLES.has(cmd0Key)) {
@@ -159,10 +189,24 @@ function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: stri
       continue;
     }
     if (!optionsEnded && value.startsWith("-") && value.length > 1) {
+      const lower = value.toLowerCase();
       const eq = value.indexOf("=");
+      const name = eq > 1 ? value.slice(0, eq) : value;
+      const lowerName = name.toLowerCase();
+      if (!value.startsWith("--") && value.length > 2 && value[1] === "e") {
+        exempt.add(i);
+        explicitPatternOptionSeen = true;
+        i += 1;
+        continue;
+      }
+      if (!value.startsWith("--") && value.length > 2 && value[1] === "f") {
+        explicitPatternOptionSeen = true;
+        const attached = value.slice(2).replace(/^=/, "");
+        if (isExternalOrUnsafeShellPathToken(attached, cwd)) return undefined;
+        i += 1;
+        continue;
+      }
       if (eq > 1) {
-        const name = value.slice(0, eq);
-        const lowerName = name.toLowerCase();
         if (SEARCH_SAVE_PATTERN_OPTIONS.has(lowerName)) {
           exempt.add(i);
           explicitPatternOptionSeen = true;
@@ -172,15 +216,19 @@ function searchSavePatternExemptIndices(tokens: readonly string[], cmd0Key: stri
         i += 1;
         continue;
       }
-      if (value === "-e" || SEARCH_SAVE_PATTERN_OPTIONS.has(value.toLowerCase())) {
+      if (lower === "-e" || SEARCH_SAVE_PATTERN_OPTIONS.has(lower)) {
         if (i + 1 < tokens.length) exempt.add(i + 1);
         explicitPatternOptionSeen = true;
         i += 2;
         continue;
       }
-      if (SEARCH_SAVE_SHORT_VALUE_FLAGS.has(value) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(value.toLowerCase())) {
-        if (value === "-f" || value.toLowerCase() === "--file") explicitPatternOptionSeen = true;
+      if (SEARCH_SAVE_SHORT_VALUE_FLAGS.has(value) || SEARCH_SAVE_LONG_VALUE_FLAGS.has(lower)) {
+        if (value === "-f" || lower === "--file") explicitPatternOptionSeen = true;
         i += 2;
+        continue;
+      }
+      if (!value.startsWith("--") && [...SEARCH_SAVE_SHORT_VALUE_FLAGS].some((flag) => value.length > flag.length && value.startsWith(flag))) {
+        i += 1;
         continue;
       }
       i += 1;
@@ -204,7 +252,8 @@ export function deriveSafeShellSavePattern(command: string, cwd?: string): strin
   const cmd0 = tokens[0];
   if (!SHELL_COMMAND_NAME_RE.test(cmd0)) return undefined;
   const cmd0Key = cmd0.toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
-  const exemptPatterns = searchSavePatternExemptIndices(tokens, cmd0Key);
+  const exemptPatterns = searchSavePatternExemptIndices(tokens, cmd0Key, cwd);
+  if (!exemptPatterns) return undefined;
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (SHELL_DANGEROUS_FLAG_RE.test(token)) return undefined;

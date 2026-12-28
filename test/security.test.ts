@@ -1549,6 +1549,60 @@ describe("scoped permission save patterns", () => {
       expect(deriveSafeShellSavePattern(blocked, cwd)).toBeUndefined();
     }
   });
+
+  test("deriveSafeShellSavePattern handles attached search options and rejects attached file paths", () => {
+    const cwd = process.cwd();
+    for (const [command, expected] of [
+      ["grep -efoo src/index.ts", "grep *"],
+      ["grep -e=foo src/index.ts", "grep *"],
+      ["grep -fpatterns.txt src/index.ts", "grep *"],
+      ["grep -f=patterns.txt src/index.ts", "grep *"],
+      ["rg -g*.ts foo src/index.ts", "rg *"],
+      ["rg -tjs foo src/index.ts", "rg *"],
+      ["grep -efoo .env", undefined],
+      ["grep -e=foo .env", undefined],
+      ["grep -fpatterns.txt .env", undefined],
+      ["grep -f.env foo", undefined],
+      ["grep -f=.env foo", undefined],
+      ["grep -f../outside foo", undefined],
+      ["rg -g*.ts foo .env", undefined],
+      ["rg -tjs foo .env", undefined],
+    ] as const) {
+      expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
+    }
+  });
+
+  test("deriveSafeShellSavePattern rejects unsafe interpreters, caret escapes, and sensitive-matching globs while allowing safe workspace globs", () => {
+    const cwd = process.cwd();
+    for (const unsafe of [
+      "pythonw script.py",
+      "nodejs script.js",
+      "cscript script.vbs",
+      "wscript script.vbs",
+      "mshta https://example.com",
+      "git status ^../outside",
+      "cat ^.env",
+      "cat .e*",
+      "cat .g*",
+      "cat *env*",
+      "cat ?env",
+      "cat [.]env",
+      "cat .*",
+      "cat *credentials*",
+      "cat *.pem",
+      "cat src/*",
+    ]) {
+      expect(deriveSafeShellSavePattern(unsafe, cwd)).toBeUndefined();
+    }
+    for (const [command, expected] of [
+      ['rg "foo" src/*.ts', "rg *"],
+      ["git log -- *.ts", "git log *"],
+      ["cat src/*.ts", "cat *"],
+      ["cat *.md", "cat *"],
+    ] as const) {
+      expect(deriveSafeShellSavePattern(command, cwd)).toBe(expected);
+    }
+  });
 });
 
 describe("security.mjs shared helpers and scrubSecrets fast-path parity", () => {

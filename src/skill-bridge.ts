@@ -8,7 +8,7 @@ import {
   LoopbackMcpBridgeHost, RpcError, dispatchMcpRpc, mcpErrorResult, mcpObjectSchema, mcpTextResult,
   normalizePathKey, readToolArguments, setBoundedMapEntry, validateMcpStringArg, type McpSessionCapability,
 } from "./mcp-http.js";
-import { isPathInsideRoot, isSensitiveRelativePath, scrubSecrets, trimUtf8 } from "./security.mjs";
+import { isPathInsideRoot, isSensitiveExternalPath, isSensitiveRelativePath, isSensitiveResource, scrubSecrets, trimUtf8 } from "./security.mjs";
 
 const SKILL_MCP_SERVER_NAME = "opencode-skill";
 const SKILL_TOOL_LOAD = "load";
@@ -622,7 +622,10 @@ async function resolveSkillDirectory(skill: ResolvedOpenCodeSkill, options?: { r
     return cached.dir;
   }
   let dir: string | undefined;
-  try { dir = await fs.promises.realpath(stat.isDirectory() ? skill.path : path.dirname(skill.path)); } catch { dir = undefined; }
+  try {
+    dir = await fs.promises.realpath(stat.isDirectory() ? skill.path : path.dirname(skill.path));
+    if (isSensitiveExternalPath(dir) || isSensitiveResource(skill.path)) dir = undefined;
+  } catch { dir = undefined; }
   setBoundedMapEntry(skillDirCache, skill.path, { mtimeMs: stat.mtimeMs, dir, checkedAt }, MAX_SKILL_DIR_CACHE);
   return dir;
 }
@@ -704,7 +707,7 @@ async function readCompanionFile(
   try { realCandidate = await fs.promises.realpath(candidate); } catch { return { error: `Companion file "${relativeFile}" was not found in skill "${skill.id}".` }; }
   if (!isPathInsideRoot(realDir, realCandidate)) return { error: "Companion file symlink target escapes the skill directory." };
   const realRel = path.relative(realDir, realCandidate).replaceAll("\\", "/");
-  if (isSensitiveCompanion(realRel)) return { error: `Refused to read sensitive path "${relativeFile}".` };
+  if (isSensitiveCompanion(realRel) || isSensitiveExternalPath(realCandidate)) return { error: `Refused to read sensitive path "${relativeFile}".` };
   const read = await readValidatedUtf8File(realCandidate);
   return "errorCode" in read ? formatFileReadError(read.errorCode, "companion", relativeFile) : { path: realRel, content: capUtf8Output(scrubSecrets(read.content)) };
 }
@@ -721,25 +724,32 @@ async function readSkillBody(skill: ResolvedOpenCodeSkill): Promise<{ readonly c
   let bodyCacheKey: string | undefined;
   let bodyCacheStat: fs.Stats | undefined;
   if (rawContent === undefined && skill.path) {
+    const sensitiveError = { error: `Refused to read sensitive skill path "${scrubSecrets(skill.path)}".` };
+    if (isSensitiveResource(skill.path)) return sensitiveError;
     if (!fileStat) return formatFileReadError("stat", "skill", skill.id);
-    if (fileStat.isFile() && fileStat.size <= MAX_SKILL_CONTENT_BYTES) {
+    const cacheableFile = fileStat.isFile() && fileStat.size <= MAX_SKILL_CONTENT_BYTES;
+    let realpathKey: string | undefined;
+    if (cacheableFile) {
       const dc = skillDirCache.get(skill.path);
-      let realpathKey = dc?.mtimeMs === fileStat.mtimeMs && dc.size === fileStat.size ? dc.realpathKey : undefined;
+      realpathKey = dc?.mtimeMs === fileStat.mtimeMs && dc.size === fileStat.size ? dc.realpathKey : undefined;
       if (realpathKey === undefined) {
         realpathKey = await readCachedRealpathKeyAsync(skill.path, fileStat);
         if (realpathKey !== undefined && dc?.mtimeMs === fileStat.mtimeMs) {
           setBoundedMapEntry(skillDirCache, skill.path, { ...dc, size: fileStat.size, realpathKey }, MAX_SKILL_DIR_CACHE);
         }
       }
-      if (realpathKey !== undefined) {
-        const cached = skillBodyCache.get(realpathKey);
-        if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
-          setBoundedMapEntry(skillBodyCache, realpathKey, cached, MAX_SKILL_BODY_CACHE);
-          return { content: cached.content, ...(baseDir ? { baseDir } : {}) };
-        }
-        bodyCacheKey = realpathKey;
-        bodyCacheStat = fileStat;
+    } else {
+      try { realpathKey = normalizePathKey(await fs.promises.realpath(skill.path)); } catch {}
+    }
+    if (realpathKey !== undefined && isSensitiveExternalPath(realpathKey)) return sensitiveError;
+    if (cacheableFile && realpathKey !== undefined) {
+      const cached = skillBodyCache.get(realpathKey);
+      if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+        setBoundedMapEntry(skillBodyCache, realpathKey, cached, MAX_SKILL_BODY_CACHE);
+        return { content: cached.content, ...(baseDir ? { baseDir } : {}) };
       }
+      bodyCacheKey = realpathKey;
+      bodyCacheStat = fileStat;
     }
     const read = await readValidatedUtf8File(skill.path, MAX_SKILL_CONTENT_BYTES, fileStat);
     if ("errorCode" in read) return formatFileReadError(read.errorCode, "skill", skill.id);
@@ -847,11 +857,11 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
       if (!candidate) return { error: notAvailable };
       if (typeof this.permission?.assert !== "function") return { error: `OpenCode skill "${candidate.id}" cannot be loaded because OpenCode skill permission verification is unavailable in this host.` };
       const agent = this.getSessionAgent?.(cap.sessionID);
-      const approval = candidate.version
-        ? (() => { const versioned = `${candidate.id}@${candidate.version}`; return { resources: [candidate.id, versioned], save: [versioned] }; })()
-        : { resources: [candidate.id], save: [candidate.id] };
+      const versioned = candidate.version ? `${candidate.id}@${candidate.version}` : undefined;
+      const save = /[*?[\]]/.test(candidate.id) || (candidate.version !== undefined && /[*?[\]]/.test(candidate.version)) ? undefined : [versioned ?? candidate.id];
+      const approval = { resources: versioned ? [candidate.id, versioned] : [candidate.id] };
       try {
-        await this.permission.assert({ sessionID: cap.sessionID, ...(agent !== undefined ? { agent } : {}), action: "skill", resources: approval.resources, save: approval.save, metadata: { tool: SKILL_TOOL_LOAD, autoinvoke: false } });
+        await this.permission.assert({ sessionID: cap.sessionID, ...(agent !== undefined ? { agent } : {}), action: "skill", resources: approval.resources, ...(save ? { save } : {}), metadata: { tool: SKILL_TOOL_LOAD, autoinvoke: false } });
       } catch (error) {
         return { error: `OpenCode skill "${candidate.id}" was not approved (${error instanceof Error ? error.message : String(error)}).` };
       }
@@ -898,6 +908,7 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
               hasDirectory: Boolean(await resolveSkillDirectory(s, { allowCachedStat: true })),
             })),
           );
+          this.assertCapabilityActive(cap);
           return mcpTextResult(JSON.stringify({ skills: listed }, null, 2));
         }
         const rawId = typeof args.id === "string" ? args.id.trim() : "";
@@ -917,11 +928,14 @@ export class SkillBridgeHost extends LoopbackMcpBridgeHost<SkillSessionCapabilit
         }
         if (fileArg !== undefined) {
           const read = await readCompanionFile(skill, fileArg);
+          this.assertCapabilityActive(cap);
           return "error" in read ? mcpErrorResult(read.error) : mcpTextResult(`<skill_file skill="${escapeXml(skill.id)}" path="${escapeXml(read.path)}">\n${read.content}\n</skill_file>`);
         }
         const loaded = await readSkillBody(skill);
+        this.assertCapabilityActive(cap);
         if ("error" in loaded) return mcpErrorResult(loaded.error);
         const listing = loaded.baseDir ? await listCompanionFiles(loaded.baseDir) : undefined;
+        this.assertCapabilityActive(cap);
         const fileBlock = listing && listing.files.length > 0
           ? [
               ...(listing.truncated ? [`Note: companion file list sampled (first ${MAX_COMPANION_FILES} files).`] : []),

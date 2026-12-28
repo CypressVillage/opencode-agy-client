@@ -428,9 +428,13 @@ export class WorktreeBridgeHost extends LoopbackMcpBridgeHost<WorktreeSessionCap
           async (e) => isPathInsideRoot(await canonicalizeCached(e.directory), resolvedDir),
         ));
       }
-      if (!insideRecordedWorktree && typeof this.openCodeCtx.permission?.assert === "function") {
+      if (!insideRecordedWorktree) {
+        const perm = this.openCodeCtx.permission?.assert;
+        if (typeof perm !== "function") {
+          return fail("session_move outside the workspace is unavailable in this OpenCode host because permission verification is unavailable.");
+        }
         try {
-          await this.openCodeCtx.permission.assert({ sessionID: cap.sessionID, action: "external_directory", resources: [resolvedDir] });
+          await perm.call(this.openCodeCtx.permission, { sessionID: cap.sessionID, action: "external_directory", resources: [resolvedDir] });
         } catch (error) {
           return fail(`session_move to "${scrubSecrets(resolvedDir)}" was not approved (${error instanceof Error ? error.message : String(error)}).`);
         }

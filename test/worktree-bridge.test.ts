@@ -480,7 +480,8 @@ describe("WorktreeBridgeHost loopback HTTP MCP server", () => {
               moveCalls.push(input);
             },
           },
-        },
+          permission: { assert: async () => {} },
+        } as OpenCodeWorktreeHostContext,
         () => "build",
       );
       try {
@@ -2097,6 +2098,45 @@ describe("worktree bridge parallel canonicalization", () => {
       } finally {
         Object.defineProperty(fs.realpath, "native", { value: originalNative, configurable: true, writable: true });
         promisesSpy.mockRestore();
+      }
+    });
+  });
+
+  test("session_move fails closed for external destinations when permission.assert is unavailable", async () => {
+    await withTempDir("agy-wt-move-no-perm-", async (root) => {
+      const cwd = path.join(root, "cwd");
+      const inside = path.join(cwd, "inside");
+      const recorded = path.join(root, "recorded-wt");
+      const external = path.join(root, "external");
+      for (const dir of [inside, recorded, external]) fs.mkdirSync(dir, { recursive: true });
+      for (const permission of [undefined, {}] as const) {
+        const moveCalls: Array<{ sessionID: string; directory: string; delivery: string }> = [];
+        const host = new WorktreeBridgeHost(
+          {
+            projectID: "proj_move_no_perm",
+            worktree: { list: async () => [{ directory: recorded }] },
+            session: {
+              move: async (input: { sessionID: string; directory: string; delivery: string }) => {
+                moveCalls.push(input);
+              },
+            },
+            ...(permission ? { permission } : {}),
+          } as unknown as OpenCodeWorktreeHostContext,
+          () => "build",
+        );
+        try {
+          const server = await host.buildMcpServer("ses_move_no_perm", cwd);
+          const insideRes = await callTool(server!, "session_move", { directory: inside });
+          expect(insideRes.isError).toBeUndefined();
+          const recordedRes = await callTool(server!, "session_move", { directory: recorded });
+          expect(recordedRes.isError).toBeUndefined();
+          const externalRes = await callTool(server!, "session_move", { directory: external });
+          expect(externalRes.isError).toBe(true);
+          expect(externalRes.content[0].text).toContain("unavailable");
+          expect(moveCalls).toHaveLength(2);
+        } finally {
+          await host.dispose();
+        }
       }
     });
   });
