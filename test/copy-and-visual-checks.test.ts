@@ -3,16 +3,19 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import {
+  buildSettingsDriftPairs,
   evaluateCopyItem,
   evaluateDriftPair,
   extractCodeStrings,
   extractPluginTomlStrings,
+  extractSettingsControlRows,
   isVersionAtLeast,
   packCopyBatches,
   packDriftBatches,
   parseChangedLinesByFile,
   parseSemver,
   preflightGeminiApi,
+  shouldCheckSettingsDrift,
 } from "../scripts/check-copy.mjs";
 import {
   buildVerifyRuneArgs,
@@ -348,5 +351,99 @@ describe("check-rune-visual spec, argument forwarding, and gates", () => {
       popover_pace_footer_separation: { type: "noul", noul: 0.85, confidence: 0.85 },
     };
     expect(evaluateVisualDecision(popoverPass, spec, "popover").ok).toBe(true);
+  });
+});
+
+describe("B62 harness regression checks", () => {
+  const spec = JSON.parse(readFileSync(path.join(repoRoot, "scripts/rune-visual-checks.json"), "utf8"));
+
+  test("evaluateVisualDecision fails when a required question is missing from spec", () => {
+    const partialSpec = {
+      ...spec,
+      questions: {
+        clean_layout_render: spec.questions.clean_layout_render,
+        contrast_and_legibility: spec.questions.contrast_and_legibility,
+      },
+    };
+    const res = evaluateVisualDecision(
+      {
+        clean_layout_render: { type: "noul", noul: 0.95, confidence: 0.95 },
+        contrast_and_legibility: { type: "score", score: 1.8, confidence: 0.9 },
+      },
+      partialSpec,
+      "default",
+    );
+    expect(res.ok).toBe(false);
+    expect(res.failures).toContain("no_overlap_or_clipping: required question missing from spec");
+    expect(res.results).toContainEqual({
+      key: "no_overlap_or_clipping",
+      type: "unknown",
+      required: true,
+      value: null,
+      confidence: 0,
+      passed: false,
+      uncertain: true,
+    });
+  });
+
+  test("multi-line control row range matches changes on line 2+ of the row or meta", () => {
+    const source = [
+      "const TUI_CONTROL_META = {",
+      '  "agy-multi": {',
+      '    searchDesc: "Multi line search description",',
+      "  },",
+      "};",
+      "const RUNE_SETTINGS_CONTROL_ROWS = [",
+      "  rsw(",
+      '    "antigravity",',
+      '    "toggle",',
+      '    "agy-multi",',
+      '    "Multi title",',
+      '    "Multi description",',
+      "  ),",
+      "] as const;",
+    ].join("\n");
+    const rows = extractSettingsControlRows(source);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ id: "agy-multi", line: 7, endLine: 13, metaLine: 2, metaEndLine: 4 });
+    const pairs = buildSettingsDriftPairs(rows, []);
+    expect(pairs[0].tuiEndLine).toBe(13);
+
+    const rowSecondLineChanged = new Set([12]);
+    expect(
+      shouldCheckSettingsDrift({
+        tuiChanged: rowSecondLineChanged,
+        tomlChanged: undefined,
+        controlRows: rows,
+        driftPairs: pairs,
+      }),
+    ).toBe(true);
+    const metaSecondLineChanged = new Set([3]);
+    expect(
+      shouldCheckSettingsDrift({
+        tuiChanged: metaSecondLineChanged,
+        tomlChanged: undefined,
+        controlRows: rows,
+        driftPairs: pairs,
+      }),
+    ).toBe(true);
+    const unrelatedLineChanged = new Set([1]);
+    expect(
+      shouldCheckSettingsDrift({
+        tuiChanged: unrelatedLineChanged,
+        tomlChanged: undefined,
+        controlRows: rows,
+        driftPairs: pairs,
+      }),
+    ).toBe(false);
+  });
+
+  test("child process helpers set windowsHide: true", () => {
+    const copySource = readFileSync(path.join(repoRoot, "scripts/check-copy.mjs"), "utf8");
+    const visualSource = readFileSync(path.join(repoRoot, "scripts/check-rune-visual.mjs"), "utf8");
+    const defaultExecBody = copySource.match(/function defaultExec[\s\S]*?\n}/)?.[0] ?? "";
+    expect(defaultExecBody).toContain("windowsHide: true");
+    const spawnBody = visualSource.match(/function defaultSpawnPowerShell[\s\S]*?\n}/)?.[0] ?? "";
+    expect(spawnBody.match(/windowsHide: true/g) ?? []).toHaveLength(2);
   });
 });

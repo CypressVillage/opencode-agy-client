@@ -160,6 +160,7 @@ function defaultExec(cmd, args, options = {}) {
   return execFileSync(cmd, args, {
     encoding: "utf8",
     shell: false,
+    windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
     stdio: ["pipe", "pipe", "pipe"],
     ...options,
@@ -332,13 +333,14 @@ function readStaticString(node) {
 /**
  * Extracts `RUNE_SETTINGS_CONTROL_ROWS` definitions (with `TUI_CONTROL_META` search descriptions) from `src/tui-helpers.ts`.
  */
-function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts") {
+export function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts") {
   const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const rows = [];
   const metaSearchDesc = new Map();
   let metaInitializer = null;
   let rowsInitializer = null;
   const metaLines = new Map();
+  const metaEndLines = new Map();
 
   function readProps(objLit, allowedNames) {
     const fields = {};
@@ -369,24 +371,39 @@ function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts") {
       if (ts.isPropertyAssignment(prop) && ts.isStringLiteral(prop.name) && ts.isObjectLiteralExpression(prop.initializer)) {
         metaSearchDesc.set(prop.name.text, readProps(prop.initializer, ["searchDesc"]).searchDesc ?? null);
         metaLines.set(prop.name.text, sf.getLineAndCharacterOfPosition(prop.getStart(sf)).line + 1);
+        metaEndLines.set(prop.name.text, sf.getLineAndCharacterOfPosition(prop.getEnd()).line + 1);
       }
     }
   }
   for (const el of rowsInitializer ? rowsInitializer.elements : []) {
     const line = sf.getLineAndCharacterOfPosition(el.getStart(sf)).line + 1;
+    const endLine = sf.getLineAndCharacterOfPosition(el.getEnd()).line + 1;
     if (ts.isCallExpression(el) && el.expression.getText(sf) === "rsw") {
       const args = el.arguments;
       const id = readStaticString(args[2]);
       const title = readStaticString(args[3]);
       const description = readStaticString(args[4]);
       const searchDesc = metaSearchDesc.get(id) ?? null;
-      if (id) rows.push({ line, metaLine: metaLines.get(id) ?? line, id, title: title ?? "", description: description ?? "", searchDesc });
+      if (id) {
+        rows.push({
+          line,
+          endLine,
+          metaLine: metaLines.get(id) ?? line,
+          metaEndLine: metaEndLines.get(id) ?? endLine,
+          id,
+          title: title ?? "",
+          description: description ?? "",
+          searchDesc,
+        });
+      }
     } else if (ts.isObjectLiteralExpression(el)) {
       const fields = readProps(el, ["id", "title", "description", "searchDesc"]);
       if (fields.id) {
         rows.push({
           line,
+          endLine,
           metaLine: metaLines.get(fields.id) ?? line,
+          metaEndLine: metaEndLines.get(fields.id) ?? endLine,
           id: fields.id,
           title: fields.title ?? "",
           description: fields.description ?? "",
@@ -401,15 +418,17 @@ function extractSettingsControlRows(text, filePath = "src/tui-helpers.ts") {
 /**
  * Joins `RUNE_SETTINGS_CONTROL_ROWS` (enriched with `TUI_CONTROL_META`) against `[[settings_search]]` entries by `id`.
  */
-function buildSettingsDriftPairs(controlRows, tomlEntries) {
+export function buildSettingsDriftPairs(controlRows, tomlEntries) {
   const byId = new Map(tomlEntries.map((entry) => [entry.id, entry]));
   return controlRows.map((row) => {
     const match = byId.get(row.id);
+    const tuiEndLine = row.endLine ?? row.line;
     if (!match) {
       return {
         id: row.id,
         tuiFile: "src/tui-helpers.ts",
         tuiLine: row.line,
+        tuiEndLine,
         tuiTitle: row.title,
         tuiDescription: row.searchDesc ?? row.description,
         tomlFile: "src/rune/plugin.toml",
@@ -423,6 +442,7 @@ function buildSettingsDriftPairs(controlRows, tomlEntries) {
       id: row.id,
       tuiFile: "src/tui-helpers.ts",
       tuiLine: row.line,
+      tuiEndLine,
       tuiTitle: row.title,
       tuiDescription: row.searchDesc ?? row.description,
       tomlFile: "src/rune/plugin.toml",
@@ -903,6 +923,28 @@ function formatDriftFinding(res) {
   );
 }
 
+function changedLinesIntersectRange(changedLines, startLine, endLine) {
+  if (!changedLines || !startLine) return false;
+  const from = startLine;
+  const to = Math.max(startLine, endLine ?? startLine);
+  for (const line of changedLines) {
+    if (line >= from && line <= to) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns whether changed TUI/TOML lines require a settings-drift check.
+ */
+export function shouldCheckSettingsDrift({ tuiChanged, tomlChanged, controlRows, driftPairs }) {
+  if (tomlChanged && tomlChanged.size > 0) return true;
+  if (!tuiChanged || tuiChanged.size === 0) return false;
+  return (
+    driftPairs.some((pair) => changedLinesIntersectRange(tuiChanged, pair.tuiLine, pair.tuiEndLine)) ||
+    controlRows.some((row) => changedLinesIntersectRange(tuiChanged, row.metaLine, row.metaEndLine))
+  );
+}
+
 function collectCopyCheckWork(repoRoot, opts) {
   let changedByFile = null;
   let resolvedRef = null;
@@ -941,12 +983,12 @@ function collectCopyCheckWork(repoRoot, opts) {
     } else {
       const tuiChanged = changedByFile.get("src/tui-helpers.ts");
       const tomlChanged = changedByFile.get("src/rune/plugin.toml");
-      const shouldCheckDrift =
-        (tomlChanged && tomlChanged.size > 0) ||
-        (tuiChanged && (
-          allPairs.some((pair) => tuiChanged.has(pair.tuiLine)) ||
-          controlRows.some((row) => row.metaLine && tuiChanged.has(row.metaLine))
-        ));
+      const shouldCheckDrift = shouldCheckSettingsDrift({
+        tuiChanged,
+        tomlChanged,
+        controlRows,
+        driftPairs: allPairs,
+      });
       if (shouldCheckDrift) driftPairs = allPairs;
     }
   }

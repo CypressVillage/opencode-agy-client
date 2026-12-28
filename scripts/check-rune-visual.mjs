@@ -197,7 +197,8 @@ export function parseVerifyRuneOutput(stdout, exitCode = 0) {
  */
 export function evaluateVisualDecision(answers, spec, surface = "default") {
   const requiredKeys = new Set(SURFACE_REQUIRED_QUESTIONS[surface] || SURFACE_REQUIRED_QUESTIONS.default);
-  const questionEntries = Object.entries(spec?.questions || {});
+  const questions = spec?.questions || {};
+  const questionEntries = Object.entries(questions);
   const results = [];
   const failures = [];
   const lowConfidence = [];
@@ -240,6 +241,21 @@ export function evaluateVisualDecision(answers, spec, surface = "default") {
     results.push({ key, type: q.type, required, value, confidence, passed: passed && !uncertain, uncertain });
   }
 
+  for (const key of requiredKeys) {
+    if (!Object.prototype.hasOwnProperty.call(questions, key)) {
+      failures.push(`${key}: required question missing from spec`);
+      results.push({
+        key,
+        type: "unknown",
+        required: true,
+        value: null,
+        confidence: 0,
+        passed: false,
+        uncertain: true,
+      });
+    }
+  }
+
   return {
     ok: failures.length === 0 && lowConfidence.length === 0,
     surface,
@@ -251,10 +267,20 @@ export function evaluateVisualDecision(answers, spec, surface = "default") {
 
 function defaultSpawnPowerShell(opts) {
   const pwshArgs = buildVerifyRuneArgs(opts, { useLegacyPowerShell: false });
-  let res = spawnSync("pwsh", pwshArgs, { encoding: "utf8", shell: false, maxBuffer: 16 * 1024 * 1024 });
+  let res = spawnSync("pwsh", pwshArgs, {
+    encoding: "utf8",
+    shell: false,
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+  });
   if (res.error && res.error.code === "ENOENT") {
     const psArgs = buildVerifyRuneArgs(opts, { useLegacyPowerShell: true });
-    res = spawnSync("powershell.exe", psArgs, { encoding: "utf8", shell: false, maxBuffer: 16 * 1024 * 1024 });
+    res = spawnSync("powershell.exe", psArgs, {
+      encoding: "utf8",
+      shell: false,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+    });
   }
   if (res.error) {
     throw new Error(`Failed to execute PowerShell for verify-rune-gui.ps1: ${res.error.message}`);
