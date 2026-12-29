@@ -1543,6 +1543,7 @@ describe("CodeModeHost live MCP reconciliation and notification scenarios", () =
 
   test("aborting a proxied stdio call rejects immediately and clears client busy", () => withScenarioHost(async (s) => {
       await buildMcpTarget(s.host, "s1", s.cwd);
+      // SAFETY: test inspects private CodeModeHost server/proxiedClients internals
       const host = s.host as any;
       const cap = host.server.capabilities.get("s1");
       const controller = new AbortController();
