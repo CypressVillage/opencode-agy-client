@@ -6,7 +6,7 @@ import { scrubSecrets, trimUtf8, truncateMiddleUtf8 } from "./security.mjs";
 
 export const ACP_PROVIDER_ID = "agy-client";
 export const PLUGIN_ID = "opencode-agy-client";
-export const PLUGIN_VERSION = "0.12.5";
+export const PLUGIN_VERSION = "0.12.6";
 const DEFAULT_HANDOFF_MAX_CHARS = 64_000;
 export const FULL_HANDOFF_MAX_CHARS = 256_000;
 const DEFAULT_BACKGROUND_RESULT_MAX_BYTES = 32_768;
