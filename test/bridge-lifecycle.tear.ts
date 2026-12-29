@@ -65,6 +65,7 @@ interface LifecycleApp {
   probeWarmIssue: string | null;
   btwWarmReused: boolean;
   btwWarmIssue: string | null;
+  statelessIssue: string | null;
   restartHoldDrained: boolean;
   restartHoldIssue: string | null;
   warmSlotLeakedOnDispose: boolean;
@@ -101,6 +102,7 @@ interface LifecycleSnapshot {
   readonly probeWarmIssue: string | null;
   readonly btwWarmReused: boolean;
   readonly btwWarmIssue: string | null;
+  readonly statelessIssue: string | null;
   readonly restartHoldDrained: boolean;
   readonly restartHoldIssue: string | null;
   readonly warmSlotLeakedOnDispose: boolean;
@@ -135,6 +137,7 @@ type Action =
   | { readonly op: "forkThenDelete" }
   | { readonly op: "probeWarmAndClaim"; readonly mode: "claim" | "idleEvict" }
   | { readonly op: "btwWarmReuseAndMismatch" }
+  | { readonly op: "statelessIsolation"; readonly cancel: boolean }
   | { readonly op: "restartHoldAndDrain" }
   | { readonly op: "quota429StreamNotice"; readonly mode: "settle" | "hang" | "replaced" }
   | { readonly op: "scopedPermissionCancel" }
@@ -159,6 +162,7 @@ type Reply =
   | { readonly op: "forkThenDelete"; readonly resurrected: boolean }
   | { readonly op: "probeWarmAndClaim"; readonly mode: "claim" | "idleEvict"; readonly ok: boolean }
   | { readonly op: "btwWarmReuseAndMismatch"; readonly ok: boolean }
+  | { readonly op: "statelessIsolation" }
   | { readonly op: "restartHoldAndDrain"; readonly ok: boolean }
   | { readonly op: "quota429StreamNotice"; readonly mode: "settle" | "hang" | "replaced"; readonly ok: boolean }
   | { readonly op: "scopedPermissionCancel"; readonly ok: boolean }
@@ -433,6 +437,7 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       probeWarmIssue: null,
       btwWarmReused: false,
       btwWarmIssue: null,
+      statelessIssue: null,
       restartHoldDrained: false,
       restartHoldIssue: null,
       warmSlotLeakedOnDispose: false,
@@ -717,6 +722,33 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       }
     }
 
+    if (action.op === "statelessIsolation") {
+      const spawned: FakeProc[] = [];
+      const isolated = new AgySessionBridge(makeBridgeContext(new Map(), app), process.cwd(), {
+        codeMode: { enabled: false }, disableHandover: true, experimentalStatelessText: true,
+        resolveBinaryDiagnostic: () => ({ path: "agy", error: null }), createProc: fakeCreateProc(app, spawned),
+      });
+      const model = isolated.createLanguageModel("gemini-4-neon");
+      const request = (suffix: string) => ({
+        headers: { "x-opencode-session": `ses_123456789abcABCDEFGHIJKLM${suffix}` },
+        prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "test" }] }],
+      });
+      try {
+        const first = await model.doStream(request("A"));
+        const busy = await model.doGenerate(request("B")).then(() => "unexpected success", error => error.message);
+        if (busy !== "Stateless generation is busy") app.statelessIssue ??= `overlap: ${busy}`;
+        if (action.cancel) await first.stream.cancel();
+        else for await (const _chunk of first.stream) { /* drain */ }
+        const previous = spawned.length;
+        const next = await model.doGenerate(request("C"));
+        if (spawned.length !== previous + 1 || !spawned.every(proc => proc.disposed) || next.finishReason.raw !== "end_turn") {
+          app.statelessIssue ??= "fresh process or cleanup missing";
+        }
+      } catch (error) {
+        app.statelessIssue ??= String(error);
+      } finally { await isolated.disposeAll({ allowHandover: false }); }
+      return { op: "statelessIsolation" };
+    }
     if (action.op === "btwWarmReuseAndMismatch") {
       const sid1 = `iso-btw-a-${++app.nextIsolatedId}`;
       const sid2 = `iso-btw-b-${++app.nextIsolatedId}`;
@@ -1174,6 +1206,7 @@ const lifecycleHost = host<LifecycleApp, Action, Reply, LifecycleSnapshot>({
       probeWarmIssue: app.probeWarmIssue,
       btwWarmReused: app.btwWarmReused,
       btwWarmIssue: app.btwWarmIssue,
+      statelessIssue: app.statelessIssue,
       restartHoldDrained: app.restartHoldDrained,
       restartHoldIssue: app.restartHoldIssue,
       warmSlotLeakedOnDispose: app.warmSlotLeakedOnDispose,
@@ -1231,8 +1264,9 @@ export default test<Action>({
         options.push(choice({ op: "crashProc", sessionID }, 1));
       }
     }
-    options.push(choice({ op: "forkSession", parentID: "s1", childID: "s3" }, 3));
-    options.push(choice({ op: "forkSession", parentID: "s2", childID: "s3" }, 2));
+    // Overlapping fork operations need two draws, including after adding isolated task cases.
+    options.push(choice({ op: "forkSession", parentID: "s1", childID: "s3" }, 5));
+    options.push(choice({ op: "forkSession", parentID: "s2", childID: "s3" }, 4));
     for (const sessionID of ["s1", "s2", "s3"] as const) {
       options.push(choice({ op: "renameSession", sessionID, title: "Locked User Title" }, sessionID === "s1" ? 2 : 1));
       options.push(choice({ op: "stageRevert", sessionID }, sessionID === "s1" ? 2 : 1));
@@ -1249,6 +1283,8 @@ export default test<Action>({
     options.push(choice({ op: "probeWarmAndClaim", mode: "claim" }, 2));
     options.push(choice({ op: "probeWarmAndClaim", mode: "idleEvict" }, 2));
     options.push(choice({ op: "btwWarmReuseAndMismatch" }, 2));
+    options.push(choice({ op: "statelessIsolation", cancel: true }, 2));
+    options.push(choice({ op: "statelessIsolation", cancel: false }, 2));
     options.push(choice({ op: "restartHoldAndDrain" }, 2));
     options.push(choice({ op: "quota429StreamNotice", mode: "settle" }, 2));
     options.push(choice({ op: "quota429StreamNotice", mode: "hang" }, 2));
@@ -1274,6 +1310,7 @@ export default test<Action>({
     if (snap.probeWarmClaimed) w.collect("probe-warm-claimed");
     if (snap.probeWarmIdleEvicted) w.collect("probe-warm-idle-evicted");
     if (snap.btwWarmReused) w.collect("btw-warm-reused");
+    assert(snap.statelessIssue === null, "stateless-isolation", snap.statelessIssue ?? "");
     if (snap.restartHoldDrained) w.collect("restart-hold-drained");
     if (snap.quota429SettleOk) w.collect("quota-429-settle");
     if (snap.quota429HangRecycled) w.collect("quota-429-hang-recycled");

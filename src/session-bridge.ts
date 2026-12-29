@@ -30,6 +30,7 @@ import {
   sliceDeltaMessages, type HistoryCheckpoint, type PersistedHistoryWindow, type QuotaBucket, type QuotaErrorClassification, type QuotaErrorKind,
 } from "./prompt-guard.js";
 import { createAcpApiCallError, mapAcpStopReason, toUpstreamApiCallError, type UnifiedFinishReason } from "./session-errors.js";
+import { StatelessGeneration, statelessText } from "./stateless-generation.js";
 import {
   PARENT_TRAVERSAL_RE, PERMISSION_CONTINUE_PREFIX, buildPermissionContinuationPrompt, buildPermissionStopNotice,
   canonicalizePluginMcpToolName, classifyPermissionAssertError, deriveSafeShellSavePattern, isCodeModeToolName, isUnsafeWorkspacePath,
@@ -79,6 +80,8 @@ interface AgyBridgeOptions {
   }) => Promise<AgyQuotaSnapshot>;
   readonly quotaRecoveryCheckIntervalMs?: number;
   readonly btwTimeoutMs?: number;
+  /** Constructor-only prototype. No configuration or environment opt-in. */
+  readonly experimentalStatelessText?: boolean;
   readonly reloadDisposalWaitMs?: number;
   readonly resumeRetryDelayMs?: number;
   readonly cancelSettleTimeoutMs?: number;
@@ -1879,6 +1882,7 @@ export class AgySessionBridge {
   private readonly isDefaultCwdTemp: boolean;
   private readonly resolveSessionProviderID?: (sessionID: string) => Promise<string | undefined>;
   private readonly disposeAbort = new AbortController();
+  private readonly stateless?: StatelessGeneration;
   private readonly cancelSettleTimeoutMs: number;
   private disposePromise?: Promise<void>;
   private createProcFn: (options: AcpProcessOptions) => AcpProcess;
@@ -1894,6 +1898,7 @@ export class AgySessionBridge {
     options?: AgyBridgeOptions & { readonly createProc?: (options: AcpProcessOptions) => AcpProcess },
   ) {
     this.bridgeOptions = options ?? {};
+    if (options?.experimentalStatelessText === true) this.stateless = new StatelessGeneration();
     this.bridgeOptions.subagentBroker?.setOnParentRunsDrained?.((parentSessionID) => { this.notifySubagentRunsDrained(parentSessionID); });
     this.isDefaultCwdTemp = isTempDirectory(defaultCwd);
     this.locationKey = handoverLocationKey(defaultCwd);
@@ -4885,6 +4890,7 @@ export class AgySessionBridge {
       await this.persistInterruptedTurns({ reason: isShutdown ? "shutdown" : "reload" });
       const jobs: Promise<void>[] = this.catalogProbePromise ? [this.catalogProbePromise.then(() => undefined, () => undefined)] : [];
       jobs.push(warmDispose, btwWarmDispose);
+      if (this.stateless) jobs.push(this.stateless.drain());
       for (const sid of pendingPermissionSessionIds) jobs.push(this.rejectPendingPermissions(sid, "opencode-agy-client plugin was disposed").catch(() => {}));
       const parked: ParkedProcessEntry[] = [];
       for (const s of this.sessions.values()) {
@@ -5782,6 +5788,37 @@ export class AgySessionBridge {
     } finally { s.pendingModelId = undefined; }
   }
 
+  private runStatelessGenerate(text: string, modelID: string, signal?: AbortSignal): LanguageModelV3StreamResult {
+    const cwd = this.defaultCwd;
+    return this.stateless!.start({
+      text, cwd, signal, shutdown: this.disposeAbort.signal, usage: buildUsage,
+      race: (pending, abort) => raceAbortWithSignal(pending, abort, true),
+      authorize: async abort => {
+        await this.loadPersistedCooldown();
+        abort.throwIfAborted();
+        const blocked = this.getTosDisabledState(this.lastAuthIdentity);
+        if (blocked) throw new Error(formatTosDisabledMessage(blocked.reason));
+        const cooldown = await this.maybeRecoverBucketCooldown(modelID, { signal: abort });
+        abort.throwIfAborted();
+        if (cooldown) throw new Error(formatCircuitOpenMessage(cooldown));
+        const auth = await this.resolveAuth();
+        const disabled = this.getTosDisabledState(auth.identity);
+        if (disabled) throw new Error(formatTosDisabledMessage(disabled.reason));
+        return auth;
+      },
+      create: options => this.createProcFn(options),
+      select: async (proc, session, race, abort) => {
+        const state: BridgeSession = { sessionID: session.sessionId, cwd, agent: "build", lastActivityAt: Date.now(), lastError: null };
+        this.recordSessionConfigOptions(state, session);
+        const error = await this.applyModelSelection(state, proc, session.sessionId, resolveAcpModelTarget(this.catalog, modelID), race, abort);
+        if (error) throw new Error(error);
+      },
+      failure: message => {
+        if (isTosDisabledError(message) || isQuotaFailureError(message) || isGlobalBreakerError(message)) this.recordUpstreamFailure(message, { modelID });
+      },
+    }) ?? { stream: this.immediateErrorStream(new Error("Stateless generation is busy"), "stateless_busy") };
+  }
+
   private async runEphemeralGenerate(args: {
     readonly sessionID: string;
     readonly modelID: string;
@@ -6035,6 +6072,10 @@ export class AgySessionBridge {
         if (kind === "generate") {
           if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };
           return bridge.runEphemeralGenerate({ sessionID, modelID, headers: hdrs, prompt: options?.prompt ?? [], abortSignal });
+        }
+        if (bridge.stateless && !kind && !sessionID) {
+          const text = statelessText(options);
+          if (text !== undefined) return bridge.runStatelessGenerate(text, modelID, abortSignal);
         }
         if (kind !== "primary") return { stream: bridge.immediateStream("auxiliary_refused", `Blocked background request (${kind || "unspecified"}): Antigravity runs user messages only.`) };
         if (!sessionID) return { stream: bridge.immediateStream("session_required", "Refused request: missing x-opencode-session-id header.") };

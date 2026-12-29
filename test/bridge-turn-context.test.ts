@@ -585,6 +585,7 @@ describe("native /btw generate support", () => {
   const chunkText = (chunks: readonly any[]) => chunks.filter((c) => c?.type === "text-delta").map((c) => c.delta).join("");
 
   interface BtwHarnessOptions {
+    readonly experimentalStatelessText?: boolean;
     readonly btwTimeoutMs?: number;
     readonly warmProcIdleMs?: number;
     readonly forkError?: Error;
@@ -671,6 +672,7 @@ describe("native /btw generate support", () => {
         worktrees: false,
         disableHandover: true,
         createProc,
+        experimentalStatelessText: options.experimentalStatelessText,
         ...(options.btwTimeoutMs !== undefined ? { btwTimeoutMs: options.btwTimeoutMs } : {}),
         ...(options.warmProcIdleMs !== undefined ? { warmProcIdleMs: options.warmProcIdleMs } : {}),
       } as any,
@@ -920,6 +922,75 @@ describe("native /btw generate support", () => {
         expect(secondChunks.find((c) => c.type === "error")?.error?.message).toContain("Terms of Service violation");
         expect(secondChunks.find((c) => c.type === "error")?.error?.statusCode).toBeUndefined();
         expect(harness.procs).toHaveLength(procsBefore);
+    });
+  });
+
+  const temporaryHeader = { "x-opencode-session": "ses_123456789abcABCDEFGHIJKLMN" };
+  test("stateless text is disabled by default", async () => {
+    await withTempDir("agy-stateless-off-", async directory => {
+      const { bridge, procs } = createBtwHarness(directory);
+      try {
+        const result = await bridge.createLanguageModel("gemini-helium").doGenerate({ headers: temporaryHeader, prompt: btwPrompt("test") });
+        expect(result.finishReason.raw).toBe("auxiliary_refused");
+        expect(procs).toHaveLength(0);
+      } finally { await bridge.disposeAll(); }
+    });
+  });
+
+  test("stateless text uses one fresh session and returns the complete JSON answer", async () => {
+    await withTempDir("agy-stateless-", async directory => {
+      const h = createBtwHarness(directory, { experimentalStatelessText: true, promptImpl: async (proc, sid) => {
+        for (const [id, text] of [["foreign", "ignore"], [sid, '{"ok":'], [sid, 'true}']]) {
+          proc.handlers.onUpdate(id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+        }
+        return { stopReason: "end_turn", usage: { outputTokens: 4 } };
+      } });
+      try {
+        const result = await h.bridge.createLanguageModel("gemini-helium").doGenerate({ headers: temporaryHeader, prompt: btwPrompt("review diff"), tools: [] });
+        expect(result.content).toEqual([{ type: "text", text: '{"ok":true}' }]);
+        expect(result.usage.outputTokens.total).toBe(4);
+        expect(h.newSessionCalls.map(args => args[0])).toEqual([directory]);
+        expect(h.promptCalls).toEqual([{ sessionId: "acp-new-1", blocks: [{ type: "text", text: "review diff" }] }]);
+        expect(h.forkCalls).toHaveLength(0);
+        expect(h.procs[0].disposed).toBe(true);
+        expect(h.procs[0].options.mcpServers).toEqual([]);
+        expect(await h.procs[0].handlers.onPermissionRequest({})).toEqual({ outcome: "cancelled" });
+        expect(await h.procs[0].handlers.onElicitationRequest({})).toEqual({ action: "cancel" });
+      } finally { await h.bridge.disposeAll(); }
+    });
+  });
+
+  test("stateless quota failures activate the shared cooldown and retire the process", async () => {
+    await withTempDir("agy-stateless-quota-", async directory => {
+      const h = createBtwHarness(directory, { experimentalStatelessText: true, promptImpl: async () => {
+        throw new Error("RESOURCE_EXHAUSTED 429 quota exceeded");
+      } });
+      try {
+        const model = h.bridge.createLanguageModel("gemini-helium");
+        await expect(model.doGenerate({ headers: temporaryHeader, prompt: btwPrompt("test") })).rejects.toThrow("RESOURCE_EXHAUSTED");
+        expect(h.bridge.getModelBlockReason("gemini-helium")).toContain("cooldown is active");
+        expect(h.procs[0].disposed).toBe(true);
+      } finally { await h.bridge.disposeAll(); }
+    });
+  });
+
+  test("stateless opt-in rejects ambiguous metadata, history, tools and transcription", async () => {
+    await withTempDir("agy-stateless-reject-", async directory => {
+      const { bridge, procs } = createBtwHarness(directory, { experimentalStatelessText: true });
+      try {
+        const model = bridge.createLanguageModel("gemini-helium");
+        for (const override of [
+          { headers: {} }, { headers: { "x-opencode-session": "ses_invalid" } },
+          { headers: { ...temporaryHeader, "x-opencode-session-id": "real" } },
+          ...["title", "compaction", "unknown"].map(kind => ({ headers: { ...temporaryHeader, "x-opencode-request-kind": kind } })),
+          { prompt: btwPrompt("test", settledPrior) }, { prompt: btwPrompt(" ") }, { tools: [{ name: "shell" }] },
+          { prompt: [{ role: "user", content: [{ type: "file", mediaType: "audio/wav", data: "audio" }] }] },
+        ]) {
+          const result = await model.doGenerate({ headers: temporaryHeader, prompt: btwPrompt("test"), ...override } as Parameters<typeof model.doGenerate>[0]);
+          expect(result.finishReason.raw).toBe("auxiliary_refused");
+        }
+        expect(procs).toHaveLength(0);
+      } finally { await bridge.disposeAll(); }
     });
   });
 
